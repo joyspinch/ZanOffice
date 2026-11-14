@@ -34,5 +34,7 @@ D:/project/zan-lang/build/zanc.exe <全部.zan源文件...> --auto-stdlib -o bui
 - GPL/AGPL 开源 Office 项目只做黑盒对照，不读源码；蓝本限 Apache/MIT/BSD 项目与 ECMA-376 规范。
 - 探针只进 `_scratch/`；一次性产物不进源码树；提交信息 `<scope>: <一句话结果>`，路径限定提交。
 - `System` 根命名空间的内建类型（Console/StringBuilder/Convert/Task 等）无需 `using` 即可用（实证 2026-11-14）；子命名空间仍需显式 using 到声明层。
+- **禁止链式 `StringBuilder.Append`**（`.Append(x).Append(y)`）：内建 Append 返回 void；链式第二环在 void 接收者上会被**扩展方法**错误接住（D1：扩展可见性泄漏 + void 接收者漏闸），编译通过、运行期必然段错误。一律单语句逐次 Append；拼串优先用插值/`+`（实证安全）。
+- Gui 文字度量（M0-5 实证）：`Canvas.MeasureText / FontHeight / FontAscent` 是**静态度量，控制台无头可用**（无需窗口，像素口径）；逐码点可加性成立（差 0px）、字号线性 200% 成立；`descent = FontHeight − FontAscent`，CJK 字体 ascent≈1.06em 属正常。TextLayout 的 IFontMetrics 适配器契约：`AdvanceOf(cp) → MeasureText(Encoding.Utf8FromCodePoint(cp), 像素字号)`。
 - Zan 语言陷阱速查与验证纪律：`C:\Users\QQ\.agents\skills\zan-development\SKILL.md`；
   数据建模纪律：`C:\Users\QQ\.agents\skills\data-modeling\SKILL.md`。
