@@ -12,6 +12,9 @@ D:/project/zan-lang/build/zanc.exe <全部.zan源文件...> --auto-stdlib -o bui
   `zan pkg_install`，落在 `.zan-packages/`，不入库）。
 - **不会**自动拉取项目内兄弟 .zan 文件——同包多文件必须全部枚举在命令行里。
 - 运行时工作目录必须是仓库根，相对路径（如 `tests/fixtures/probe.xlsx`）按根解析。
+- **GUI 工程（Form + .html 设计通道）手动构建必须带 `--embed src/名字.html=名字.html`**：
+  `zan.proj` 的 `gen.embed` 只在 IDE 构建管线生效，手动 `zanc 目录` 不带 embed 会得到
+  白板窗体（FindDoc 找不到设计文档，实证 2026-11-15）。
 - **CLI 与探针不同编**：`tools/xlsx2csv` 有自己的 `Main`，探针编译时枚举源要排除 tools/
   （`find packages/... 探针.zan`），CLI 单独枚举含 tools/ 全源。
 - 编译器版本 zanc v0.2.22；诊断读 `diagnostics[]`（file/line/column），从第一条修起。
