@@ -1,0 +1,455 @@
+using System;
+using System.IO.Compression;
+using System.Text;
+using System.Xml;
+using Office;
+
+namespace Office.Docx;
+
+// docx 写出器：包内 DocDocument → 合法 docx 部件集。
+//
+// 部件映射：
+//   [Content_Types].xml / _rels/.rels / word/document.xml / word/_rels/document.xml.rels
+//   / word/styles.xml / [word/numbering.xml（有 numPr 引用时才写，骨架定义）]
+//
+// 序列化纪律：
+//   - XML 生成用 StringBuilder 直拼（对齐 XlsxWriter），转义复用 Zan.Xml 的
+//     XmlDocument.EscapeText/EscapeAttr（& < > 与属性引号/换行全转义）。
+//   - 元素顺序按 OOXML schema：pPr 内 pStyle→pageBreakBefore→numPr→spacing→ind→jc；
+//     rPr 内 rStyle→rFonts→b→i→strike→color→sz→highlight→u。
+//   - "未设置"字段不输出（与读侧哨兵口径对称，读→写→读稳定）。
+//   - '\t' 拆成 <w:tab/>；brType 先出 <w:br/> 再出 <w:t>；空 run 不输出。
+//   - 空单元格/空段落补 <w:p/>（OOXML 要求 tc/p 至少一个块级元素）。
+//
+// 已知边界：图片（imageRid）不写出（引用随之丢弃，见 docs/API.md）；表格级格式
+// 不写出；numbering.xml 写骨架定义（每个 numId 一个 decimal 单层列表）。
+public class DocxWriter {
+    // 最近一次失败诊断（成功为 ""）。Save 返回 null 时必读。
+    public string error;
+    // 非致命问题清单（每次 Save 开始清空）。
+    public List<string> warnings;
+
+    // numbering 骨架构建（Save 期间有效）。
+    private Dictionary<int, bool> numIdsUsed;
+    private List<int> numIdOrder;
+
+    public DocxWriter() {
+        this.error = "";
+        this.warnings = new List<string>();
+        this.numIdsUsed = new Dictionary<int, bool>();
+        this.numIdOrder = new List<int>();
+    }
+
+    // 写出。失败返回 null（判空后取 error）。
+    public byte[] Save(DocDocument doc) {
+        this.error = "";
+        this.warnings = new List<string>();
+        this.numIdsUsed = new Dictionary<int, bool>();
+        this.numIdOrder = new List<int>();
+        if (doc == null) {
+            this.error = "input: DocDocument 为 null";
+            return null;
+        }
+        // 1) 收集编号引用（正文含表格内 + 段落样式）。
+        this.CollectNumIds(doc);
+
+        // 2) 组装部件。
+        List<ZipEntry> entries = new List<ZipEntry>();
+        bool hasNumbering = this.numIdOrder.Count > 0;
+
+        entries.Add(new ZipEntry("[Content_Types].xml", Encoding.GetBytes(this.ContentTypesXml(hasNumbering))));
+        entries.Add(new ZipEntry("_rels/.rels", Encoding.GetBytes(this.RootRelsXml())));
+        entries.Add(new ZipEntry("word/_rels/document.xml.rels", Encoding.GetBytes(this.DocumentRelsXml(hasNumbering))));
+        entries.Add(new ZipEntry("word/document.xml", Encoding.GetBytes(this.DocumentXml(doc))));
+        entries.Add(new ZipEntry("word/styles.xml", Encoding.GetBytes(this.StylesXml(doc.styles))));
+        if (hasNumbering) {
+            entries.Add(new ZipEntry("word/numbering.xml", Encoding.GetBytes(this.NumberingXml())));
+        }
+        return Zip.Create(entries, 6);
+    }
+
+    // 写文件便捷入口。失败返回 false（error/warnings 可查）。
+    public bool SaveFile(DocDocument doc, string path) {
+        byte[] data = this.Save(doc);
+        if (data == null) { return false; }
+        System.IO.File.WriteAllBytes(path, data);
+        return true;
+    }
+
+    // ---- 部件构建 ----
+
+    private static string Head() {
+        return "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>";
+    }
+
+    private static string Wns() {
+        return "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+    }
+
+    private string ContentTypesXml(bool hasNumbering) {
+        StringBuilder sb = new StringBuilder();
+        sb.Append(DocxWriter.Head());
+        sb.Append("<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">");
+        sb.Append("<Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>");
+        sb.Append("<Default Extension=\"xml\" ContentType=\"application/xml\"/>");
+        sb.Append("<Override PartName=\"/word/document.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml\"/>");
+        sb.Append("<Override PartName=\"/word/styles.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml\"/>");
+        if (hasNumbering) {
+            sb.Append("<Override PartName=\"/word/numbering.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.numbering+xml\"/>");
+        }
+        sb.Append("</Types>");
+        return sb.ToString();
+    }
+
+    private string RootRelsXml() {
+        StringBuilder sb = new StringBuilder();
+        sb.Append(DocxWriter.Head());
+        sb.Append("<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">");
+        sb.Append("<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"word/document.xml\"/>");
+        sb.Append("</Relationships>");
+        return sb.ToString();
+    }
+
+    private string DocumentRelsXml(bool hasNumbering) {
+        StringBuilder sb = new StringBuilder();
+        sb.Append(DocxWriter.Head());
+        sb.Append("<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">");
+        sb.Append("<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles\" Target=\"styles.xml\"/>");
+        if (hasNumbering) {
+            sb.Append("<Relationship Id=\"rId2\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/numbering\" Target=\"numbering.xml\"/>");
+        }
+        sb.Append("</Relationships>");
+        return sb.ToString();
+    }
+
+    private string DocumentXml(DocDocument doc) {
+        StringBuilder sb = new StringBuilder();
+        sb.Append(DocxWriter.Head());
+        sb.Append("<w:document xmlns:w=\"" + DocxWriter.Wns() +
+            "\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">");
+        sb.Append("<w:body>");
+        for (int i = 0; i < doc.blocks.Count; i = i + 1) {
+            DocBlock b = doc.blocks[i];
+            if (b is DocParagraph) {
+                this.ParaXml(sb, (DocParagraph)b);
+            } else if (b is DocTable) {
+                this.TableXml(sb, (DocTable)b);
+            }
+        }
+        this.SectPrXml(sb, doc.page);
+        sb.Append("</w:body></w:document>");
+        return sb.ToString();
+    }
+
+    // ---- 段落 / run ----
+
+    private void ParaXml(StringBuilder sb, DocParagraph p) {
+        sb.Append("<w:p>");
+        if (p.paraFormat.HasAny()) { this.ParaFormatXml(sb, p.paraFormat); }
+        for (int i = 0; i < p.runs.Count; i = i + 1) {
+            this.RunXml(sb, p.runs[i]);
+        }
+        sb.Append("</w:p>");
+    }
+
+    private void RunXml(StringBuilder sb, DocRun r) {
+        if (r.IsEmpty()) { return; }
+        sb.Append("<w:r>");
+        if (r.runFormat.HasAny()) { this.RunFormatXml(sb, r.runFormat); }
+        if (r.brType == DocBreakKind.Page) {
+            sb.Append("<w:br w:type=\"page\"/>");
+        } else if (r.brType == DocBreakKind.Line) {
+            sb.Append("<w:br/>");
+        }
+        if (r.text.Length > 0) { this.RunTextXml(sb, r.text); }
+        sb.Append("</w:r>");
+    }
+
+    // run 文本：'\t' 拆成 <w:tab/>（连续 tab 不塌缩）；段内首尾空格加
+    // xml:space="preserve"。手工扫描不依赖 Split 的空段语义。
+    private void RunTextXml(StringBuilder sb, string text) {
+        int from = 0;
+        for (int i = 0; i < text.Length; i = i + 1) {
+            if ((text[i] & 255) == 9) {
+                if (i > from) { this.WriteT(sb, text.Substring(from, i - from)); }
+                sb.Append("<w:tab/>");
+                from = i + 1;
+            }
+        }
+        if (text.Length > from) { this.WriteT(sb, text.Substring(from, text.Length - from)); }
+    }
+
+    // 一个 <w:t>（空段不输出）。
+    private void WriteT(StringBuilder sb, string seg) {
+        if (seg.Length == 0) { return; }
+        if (DocxXml.NeedsSpacePreserve(seg)) {
+            sb.Append("<w:t xml:space=\"preserve\">");
+        } else {
+            sb.Append("<w:t>");
+        }
+        XmlDocument.EscapeText(sb, seg);
+        sb.Append("</w:t>");
+    }
+
+    // w:rPr（只出已设字段；顺序按 CT_RPr：rStyle→rFonts→b→i→strike→color→sz→highlight→u）。
+    public void RunFormatXml(StringBuilder sb, DocRunFormat f) {
+        sb.Append("<w:rPr>");
+        if (f.rStyle.Length > 0) {
+            sb.Append("<w:rStyle w:val=\"" + DocxWriter.EscAttrV(f.rStyle) + "\"/>");
+        }
+        if (f.fontName.Length > 0 || f.eastAsia.Length > 0) {
+            sb.Append("<w:rFonts");
+            if (f.fontName.Length > 0) { sb.Append(" w:ascii=\"" + DocxWriter.EscAttrV(f.fontName) + "\""); }
+            if (f.eastAsia.Length > 0) { sb.Append(" w:eastAsia=\"" + DocxWriter.EscAttrV(f.eastAsia) + "\""); }
+            sb.Append("/>");
+        }
+        if (f.bold != DocTriState.Inherit) { sb.Append(DocxWriter.TriXml("b", f.bold)); }
+        if (f.italic != DocTriState.Inherit) { sb.Append(DocxWriter.TriXml("i", f.italic)); }
+        if (f.strike != DocTriState.Inherit) { sb.Append(DocxWriter.TriXml("strike", f.strike)); }
+        if (!f.color.IsNone()) {
+            if (f.color.A() != 255) { this.Warn("write: 颜色含非 255 alpha，docx 不承载透明度（丢弃 alpha）"); }
+            sb.Append("<w:color w:val=\"" + DocxWriter.RgbHex(f.color) + "\"/>");
+        }
+        if (f.szHalf != 0) {
+            sb.Append("<w:sz w:val=\"" + f.szHalf.ToString() + "\"/>");
+        }
+        if (f.highlight.Length > 0) {
+            sb.Append("<w:highlight w:val=\"" + DocxWriter.EscAttrV(f.highlight) + "\"/>");
+        }
+        if (f.underline.Length > 0) {
+            sb.Append("<w:u w:val=\"" + DocxWriter.EscAttrV(f.underline) + "\"/>");
+        }
+        sb.Append("</w:rPr>");
+    }
+
+    // w:pPr（只出已设字段；顺序按 CT_PPr：pStyle→pageBreakBefore→numPr→spacing→ind→jc）。
+    public void ParaFormatXml(StringBuilder sb, DocParaFormat f) {
+        sb.Append("<w:pPr>");
+        if (f.styleId.Length > 0) {
+            sb.Append("<w:pStyle w:val=\"" + DocxWriter.EscAttrV(f.styleId) + "\"/>");
+        }
+        if (f.pageBreakBefore != DocTriState.Inherit) {
+            sb.Append(DocxWriter.TriXml("pageBreakBefore", f.pageBreakBefore));
+        }
+        if (f.numId != -1) {
+            sb.Append("<w:numPr><w:ilvl w:val=\"" + f.ilvl.ToString() +
+                "\"/><w:numId w:val=\"" + f.numId.ToString() + "\"/></w:numPr>");
+        }
+        if (f.before != 0 || f.after != 0 || f.line != 0 || f.lineRule.Length > 0) {
+            sb.Append("<w:spacing");
+            if (f.before != 0) { sb.Append(" w:before=\"" + f.before.ToString() + "\""); }
+            if (f.after != 0) { sb.Append(" w:after=\"" + f.after.ToString() + "\""); }
+            if (f.line != 0) { sb.Append(" w:line=\"" + f.line.ToString() + "\""); }
+            if (f.lineRule.Length > 0) { sb.Append(" w:lineRule=\"" + DocxWriter.EscAttrV(f.lineRule) + "\""); }
+            sb.Append("/>");
+        }
+        if (f.indLeft != 0 || f.indRight != 0 || f.hanging != 0 || (f.firstLine != 0 && f.hanging == 0)) {
+            sb.Append("<w:ind");
+            if (f.indLeft != 0) { sb.Append(" w:left=\"" + f.indLeft.ToString() + "\""); }
+            if (f.indRight != 0) { sb.Append(" w:right=\"" + f.indRight.ToString() + "\""); }
+            // firstLine 与 hanging 互斥：hanging 优先（Word 惯例）。
+            if (f.hanging != 0) { sb.Append(" w:hanging=\"" + f.hanging.ToString() + "\""); }
+            else if (f.firstLine != 0) { sb.Append(" w:firstLine=\"" + f.firstLine.ToString() + "\""); }
+            sb.Append("/>");
+        }
+        if (f.jc.Length > 0) {
+            sb.Append("<w:jc w:val=\"" + DocxWriter.EscAttrV(f.jc) + "\"/>");
+        }
+        sb.Append("</w:pPr>");
+    }
+
+    // on/off 元素：<w:x/>（On）或 <w:x w:val="0"/>（Off）。
+    private static string TriXml(string name, DocTriState t) {
+        if (t == DocTriState.On) { return "<w:" + name + "/>"; }
+        return "<w:" + name + " w:val=\"0\"/>";
+    }
+
+    // Argb → "RRGGBB"（大写；docx 不承载 alpha）。
+    private static string RgbHex(Argb c) {
+        string digits = "0123456789ABCDEF";
+        return digits.Substring((c.R() >> 4) & 15, 1) + digits.Substring(c.R() & 15, 1) +
+            digits.Substring((c.G() >> 4) & 15, 1) + digits.Substring(c.G() & 15, 1) +
+            digits.Substring((c.B() >> 4) & 15, 1) + digits.Substring(c.B() & 15, 1);
+    }
+
+    // 属性值转义（& < > "）——包一层便于统一。
+    private static string EscAttrV(string s) {
+        StringBuilder sb = new StringBuilder();
+        XmlDocument.EscapeAttr(sb, s);
+        return sb.ToString();
+    }
+
+    // ---- 表格 ----
+
+    private void TableXml(StringBuilder sb, DocTable t) {
+        sb.Append("<w:tbl>");
+        if (t.grid.Count > 0) {
+            sb.Append("<w:tblGrid>");
+            for (int i = 0; i < t.grid.Count; i = i + 1) {
+                sb.Append("<w:gridCol w:w=\"" + t.grid[i].ToString() + "\"/>");
+            }
+            sb.Append("</w:tblGrid>");
+        }
+        for (int r = 0; r < t.rows.Count; r = r + 1) {
+            DocTableRow row = t.rows[r];
+            sb.Append("<w:tr>");
+            for (int c = 0; c < row.cells.Count; c = c + 1) {
+                this.CellXml(sb, row.cells[c]);
+            }
+            sb.Append("</w:tr>");
+        }
+        sb.Append("</w:tbl>");
+    }
+
+    private void CellXml(StringBuilder sb, DocTableCell cell) {
+        sb.Append("<w:tc>");
+        bool needTcPr = cell.width != 0 || cell.span != 1 || cell.vMerge != DocVMerge.None;
+        if (needTcPr) {
+            sb.Append("<w:tcPr>");
+            if (cell.width != 0) {
+                sb.Append("<w:tcW w:w=\"" + cell.width.ToString() + "\" w:type=\"dxa\"/>");
+            }
+            if (cell.span != 1) {
+                sb.Append("<w:gridSpan w:val=\"" + cell.span.ToString() + "\"/>");
+            }
+            if (cell.vMerge == DocVMerge.Restart) {
+                sb.Append("<w:vMerge/>");
+            } else if (cell.vMerge == DocVMerge.Continue) {
+                sb.Append("<w:vMerge w:val=\"continue\"/>");
+            }
+            sb.Append("</w:tcPr>");
+        }
+        if (cell.blocks.Count == 0) {
+            sb.Append("<w:p/>");   // OOXML 要求 tc 至少一个块级元素
+        } else {
+            for (int i = 0; i < cell.blocks.Count; i = i + 1) {
+                DocBlock b = cell.blocks[i];
+                if (b is DocParagraph) {
+                    this.ParaXml(sb, (DocParagraph)b);
+                } else if (b is DocTable) {
+                    this.TableXml(sb, (DocTable)b);
+                }
+            }
+        }
+        sb.Append("</w:tc>");
+    }
+
+    // ---- sectPr / styles / numbering ----
+
+    private void SectPrXml(StringBuilder sb, DocPageSetup page) {
+        sb.Append("<w:sectPr><w:pgSz w:w=\"" + page.pageW.ToString() +
+            "\" w:h=\"" + page.pageH.ToString() + "\"");
+        if (page.orient.Length > 0) {
+            sb.Append(" w:orient=\"" + DocxWriter.EscAttrV(page.orient) + "\"");
+        }
+        sb.Append("/><w:pgMar w:top=\"" + page.marginTop.ToString() +
+            "\" w:right=\"" + page.marginRight.ToString() +
+            "\" w:bottom=\"" + page.marginBottom.ToString() +
+            "\" w:left=\"" + page.marginLeft.ToString() +
+            "\" w:header=\"720\" w:footer=\"720\" w:gutter=\"0\"/></w:sectPr>");
+    }
+
+    private string StylesXml(DocStyleTable styles) {
+        StringBuilder sb = new StringBuilder();
+        sb.Append(DocxWriter.Head());
+        sb.Append("<w:styles xmlns:w=\"" + DocxWriter.Wns() + "\">");
+        // docDefaults（恒输出；全默认时空元素——合法且读侧稳定）。
+        sb.Append("<w:docDefaults><w:rPrDefault>");
+        if (styles.defaultRun.HasAny()) { this.RunFormatXml(sb, styles.defaultRun); }
+        else { sb.Append("<w:rPr/>"); }
+        sb.Append("</w:rPrDefault><w:pPrDefault>");
+        if (styles.defaultPara.HasAny()) { this.ParaFormatXml(sb, styles.defaultPara); }
+        else { sb.Append("<w:pPr/>"); }
+        sb.Append("</w:pPrDefault></w:docDefaults>");
+        for (int i = 0; i < styles.items.Count; i = i + 1) {
+            this.StyleXml(sb, styles.items[i]);
+        }
+        sb.Append("</w:styles>");
+        return sb.ToString();
+    }
+
+    private void StyleXml(StringBuilder sb, DocStyle s) {
+        sb.Append("<w:style w:type=\"" + DocxWriter.StyleTypeName(s.kind) +
+            "\" w:styleId=\"" + DocxWriter.EscAttrV(s.styleId) + "\"");
+        if (s.isDefault) { sb.Append(" w:default=\"1\""); }
+        sb.Append(">");
+        if (s.name.Length > 0) {
+            sb.Append("<w:name w:val=\"" + DocxWriter.EscAttrV(s.name) + "\"/>");
+        }
+        if (s.basedOn.Length > 0) {
+            sb.Append("<w:basedOn w:val=\"" + DocxWriter.EscAttrV(s.basedOn) + "\"/>");
+        }
+        if (s.kind == DocStyleKind.Paragraph && s.paraFormat.HasAny()) {
+            this.ParaFormatXml(sb, s.paraFormat);
+        }
+        if ((s.kind == DocStyleKind.Paragraph || s.kind == DocStyleKind.Character) && s.runFormat.HasAny()) {
+            this.RunFormatXml(sb, s.runFormat);
+        }
+        sb.Append("</w:style>");
+    }
+
+    private static string StyleTypeName(DocStyleKind kind) {
+        if (kind == DocStyleKind.Character) { return "character"; }
+        if (kind == DocStyleKind.Table) { return "table"; }
+        if (kind == DocStyleKind.Numbering) { return "numbering"; }
+        return "paragraph";
+    }
+
+    // numbering.xml 骨架：每个被引用的 numId 一个 abstractNum（单层 decimal 列表）。
+    // 真实编号定义（多级/项目符号/缩进）波次 3 接入。
+    private string NumberingXml() {
+        StringBuilder sb = new StringBuilder();
+        sb.Append(DocxWriter.Head());
+        sb.Append("<w:numbering xmlns:w=\"" + DocxWriter.Wns() + "\">");
+        for (int i = 0; i < this.numIdOrder.Count; i = i + 1) {
+            sb.Append("<w:abstractNum w:abstractNumId=\"" + i.ToString() + "\">");
+            sb.Append("<w:multiLevelType w:val=\"hybridMultilevel\"/>");
+            sb.Append("<w:lvl w:ilvl=\"0\"><w:start w:val=\"1\"/><w:numFmt w:val=\"decimal\"/>" +
+                "<w:lvlText w:val=\"%1.\"/><w:lvlJc w:val=\"left\"/></w:lvl>");
+            sb.Append("</w:abstractNum>");
+        }
+        for (int i = 0; i < this.numIdOrder.Count; i = i + 1) {
+            sb.Append("<w:num w:numId=\"" + this.numIdOrder[i].ToString() +
+                "\"><w:abstractNumId w:val=\"" + i.ToString() + "\"/></w:num>");
+        }
+        sb.Append("</w:numbering>");
+        return sb.ToString();
+    }
+
+    private void CollectNumIds(DocDocument doc) {
+        for (int i = 0; i < doc.blocks.Count; i = i + 1) {
+            this.CollectBlockNumIds(doc.blocks[i]);
+        }
+        for (int i = 0; i < doc.styles.items.Count; i = i + 1) {
+            DocParaFormat f = doc.styles.items[i].paraFormat;
+            if (f.numId >= 1) { this.NoteNumId(f.numId); }
+        }
+    }
+
+    private void CollectBlockNumIds(DocBlock b) {
+        if (b is DocParagraph) {
+            DocParagraph p = (DocParagraph)b;
+            if (p.paraFormat.numId >= 1) { this.NoteNumId(p.paraFormat.numId); }
+        } else if (b is DocTable) {
+            DocTable t = (DocTable)b;
+            for (int r = 0; r < t.rows.Count; r = r + 1) {
+                DocTableRow row = t.rows[r];
+                for (int c = 0; c < row.cells.Count; c = c + 1) {
+                    for (int k = 0; k < row.cells[c].blocks.Count; k = k + 1) {
+                        this.CollectBlockNumIds(row.cells[c].blocks[k]);
+                    }
+                }
+            }
+        }
+    }
+
+    private void NoteNumId(int numId) {
+        if (this.numIdsUsed.ContainsKey(numId)) { return; }
+        this.numIdsUsed.Add(numId, true);
+        this.numIdOrder.Add(numId);
+    }
+
+    private void Warn(string msg) {
+        this.warnings.Add(msg);
+    }
+}

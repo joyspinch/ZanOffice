@@ -1,0 +1,476 @@
+using System;
+using System.IO.Compression;
+using System.Text;
+using System.Xml;
+
+namespace Office.Docx;
+
+// docx 读入器：zip 字节流 → 包内 DocDocument。
+//
+// 覆盖面：_rels/.rels → 主部件（word/document.xml）→ body 块级遍历（段落/表格）
+// → 段落 pPr、run rPr 解析；styles.xml（docDefaults + 样式表 + basedOn 链）；
+// sectPr 页面尺寸；关系表（styles/numbering/图片——图片只记 r:embed 引用）。
+//
+// 命名空间前缀容错：Zan.Xml 的节点/属性查找对"无前缀查询名"回退本地名匹配，
+// 所以本类一律用裸名查询（"p"、"r"、"t"、"val"），w:/r:/wp: 等任意前缀都命中；
+// 带前缀的属性（r:id）也按裸名查（"id"/"embed"）。
+//
+// 失败口径（对齐 XlsxReader）：结构性失败（坏 zip / 缺部件 / 坏 XML / 缺 body）
+// 返回 null，error 给"阶段: 细节"；非致命问题（未知属性值、未知子元素、越界）
+// 进 warnings 继续加载（同名 warning 去重，只记一次）。
+//
+// 已知边界（本版不做，见 docs/API.md）：numbering.xml 不解析（numPr 只记引用）；
+// 图片只记引用；hyperlink 展平为普通 run；域代码（fldChar/instrText）丢弃；
+// 表格样式（table style）不参与合并链；段落内 sectPr（分节符）只记 warning。
+public class DocxReader {
+    // 最近一次失败诊断（成功为 ""）。Load 返回 null 时必读。
+    public string error;
+    // 非致命问题清单（每次 Load 开始清空；同名去重）。
+    public List<string> warnings;
+
+    private byte[] zipData;
+    private List<ZipEntry> zipEntries;
+    // warning 去重表（Load 期间有效）。
+    private Dictionary<string, bool> seenWarning;
+
+    public DocxReader() {
+        this.error = "";
+        this.warnings = new List<string>();
+        this.zipData = null;
+        this.zipEntries = null;
+        this.seenWarning = new Dictionary<string, bool>();
+    }
+
+    // 读入。失败返回 null（判空后取 error）。成功后检查 warnings 看降级项。
+    public DocDocument Load(byte[] data) {
+        this.error = "";
+        this.warnings = new List<string>();
+        this.seenWarning = new Dictionary<string, bool>();
+        this.zipData = null;
+        this.zipEntries = null;
+        if (data == null || data.Length == 0) {
+            this.error = "input: 字节流为空";
+            return null;
+        }
+        List<ZipEntry> entries = Zip.Read(data);
+        if (entries == null) {
+            this.error = "zip: 不是合法的 zip 归档（签名/中央目录损坏）";
+            return null;
+        }
+        this.zipData = data;
+        this.zipEntries = entries;
+
+        // 1) 根关系 → 主部件（word/document.xml）。
+        XmlDocument rootRels = this.TryLoadXml("_rels/.rels", true);
+        if (rootRels == null) { return null; }
+        string docPath = DocxReader.FindTargetByType(rootRels, "officeDocument");
+        if (docPath.Length == 0) {
+            this.error = "package: _rels/.rels 里没有 officeDocument 关系";
+            return null;
+        }
+
+        // 2) 主部件 document.xml。
+        XmlDocument docDoc = this.TryLoadXml(docPath, true);
+        if (docDoc == null) { return null; }
+        XmlNode docRoot = docDoc.RootElement();
+        if (docRoot == null) {
+            this.error = "xml[" + docPath + "]: 无根元素";
+            return null;
+        }
+        if (docRoot.LocalName() != "document") {
+            this.error = "package: 主部件根元素不是 document（是 " + docRoot.LocalName() + "）";
+            return null;
+        }
+
+        // 3) 主部件级关系表（styles/numbering/图片的路径都在这）。
+        string relsPath = DocxReader.DirName(docPath) + "_rels/" + DocxReader.BaseName(docPath) + ".rels";
+        XmlDocument docRels = this.TryLoadXml(relsPath, false);
+        Dictionary<string, DocxRel> rels = new Dictionary<string, DocxRel>();
+        if (docRels != null) {
+            this.CollectRels(docRels, rels);
+        }
+        // rels 缺失时 TryLoadXml(must=false) 已记 warning；无关系 = 全部按"无引用"处理。
+
+        // 4) 样式表（先于 body——段落样式引用要能查到；缺件按默认样式 + warning）。
+        DocDocument doc = new DocDocument();
+        DocxRel stylesRel = DocxReader.FindRelByType(rels, "styles");
+        if (stylesRel != null) {
+            string stylesPath = DocxReader.JoinPath(docPath, stylesRel.target);
+            XmlDocument stDoc = this.TryLoadXml(stylesPath, false);
+            if (stDoc != null) {
+                DocxStyleReader styleReader = new DocxStyleReader(this);
+                styleReader.Parse(stDoc, doc.styles);
+            }
+        } else {
+            this.Warn("package: 无 styles 部件，全部按默认样式处理");
+        }
+
+        // 5) numbering 部件：本版不解析（numPr 只记引用）。
+        DocxRel numRel = DocxReader.FindRelByType(rels, "numbering");
+        if (numRel != null) {
+            this.Warn("numbering: 部件存在但本版不解析编号定义（numPr 按引用保留）");
+        }
+
+        // 6) body 块级遍历。
+        XmlNode body = docRoot.Element("body");
+        if (body == null) {
+            this.error = "xml[" + docPath + "]: 缺少 <body>";
+            return null;
+        }
+        List<XmlNode> kids = body.ElementChildren();
+        for (int i = 0; i < kids.Count; i = i + 1) {
+            XmlNode n = kids[i];
+            string ln = n.LocalName();
+            if (ln == "p") {
+                doc.blocks.Add(this.ParseParagraph(n));
+            } else if (ln == "tbl") {
+                doc.blocks.Add(this.ParseTable(n, 0));
+            } else if (ln == "sectPr") {
+                this.ParseSectPr(n, doc.page);
+            } else {
+                this.Warn("body: 未支持的块级元素 <" + ln + "> 跳过");
+            }
+        }
+        return doc;
+    }
+
+    // 文件路径便捷入口（读不了文件抛 IO 异常——调用方语义）。
+    public DocDocument LoadFile(string path) {
+        byte[] data = System.IO.File.ReadAllBytes(path);
+        return this.Load(data);
+    }
+
+    // ---- 块级解析 ----
+
+    // 段落（w:p）。
+    public DocParagraph ParseParagraph(XmlNode el) {
+        DocParagraph para = new DocParagraph();
+        List<XmlNode> kids = el.ElementChildren();
+        for (int i = 0; i < kids.Count; i = i + 1) {
+            XmlNode n = kids[i];
+            string ln = n.LocalName();
+            if (ln == "pPr") {
+                DocxParaFormatReader.Read(n, para.paraFormat, this);
+            } else if (ln == "r") {
+                this.ParseRun(n, para);
+            } else if (ln == "hyperlink") {
+                // 超链接展平为普通 run（链接目标本版不记——边界）。
+                this.Warn("hyperlink: 展平为普通 run（链接目标不保留）");
+                List<XmlNode> inner = n.ElementChildren();
+                for (int k = 0; k < inner.Count; k = k + 1) {
+                    if (inner[k].LocalName() == "r") { this.ParseRun(inner[k], para); }
+                }
+            } else if (ln == "bookmarkStart" || ln == "bookmarkEnd" || ln == "proofErr") {
+                // 书签/拼写标记：纯标注噪声，静默跳过。
+            } else {
+                this.Warn("p: 未支持的子元素 <" + ln + "> 跳过");
+            }
+        }
+        return para;
+    }
+
+    // run（w:r）。一个物理 run 含换行且已有内容时拆成两个模型 run。
+    public void ParseRun(XmlNode el, DocParagraph para) {
+        DocRun cur = new DocRun();
+        List<XmlNode> kids = el.ElementChildren();
+        for (int i = 0; i < kids.Count; i = i + 1) {
+            XmlNode n = kids[i];
+            string ln = n.LocalName();
+            if (ln == "rPr") {
+                DocxRunFormatReader.Read(n, cur.runFormat, this);
+            } else if (ln == "t") {
+                cur.text = cur.text + n.InnerText();
+            } else if (ln == "tab") {
+                cur.text = cur.text + "\t";
+            } else if (ln == "br") {
+                string type = n.AttrOr("type", "");
+                DocBreakKind bk = (type == "page") ? DocBreakKind.Page : DocBreakKind.Line;
+                if (cur.text.Length > 0 || cur.brType != DocBreakKind.None) {
+                    // 已有内容：先落一段，换行开启新 run（格式延续）。
+                    para.runs.Add(cur);
+                    DocRun next = new DocRun();
+                    next.runFormat = cur.runFormat.Clone();
+                    cur = next;
+                }
+                cur.brType = bk;
+            } else if (ln == "cr") {
+                // <w:cr/> 软回车按换行处理。
+                if (cur.text.Length > 0 || cur.brType != DocBreakKind.None) {
+                    para.runs.Add(cur);
+                    DocRun next = new DocRun();
+                    next.runFormat = cur.runFormat.Clone();
+                    cur = next;
+                }
+                cur.brType = DocBreakKind.Line;
+            } else if (ln == "noBreakHyphen") {
+                cur.text = cur.text + "\u2011";   // U+2011 非断行连字符
+            } else if (ln == "drawing") {
+                string rid = this.FindEmbedRid(n);
+                if (rid.Length > 0) {
+                    cur.imageRid = rid;
+                    this.Warn("drawing: 图片只记引用（rId=" + rid + "），内容不解析");
+                } else {
+                    this.Warn("drawing: 未找到 blip 引用，跳过");
+                }
+            } else if (ln == "fldChar" || ln == "instrText" || ln == "sym") {
+                this.Warn("r: 未支持的子元素 <" + ln + "> 跳过（域代码/符号边界）");
+            } else if (ln == "rPr") {
+                // 不可能（上面已接），防御分支。
+            } else {
+                this.Warn("r: 未支持的子元素 <" + ln + "> 跳过");
+            }
+        }
+        if (!cur.IsEmpty()) { para.runs.Add(cur); }
+    }
+
+    // 在 drawing 子树里找第一个带 embed/link 属性的元素（a:blip r:embed / r:link）。
+    private string FindEmbedRid(XmlNode el) {
+        string v = el.AttrOr("embed", "");
+        if (v.Length == 0) { v = el.AttrOr("link", ""); }
+        if (v.Length > 0) { return v; }
+        if (el.children == null) { return ""; }
+        for (int i = 0; i < el.children.Count; i = i + 1) {
+            XmlNode c = el.children[i];
+            if (c.kind != 0) { continue; }
+            string got = this.FindEmbedRid(c);
+            if (got.Length > 0) { return got; }
+        }
+        return "";
+    }
+
+    // 表格（w:tbl）。depth 只用于防御深嵌套（>8 层拒绝）。
+    public DocTable ParseTable(XmlNode el, int depth) {
+        DocTable t = new DocTable();
+        if (depth > 8) {
+            this.Warn("tbl: 嵌套超过 8 层，按空表处理");
+            return t;
+        }
+        List<XmlNode> kids = el.ElementChildren();
+        for (int i = 0; i < kids.Count; i = i + 1) {
+            XmlNode n = kids[i];
+            string ln = n.LocalName();
+            if (ln == "tblGrid") {
+                List<XmlNode> cols = n.Elements("gridCol");
+                for (int c = 0; c < cols.Count; c = c + 1) {
+                    int w = 0;
+                    if (DocxXml.TryParseInt(cols[c].AttrOr("w", ""), out w)) {
+                        t.grid.Add(w);
+                    } else {
+                        t.grid.Add(0);
+                        this.Warn("tblGrid: gridCol w 非法，记 0");
+                    }
+                }
+            } else if (ln == "tr") {
+                t.rows.Add(this.ParseTableRow(n, depth));
+            } else if (ln == "tblPr") {
+                this.Warn("tbl: tblPr（表格级格式）本版不建模，忽略");
+            } else {
+                this.Warn("tbl: 未支持的子元素 <" + ln + "> 跳过");
+            }
+        }
+        return t;
+    }
+
+    private DocTableRow ParseTableRow(XmlNode el, int depth) {
+        DocTableRow row = new DocTableRow();
+        List<XmlNode> kids = el.ElementChildren();
+        for (int i = 0; i < kids.Count; i = i + 1) {
+            XmlNode n = kids[i];
+            string ln = n.LocalName();
+            if (ln == "tc") {
+                row.cells.Add(this.ParseTableCell(n, depth));
+            } else if (ln == "trPr") {
+                this.Warn("tr: trPr（行属性）本版不建模，忽略");
+            } else {
+                this.Warn("tr: 未支持的子元素 <" + ln + "> 跳过");
+            }
+        }
+        return row;
+    }
+
+    private DocTableCell ParseTableCell(XmlNode el, int depth) {
+        DocTableCell cell = new DocTableCell();
+        List<XmlNode> kids = el.ElementChildren();
+        for (int i = 0; i < kids.Count; i = i + 1) {
+            XmlNode n = kids[i];
+            string ln = n.LocalName();
+            if (ln == "tcPr") {
+                this.ParseTcPr(n, cell);
+            } else if (ln == "p") {
+                cell.blocks.Add(this.ParseParagraph(n));
+            } else if (ln == "tbl") {
+                cell.blocks.Add(this.ParseTable(n, depth + 1));
+            } else {
+                this.Warn("tc: 未支持的子元素 <" + ln + "> 跳过");
+            }
+        }
+        return cell;
+    }
+
+    private void ParseTcPr(XmlNode el, DocTableCell cell) {
+        List<XmlNode> kids = el.ElementChildren();
+        for (int i = 0; i < kids.Count; i = i + 1) {
+            XmlNode n = kids[i];
+            string ln = n.LocalName();
+            if (ln == "tcW") {
+                string type = n.AttrOr("type", "dxa");
+                int v = 0;
+                if (DocxXml.TryParseInt(n.AttrOr("w", ""), out v) && type == "dxa") {
+                    cell.width = v;
+                } else if (type != "dxa") {
+                    this.Warn("tcPr: tcW type='" + type + "' 非 dxa，忽略");
+                }
+            } else if (ln == "gridSpan") {
+                int v = 0;
+                if (DocxXml.TryParseInt(n.AttrOr("val", ""), out v) && v >= 1) {
+                    cell.span = v;
+                }
+            } else if (ln == "vMerge") {
+                string val = n.AttrOr("val", "restart");
+                if (val == "continue") { cell.vMerge = DocVMerge.Continue; }
+                else { cell.vMerge = DocVMerge.Restart; }
+            } else {
+                this.Warn("tcPr: 未支持的子元素 <" + ln + "> 跳过");
+            }
+        }
+    }
+
+    // sectPr：页面尺寸与边距（其余分节属性忽略）。
+    public void ParseSectPr(XmlNode el, DocPageSetup page) {
+        List<XmlNode> kids = el.ElementChildren();
+        for (int i = 0; i < kids.Count; i = i + 1) {
+            XmlNode n = kids[i];
+            string ln = n.LocalName();
+            if (ln == "pgSz") {
+                int v = 0;
+                if (DocxXml.TryParseInt(n.AttrOr("w", ""), out v) && v > 0) { page.pageW = v; }
+                if (DocxXml.TryParseInt(n.AttrOr("h", ""), out v) && v > 0) { page.pageH = v; }
+                string orient = n.AttrOr("orient", "");
+                if (orient.Length > 0) { page.orient = orient; }
+            } else if (ln == "pgMar") {
+                int v = 0;
+                if (DocxXml.TryParseInt(n.AttrOr("top", ""), out v)) { page.marginTop = v; }
+                if (DocxXml.TryParseInt(n.AttrOr("bottom", ""), out v)) { page.marginBottom = v; }
+                if (DocxXml.TryParseInt(n.AttrOr("left", ""), out v)) { page.marginLeft = v; }
+                if (DocxXml.TryParseInt(n.AttrOr("right", ""), out v)) { page.marginRight = v; }
+            }
+            // headerReference/footerReference/cols 等：本版忽略。
+        }
+    }
+
+    // ---- zip / 关系小件（与 XlsxReader 同思路；包内自持不跨包依赖） ----
+
+    private ZipEntry FindEntry(string name) {
+        if (this.zipEntries == null) { return null; }
+        for (int i = 0; i < this.zipEntries.Count; i = i + 1) {
+            ZipEntry e = this.zipEntries[i];
+            if (!e.isDirectory && e.name == name) { return e; }
+        }
+        return null;
+    }
+
+    // 解包并解析一个部件。must=true 时缺失/坏 XML 记 error；false 时给 warning。
+    private XmlDocument TryLoadXml(string path, bool must) {
+        ZipEntry e = this.FindEntry(path);
+        if (e == null) {
+            string msg = "package: 缺少部件 " + path;
+            if (must) { this.error = msg; } else { this.Warn(msg); }
+            return null;
+        }
+        byte[] bytes = Zip.Extract(this.zipData, e);
+        if (bytes == null) {
+            string msg2 = "zip: 部件解压失败 " + path;
+            if (must) { this.error = msg2; } else { this.Warn(msg2); }
+            return null;
+        }
+        try {
+            return XmlDocument.Parse(Encoding.GetString(bytes));
+        } catch (XmlException ex) {
+            string msg3 = "xml[" + path + "]: " + ex.Message;
+            if (must) { this.error = msg3; } else { this.Warn(msg3); }
+            return null;
+        }
+    }
+
+    // 同名 warning 去重（Load 期间只记一次）。
+    public void Warn(string msg) {
+        if (this.seenWarning.ContainsKey(msg)) { return; }
+        this.seenWarning.Add(msg, true);
+        this.warnings.Add(msg);
+    }
+
+    // 收集 <Relationship Id Type Target/>（type 取末段；target 归一包内相对路径）。
+    private void CollectRels(XmlDocument relsDoc, Dictionary<string, DocxRel> rels) {
+        XmlNode root = relsDoc.RootElement();
+        if (root == null) { return; }
+        List<XmlNode> items = root.Elements("Relationship");
+        for (int i = 0; i < items.Count; i = i + 1) {
+            XmlNode n = items[i];
+            string id = n.AttrOr("Id", "");
+            string type = n.AttrOr("Type", "");
+            string target = n.AttrOr("Target", "");
+            if (id.Length == 0 || target.Length == 0) { continue; }
+            if (target[0] == '/') { target = target.Substring(1); }
+            string tail = type;
+            int slash = type.LastIndexOf("/");
+            if (slash >= 0) { tail = type.Substring(slash + 1); }
+            rels.Add(id, new DocxRel(tail, target));
+        }
+    }
+
+    private static DocxRel FindRelByType(Dictionary<string, DocxRel> rels, string typeTail) {
+        List<string> keys = rels.Keys;
+        for (int i = 0; i < keys.Count; i = i + 1) {
+            DocxRel rel = null;
+            if (rels.TryGetValue(keys[i], out rel) && rel.type == typeTail) { return rel; }
+        }
+        return null;
+    }
+
+    private static string FindTargetByType(XmlDocument relsDoc, string typeTail) {
+        XmlNode root = relsDoc.RootElement();
+        if (root == null) { return ""; }
+        List<XmlNode> items = root.Elements("Relationship");
+        for (int i = 0; i < items.Count; i = i + 1) {
+            XmlNode n = items[i];
+            string type = n.AttrOr("Type", "");
+            int slash = type.LastIndexOf("/");
+            if (slash >= 0) { type = type.Substring(slash + 1); }
+            if (type != typeTail) { continue; }
+            string target = n.AttrOr("Target", "");
+            if (target.Length > 0 && target[0] == '/') { target = target.Substring(1); }
+            return target;
+        }
+        return "";
+    }
+
+    // 关系目标 → 包内路径（相对主部件所在目录）。
+    public static string JoinPath(string basePath, string target) {
+        if (target.Length > 0 && target[0] == '/') { return target.Substring(1); }
+        return DocxReader.DirName(basePath) + target;
+    }
+
+    // 取目录段（含结尾斜杠；无目录给 ""）。
+    public static string DirName(string path) {
+        int slash = path.LastIndexOf("/");
+        if (slash < 0) { return ""; }
+        return path.Substring(0, slash + 1);
+    }
+
+    // 取文件名段。
+    public static string BaseName(string path) {
+        int slash = path.LastIndexOf("/");
+        return path.Substring(slash + 1);
+    }
+}
+
+// 关系记录（rels 解析的产物）。
+public class DocxRel {
+    public string type;    // 类型末段（officeDocument/2006/relationships/styles → styles）
+    public string target;  // 包内相对/绝对路径（已去前导 /）
+
+    public DocxRel(string type, string target) {
+        this.type = type;
+        this.target = target;
+    }
+}
