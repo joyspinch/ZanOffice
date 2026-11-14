@@ -16,9 +16,10 @@
 
 （无）
 
-## 引擎波次（M0 出口后启动；W1 已先行开工）
+## 引擎波次（波次 2 四路并行进行中）
 
-- [ ] W1 Core：Zan.Office.Core 模型+命令层完成并 API 冻结（进行中，子智能体开发）
+> W1 已结单：Core 冻结，conformance 119 PASS / 压力对拍 5 PASS / `--check-leaks`
+> 零报告，编排会话独立复编复跑一致（摘要见对应提交正文）。
 - [ ] W2a Xlsx：完整读写+公式引擎+CLI 转换器（依赖 W1）
 - [ ] W2b TextLayout：行断/分页引擎+golden 测试（依赖 W1）
 - [ ] W2c Docx：格式解析/写回先行，排版接入依赖 W2b

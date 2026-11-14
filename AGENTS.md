@@ -31,5 +31,6 @@ D:/project/zan-lang/build/zanc.exe <全部.zan源文件...> --auto-stdlib -o bui
   不得依赖 Zan.Gui——headless 是包级强制。
 - GPL/AGPL 开源 Office 项目只做黑盒对照，不读源码；蓝本限 Apache/MIT/BSD 项目与 ECMA-376 规范。
 - 探针只进 `_scratch/`；一次性产物不进源码树；提交信息 `<scope>: <一句话结果>`，路径限定提交。
+- `System` 根命名空间的内建类型（Console/StringBuilder/Convert/Task 等）无需 `using` 即可用（实证 2026-11-14）；子命名空间仍需显式 using 到声明层。
 - Zan 语言陷阱速查与验证纪律：`C:\Users\QQ\.agents\skills\zan-development\SKILL.md`；
   数据建模纪律：`C:\Users\QQ\.agents\skills\data-modeling\SKILL.md`。

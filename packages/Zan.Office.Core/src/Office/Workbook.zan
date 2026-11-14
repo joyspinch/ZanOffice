@@ -1,0 +1,149 @@
+using System;
+
+namespace Office;
+
+// 工作簿：工作表有序集合（每表稳定 id）+ 样式去重表 + 文档级默认。
+// 表以 id 寻址（命令层引用表的稳定凭据），以 List 维护用户可见顺序；
+// 名字唯一性在 Add/Rename 处收口。删除表返回实例本身，命令层拿它做撤销。
+// 注意所有权：Workbook 与 Sheet 之间只有单向引用（Workbook→Sheet），Sheet 绝不
+// 反指 Workbook（ARC 不收集环）——文本池挂在 Sheet 上就是为此。
+public class Workbook {
+    // 工作表（用户可见顺序）。
+    public List<Sheet> sheets;
+    // 工作簿级样式表（样式 id 全簿唯一；Cell.styleId 引用这里）。
+    public StyleTable styles;
+    // 当前活动表（保存进文件的视图事实；命令与 UI 都按 id 寻址）。
+    public int activeSheetId;
+    // 默认字体（样式 fontName=null 时的解析目标）。
+    public string defaultFontName;
+    // 默认字号（磅）。
+    public double defaultFontSize;
+    private Dictionary<int, Sheet> sheetById;
+    private Dictionary<string, Sheet> sheetByName;
+    private int nextSheetId;
+
+    // 新建工作簿：带一张 "Sheet1"（对齐 Office/WPS 新建默认）。
+    public Workbook() {
+        this.sheets = new List<Sheet>();
+        this.sheetById = new Dictionary<int, Sheet>();
+        this.sheetByName = new Dictionary<string, Sheet>();
+        this.styles = new StyleTable();
+        this.defaultFontName = "Calibri";
+        this.defaultFontSize = 11.0;
+        this.nextSheetId = 1;
+        this.activeSheetId = 0 - 1;
+        Sheet first = this.AddSheet("Sheet1");
+        if (first != null) { this.activeSheetId = first.id; }
+    }
+
+    // ---- 表管理 ----
+
+    // 加表（尾部追加，分配新 id）。名字重复/空白返回 null（调用方判空；命令层翻译
+    // 成失败结果）。名字大小写敏感（与 xlsx 一致）。
+    public Sheet AddSheet(string name) {
+        if (name == null || name.Length == 0) { return null; }
+        if (this.sheetByName.ContainsKey(name)) { return null; }
+        Sheet s = new Sheet(this.nextSheetId, name);
+        this.nextSheetId = this.nextSheetId + 1;
+        this.sheets.Add(s);
+        this.sheetById.Add(s.id, s);
+        this.sheetByName.Add(name, s);
+        return s;
+    }
+
+    // 以指定 id 加表（撤销/重做专用：AddSheet 撤销再重做必须复用原 id，否则其他
+    // 已入栈命令按 id 寻址的目标会悬空）。id 被占用或名字冲突返回 null。
+    public Sheet AddSheetWithId(int sheetId, string name) {
+        if (name == null || name.Length == 0) { return null; }
+        if (sheetId < 1 || this.sheetById.ContainsKey(sheetId)) { return null; }
+        if (this.sheetByName.ContainsKey(name)) { return null; }
+        Sheet s = new Sheet(sheetId, name);
+        if (sheetId >= this.nextSheetId) { this.nextSheetId = sheetId + 1; }
+        this.sheets.Add(s);
+        this.sheetById.Add(sheetId, s);
+        this.sheetByName.Add(name, s);
+        return s;
+    }
+
+    // 移除表：返回被移除的实例（撤销要原样放回），最后一张表不允许移除（返回 null）。
+    // 活动表被移除时活动 id 落到第一张剩余表上。
+    public Sheet RemoveSheet(int sheetId) {
+        if (this.sheets.Count <= 1) { return null; }
+        int idx = this.IndexOfSheet(sheetId);
+        if (idx < 0) { return null; }
+        Sheet s = this.sheets[idx];
+        this.sheets.RemoveAt(idx);
+        this.sheetById.Remove(s.id);
+        this.sheetByName.Remove(s.name);
+        if (this.activeSheetId == s.id) {
+            Sheet first = this.sheets[0];
+            this.activeSheetId = first.id;
+        }
+        return s;
+    }
+
+    // 把 RemoveSheet 返回的实例放回指定下标（撤销专用；名字冲突时按原名抢注失败抛异常
+    // ——撤销配对的 Add/Remove 中间不可能被第三方改名，若违反说明命令层被绕过）。
+    public void ReinsertSheet(Sheet s, int index) {
+        if (s == null) { throw new InvalidOperationException("reinsert null sheet"); }
+        if (this.sheetByName.ContainsKey(s.name) || this.sheetById.ContainsKey(s.id)) {
+            throw new InvalidOperationException("sheet id/name already present: " + s.name);
+        }
+        if (index < 0) { index = 0; }
+        if (index > this.sheets.Count) { index = this.sheets.Count; }
+        this.sheets.Insert(index, s);
+        this.sheetById.Add(s.id, s);
+        this.sheetByName.Add(s.name, s);
+    }
+
+    // 改表名；重名/空名返回 false（原样保留）。
+    public bool RenameSheet(int sheetId, string newName) {
+        if (newName == null || newName.Length == 0) { return false; }
+        if (this.sheetByName.ContainsKey(newName)) { return false; }
+        Sheet s = this.GetSheet(sheetId);
+        if (s == null) { return false; }
+        this.sheetByName.Remove(s.name);
+        s.name = newName;
+        this.sheetByName.Add(newName, s);
+        return true;
+    }
+
+    // ---- 表寻址 ----
+
+    // 表数。
+    public int SheetCount {
+        get { return this.sheets.Count; }
+    }
+
+    // 按用户可见顺序取表；越界返回 null。
+    public Sheet SheetAt(int index) {
+        if (index < 0 || index >= this.sheets.Count) { return null; }
+        return this.sheets[index];
+    }
+
+    // 按 id 取表；不存在返回 null。
+    public Sheet GetSheet(int sheetId) {
+        Sheet s = null;
+        if (this.sheetById.TryGetValue(sheetId, out s)) {
+            return s;
+        }
+        return null;
+    }
+
+    // 按名字取表；不存在返回 null。
+    public Sheet GetSheetByName(string name) {
+        Sheet s = null;
+        if (this.sheetByName.TryGetValue(name, out s)) {
+            return s;
+        }
+        return null;
+    }
+
+    // id → 用户可见顺序下标；不存在返回 -1。
+    public int IndexOfSheet(int sheetId) {
+        for (int i = 0; i < this.sheets.Count; i = i + 1) {
+            if (this.sheets[i].id == sheetId) { return i; }
+        }
+        return 0 - 1;
+    }
+}

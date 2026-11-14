@@ -1,0 +1,120 @@
+using System;
+using Office;
+
+namespace Office.Commands;
+
+// 命令历史：撤销/重做双栈 + 连续输入合并 + 深度上限。
+// 规约：
+//   - Execute 成功才入栈；入栈前若栈顶命令声明可合并（CanMerge），则吸收而非入栈
+//     （连续输入一个撤销单元）；执行成功同时清空重做栈（分叉即丢弃）。
+//   - Undo/Redo 严格 LIFO——这个纪律保证"撤销某命令时文档状态 = 该命令刚执行完
+//     的状态"，是结构命令快照回滚正确性的前提。
+//   - 深度上限默认 100（对齐主流办公套件档位），超出从最老的一端出栈。
+//   - historyChanged 委托在栈状态变化后触发（UI 启用/禁用按钮、宏监听）；调用方
+//     持有自己的 UI 状态，本类只做通知，不回指任何 UI 对象（避免引用环）。
+public class CommandHistory {
+    private List<DocumentCommand> undoStack;
+    private List<DocumentCommand> redoStack;
+    private int limit;
+    private Action fireChanged;
+
+    public CommandHistory() {
+        this.undoStack = new List<DocumentCommand>();
+        this.redoStack = new List<DocumentCommand>();
+        this.limit = 100;
+        this.fireChanged = null;
+    }
+
+    // 历史变化通知（可空委托字段；调用方用 lambda 订阅，注意别捕获宿主形成引用环）。
+    public void OnChanged(Action callback) {
+        this.fireChanged = callback;
+    }
+
+    // 深度上限（下限 1）。
+    public void SetLimit(int limit) {
+        if (limit < 1) { limit = 1; }
+        this.limit = limit;
+    }
+
+    // 撤销栈深度 / 重做栈深度（测试与状态栏观察用）。
+    public int UndoDepth {
+        get { return this.undoStack.Count; }
+    }
+    public int RedoDepth {
+        get { return this.redoStack.Count; }
+    }
+
+    public bool CanUndo {
+        get { return this.undoStack.Count > 0; }
+    }
+    public bool CanRedo {
+        get { return this.redoStack.Count > 0; }
+    }
+
+    // 撤销栈顶命令的菜单文案（空栈返回空串）。
+    public string UndoLabel() {
+        if (this.undoStack.Count == 0) { return ""; }
+        return this.undoStack[this.undoStack.Count - 1].label;
+    }
+
+    // 重做栈顶命令的菜单文案（空栈返回空串）。
+    public string RedoLabel() {
+        if (this.redoStack.Count == 0) { return ""; }
+        return this.redoStack[this.redoStack.Count - 1].label;
+    }
+
+    // 执行并记账。失败（含命令内部拒绝）不入栈、不清重做栈——失败的操作没有发生。
+    public bool Execute(Workbook doc, DocumentCommand cmd) {
+        if (cmd == null) { return false; }
+        bool ok = cmd.Execute(doc);
+        if (!ok) { return false; }
+        if (this.undoStack.Count > 0 && this.undoStack[this.undoStack.Count - 1].CanMerge(cmd)) {
+            this.undoStack[this.undoStack.Count - 1].Merge(cmd);
+        } else {
+            this.undoStack.Add(cmd);
+            if (this.undoStack.Count > this.limit) {
+                this.undoStack.RemoveAt(0);
+            }
+        }
+        this.redoStack.Clear();
+        this.Fire();
+        return true;
+    }
+
+    // 撤销最近一条。空栈返回 false（文档不动）。
+    public bool Undo(Workbook doc) {
+        if (this.undoStack.Count == 0) { return false; }
+        DocumentCommand cmd = this.undoStack[this.undoStack.Count - 1];
+        this.undoStack.RemoveAt(this.undoStack.Count - 1);
+        cmd.Undo(doc);
+        this.redoStack.Add(cmd);
+        this.Fire();
+        return true;
+    }
+
+    // 重做最近一条被撤销的命令。默认实现重新 Execute；失败则留在重做栈（可重试）。
+    public bool Redo(Workbook doc) {
+        if (this.redoStack.Count == 0) { return false; }
+        DocumentCommand cmd = this.redoStack[this.redoStack.Count - 1];
+        bool ok = cmd.Redo(doc);
+        if (!ok) { return false; }
+        this.redoStack.RemoveAt(this.redoStack.Count - 1);
+        this.undoStack.Add(cmd);
+        if (this.undoStack.Count > this.limit) {
+            this.undoStack.RemoveAt(0);
+        }
+        this.Fire();
+        return true;
+    }
+
+    // 清空（换文档/关闭文件时调用）。
+    public void Clear() {
+        this.undoStack.Clear();
+        this.redoStack.Clear();
+        this.Fire();
+    }
+
+    private void Fire() {
+        if (this.fireChanged != null) { this.fireChanged(); }
+    }
+}
