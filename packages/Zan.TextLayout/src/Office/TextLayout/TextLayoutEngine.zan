@@ -1,0 +1,113 @@
+using Office;
+
+namespace Office.TextLayout;
+
+// 排版引擎门面：单段排版 / 多段流式排版与分页 / 垂直对齐偏移。
+// 全静态纯函数，无实例状态；产出 LayoutFacts（渲染器无关），调用方拿去画。
+public class TextLayoutEngine {
+    // 单段排版（不加分页）。baselineY 是段落流内坐标：首行基线 = Ascent，
+    // 之后按行进距递增；pageIndex 恒 0。
+    public static List<LayoutLine> LayoutParagraph(string text, IFontMetrics fm, ParagraphStyle style, double boxWidth) {
+        return LineBreaker.Break(text, fm, style, boxWidth, 0);
+    }
+
+    // 行进距：(Ascent + Descent + LineGap) × lineSpacing 系数。
+    // UI 复现行堆叠 / 计算内容总高（行数 × 行进距）都用它。
+    public static double LineAdvance(IFontMetrics fm, ParagraphStyle style) {
+        double factor = style.lineSpacing > 0.0 ? style.lineSpacing : 1.0;
+        return (fm.Ascent() + fm.Descent() + fm.LineGap()) * factor;
+    }
+
+    // 多段流式排版 + 分页。
+    // boxWidth 是排版盒（文本列）宽；pageHeight 是页高——行放得下当且仅当
+    // 基线 y + Descent() <= pageHeight（y 为页内坐标，页首基线 = Ascent）。
+    // 显式分页符：TextParagraph.text 里的 \f（U+000C）先把段拆成子段，
+    // 后续子段标 pageBreakBefore——即"此处在页边界断开"。
+    // pageBreakBefore 只有当前页已有行时才真正换页（页首不重复换页）。
+    // 边界：pageHeight 放不下一行时，每页仍先放一行再换页（不产空页、不死循环）。
+    public static LayoutFacts Layout(List<TextParagraph> paragraphs, IFontMetrics fm, double boxWidth, double pageHeight) {
+        LayoutFacts facts = new LayoutFacts();
+        if (paragraphs == null) { return facts; }
+        double ascent = fm.Ascent();
+        double descent = fm.Descent();
+        int pageIndex = 0;
+        LayoutPage page = null;      // 惰性建页：没有行就没有页
+        double y = ascent;
+        int np = paragraphs.Count;
+        int pi = 0;
+        while (pi < np) {
+            TextParagraph para = paragraphs[pi];
+            List<string> segs = TextLayoutEngine.SplitOnPageBreak(para.text);
+            int ns = segs.Count;
+            int k = 0;
+            while (k < ns) {
+                ParagraphStyle st = para.style;
+                if (k > 0) {
+                    st = para.style.Clone();
+                    st.pageBreakBefore = true;   // \f 之后的子段起新页
+                }
+                bool pendingBreak = st.pageBreakBefore;
+                List<LayoutLine> plines = LineBreaker.Break(segs[k], fm, st, boxWidth, pi);
+                double lineAdvance = TextLayoutEngine.LineAdvance(fm, st);
+                int lc = plines.Count;
+                int li = 0;
+                while (li < lc) {
+                    LayoutLine ln = plines[li];
+                    if (page != null && page.lines.Count > 0 &&
+                        (pendingBreak || y + descent > pageHeight)) {
+                        pageIndex = pageIndex + 1;
+                        page = new LayoutPage(pageIndex);
+                        facts.pages.Add(page);
+                        y = ascent;
+                    }
+                    if (page == null) {
+                        page = new LayoutPage(pageIndex);
+                        facts.pages.Add(page);
+                        y = ascent;
+                    }
+                    pendingBreak = false;
+                    ln.pageIndex = page.index;
+                    ln.baselineY = y;
+                    page.lines.Add(ln);
+                    facts.lines.Add(ln);
+                    y = y + lineAdvance;
+                    li = li + 1;
+                }
+                k = k + 1;
+            }
+            pi = pi + 1;
+        }
+        return facts;
+    }
+
+    // 按 \f（字节 0x0C，ASCII 单字节，按字节扫描安全）拆段。返回值至少一段；
+    // 空文本 → [""]. \f 本身不保留。
+    public static List<string> SplitOnPageBreak(string text) {
+        List<string> segs = new List<string>();
+        if (text == null) { segs.Add(""); return segs; }
+        int n = text.Length;
+        int start = 0;
+        int i = 0;
+        while (i < n) {
+            if (text[i] == 12) {
+                segs.Add(text.Substring(start, i - start));
+                start = i + 1;
+            }
+            i = i + 1;
+        }
+        segs.Add(text.Substring(start, n - start));
+        return segs;
+    }
+
+    // 垂直对齐偏移（文本框/表格单元格用）：内容总高 contentHeight 放进
+    // boxHeight 的盒里，内容顶部相对盒顶的偏移。Top（及其余 v1 不支持的
+    // 取值 General/Justify/Distributed）= 0；Center 居中；Bottom 底对齐；
+    // 溢出（内容高于盒）一律 0。
+    public static double VerticalOffset(Office.VAlign v, double contentHeight, double boxHeight) {
+        double free = boxHeight - contentHeight;
+        if (free <= 0.0) { return 0.0; }
+        if (v == Office.VAlign.Center) { return free / 2.0; }
+        if (v == Office.VAlign.Bottom) { return free; }
+        return 0.0;
+    }
+}
