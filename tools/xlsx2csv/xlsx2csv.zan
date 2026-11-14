@@ -1,0 +1,155 @@
+using System;
+using System.IO;
+using Office;
+using Office.Formula;
+using Office.Xlsx;
+
+/*
+ * xlsx2csv — xlsx → CSV 命令行转换器（消费 headless 包，零 Gui 依赖）。
+ *
+ * 用法：
+ *   xlsx2csv <文件.xlsx> [sheet名] [选项]
+ * 选项：
+ *   --formulas   公式列输出公式文本（默认输出缓存计算值）
+ *   --calc       读取后全量重算（引擎求值，覆盖文件缓存值）
+ *   --all        全部 sheet 依序输出（表间空行 + "=== 表名 ===" 分隔）
+ *   --sep=X      字段分隔符（默认 ,）
+ * 退出码：0 成功；1 文件读取/解析失败；2 未找到指定 sheet；3 参数错误。
+ *
+ * CSV 口径：RFC 4180——含分隔符/引号/换行的字段加引号，内部引号翻倍。
+ * 单元格呈现：数字走 General 编码；带日期格式样式的数字格按样式格式串渲染；
+ * 布尔 TRUE/FALSE；错误 #DIV/0! 等；空格空串。
+ */
+
+public class Program {
+    static int exitCode = 0;
+
+    static void Main(string[] args) {
+        if (args.Length < 1) {
+            Console.WriteLine("用法: xlsx2csv <文件.xlsx> [sheet名] [--formulas] [--calc] [--all] [--sep=X]");
+            exitCode = 3;
+            Environment.Exit(exitCode);
+        }
+        string path = args[0];
+        string sheetName = "";
+        bool showFormulas = false;
+        bool calc = false;
+        bool all = false;
+        string sep = ",";
+        for (int i = 1; i < args.Length; i = i + 1) {
+            string a = args[i];
+            if (a == "--formulas") { showFormulas = true; continue; }
+            if (a == "--calc") { calc = true; continue; }
+            if (a == "--all") { all = true; continue; }
+            if (a.StartsWith("--sep=")) { sep = a.Substring(6); continue; }
+            if (a.StartsWith("--")) {
+                Console.ErrorWriteLine("未知选项: " + a);
+                exitCode = 3;
+                Environment.Exit(exitCode);
+            }
+            if (sheetName.Length == 0) { sheetName = a; continue; }
+            Console.ErrorWriteLine("多余参数: " + a);
+            exitCode = 3;
+            Environment.Exit(exitCode);
+        }
+
+        if (!File.Exists(path)) {
+            Console.ErrorWriteLine("错误: 文件不存在 " + path);
+            exitCode = 1;
+            Environment.Exit(exitCode);
+        }
+        byte[] data = File.ReadAllBytes(path);
+        XlsxReader reader = new XlsxReader();
+        Workbook doc = reader.Load(data);
+        if (doc == null) {
+            Console.ErrorWriteLine("错误: " + reader.error);
+            exitCode = 1;
+            Environment.Exit(exitCode);
+        }
+        if (calc) {
+            FormulaEngine engine = new FormulaEngine(doc);
+            engine.RebuildGraph();
+            bool cyc = engine.RecalculateAll();
+            for (int i = 0; i < engine.warnings.Count; i = i + 1) {
+                Console.ErrorWriteLine("警告: " + engine.warnings[i]);
+            }
+            if (cyc) {
+                for (int i = 0; i < engine.cycles.Count; i = i + 1) {
+                    Console.ErrorWriteLine("循环引用: " + engine.cycles[i]);
+                }
+            }
+        }
+
+        if (all) {
+            for (int i = 0; i < doc.SheetCount; i = i + 1) {
+                Sheet sheet = doc.SheetAt(i);
+                if (i > 0) { Console.WriteLine(""); }
+                Console.WriteLine("=== " + sheet.name + " ===");
+                Program.EmitSheet(doc, sheet, showFormulas, sep);
+            }
+        } else {
+            Sheet sheet = sheetName.Length == 0 ? doc.SheetAt(0) : doc.GetSheetByName(sheetName);
+            if (sheet == null) {
+                Console.ErrorWriteLine("错误: 未找到 sheet '" + sheetName + "'（现有: " + Program.SheetNames(doc) + "）");
+                exitCode = 2;
+                Environment.Exit(exitCode);
+            }
+            Program.EmitSheet(doc, sheet, showFormulas, sep);
+        }
+        Environment.Exit(exitCode);
+    }
+
+    static string SheetNames(Workbook doc) {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < doc.SheetCount; i = i + 1) {
+            if (i > 0) { sb.Append(", "); }
+            Sheet s = doc.SheetAt(i);
+            sb.Append(s != null ? s.name : "?");
+        }
+        return sb.ToString();
+    }
+
+    // 按 maxRow/maxCol 上界逐行输出。
+    static void EmitSheet(Workbook doc, Sheet sheet, bool showFormulas, string sep) {
+        for (int r = 0; r <= sheet.maxRow; r = r + 1) {
+            StringBuilder line = new StringBuilder();
+            for (int c = 0; c <= sheet.maxCol; c = c + 1) {
+                if (c > 0) { line.Append(sep); }
+                line.Append(Program.CellText(doc, sheet, r, c, showFormulas));
+            }
+            Console.WriteLine(line.ToString());
+        }
+    }
+
+    // 单格 → CSV 字段文本。
+    static string CellText(Workbook doc, Sheet sheet, int row, int col, bool showFormulas) {
+        Cell cell = sheet.GetCell(row, col);
+        if (cell == null) { return ""; }
+        if (showFormulas && cell.HasFormula) {
+            return Program.CsvField("=" + cell.formula);
+        }
+        if (cell.kind == CellValueKind.Blank) { return ""; }
+        if (cell.kind == CellValueKind.Bool) { return cell.flag ? "TRUE" : "FALSE"; }
+        if (cell.kind == CellValueKind.Error) { return CellErrorText.Display(cell.err); }
+        if (cell.kind == CellValueKind.Text) {
+            return Program.CsvField(sheet.GetText(row, col));
+        }
+        // Number：带日期格式样式按格式串渲染（"是不是日期"由样式决定——Core 冻结口径）。
+        if (cell.styleId != 0) {
+            CellStyle st = doc.styles.Get(cell.styleId);
+            if (st.numberFormat != null && NumFmt.IsDateFormat(0, st.numberFormat)) {
+                bool isDate = false;
+                return NumFmt.Apply(st.numberFormat, cell.number, out isDate);
+            }
+        }
+        return NumText.Encode(cell.number);
+    }
+
+    // RFC 4180 字段转义。
+    static string CsvField(string s) {
+        if (s.IndexOf(",") >= 0 || s.IndexOf("\"") >= 0 || s.IndexOf("\n") >= 0 || s.IndexOf("\r") >= 0 || s.IndexOf("\t") >= 0) {
+            return "\"" + s.Replace("\"", "\"\"") + "\"";
+        }
+        return s;
+    }
+}

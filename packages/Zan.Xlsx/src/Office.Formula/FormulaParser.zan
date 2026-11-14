@@ -1,0 +1,510 @@
+using System;
+using Office;
+
+namespace Office.Formula;
+
+// 公式解析器：公式文本（无前导 = 的裸式）→ AST。
+// 文法（优先级低→高）：比较 = <> < > <= >= → 连接 & → 加减 → 乘除 → 幂 ^（左结合，
+// Excel 口径 2^3^2 = 64）→ 前缀 -/+ → 后缀 % → 原子。
+// 引用面：A1、$A$1、Sheet1!A1、'My Sheet'!A1:B2、区域 A1:B2、全列 A:B、全行 1:5。
+// 解析失败给 null + error（不抛异常——公式文本是外部输入，坏式要能报出来）。
+public class FormulaParser {
+    // 解析失败诊断（成功为 ""）。
+    public string error;
+
+    private List<FToken> tokens;
+    private int pos;
+
+    public FormulaParser() {
+        this.error = "";
+        this.tokens = null;
+        this.pos = 0;
+    }
+
+    // 解析入口。失败返回 null。
+    public FNode Parse(string text) {
+        this.error = "";
+        if (text == null) { this.error = "公式为 null"; return null; }
+        string t = text;
+        if (t.Length > 0 && t[0] == 61) { t = t.Substring(1); }   // 容忍前导 '='
+        this.tokens = FormulaParser.Tokenize(t);
+        if (this.tokens == null) { this.error = "词法失败"; return null; }
+        this.pos = 0;
+        FNode root = this.ParseExpr();
+        if (root == null) { return null; }
+        if (this.pos < this.tokens.Count) {
+            FToken rest = this.tokens[this.pos];
+            this.error = "公式尾部有多余内容: '" + rest.text + "'";
+            return null;
+        }
+        return root;
+    }
+
+    // ---- 词法 ----
+
+    private static string[] ErrorLiterals = FormulaParser.MakeErrorLiterals();
+
+    private static string[] MakeErrorLiterals() {
+        string[] a = new string[10];
+        a[0] = "#NULL!"; a[1] = "#DIV/0!"; a[2] = "#VALUE!"; a[3] = "#REF!";
+        a[4] = "#NAME?"; a[5] = "#NUM!"; a[6] = "#N/A"; a[7] = "#SPILL!";
+        a[8] = "#CALC!"; a[9] = "#GETTING_DATA";
+        return a;
+    }
+
+    // 词元（kind：num/str/word/op/err）。
+    private class FToken {
+        public string kind;
+        public string text;
+        public double num;
+
+        public FToken(string kind, string text) {
+            this.kind = kind;
+            this.text = text;
+            this.num = 0.0;
+        }
+    }
+
+    // 词法扫描。text 里出现无法理解的字符返回 null（error 由调用方给笼统诊断）。
+    public static List<FToken> Tokenize(string s) {
+        List<FToken> outp = new List<FToken>();
+        int i = 0;
+        while (i < s.Length) {
+            int c = s[i];
+            if (c == 32 || c == 9 || c == 10 || c == 13) { i = i + 1; continue; }   // 空白
+            // 单引号表名（'' 转义）——仅表前缀位置合法，词法层收下由文法层校验。
+            if (c == 39) {                                                          // '\''
+                StringBuilder qb = new StringBuilder();
+                i = i + 1;
+                bool qclosed = false;
+                while (i < s.Length) {
+                    int q = s[i];
+                    if (q == 39) {
+                        if (i + 1 < s.Length && s[i + 1] == 39) { qb.Append("'"); i = i + 2; continue; }
+                        qclosed = true;
+                        i = i + 1;
+                        break;
+                    }
+                    qb.Append(s.Substring(i, 1));
+                    i = i + 1;
+                }
+                if (!qclosed) { return null; }
+                outp.Add(new FToken("qword", qb.ToString()));
+                continue;
+            }
+            // 错误字面量。
+            if (c == 35) {                                                          // '#'
+                string hit = FormulaParser.MatchErrorLiteral(s, i);
+                if (hit == null) { return null; }
+                outp.Add(new FToken("err", hit));
+                i = i + hit.Length;
+                continue;
+            }
+            // 字符串字面量（"" 转义）。
+            if (c == 34) {                                                          // '"'
+                StringBuilder sb = new StringBuilder();
+                i = i + 1;
+                bool closed = false;
+                while (i < s.Length) {
+                    int q = s[i];
+                    if (q == 34) {
+                        if (i + 1 < s.Length && s[i + 1] == 34) { sb.Append("\""); i = i + 2; continue; }
+                        closed = true;
+                        i = i + 1;
+                        break;
+                    }
+                    sb.Append(s.Substring(i, 1));
+                    i = i + 1;
+                }
+                if (!closed) { return null; }
+                outp.Add(new FToken("str", sb.ToString()));
+                continue;
+            }
+            // 数字（digits[.digits][(e|E)[+-]digits] 或 .digits）。
+            if ((c >= 48 && c <= 57) || (c == 46 && i + 1 < s.Length && s[i + 1] >= 48 && s[i + 1] <= 57)) {
+                int start = i;
+                while (i < s.Length && s[i] >= 48 && s[i] <= 57) { i = i + 1; }
+                if (i < s.Length && s[i] == 46) {
+                    i = i + 1;
+                    while (i < s.Length && s[i] >= 48 && s[i] <= 57) { i = i + 1; }
+                }
+                if (i < s.Length && (s[i] == 101 || s[i] == 69)) {
+                    int save = i;
+                    i = i + 1;
+                    if (i < s.Length && (s[i] == 43 || s[i] == 45)) { i = i + 1; }
+                    int expStart = i;
+                    while (i < s.Length && s[i] >= 48 && s[i] <= 57) { i = i + 1; }
+                    if (i == expStart) { i = save; }        // e 后无数字 → e 不属于数字
+                }
+                string numText = s.Substring(start, i - start);
+                double v = 0.0;
+                if (!NumText.TryParse(numText, out v)) { return null; }
+                FToken tk = new FToken("num", numText);
+                tk.num = v;
+                outp.Add(tk);
+                continue;
+            }
+            // 词（字母/_/$/≥0x80 的多字节 UTF-8（中日韩表名等）开头；词内同集 + 数字/.）。
+            if ((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 || c == 36 || c >= 128) {
+                int start2 = i;
+                while (i < s.Length) {
+                    int w = s[i];
+                    if ((w >= 65 && w <= 90) || (w >= 97 && w <= 122) || (w >= 48 && w <= 57) || w == 95 || w == 36 || w == 46 || w >= 128) {
+                        i = i + 1;
+                        continue;
+                    }
+                    break;
+                }
+                outp.Add(new FToken("word", s.Substring(start2, i - start2)));
+                continue;
+            }
+            // 双字运算符。
+            if (i + 1 < s.Length) {
+                int c2 = s[i + 1];
+                if ((c == 60 && c2 == 62) || (c == 60 && c2 == 61) || (c == 62 && c2 == 61)) {
+                    outp.Add(new FToken("op", s.Substring(i, 2)));
+                    i = i + 2;
+                    continue;
+                }
+            }
+            // 单字运算符/标点。
+            if (c == 43 || c == 45 || c == 42 || c == 47 || c == 94 || c == 37 || c == 38 ||
+                c == 61 || c == 60 || c == 62 || c == 40 || c == 41 || c == 44 || c == 58 || c == 33) {
+                outp.Add(new FToken("op", s.Substring(i, 1)));
+                i = i + 1;
+                continue;
+            }
+            return null;   // 未知字符（如单引号不在 sheet 前缀位置）
+        }
+        return outp;
+    }
+
+    // 在 s[from..] 处匹配错误字面量（最长优先）。
+    private static string MatchErrorLiteral(string s, int from) {
+        string[] lits = FormulaParser.ErrorLiterals;
+        // "#GETTING_DATA" 最长，排前无碍（按内容精确前缀匹配）。
+        for (int i = 0; i < lits.Length; i = i + 1) {
+            string lit = lits[i];
+            if (from + lit.Length > s.Length) { continue; }
+            if (s.Substring(from, lit.Length) == lit) { return lit; }
+        }
+        return null;
+    }
+
+    // ---- 文法 ----
+
+    private FToken Peek() {
+        if (this.pos < this.tokens.Count) { return this.tokens[this.pos]; }
+        return null;
+    }
+
+    private bool Eat(string kind, string text) {
+        FToken t = this.Peek();
+        if (t == null || t.kind != kind || t.text != text) { return false; }
+        this.pos = this.pos + 1;
+        return true;
+    }
+
+    private FNode ParseExpr() {
+        return this.ParseCompare();
+    }
+
+    private FNode ParseCompare() {
+        FNode left = this.ParseConcat();
+        if (left == null) { return null; }
+        while (true) {
+            FToken t = this.Peek();
+            if (t == null || t.kind != "op") { break; }
+            if (t.text != "=" && t.text != "<>" && t.text != "<" && t.text != ">" && t.text != "<=" && t.text != ">=") { break; }
+            this.pos = this.pos + 1;
+            FNode right = this.ParseConcat();
+            if (right == null) { return null; }
+            left = FNode.Binary(t.text, left, right);
+        }
+        return left;
+    }
+
+    private FNode ParseConcat() {
+        FNode left = this.ParseAdd();
+        if (left == null) { return null; }
+        while (true) {
+            FToken t = this.Peek();
+            if (t == null || t.kind != "op" || t.text != "&") { break; }
+            this.pos = this.pos + 1;
+            FNode right = this.ParseAdd();
+            if (right == null) { return null; }
+            left = FNode.Binary("&", left, right);
+        }
+        return left;
+    }
+
+    private FNode ParseAdd() {
+        FNode left = this.ParseMul();
+        if (left == null) { return null; }
+        while (true) {
+            FToken t = this.Peek();
+            if (t == null || t.kind != "op" || (t.text != "+" && t.text != "-")) { break; }
+            this.pos = this.pos + 1;
+            FNode right = this.ParseMul();
+            if (right == null) { return null; }
+            left = FNode.Binary(t.text, left, right);
+        }
+        return left;
+    }
+
+    private FNode ParseMul() {
+        FNode left = this.ParsePower();
+        if (left == null) { return null; }
+        while (true) {
+            FToken t = this.Peek();
+            if (t == null || t.kind != "op" || (t.text != "*" && t.text != "/")) { break; }
+            this.pos = this.pos + 1;
+            FNode right = this.ParsePower();
+            if (right == null) { return null; }
+            left = FNode.Binary(t.text, left, right);
+        }
+        return left;
+    }
+
+    // ^ 左结合（Excel 实测口径：2^3^2 = 64）。
+    private FNode ParsePower() {
+        FNode left = this.ParseUnary();
+        if (left == null) { return null; }
+        while (true) {
+            FToken t = this.Peek();
+            if (t == null || t.kind != "op" || t.text != "^") { break; }
+            this.pos = this.pos + 1;
+            FNode right = this.ParseUnary();
+            if (right == null) { return null; }
+            left = FNode.Binary("^", left, right);
+        }
+        return left;
+    }
+
+    private FNode ParseUnary() {
+        FToken t = this.Peek();
+        if (t != null && t.kind == "op" && (t.text == "-" || t.text == "+")) {
+            this.pos = this.pos + 1;
+            FNode operand = this.ParseUnary();
+            if (operand == null) { return null; }
+            if (t.text == "+") { return operand; }
+            return FNode.Unary("-", operand);
+        }
+        return this.ParsePostfix();
+    }
+
+    private FNode ParsePostfix() {
+        FNode prim = this.ParsePrimary();
+        if (prim == null) { return null; }
+        while (true) {
+            FToken t = this.Peek();
+            if (t == null || t.kind != "op" || t.text != "%") { break; }
+            this.pos = this.pos + 1;
+            prim = FNode.Unary("%", prim);
+        }
+        return prim;
+    }
+
+    private FNode ParsePrimary() {
+        FToken t = this.Peek();
+        if (t == null) { this.error = "表达式意外结束"; return null; }
+        // '带引号表名'! 引用。
+        if (t.kind == "qword") {
+            this.pos = this.pos + 1;
+            FToken bang = this.Peek();
+            if (bang == null || bang.kind != "op" || bang.text != "!") {
+                this.error = "引号表名后缺少 !";
+                return null;
+            }
+            this.pos = this.pos + 1;
+            FNode refNode = this.ParseRefAfterSheet(t.text);
+            if (refNode == null) { return null; }
+            return refNode;
+        }
+        // 括号。
+        if (t.kind == "op" && t.text == "(") {
+            this.pos = this.pos + 1;
+            FNode inner = this.ParseExpr();
+            if (inner == null) { return null; }
+            if (!this.Eat("op", ")")) { this.error = "缺少右括号"; return null; }
+            return inner;
+        }
+        // 字面量。
+        if (t.kind == "num") {
+            this.pos = this.pos + 1;
+            return FNode.Num(t.num);
+        }
+        if (t.kind == "str") {
+            this.pos = this.pos + 1;
+            return FNode.Text(t.text);
+        }
+        if (t.kind == "err") {
+            this.pos = this.pos + 1;
+            return FNode.Error(XlsxReader.ParseErrorText(t.text));
+        }
+        // 词：TRUE/FALSE / 函数调用 / 引用 / 名称。
+        if (t.kind == "word") {
+            int save = this.pos;
+            this.pos = this.pos + 1;               // 消费词
+            FToken mark = this.Peek();             // 词后一个词元
+            // 表前缀：word! → 表名限定引用。
+            if (mark != null && mark.kind == "op" && mark.text == "!") {
+                this.pos = this.pos + 1;
+                FNode refNode = this.ParseRefAfterSheet(t.text);
+                if (refNode == null) { return null; }
+                return refNode;
+            }
+            // 函数调用（词后紧跟 "("）。
+            if (mark != null && mark.kind == "op" && mark.text == "(") {
+                this.pos = this.pos + 1;           // 消费 "("
+                List<FNode> args = new List<FNode>();
+                FToken close = this.Peek();
+                if (close != null && close.kind == "op" && close.text == ")") {
+                    this.pos = this.pos + 1;
+                    return FNode.Call(t.text, args);
+                }
+                while (true) {
+                    FNode arg = this.ParseExpr();
+                    if (arg == null) { return null; }
+                    args.Add(arg);
+                    FToken sep = this.Peek();
+                    if (sep != null && sep.kind == "op" && sep.text == ",") { this.pos = this.pos + 1; continue; }
+                    if (sep != null && sep.kind == "op" && sep.text == ")") { this.pos = this.pos + 1; break; }
+                    this.error = "函数 '" + t.text + "' 参数表缺少右括号";
+                    return null;
+                }
+                return FNode.Call(t.text, args);
+            }
+            // TRUE/FALSE。
+            string upper = t.text.ToUpper();
+            if (upper == "TRUE") { return FNode.Bool(true); }
+            if (upper == "FALSE") { return FNode.Bool(false); }
+            // 全列区域 A:B（两个纯字母词；A1:B 的混合形态在 ParseRangeTail）。
+            FToken colonW = this.Peek();
+            if (colonW != null && colonW.kind == "op" && colonW.text == ":" &&
+                this.pos + 1 < this.tokens.Count && this.tokens[this.pos + 1].kind == "word") {
+                int ca = A1.ColumnIndex(t.text);
+                int cb = A1.ColumnIndex(this.tokens[this.pos + 1].text);
+                if (ca >= 0 && cb >= 0) {
+                    this.pos = this.pos + 2;
+                    return FNode.Range("", RangeRef.Rect(0, ca, Sheet.MaxRows - 1, cb));
+                }
+            }
+            // 单格引用（可带区域尾巴）。
+            int row = 0 - 1;
+            int col = 0 - 1;
+            if (FormulaParser.TryParseRefWord(t.text, out row, out col)) {
+                return this.ParseRangeTail("", row, col, t.text);
+            }
+            // 名称（本包不支持定义名）——求值给 #NAME?。
+            return FNode.Call("#NAME_TOKEN", new List<FNode>());
+        }
+        // 全行区域 1:5（数字:数字）。
+        if (t.kind == "num") {
+            FToken colon = null;
+            if (this.pos + 1 < this.tokens.Count) { colon = this.tokens[this.pos + 1]; }
+            if (colon != null && colon.kind == "op" && colon.text == ":" &&
+                this.pos + 2 < this.tokens.Count && this.tokens[this.pos + 2].kind == "num") {
+                int r0 = (int)t.num - 1;
+                int r1 = (int)this.tokens[this.pos + 2].num - 1;
+                this.pos = this.pos + 3;
+                return FNode.Range("", RangeRef.Rect(r0, 0, r1, Sheet.MaxCols - 1));
+            }
+            this.error = "意外的数字 '" + t.text + "'";
+            return null;
+        }
+        this.error = "无法理解词元 '" + t.text + "'";
+        return null;
+    }
+
+    // 表前缀后的引用（A1 / A1:B2 / A:B）。
+    private FNode ParseRefAfterSheet(string sheetName) {
+        FToken t = this.Peek();
+        if (t == null) { this.error = "表名后缺少引用"; return null; }
+        // 全列区域 A:B。
+        FToken colon = null;
+        if (this.pos + 1 < this.tokens.Count) { colon = this.tokens[this.pos + 1]; }
+        if (t.kind == "word" && colon != null && colon.kind == "op" && colon.text == ":" &&
+            this.pos + 2 < this.tokens.Count && this.tokens[this.pos + 2].kind == "word") {
+            int c0 = A1.ColumnIndex(t.text);
+            int c1 = A1.ColumnIndex(this.tokens[this.pos + 2].text);
+            if (c0 < 0 || c1 < 0) { this.error = "全列区域非法 '" + t.text + ":" + this.tokens[this.pos + 2].text + "'"; return null; }
+            this.pos = this.pos + 3;
+            return FNode.Range(sheetName, RangeRef.Rect(0, c0, Sheet.MaxRows - 1, c1));
+        }
+        int row = 0 - 1;
+        int col = 0 - 1;
+        if (t.kind == "word" && FormulaParser.TryParseRefWord(t.text, out row, out col)) {
+            this.pos = this.pos + 1;
+            return this.ParseRangeTail(sheetName, row, col, t.text);
+        }
+        this.error = "表名 '" + sheetName + "' 后不是单元格引用";
+        return null;
+    }
+
+    // A1 之后可能跟 :B2 → 区域；否则单格。
+    private FNode ParseRangeTail(string sheetName, int row, int col, string firstText) {
+        FToken colon = this.Peek();
+        if (colon != null && colon.kind == "op" && colon.text == ":") {
+            FToken second = null;
+            if (this.pos + 1 < this.tokens.Count) { second = this.tokens[this.pos + 1]; }
+            if (second != null && second.kind == "word") {
+                int r1 = 0 - 1;
+                int c1 = 0 - 1;
+                if (FormulaParser.TryParseRefWord(second.text, out r1, out c1)) {
+                    this.pos = this.pos + 2;
+                    return FNode.Range(sheetName, RangeRef.Rect(row, col, r1, c1));
+                }
+                // A1:B 形态（列通配到表底）——本包按 B 列整列近似。
+                int colOnly = A1.ColumnIndex(second.text);
+                if (colOnly >= 0) {
+                    this.pos = this.pos + 2;
+                    return FNode.Range(sheetName, RangeRef.Rect(row, col < colOnly ? col : colOnly, Sheet.MaxRows - 1, col > colOnly ? col : colOnly));
+                }
+                this.error = "区域后半非法 '" + second.text + "'";
+                return null;
+            }
+            this.error = "区域缺少后半";
+            return null;
+        }
+        return FNode.CellRef(sheetName, row, col, false, false);
+    }
+
+    // 词 → 单格引用（$A$1 / A1；$ 仅为语法糖）。非法返回 false。
+    public static bool TryParseRefWord(string word, out int row, out int col) {
+        row = 0 - 1;
+        col = 0 - 1;
+        string w = word;
+        while (w.Length > 0 && w[0] == 36) { w = w.Substring(1); }        // '$'
+        // 列字母段。
+        int i = 0;
+        int colV = 0;
+        int letters = 0;
+        while (i < w.Length) {
+            int c = w[i];
+            int d = 0 - 1;
+            if (c >= 65 && c <= 90) { d = c - 65; }
+            if (c >= 97 && c <= 122) { d = c - 97; }
+            if (d < 0) { break; }
+            colV = colV * 26 + d;
+            i = i + 1;
+            letters = letters + 1;
+        }
+        if (letters == 0 || letters > 3) { return false; }
+        // 行数字段。
+        int digits = 0;
+        long rowV = 0;
+        while (i < w.Length) {
+            int c = w[i];
+            if (c < 48 || c > 57) { return false; }
+            rowV = rowV * 10 + (c - 48);
+            i = i + 1;
+            digits = digits + 1;
+        }
+        if (digits == 0 || rowV < 1 || rowV > 1048576) { return false; }
+        if (colV > 16383) { return false; }
+        row = (int)rowV - 1;
+        col = colV;
+        return true;
+    }
+}
