@@ -1,0 +1,35 @@
+# AGENTS.md — Zan Office 项目约定
+
+完整开发计划见 [PLAN.md](PLAN.md)，任务台账见 [TASKS.md](TASKS.md)。
+
+## 构建命令（唯一正确形态，工作目录 = 仓库根 D:\project\office）
+
+```
+D:/project/zan-lang/build/zanc.exe <全部.zan源文件...> --auto-stdlib -o build/<名字>.exe
+```
+
+- `--auto-stdlib` 自动发现 stdlib 与 `.zan-packages/` 里的包命名空间（装包用
+  `zan pkg_install`，落在 `.zan-packages/`，不入库）。
+- **不会**自动拉取项目内兄弟 .zan 文件——同包多文件必须全部枚举在命令行里。
+- 运行时工作目录必须是仓库根，相对路径（如 `tests/fixtures/probe.xlsx`）按根解析。
+- 编译器版本 zanc v0.2.22；诊断读 `diagnostics[]`（file/line/column），从第一条修起。
+
+## 目录
+
+| 路径 | 内容 |
+|---|---|
+| `packages/<Name>/src/…` | 引擎与格式包（每包一个 README，公开 API 见包内 docs/API.md） |
+| `app/` | 应用外壳（可执行） |
+| `tools/` | 命令行工具与基准库 diff 工具 |
+| `tests/fixtures` | 测试语料与固定样本 |
+| `_scratch/<主题>/` | 一次性探针（不入库，收尾清理） |
+| `build/` | 编译产物（不入库） |
+
+## 纪律
+
+- 引擎包（`packages/Zan.Office.Core`、`Zan.Xlsx`、`Zan.Docx`、`Zan.Pptx`、`Zan.TextLayout`）
+  不得依赖 Zan.Gui——headless 是包级强制。
+- GPL/AGPL 开源 Office 项目只做黑盒对照，不读源码；蓝本限 Apache/MIT/BSD 项目与 ECMA-376 规范。
+- 探针只进 `_scratch/`；一次性产物不进源码树；提交信息 `<scope>: <一句话结果>`，路径限定提交。
+- Zan 语言陷阱速查与验证纪律：`C:\Users\QQ\.agents\skills\zan-development\SKILL.md`；
+  数据建模纪律：`C:\Users\QQ\.agents\skills\data-modeling\SKILL.md`。
