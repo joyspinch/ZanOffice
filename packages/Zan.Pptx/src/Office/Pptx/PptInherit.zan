@@ -1,0 +1,108 @@
+namespace Office.Pptx;
+
+// 占位符继承链（slide → layout → master）的正式实现——只做两级回退：
+// **文本**（txBody）与 **位置尺寸**（xfrm）。样式（rPr 链合并）、占位符索引重定向、
+// layout→master 的占位符属性继承等波次 3 按需扩展（边界见 docs/API.md）。
+//
+// 配对规则（FindPh）：slide 占位符按 (type, idx) 在布局/母版形状树里找同键占位符——
+//   - 维度规则：type 双方都已设则必须相等（一方为 "" 则该维度放行）；
+//     idx 双方都已设（≥0）则必须相等（一方 -1 则该维度放行）；
+//   - 两个维度都通过即命中，按文档顺序取第一个。
+// 文本回退语义：slide 形状 txBody 缺失**或没有任何段落**都算"无文本"——
+// 这与 PowerPoint 的占位符提示文本行为一致（空占位符显示 layout 的提示文字）。
+// xfrm 回退语义：只认"对象存在"（PptShape.xfrm 非 null 即已设）。
+public class PptInherit {
+    // 在形状树里找占位符（可空；按文档顺序第一个维度匹配命中者）。
+    public static PptShape FindPh(List<PptShape> shapes, string type, int idx) {
+        if (shapes == null) { return null; }
+        for (int i = 0; i < shapes.Count; i = i + 1) {
+            PptShape c = shapes[i];
+            if (c.ph == null) { continue; }
+            if (!PptInherit.DimMatch(c.ph.type, type) ) { continue; }
+            if (!PptInherit.DimMatchIdx(c.ph.idx, idx)) { continue; }
+            return c;
+        }
+        return null;
+    }
+
+    // 字符串维度：双方非空才比较。
+    private static bool DimMatch(string a, string b) {
+        if (a.Length == 0 || b.Length == 0) { return true; }
+        return a == b;
+    }
+
+    // 整数维度：双方 ≥0 才比较（-1 = 未设）。
+    private static bool DimMatchIdx(int a, int b) {
+        if (a < 0 || b < 0) { return true; }
+        return a == b;
+    }
+
+    // slide 关联的布局（可空；layoutId < 0 = 未关联，严格返回 null——不静默兜底）。
+    public static PptSlideLayout FindLayoutOfSlide(Presentation pres, Slide slide) {
+        if (pres == null || slide == null || slide.layoutId < 0) { return null; }
+        return pres.FindLayout(slide.layoutId);
+    }
+
+    // 布局所属母版（可空）：先看布局的 masterId，悬空时按母版 layoutIds 表反查。
+    public static PptSlideMaster FindMasterOfLayout(Presentation pres, PptSlideLayout layout) {
+        if (pres == null || layout == null) { return null; }
+        if (layout.masterId >= 0) { return pres.FindMaster(layout.masterId); }
+        for (int i = 0; i < pres.masters.Count; i = i + 1) {
+            PptSlideMaster m = pres.masters[i];
+            for (int k = 0; k < m.layoutIds.Count; k = k + 1) {
+                if (m.layoutIds[k] == layout.id) { return m; }
+            }
+        }
+        return null;
+    }
+
+    // 有效位置尺寸：自身 xfrm → 布局占位符 xfrm → 母版占位符 xfrm → null。
+    // 返回的可能是形状自己的对象（调用方不得就地改）——要改先 Clone。
+    public static PptXfrm EffectiveXfrm(Presentation pres, Slide slide, PptShape sp) {
+        if (sp == null) { return null; }
+        if (sp.xfrm != null) { return sp.xfrm; }
+        if (sp.ph == null) { return null; }
+        PptSlideLayout layout = PptInherit.FindLayoutOfSlide(pres, slide);
+        if (layout != null) {
+            PptShape lp = PptInherit.FindPh(layout.shapes, sp.ph.type, sp.ph.idx);
+            if (lp != null && lp.xfrm != null) { return lp.xfrm; }
+            PptSlideMaster master = PptInherit.FindMasterOfLayout(pres, layout);
+            if (master != null) {
+                PptShape mp = PptInherit.FindPh(master.shapes, sp.ph.type, sp.ph.idx);
+                if (mp != null && mp.xfrm != null) { return mp.xfrm; }
+            }
+            return null;
+        }
+        // 无布局关联：直接回退到第一个母版（真实包里 slide 恒有布局关系；
+        // 这条只服务手工构造的模型——写侧会对未关联布局记 warning）。
+        if (pres.masters.Count > 0) {
+            PptShape mp2 = PptInherit.FindPh(pres.masters[0].shapes, sp.ph.type, sp.ph.idx);
+            if (mp2 != null && mp2.xfrm != null) { return mp2.xfrm; }
+        }
+        return null;
+    }
+
+    // 有效文本体：自身有文本 → 布局占位符有文本 → 母版占位符有文本 → null。
+    // 返回的可能是形状自己的对象（调用方不得就地改段落序列）。
+    public static PptTextBody EffectiveTextBody(Presentation pres, Slide slide, PptShape sp) {
+        if (sp == null) { return null; }
+        if (sp.HasText()) { return sp.txBody; }
+        if (sp.ph == null) { return null; }
+        PptSlideLayout layout = PptInherit.FindLayoutOfSlide(pres, slide);
+        if (layout != null) {
+            PptShape lp = PptInherit.FindPh(layout.shapes, sp.ph.type, sp.ph.idx);
+            if (lp != null && lp.HasText()) { return lp.txBody; }
+            PptSlideMaster master = PptInherit.FindMasterOfLayout(pres, layout);
+            if (master != null) {
+                PptShape mp = PptInherit.FindPh(master.shapes, sp.ph.type, sp.ph.idx);
+                if (mp != null && mp.HasText()) { return mp.txBody; }
+            }
+            return null;
+        }
+        if (pres.masters.Count > 0) {
+            PptShape mp2 = PptInherit.FindPh(pres.masters[0].shapes, sp.ph.type, sp.ph.idx);
+            if (mp2 != null && mp2.HasText()) { return mp2.txBody; }
+        }
+        return null;
+    }
+}

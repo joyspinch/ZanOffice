@@ -1,0 +1,631 @@
+using System;
+using System.IO.Compression;
+using System.Text;
+using System.Xml;
+using Office;
+
+namespace Office.Pptx;
+
+// pptx 写出器：包内 Presentation → 合法 pptx 部件集。
+//
+// 部件映射（v1 单母版口径）：
+//   [Content_Types].xml / _rels/.rels
+//   / ppt/presentation.xml / ppt/_rels/presentation.xml.rels
+//   / ppt/slideMasters/slideMaster1.xml (+rels)
+//   / ppt/slideLayouts/slideLayoutK.xml (+rels)
+//   / ppt/slides/slideN.xml (+rels，有图片时)
+//   / ppt/theme/theme1.xml（最小主题——读侧不解析，恒输出保证包合法）
+//   / ppt/media/*（pres.images 有 data 的条目）
+//
+// 序列化纪律：
+//   - XML 生成用 StringBuilder 直拼（对齐 DocxWriter），转义复用 Zan.Xml 的
+//     XmlDocument.EscapeText/EscapeAttr。
+//   - "未设置"不输出（与读侧哨兵口径对称，读→写→读稳定收敛）。
+//   - 同一模型两次 Save 字节一致（确定性：全部按列表顺序生成，不依赖字典序）。
+//   - 占位符形状 xfrm 为 null 时**不**从母版/布局抄值——保持"继承事实"原样落盘
+//     （读回后 EffectiveXfrm 仍走两级回退，语义不漂移）。
+//
+// 已知边界：多母版折叠为第一个（其余布局全部挂到它，警告）；无 data 的媒体
+// 条目跳过（警告）；图片 imagePath 未登记的形状丢弃（警告）。
+public class PptxWriter {
+    // 最近一次失败诊断（成功为 ""）。Save 返回 null 时必读。
+    public string error;
+    // 非致命问题清单（每次 Save 开始清空）。
+    public List<string> warnings;
+
+    // Save 期间有效：图片路径 → 当前 slide 的关系 id。
+    private Dictionary<string, string> slideImageRids;
+    private List<string> slideImagePathOrder;
+
+    public PptxWriter() {
+        this.error = "";
+        this.warnings = new List<string>();
+        this.slideImageRids = new Dictionary<string, string>();
+        this.slideImagePathOrder = new List<string>();
+    }
+
+    // 非致命问题登记。
+    public void Warn(string msg) {
+        this.warnings.Add(msg);
+    }
+
+    // 写出。失败返回 null（判空后取 error）。
+    public byte[] Save(Presentation pres) {
+        this.error = "";
+        this.warnings = new List<string>();
+        this.slideImageRids = new Dictionary<string, string>();
+        this.slideImagePathOrder = new List<string>();
+        if (pres == null) {
+            this.error = "input: Presentation 为 null";
+            return null;
+        }
+        // 1) 母版折叠（v1 单母版）。
+        if (pres.masters.Count > 1) {
+            this.Warn("write: 多母版打包本版折叠为第一个母版（其余 " +
+                (pres.masters.Count - 1).ToString() + " 个丢弃）");
+        }
+        // 2) 布局缺失兜底：OOXML 要求母版至少一个布局、slide 恒有布局关系——
+        //    模型没有布局时补一个空布局部件（归一行为：读回会比模型多一个布局）。
+        bool synthLayout = pres.layouts.Count == 0;
+        if (synthLayout) {
+            this.Warn("write: 模型无布局，已补一个空布局部件（OOXML 要求）");
+        }
+
+        // 3) 组装部件（顺序固定 → 字节确定）。
+        List<PptSlideLayout> layoutsOut = pres.layouts;
+        if (synthLayout) {
+            layoutsOut = new List<PptSlideLayout>();
+            layoutsOut.Add(new PptSlideLayout());
+        }
+        List<ZipEntry> entries = new List<ZipEntry>();
+        entries.Add(new ZipEntry("[Content_Types].xml", Encoding.GetBytes(this.ContentTypesXml(pres, layoutsOut))));
+        entries.Add(new ZipEntry("_rels/.rels", Encoding.GetBytes(this.RootRelsXml())));
+        entries.Add(new ZipEntry("ppt/presentation.xml", Encoding.GetBytes(this.PresentationXml(pres))));
+        entries.Add(new ZipEntry("ppt/_rels/presentation.xml.rels", Encoding.GetBytes(this.PresentationRelsXml(pres))));
+        // 母版（含布局引用表——本包全部布局挂到该母版）。
+        PptSlideMaster masterOut = pres.masters.Count > 0 ? pres.masters[0] : new PptSlideMaster();
+        entries.Add(new ZipEntry("ppt/slideMasters/slideMaster1.xml", Encoding.GetBytes(this.MasterXml(masterOut, layoutsOut))));
+        entries.Add(new ZipEntry("ppt/slideMasters/_rels/slideMaster1.xml.rels", Encoding.GetBytes(this.MasterRelsXml(layoutsOut))));
+        // 布局。
+        for (int i = 0; i < layoutsOut.Count; i = i + 1) {
+            string num = (i + 1).ToString();
+            entries.Add(new ZipEntry("ppt/slideLayouts/slideLayout" + num + ".xml",
+                Encoding.GetBytes(this.LayoutXml(layoutsOut[i]))));
+            entries.Add(new ZipEntry("ppt/slideLayouts/_rels/slideLayout" + num + ".xml.rels",
+                Encoding.GetBytes(this.LayoutRelsXml())));
+        }
+        // 幻灯片。
+        for (int i = 0; i < pres.slides.Count; i = i + 1) {
+            string num = (i + 1).ToString();
+            this.BeginSlideRids();
+            entries.Add(new ZipEntry("ppt/slides/slide" + num + ".xml",
+                Encoding.GetBytes(this.SlideXml(pres, pres.slides[i]))));
+            // slide rels 恒写出（rId1 = 布局——OOXML 要求 slide 有布局关系）。
+            entries.Add(new ZipEntry("ppt/slides/_rels/slide" + num + ".xml.rels",
+                Encoding.GetBytes(this.SlideRelsXml(pres.slides[i], pres, layoutsOut))));
+        }
+        // 主题（最小合法集）。
+        entries.Add(new ZipEntry("ppt/theme/theme1.xml", Encoding.GetBytes(this.ThemeXml())));
+        // 媒体。
+        for (int i = 0; i < pres.images.Count; i = i + 1) {
+            PptImage img = pres.images[i];
+            if (img.data == null || img.data.Length == 0) {
+                this.Warn("write: 媒体无数据，跳过部件（" + img.path + "）");
+                continue;
+            }
+            entries.Add(new ZipEntry(img.path, img.data));
+        }
+        return Zip.Create(entries, 6);
+    }
+
+    // 写文件便捷入口。失败返回 false（error/warnings 可查）。
+    public bool SaveFile(Presentation pres, string path) {
+        byte[] data = this.Save(pres);
+        if (data == null) { return false; }
+        System.IO.File.WriteAllBytes(path, data);
+        return true;
+    }
+
+    // ---- 部件构建 ----
+
+    private static string Head() {
+        return "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>";
+    }
+
+    private static string ANs() {
+        return "http://schemas.openxmlformats.org/drawingml/2006/main";
+    }
+
+    private static string PNs() {
+        return "http://schemas.openxmlformats.org/presentationml/2006/main";
+    }
+
+    private static string RNs() {
+        return "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+    }
+
+    private static string RootAttrs() {
+        return " xmlns:a=\"" + PptxWriter.ANs() + "\" xmlns:r=\"" + PptxWriter.RNs() +
+            "\" xmlns:p=\"" + PptxWriter.PNs() + "\"";
+    }
+
+    private string ContentTypesXml(Presentation pres, List<PptSlideLayout> layoutsOut) {
+        StringBuilder sb = new StringBuilder();
+        sb.Append(PptxWriter.Head());
+        sb.Append("<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">");
+        sb.Append("<Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>");
+        sb.Append("<Default Extension=\"xml\" ContentType=\"application/xml\"/>");
+        // 媒体扩展名 Default（按 pres.images 实际出现顺序，去重）。
+        List<string> exts = new List<string>();
+        for (int i = 0; i < pres.images.Count; i = i + 1) {
+            string ext = PptxXml.ExtOf(pres.images[i].path);
+            if (ext.Length == 0) { continue; }
+            bool seen = false;
+            for (int k = 0; k < exts.Count; k = k + 1) { if (exts[k] == ext) { seen = true; break; } }
+            if (!seen) { exts.Add(ext); }
+        }
+        for (int i = 0; i < exts.Count; i = i + 1) {
+            sb.Append("<Default Extension=\"" + exts[i] + "\" ContentType=\"" +
+                PptxXml.ContentTypeOf(exts[i]) + "\"/>");
+        }
+        sb.Append("<Override PartName=\"/ppt/presentation.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml\"/>");
+        sb.Append("<Override PartName=\"/ppt/slideMasters/slideMaster1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.slideMaster+xml\"/>");
+        for (int i = 0; i < layoutsOut.Count; i = i + 1) {
+            sb.Append("<Override PartName=\"/ppt/slideLayouts/slideLayout" + (i + 1).ToString() +
+                ".xml\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.slideLayout+xml\"/>");
+        }
+        for (int i = 0; i < pres.slides.Count; i = i + 1) {
+            sb.Append("<Override PartName=\"/ppt/slides/slide" + (i + 1).ToString() +
+                ".xml\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.slide+xml\"/>");
+        }
+        sb.Append("<Override PartName=\"/ppt/theme/theme1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.theme+xml\"/>");
+        sb.Append("</Types>");
+        return sb.ToString();
+    }
+
+    private string RootRelsXml() {
+        StringBuilder sb = new StringBuilder();
+        sb.Append(PptxWriter.Head());
+        sb.Append("<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">");
+        sb.Append("<Relationship Id=\"rId1\" Type=\"" + PptxWriter.RNs() +
+            "/officeDocument\" Target=\"ppt/presentation.xml\"/>");
+        sb.Append("</Relationships>");
+        return sb.ToString();
+    }
+
+    private string PresentationXml(Presentation pres) {
+        StringBuilder sb = new StringBuilder();
+        sb.Append(PptxWriter.Head());
+        sb.Append("<p:presentation" + PptxWriter.RootAttrs() + ">");
+        sb.Append("<p:sldMasterIdLst>");
+        long mid = pres.masters.Count > 0 && pres.masters[0].id > 0
+            ? pres.masters[0].id : 2147483648;
+        sb.Append("<p:sldMasterId id=\"" + mid.ToString() + "\" r:id=\"rId1\"/>");
+        sb.Append("</p:sldMasterIdLst>");
+        sb.Append("<p:sldIdLst>");
+        for (int i = 0; i < pres.slides.Count; i = i + 1) {
+            Slide s = pres.slides[i];
+            int sid = s.id > 0 ? s.id : 256 + i;
+            sb.Append("<p:sldId id=\"" + sid.ToString() + "\" r:id=\"rId" + (i + 2).ToString() + "\"/>");
+        }
+        sb.Append("</p:sldIdLst>");
+        sb.Append("<p:sldSz cx=\"" + pres.slideW.ToString() + "\" cy=\"" + pres.slideH.ToString() + "\"/>");
+        sb.Append("<p:notesSz cx=\"" + pres.notesW.ToString() + "\" cy=\"" + pres.notesH.ToString() + "\"/>");
+        sb.Append("</p:presentation>");
+        return sb.ToString();
+    }
+
+    private string PresentationRelsXml(Presentation pres) {
+        StringBuilder sb = new StringBuilder();
+        sb.Append(PptxWriter.Head());
+        sb.Append("<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">");
+        sb.Append("<Relationship Id=\"rId1\" Type=\"" + PptxWriter.RNs() +
+            "/slideMaster\" Target=\"slideMasters/slideMaster1.xml\"/>");
+        for (int i = 0; i < pres.slides.Count; i = i + 1) {
+            sb.Append("<Relationship Id=\"rId" + (i + 2).ToString() + "\" Type=\"" + PptxWriter.RNs() +
+                "/slide\" Target=\"slides/slide" + (i + 1).ToString() + ".xml\"/>");
+        }
+        sb.Append("<Relationship Id=\"rId" + (pres.slides.Count + 2).ToString() + "\" Type=\"" +
+            PptxWriter.RNs() + "/theme\" Target=\"theme/theme1.xml\"/>");
+        sb.Append("</Relationships>");
+        return sb.ToString();
+    }
+
+    // ---- 形状树公共件 ----
+
+    // spTree 组头 + 组属性（id=1 占组；boilerplate）。
+    private void SpTreeHead(StringBuilder sb) {
+        sb.Append("<p:nvGrpSpPr><p:cNvPr id=\"1\" name=\"\"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr>");
+        sb.Append("<p:grpSpPr><a:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"0\" cy=\"0\"/>" +
+            "<a:chOff x=\"0\" y=\"0\"/><a:chExt cx=\"0\" cy=\"0\"/></a:xfrm></p:grpSpPr>");
+    }
+
+    // 形状 id/name 自动分配规则：id 从 2 起（1 是 spTree 组头），name 空 →
+    // kind + " " + id（TextBox/Picture/Shape）——确定性命名，round-trip 稳定。
+    // p:cNvPr（id/name；name 空 → 按 kind 自动命名）。
+    private void CnvPrXml(StringBuilder sb, PptShape s, int autoId, string kindName) {
+        int id = s.id > 0 ? s.id : autoId;
+        string name = s.name.Length > 0 ? s.name : kindName + " " + id.ToString();
+        sb.Append("<p:cNvPr id=\"" + id.ToString() + "\" name=\"" + PptxWriter.EscAttrV(name) + "\"/>");
+    }
+
+    // p:nvPr（占位符引用；无 ph 出自闭合元素）。
+    private void NvPrXml(StringBuilder sb, PptShape s) {
+        if (s.ph == null) {
+            sb.Append("<p:nvPr/>");
+            return;
+        }
+        sb.Append("<p:nvPr><p:ph");
+        if (s.ph.type.Length > 0) {
+            sb.Append(" type=\"" + PptxWriter.EscAttrV(s.ph.type) + "\"");
+        }
+        if (s.ph.idx >= 0) {
+            sb.Append(" idx=\"" + s.ph.idx.ToString() + "\"");
+        }
+        sb.Append("/></p:nvPr>");
+    }
+
+    // p:spPr 的 xfrm/prstGeom（都未设时出空元素 <p:spPr/> 由调用方处理）。
+    private bool SpPrXml(StringBuilder sb, PptShape s) {
+        bool hasXfrm = s.xfrm != null;
+        bool hasGeom = s.prstGeom.Length > 0;
+        if (!hasXfrm && !hasGeom) { return false; }
+        sb.Append("<p:spPr>");
+        if (hasXfrm) {
+            sb.Append("<a:xfrm><a:off x=\"" + s.xfrm.x.ToString() + "\" y=\"" + s.xfrm.y.ToString() +
+                "\"/><a:ext cx=\"" + s.xfrm.cx.ToString() + "\" cy=\"" + s.xfrm.cy.ToString() + "\"/></a:xfrm>");
+        }
+        if (hasGeom) {
+            sb.Append("<a:prstGeom prst=\"" + PptxWriter.EscAttrV(s.prstGeom) + "\"><a:avLst/></a:prstGeom>");
+        }
+        sb.Append("</p:spPr>");
+        return true;
+    }
+
+    // p:txBody（永远输出 bodyPr/lstStyle；空段落补 <a:p/>）。
+    private void TxBodyXml(StringBuilder sb, PptTextBody tb) {
+        sb.Append("<p:txBody>");
+        if (tb.anchor.Length > 0) {
+            sb.Append("<a:bodyPr anchor=\"" + PptxWriter.EscAttrV(tb.anchor) + "\"/>");
+        } else {
+            sb.Append("<a:bodyPr/>");
+        }
+        sb.Append("<a:lstStyle/>");
+        if (tb.paras.Count == 0) {
+            sb.Append("<a:p/>");
+        } else {
+            for (int i = 0; i < tb.paras.Count; i = i + 1) {
+                this.ParaXml(sb, tb.paras[i]);
+            }
+        }
+        sb.Append("</p:txBody>");
+    }
+
+    // a:p。
+    public void ParaXml(StringBuilder sb, PptParagraph para) {
+        sb.Append("<a:p>");
+        if (para.paraFormat.HasAny()) { this.ParaFormatXml(sb, para.paraFormat); }
+        for (int i = 0; i < para.runs.Count; i = i + 1) {
+            PptRun r = para.runs[i];
+            if (r.IsEmpty()) { continue; }
+            if (r.isBr) {
+                sb.Append("<a:br>");
+                if (r.runFormat.HasAny()) { this.RunFormatXml(sb, r.runFormat); }
+                sb.Append("</a:br>");
+            } else {
+                sb.Append("<a:r>");
+                if (r.runFormat.HasAny()) { this.RunFormatXml(sb, r.runFormat); }
+                sb.Append("<a:t>");
+                XmlDocument.EscapeText(sb, r.text);
+                sb.Append("</a:t>");
+                sb.Append("</a:r>");
+            }
+        }
+        sb.Append("</a:p>");
+    }
+
+    // a:pPr（只出已设字段；属性序 algn→marL→indent→lvl，子元素 lnSpc→spcBef→spcAft）。
+    public void ParaFormatXml(StringBuilder sb, PptParaFormat f) {
+        sb.Append("<a:pPr");
+        if (f.algn.Length > 0) { sb.Append(" algn=\"" + PptxWriter.EscAttrV(f.algn) + "\""); }
+        if (f.marL != 0) { sb.Append(" marL=\"" + f.marL.ToString() + "\""); }
+        if (f.indent != 0) { sb.Append(" indent=\"" + f.indent.ToString() + "\""); }
+        if (f.lvl != 0) { sb.Append(" lvl=\"" + f.lvl.ToString() + "\""); }
+        if (f.lnSpcPct == 0 && f.lnSpcPts == 0 && f.spcBefPts == 0 && f.spcAftPts == 0) {
+            sb.Append("/>");
+            return;
+        }
+        sb.Append(">");
+        if (f.lnSpcPct != 0) {
+            sb.Append("<a:lnSpc><a:spcPct val=\"" + f.lnSpcPct.ToString() + "\"/></a:lnSpc>");
+        } else if (f.lnSpcPts != 0) {
+            sb.Append("<a:lnSpc><a:spcPts val=\"" + f.lnSpcPts.ToString() + "\"/></a:lnSpc>");
+        }
+        if (f.spcBefPts != 0) {
+            sb.Append("<a:spcBef><a:spcPts val=\"" + f.spcBefPts.ToString() + "\"/></a:spcBef>");
+        }
+        if (f.spcAftPts != 0) {
+            sb.Append("<a:spcAft><a:spcPts val=\"" + f.spcAftPts.ToString() + "\"/></a:spcAft>");
+        }
+        sb.Append("</a:pPr>");
+    }
+
+    // a:rPr（只出已设字段；属性序 lang→sz→b→i→u，子元素 solidFill→latin→ea）。
+    public void RunFormatXml(StringBuilder sb, PptRunFormat f) {
+        sb.Append("<a:rPr");
+        if (f.lang.Length > 0) { sb.Append(" lang=\"" + PptxWriter.EscAttrV(f.lang) + "\""); }
+        if (f.sz != 0) { sb.Append(" sz=\"" + f.sz.ToString() + "\""); }
+        if (f.bold != PptTriState.Inherit) { sb.Append(PptxWriter.TriAttr("b", f.bold)); }
+        if (f.italic != PptTriState.Inherit) { sb.Append(PptxWriter.TriAttr("i", f.italic)); }
+        if (f.underline.Length > 0) { sb.Append(" u=\"" + PptxWriter.EscAttrV(f.underline) + "\""); }
+        if (f.color.IsNone() && f.fontName.Length == 0 && f.eastAsia.Length == 0) {
+            sb.Append("/>");
+            return;
+        }
+        sb.Append(">");
+        if (!f.color.IsNone()) {
+            sb.Append("<a:solidFill><a:srgbClr val=\"" + PptxWriter.RgbHex(f.color) + "\"/></a:solidFill>");
+        }
+        if (f.fontName.Length > 0) {
+            sb.Append("<a:latin typeface=\"" + PptxWriter.EscAttrV(f.fontName) + "\"/>");
+        }
+        if (f.eastAsia.Length > 0) {
+            sb.Append("<a:ea typeface=\"" + PptxWriter.EscAttrV(f.eastAsia) + "\"/>");
+        }
+        sb.Append("</a:rPr>");
+    }
+
+    // on/off 属性（DrawingML ST_Boolean：b="1"/b="0"）。
+    private static string TriAttr(string name, PptTriState t) {
+        if (t == PptTriState.On) { return " " + name + "=\"1\""; }
+        return " " + name + "=\"0\"";
+    }
+
+    // Argb → "RRGGBB"（大写；pptx srgbClr 不承载 alpha）。
+    private static string RgbHex(Argb c) {
+        string digits = "0123456789ABCDEF";
+        return digits.Substring((c.R() >> 4) & 15, 1) + digits.Substring(c.R() & 15, 1) +
+            digits.Substring((c.G() >> 4) & 15, 1) + digits.Substring(c.G() & 15, 1) +
+            digits.Substring((c.B() >> 4) & 15, 1) + digits.Substring(c.B() & 15, 1);
+    }
+
+    // 属性值转义（& < > "）——包一层便于统一。
+    private static string EscAttrV(string s) {
+        StringBuilder sb = new StringBuilder();
+        XmlDocument.EscapeAttr(sb, s);
+        return sb.ToString();
+    }
+
+    // ---- master / layout ----
+
+    private string MasterXml(PptSlideMaster master, List<PptSlideLayout> layoutsOut) {
+        StringBuilder sb = new StringBuilder();
+        sb.Append(PptxWriter.Head());
+        sb.Append("<p:sldMaster" + PptxWriter.RootAttrs() + ">");
+        sb.Append("<p:cSld");
+        if (master.name.Length > 0) { sb.Append(" name=\"" + PptxWriter.EscAttrV(master.name) + "\""); }
+        sb.Append("><p:spTree>");
+        this.SpTreeHead(sb);
+        for (int i = 0; i < master.shapes.Count; i = i + 1) {
+            this.MasterShapeXml(sb, master.shapes[i], i + 2, "母版");
+        }
+        sb.Append("</p:spTree></p:cSld>");
+        sb.Append("<p:clrMap bg1=\"lt1\" tx1=\"dk1\" bg2=\"lt2\" tx2=\"dk2\"" +
+            " accent1=\"accent1\" accent2=\"accent2\" accent3=\"accent3\" accent4=\"accent4\"" +
+            " accent5=\"accent5\" accent6=\"accent6\" hlink=\"hlink\" folHlink=\"folHlink\"/>");
+        sb.Append("<p:sldLayoutIdLst>");
+        for (int i = 0; i < layoutsOut.Count; i = i + 1) {
+            long lid = layoutsOut[i].id > 0 ? layoutsOut[i].id : 2147483649 + i;
+            sb.Append("<p:sldLayoutId id=\"" + lid.ToString() + "\" r:id=\"rId" + (i + 1).ToString() + "\"/>");
+        }
+        sb.Append("</p:sldLayoutIdLst>");
+        sb.Append("</p:sldMaster>");
+        return sb.ToString();
+    }
+
+    private string MasterRelsXml(List<PptSlideLayout> layoutsOut) {
+        StringBuilder sb = new StringBuilder();
+        sb.Append(PptxWriter.Head());
+        sb.Append("<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">");
+        for (int i = 0; i < layoutsOut.Count; i = i + 1) {
+            sb.Append("<Relationship Id=\"rId" + (i + 1).ToString() + "\" Type=\"" + PptxWriter.RNs() +
+                "/slideLayout\" Target=\"../slideLayouts/slideLayout" + (i + 1).ToString() + ".xml\"/>");
+        }
+        sb.Append("<Relationship Id=\"rId" + (layoutsOut.Count + 1).ToString() + "\" Type=\"" +
+            PptxWriter.RNs() + "/theme\" Target=\"../theme/theme1.xml\"/>");
+        sb.Append("</Relationships>");
+        return sb.ToString();
+    }
+
+    private string LayoutXml(PptSlideLayout lay) {
+        StringBuilder sb = new StringBuilder();
+        sb.Append(PptxWriter.Head());
+        sb.Append("<p:sldLayout" + PptxWriter.RootAttrs() + ">");
+        sb.Append("<p:cSld");
+        if (lay.name.Length > 0) { sb.Append(" name=\"" + PptxWriter.EscAttrV(lay.name) + "\""); }
+        sb.Append("><p:spTree>");
+        this.SpTreeHead(sb);
+        for (int i = 0; i < lay.shapes.Count; i = i + 1) {
+            this.MasterShapeXml(sb, lay.shapes[i], i + 2, "布局");
+        }
+        sb.Append("</p:spTree></p:cSld>");
+        sb.Append("<p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr>");
+        sb.Append("</p:sldLayout>");
+        return sb.ToString();
+    }
+
+    // 母版/布局形状输出：sp 全量支持；图片（p:pic）本版不支持（图片关系只挂在
+    // slide rels 上）——警告丢弃。
+    private void MasterShapeXml(StringBuilder sb, PptShape s, int autoId, string wherePart) {
+        if (s is PptPicture) {
+            this.Warn("write: " + wherePart + "中的图片形状本版不支持，丢弃");
+            return;
+        }
+        this.ShapeXmlNoPic(sb, s, autoId);
+    }
+
+    // p:sp 输出（无图片分支；母版/布局共用）。
+    private void ShapeXmlNoPic(StringBuilder sb, PptShape s, int autoId) {
+        string kindName = s.isTextBox ? "TextBox" : "Shape";
+        sb.Append("<p:sp><p:nvSpPr>");
+        this.CnvPrXml(sb, s, autoId, kindName);
+        if (s.isTextBox) { sb.Append("<p:cNvSpPr txBox=\"1\"/>"); }
+        this.NvPrXml(sb, s);
+        sb.Append("</p:nvSpPr>");
+        if (!this.SpPrXml(sb, s)) { sb.Append("<p:spPr/>"); }
+        if (s.txBody != null) { this.TxBodyXml(sb, s.txBody); }
+        sb.Append("</p:sp>");
+    }
+
+    private string LayoutRelsXml() {
+        StringBuilder sb = new StringBuilder();
+        sb.Append(PptxWriter.Head());
+        sb.Append("<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">");
+        sb.Append("<Relationship Id=\"rId1\" Type=\"" + PptxWriter.RNs() +
+            "/slideMaster\" Target=\"../slideMasters/slideMaster1.xml\"/>");
+        sb.Append("</Relationships>");
+        return sb.ToString();
+    }
+
+    // ---- slide / 形状 ----
+
+    private string SlideXml(Presentation pres, Slide slide) {
+        StringBuilder sb = new StringBuilder();
+        sb.Append(PptxWriter.Head());
+        sb.Append("<p:sld" + PptxWriter.RootAttrs() + ">");
+        sb.Append("<p:cSld");
+        if (slide.name.Length > 0) { sb.Append(" name=\"" + PptxWriter.EscAttrV(slide.name) + "\""); }
+        sb.Append("><p:spTree>");
+        this.SpTreeHead(sb);
+        int autoId = 2;
+        for (int i = 0; i < slide.shapes.Count; i = i + 1) {
+            autoId = this.ShapeXml(sb, slide.shapes[i], autoId, pres);
+        }
+        sb.Append("</p:spTree></p:cSld>");
+        sb.Append("<p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr>");
+        sb.Append("</p:sld>");
+        return sb.ToString();
+    }
+
+    // 单形状输出（sp 或 pic）。autoId：分配给本形状的候选 id（无 id 时用，返回 next）。
+    // 图片 imagePath 未登记时丢弃形状（警告）。
+    public int ShapeXml(StringBuilder sb, PptShape s, int autoId, Presentation pres) {
+        PptPicture pic = s as PptPicture;
+        string rid = "";
+        if (pic != null) {
+            rid = this.RidForImage(pic.imagePath, pres);
+            if (rid.Length == 0) {
+                this.Warn("write: 图片 imagePath 未登记（" + pic.imagePath + "），形状丢弃");
+                return autoId;
+            }
+            sb.Append("<p:pic><p:nvPicPr>");
+            this.CnvPrXml(sb, s, autoId, "Picture");
+            sb.Append("<p:cNvPicPr><a:picLocks noChangeAspect=\"1\"/></p:cNvPicPr>");
+            this.NvPrXml(sb, s);
+            sb.Append("</p:nvPicPr>");
+            sb.Append("<p:blipFill><a:blip r:embed=\"" + rid + "\"/><a:stretch><a:fillRect/></a:stretch></p:blipFill>");
+            if (!this.SpPrXml(sb, s)) { sb.Append("<p:spPr/>"); }
+            if (s.txBody != null) { this.TxBodyXml(sb, s.txBody); }
+            sb.Append("</p:pic>");
+            return autoId + 1;
+        }
+        this.ShapeXmlNoPic(sb, s, autoId);
+        return autoId + 1;
+    }
+
+    // 当前 slide 的图片关系 id（登记于 BeginSlideRids；未登记返回 ""）。
+    private string RidForImage(string imagePath, Presentation pres) {
+        string rid = "";
+        if (this.slideImageRids.TryGetValue(imagePath, out rid)) { return rid; }
+        PptImage img = pres.FindImage(imagePath);
+        if (img == null) { return ""; }
+        string next = "rId" + (this.slideImagePathOrder.Count + 2).ToString();   // rId1 = 布局
+        this.slideImageRids.Add(imagePath, next);
+        this.slideImagePathOrder.Add(imagePath);
+        return next;
+    }
+
+    private void BeginSlideRids() {
+        this.slideImageRids = new Dictionary<string, string>();
+        this.slideImagePathOrder = new List<string>();
+    }
+
+    private string SlideRelsXml(Slide slide, Presentation pres, List<PptSlideLayout> layoutsOut) {
+        StringBuilder sb = new StringBuilder();
+        sb.Append(PptxWriter.Head());
+        sb.Append("<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">");
+        // rId1 恒为布局（layoutId 悬空时兜底第一个布局——OOXML 要求 slide 有布局关系）。
+        int partNo = 1;
+        PptSlideLayout lay = pres.FindLayout(slide.layoutId);
+        if (lay != null && layoutsOut.Count > 0) {
+            for (int i = 0; i < layoutsOut.Count; i = i + 1) {
+                if (layoutsOut[i] == lay) { partNo = i + 1; break; }
+            }
+        }
+        sb.Append("<Relationship Id=\"rId1\" Type=\"" + PptxWriter.RNs() +
+            "/slideLayout\" Target=\"../slideLayouts/slideLayout" + partNo.ToString() + ".xml\"/>");
+        for (int i = 0; i < this.slideImagePathOrder.Count; i = i + 1) {
+            string path = this.slideImagePathOrder[i];
+            string rid = "rId" + (i + 2).ToString();
+            // target = ../media/<文件名段>（媒体部件约定在 ppt/media/ 下）。
+            PptImage img = pres.FindImage(path);
+            string baseName = img != null ? img.BaseName() : PptxReader.BaseName(path);
+            sb.Append("<Relationship Id=\"" + rid + "\" Type=\"" + PptxWriter.RNs() +
+                "/image\" Target=\"../media/" + baseName + "\"/>");
+        }
+        sb.Append("</Relationships>");
+        return sb.ToString();
+    }
+
+    // ---- theme（最小合法集） ----
+
+    private string ThemeXml() {
+        StringBuilder sb = new StringBuilder();
+        sb.Append(PptxWriter.Head());
+        sb.Append("<a:theme xmlns:a=\"" + PptxWriter.ANs() + "\" name=\"Zan Office Theme\">");
+        sb.Append("<a:themeElements>");
+        sb.Append("<a:clrScheme name=\"Zan Office\">");
+        sb.Append("<a:dk1><a:sysClr val=\"windowText\" lastClr=\"000000\"/></a:dk1>");
+        sb.Append("<a:lt1><a:sysClr val=\"window\" lastClr=\"FFFFFF\"/></a:lt1>");
+        sb.Append("<a:dk2><a:srgbClr val=\"44546A\"/></a:dk2>");
+        sb.Append("<a:lt2><a:srgbClr val=\"E7E6E6\"/></a:lt2>");
+        sb.Append("<a:accent1><a:srgbClr val=\"4472C4\"/></a:accent1>");
+        sb.Append("<a:accent2><a:srgbClr val=\"ED7D31\"/></a:accent2>");
+        sb.Append("<a:accent3><a:srgbClr val=\"A5A5A5\"/></a:accent3>");
+        sb.Append("<a:accent4><a:srgbClr val=\"FFC000\"/></a:accent4>");
+        sb.Append("<a:accent5><a:srgbClr val=\"5B9BD5\"/></a:accent5>");
+        sb.Append("<a:accent6><a:srgbClr val=\"70AD47\"/></a:accent6>");
+        sb.Append("<a:hlink><a:srgbClr val=\"0563C1\"/></a:hlink>");
+        sb.Append("<a:folHlink><a:srgbClr val=\"954F72\"/></a:folHlink>");
+        sb.Append("</a:clrScheme>");
+        sb.Append("<a:fontScheme name=\"Zan Office\">");
+        sb.Append("<a:majorFont><a:latin typeface=\"Calibri Light\"/><a:ea typeface=\"\"/><a:cs typeface=\"\"/></a:majorFont>");
+        sb.Append("<a:minorFont><a:latin typeface=\"Calibri\"/><a:ea typeface=\"\"/><a:cs typeface=\"\"/></a:minorFont>");
+        sb.Append("</a:fontScheme>");
+        sb.Append("<a:fmtScheme name=\"Zan Office\">");
+        sb.Append("<a:fillStyleLst>");
+        sb.Append("<a:solidFill><a:schemeClr val=\"phClr\"/></a:solidFill>");
+        sb.Append("<a:solidFill><a:schemeClr val=\"phClr\"/></a:solidFill>");
+        sb.Append("<a:solidFill><a:schemeClr val=\"phClr\"/></a:solidFill>");
+        sb.Append("</a:fillStyleLst>");
+        sb.Append("<a:lnStyleLst>");
+        sb.Append("<a:ln w=\"6350\"><a:solidFill><a:schemeClr val=\"phClr\"/></a:solidFill></a:ln>");
+        sb.Append("<a:ln w=\"12700\"><a:solidFill><a:schemeClr val=\"phClr\"/></a:solidFill></a:ln>");
+        sb.Append("<a:ln w=\"19050\"><a:solidFill><a:schemeClr val=\"phClr\"/></a:solidFill></a:ln>");
+        sb.Append("</a:lnStyleLst>");
+        sb.Append("<a:effectStyleLst>");
+        sb.Append("<a:effectStyle><a:effectLst/></a:effectStyle>");
+        sb.Append("<a:effectStyle><a:effectLst/></a:effectStyle>");
+        sb.Append("<a:effectStyle><a:effectLst/></a:effectStyle>");
+        sb.Append("</a:effectStyleLst>");
+        sb.Append("<a:bgFillStyleLst>");
+        sb.Append("<a:solidFill><a:schemeClr val=\"phClr\"/></a:solidFill>");
+        sb.Append("<a:solidFill><a:schemeClr val=\"phClr\"/></a:solidFill>");
+        sb.Append("<a:solidFill><a:schemeClr val=\"phClr\"/></a:solidFill>");
+        sb.Append("</a:bgFillStyleLst>");
+        sb.Append("</a:fmtScheme>");
+        sb.Append("</a:themeElements>");
+        sb.Append("</a:theme>");
+        return sb.ToString();
+    }
+}
