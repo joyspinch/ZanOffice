@@ -18,7 +18,10 @@
 > 十进制展开（17 位四舍五入）+ 默认字体继承保真，roundtrip 36/36 = 100%**，
 > W2a conformance 回归全绿（摘要见提交正文）。
 
-- [ ] M0-2 安装剩余依赖包：Zan.Gui 系（M0-5 spike 前装）与 Zan.Pdf；Zan.IO / Zan.Xml 已装
+（M0-2 已结单 2026-11-15：Zan.Pdf 已装（Document.Pdf，纯 Zan PDF 1.4 写器，
+导出链路候用）；Zan.IO / Zan.Xml 已装。初版计划假设的 Zan.Gui 系余包
+（DataTable/Charts/Workplace）官方目录查无此包，假设作废——控件自研路线
+已在走（GridControl/ShellWidgets 均自绘），不欠账。）
 - [ ] M0-10 剪贴板 HTML 格式缺口：Gui.Backend.Clipboard 仅纯文本（实测），Excel 式富文本粘贴需平台驱动扩展（M1 编辑器时启动）
 
 ## 缺陷
