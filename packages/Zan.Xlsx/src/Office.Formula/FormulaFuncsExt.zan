@@ -1,21 +1,28 @@
 using System;
 using System.Text;
 using Office;
+using Office.Format;
 
 namespace Office.Formula;
 
-// W4b 公式函数扩充（纯增量）：数学 24 + 统计 12 + 文本 13 + 日期时间 9 + 逻辑信息 11
-// = 69 个新函数，与内置 45 合计 114。注册入口 RegisterAll（由 FormulaFuncs 构造器
+// W4b 公式函数扩充（纯增量）+ W5a 接线：数学 24 + 统计 12 + 文本 14 + 日期时间 9
+// + 逻辑信息 11 = 70 个扩展函数。注册入口 RegisterAll（由 FormulaFuncs 构造器
 // 一行接入——除该行外不触碰既有函数语义/依赖图/读写器，纯增量注册）。
+// 总数口径：内置 45 + 扩展 70 = 115 处注册；其中 TEXT 的扩展版覆盖内置同名注册
+// （W5a 起走 W4a FormatCode 引擎），去重后 114 个不同函数名。
 //
-// 口径备忘（对齐 Excel，差分对拍见 _scratch/w4-funcs/）：
+// 口径备忘（对齐 Excel，差分对拍见 _scratch/w4-funcs/ 与 _scratch/w5a/）：
 //   - 舍入族（ROUNDUP/ROUNDDOWN/TRUNC/MROUND/FLOOR/CEILING）与 LOG/LOG10 先做
 //     15 位有效数字校正（Sig15）再取整——Excel 求值按显示口径 15 位收敛，
 //     否则 0.7/0.1 这类浮点毛边会让取整方向错一格。
 //   - 日期 1900 系统：序列值换算复用 NumFmt.SerialFromParts/SplitSerial（含假闰日
 //     桥接）；星期序：serial 1 = 周日（Excel 虚构日历口径）。
 //   - 文本按码点（中文 1 字 = 1 字符）；CHAR/CODE 走 CP1252（Windows ANSI 口径）。
-//   - TEXT/FIXED 本波次跳过（依赖 W4a 数字格式引擎，集成波次再接——TODO(W4a)）。
+//   - TEXT（W5a）：数值走 FormatCode.Format；文本/布尔走 @ 节（无未引号 @ 原样，
+//     COM 实测口径见 _scratch/w5a/com_expect.facts）；空格按 0；空代码 → ""。
+//     FIXED（W5a）：自实现十进制核心不走格式码（15 位收敛 + half-away 舍入 +
+//     千分位），decimals 默认 2、> 127 #VALUE!（本机 Excel 实测，MS 文档写
+//     #NUM! 与本机不符——按本机证据）。
 //   - DATEVALUE/VALUE 只支持常见 ISO（yyyy-m-d）/美式（m/d/yyyy）样例 + 可选
 //     24 小时时间尾；AM/PM 与 locale 变体不支持（边界已记录）。
 //   - RAND/RANDBETWEEN 类型/范围可信、值不可复现——conformance 只测类型与范围。
@@ -75,6 +82,8 @@ public class FormulaFuncsExt {
         f.Register("CHAR", FnChar);
         f.Register("CODE", FnCode);
         f.Register("EXACT", FnExact);
+        f.Register("TEXT", FnText);       // W5a：覆盖内置 NumFmt 子集版（FormatCode 引擎接线）
+        f.Register("FIXED", FnFixed);
         // 日期时间族。
         f.Register("HOUR", FnHour);
         f.Register("MINUTE", FnMinute);
@@ -1711,5 +1720,251 @@ public class FormulaFuncsExt {
 
     private static FormulaValue FnNA(List<FormulaValue> a, FormulaEval.Ctx ctx) {
         return FormulaValue.Er(CellError.NA, "NA()");
+    }
+
+    // ---- TEXT/FIXED（W5a 接线；COM 定标语料 _scratch/w5a/com_expect.facts 79 行） ----
+
+    // 数字字符查表（Zan 无 char——s[i] 是 int 码点，转回数字文本走表）。
+    private static readonly string[] DigitTexts = FormulaFuncsExt.MakeDigitTexts();
+
+    private static string[] MakeDigitTexts() {
+        string[] t = new string[10];
+        t[0] = "0"; t[1] = "1"; t[2] = "2"; t[3] = "3"; t[4] = "4";
+        t[5] = "5"; t[6] = "6"; t[7] = "7"; t[8] = "8"; t[9] = "9";
+        return t;
+    }
+
+    // 格式代码是否含"未引号 @"（引号串内的 @ 是字面量——COM 实测
+    // TEXT(A4,"""pre @ post""") → "abc"，@ 在引号内不替换）。TEXT 文本/布尔分派用。
+    private static bool HasUnquotedAt(string code) {
+        bool inQuote = false;
+        for (int i = 0; i < code.Length; i = i + 1) {
+            int c = code[i];
+            if (c == 34) { inQuote = !inQuote; continue; }   // '"'
+            if (c == 64 && !inQuote) { return true; }        // '@'
+        }
+        return false;
+    }
+
+    // TEXT(value, format_text)：数值走 W4a FormatCode.Format（四节/条件/日期/百分比/
+    // 分数/科学计数/elapsed 全交给引擎）；文本/布尔只在代码含未引号 @ 时走 @ 节渲染
+    //（FormatText/FormatBool），否则原样（实测 TEXT(A3,"0.00") → "TRUE"、
+    // TEXT(A4,"0.00") → "abc"）；空格按 0 走数值路（实测 TEXT(A2,"@") → "0"）；
+    // 空代码 → ""（实测 TEXT(A1,"") → ""——注意与单元格显示口径的 General 兜底不同）；
+    // "General" 关键字：Excel TEXT 拒收（#VALUE!），引擎按 W4a 单元格契约 General
+    // 兜底——差分边界，记录不追同。
+    private static FormulaValue FnText(List<FormulaValue> a, FormulaEval.Ctx ctx) {
+        FormulaValue v = FormulaFuncsExt.Scalar(a, 0, ctx);
+        if (v.kind == FValKind.Error) { return v; }
+        FormulaValue fmtArg = FormulaFuncsExt.Scalar(a, 1, ctx);
+        if (fmtArg.kind == FValKind.Error) { return fmtArg; }   // 错误原样传播（ToText 会改写成 Value）
+        FormulaValue fmt = FormulaEval.ToText(fmtArg);
+        if (fmt.kind == FValKind.Error) { return fmt; }
+        string code = fmt.text;
+        if (code.Length == 0) { return FormulaValue.Txt(""); }
+        if (v.kind == FValKind.Text) {
+            if (!FormulaFuncsExt.HasUnquotedAt(code)) { return v; }
+            return FormulaValue.Txt(FormatCode.FormatText(v.text, code));
+        }
+        if (v.kind == FValKind.Bool) {
+            if (!FormulaFuncsExt.HasUnquotedAt(code)) {
+                return FormulaValue.Txt(v.flag ? "TRUE" : "FALSE");
+            }
+            return FormulaValue.Txt(FormatCode.FormatBool(v.flag, code));
+        }
+        FormulaValue n = FormulaEval.ToNumber(v);   // Blank → 0（COM 实测口径）
+        if (n.kind == FValKind.Error) { return n; }
+        string outp = FormatCode.Format(n.number, code);
+        if (FormulaFuncsExt.TooLong(outp)) { return FormulaValue.Er(CellError.Value, "结果超长"); }
+        return FormulaValue.Txt(outp);
+    }
+
+    // FIXED(number, [decimals], [no_commas])：自实现十进制核心，不走格式码（API.md
+    // 已记）。COM 定标口径（_scratch/w5a/com_expect.facts）：
+    //   - decimals 默认 2，小数截断取整（实测 2.9 → 2）；> 127 → #VALUE!（本机
+    //     Excel 实测；MS 文档写 #NUM!，按本机证据）；负数 → 整数位舍入（实测
+    //     -1 → "1,230"、-200 → "0"）；
+    //   - 舍入 = 先 15 位有效数字收敛（显示口径）再按目标小数位 half-away（实测
+    //     FIXED(1.005,2) → "1.01"、FIXED(2.675,2) → "2.68"）；
+    //   - 千分位逗号默认加，no_commas 为真（TRUE/非零数字）去除；
+    //   - 舍入到 0 时符号丢弃（实测 FIXED(-0.001,2) → "0.00"）。
+    private static FormulaValue FnFixed(List<FormulaValue> a, FormulaEval.Ctx ctx) {
+        FormulaValue nv = FormulaFuncsExt.ArgNumber(a, 0);
+        if (nv.kind == FValKind.Error) { return nv; }
+        int d = 2;
+        if (a.Count > 1) {
+            FormulaValue dv = FormulaFuncsExt.ArgNumber(a, 1);
+            if (dv.kind == FValKind.Error) { return dv; }
+            if (dv.number != dv.number || dv.number > 9.0e18 || dv.number < 0 - 9.0e18) {
+                return FormulaValue.Er(CellError.Value, "FIXED decimals 非有限数");
+            }
+            d = (int)FormulaFuncsExt.TruncTowardZero(dv.number);
+        }
+        if (d > 127) { return FormulaValue.Er(CellError.Value, "FIXED decimals > 127"); }
+        bool comma = true;
+        if (a.Count > 2) {
+            FormulaValue cv = FormulaEval.ToBool(FormulaFuncsExt.Scalar(a, 2, ctx));
+            if (cv.kind == FValKind.Error) { return cv; }
+            comma = !cv.flag;
+        }
+        double v = nv.number;
+        if (v != v || v >= 1.7976931348623157e308 || v <= 0 - 1.7976931348623157e308) {
+            return FormulaValue.Er(CellError.Num, "FIXED 非有限数");
+        }
+        bool neg = v < 0.0;
+        int exp10 = 0;
+        string all = FormulaFuncsExt.FixedSigDigits(neg ? 0.0 - v : v, out exp10);
+        // K = round(0.all × 10^(exp10+d))（half-up），K 十进制串 kept。
+        int p = exp10 + d;
+        string kept;
+        if (p < 0) {
+            kept = "0";
+        } else if (p == 0) {
+            kept = all[0] >= 53 ? "1" : "0";   // '5'
+        } else if (all.Length >= p) {
+            kept = all.Substring(0, p);
+            if (p < all.Length && all[p] >= 53) { kept = FormulaFuncsExt.AddOneDigitString(kept); }
+        } else {
+            StringBuilder zb = new StringBuilder();
+            zb.Append(all);
+            for (int k = all.Length; k < p; k = k + 1) { zb.Append("0"); }
+            kept = zb.ToString();
+        }
+        // K → 整数位 + 小数位（d 位）；d < 0 时整数位尾部补 -d 个零（K=0 不补，实测
+        // FIXED(A1,-200) → "0"）。
+        string intDigits;
+        string frac = "";
+        if (d > 0) {
+            if (kept.Length > d) {
+                intDigits = kept.Substring(0, kept.Length - d);
+                frac = kept.Substring(kept.Length - d);
+            } else {
+                intDigits = "0";
+                StringBuilder fb = new StringBuilder();
+                for (int k = kept.Length; k < d; k = k + 1) { fb.Append("0"); }
+                fb.Append(kept);
+                frac = fb.ToString();
+            }
+        } else {
+            intDigits = kept;
+            if (kept != "0") {
+                StringBuilder zb2 = new StringBuilder();
+                zb2.Append(kept);
+                for (int k = 0; k < 0 - d; k = k + 1) { zb2.Append("0"); }
+                intDigits = zb2.ToString();
+            }
+        }
+        string body = comma ? FormulaFuncsExt.FixedGroup(intDigits) : intDigits;
+        StringBuilder ob = new StringBuilder();
+        if (neg && kept != "0") { ob.Append("-"); }
+        ob.Append(body);
+        if (d > 0) { ob.Append("."); ob.Append(frac); }
+        string outp = ob.ToString();
+        if (FormulaFuncsExt.TooLong(outp)) { return FormulaValue.Er(CellError.Value, "结果超长"); }
+        return FormulaValue.Txt(outp);
+    }
+
+    // |v| 的 15 位有效数字十进制形态：返回有效数字串 all（无前导零；值 =
+    // 0.all × 10^exp10）。路线：frexp 归一 a = m×2^e（m ∈ [1,2)，乘除 2 精确）→
+    // m54 = m·2^53（[2^53,2^54) 内偶整数，精确）→ a = m54×2^(e-53)（e≥53 直接乘 2）
+    // 或 a = m54×5^(53-e) / 10^(53-e)（e<53，乘 5^k 抵 2^k 分母，小数点左移 k 位）
+    // → 大整数十进制串 → 第 16 位 half-up 收敛到 15 位。
+    private static string FixedSigDigits(double a, out int exp10) {
+        exp10 = 0;
+        if (a <= 0.0) { return "0"; }
+        int e = 0;
+        double m = a;
+        if (m >= 2.0) {
+            while (m >= 2.0) { m = m / 2.0; e = e + 1; }
+        } else {
+            while (m < 1.0) { m = m * 2.0; e = e - 1; }
+        }
+        long m54 = (long)(m * 9007199254740992.0);
+        List<int> big = FormulaFuncsExt.FixedBigFromLong(m54);
+        int fracDigits = 0;
+        if (e >= 53) {
+            for (int i = 53; i < e; i = i + 1) { big = FormulaFuncsExt.FixedBigMulSmall(big, 2); }
+        } else {
+            fracDigits = 53 - e;
+            for (int i = 0; i < fracDigits; i = i + 1) { big = FormulaFuncsExt.FixedBigMulSmall(big, 5); }
+        }
+        string all = FormulaFuncsExt.FixedBigDigits(big);
+        int expAll = all.Length - fracDigits;
+        if (all.Length > 15) {
+            string head = all.Substring(0, 15);
+            if (all[15] >= 53) { head = FormulaFuncsExt.AddOneDigitString(head); }   // '5'
+            expAll = expAll + (head.Length - 15);
+            all = head;
+        }
+        exp10 = expAll;
+        return all;
+    }
+
+    // 十进制大整数：List<int> 小端 base 1e9。
+    private static List<int> FixedBigFromLong(long v) {
+        List<int> big = new List<int>();
+        big.Add((int)(v % 1000000000L));
+        long hi = v / 1000000000L;
+        if (hi > 0L) { big.Add((int)hi); }
+        return big;
+    }
+
+    // 大整数乘小整数（2 或 5）。
+    private static List<int> FixedBigMulSmall(List<int> big, int m) {
+        long carry = 0L;
+        List<int> outp = new List<int>();
+        for (int i = 0; i < big.Count; i = i + 1) {
+            long x = (long)big[i] * (long)m + carry;
+            outp.Add((int)(x % 1000000000L));
+            carry = x / 1000000000L;
+        }
+        while (carry > 0L) {
+            outp.Add((int)(carry % 1000000000L));
+            carry = carry / 1000000000L;
+        }
+        return outp;
+    }
+
+    // 大整数 → 十进制串（无前导零；高位 limb 补足 9 位）。
+    private static string FixedBigDigits(List<int> big) {
+        int top = big.Count - 1;
+        while (top > 0 && big[top] == 0) { top = top - 1; }
+        StringBuilder sb = new StringBuilder();
+        sb.Append(big[top].ToString());
+        for (int i = top - 1; i >= 0; i = i - 1) {
+            string part = big[i].ToString();
+            for (int pad = part.Length; pad < 9; pad = pad + 1) { sb.Append("0"); }
+            sb.Append(part);
+        }
+        return sb.ToString();
+    }
+
+    // 纯数字串 +1（全 9 进位加长；尾部 9 段清零）。
+    private static string AddOneDigitString(string s) {
+        int i = s.Length - 1;
+        int n9 = 0;
+        while (i >= 0 && s[i] == 57) { n9 = n9 + 1; i = i - 1; }   // '9'
+        StringBuilder sb = new StringBuilder();
+        if (i < 0) {
+            sb.Append("1");
+        } else {
+            if (i > 0) { sb.Append(s.Substring(0, i)); }
+            sb.Append(FormulaFuncsExt.DigitTexts[s[i] - 48 + 1]);
+        }
+        for (int k = 0; k < n9; k = k + 1) { sb.Append("0"); }
+        return sb.ToString();
+    }
+
+    // 整数位千分位分组（3 位一逗，自右起）。
+    private static string FixedGroup(string digits) {
+        StringBuilder sb = new StringBuilder();
+        int n = digits.Length;
+        int first = n % 3;
+        if (first > 0) { sb.Append(digits.Substring(0, first)); }
+        for (int i = first; i < n; i = i + 3) {
+            if (sb.Length > 0) { sb.Append(","); }
+            sb.Append(digits.Substring(i, 3));
+        }
+        return sb.ToString();
     }
 }

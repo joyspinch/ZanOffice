@@ -1,10 +1,12 @@
-# Zan.Xlsx — 公开 API 冻结清单（W2a 草案）
+# Zan.Xlsx — 公开 API 冻结清单（W2a 草案，W5a 补账）
 
-- 版本：W2a（2026-11-14）
+- 版本：W2a（2026-11-14）；W5a 补账（2026-11-15）：函数清单 115 口径、TEXT/FIXED
+  语义与边界、依赖行加 Zan.Office.Format。
 - 状态：**草案**——随 W2a 验收定稿；下游（UI 层）按此对接。
 - 命名空间：`Office.Xlsx`（读写 + 编解码小件）、`Office.Formula`（公式引擎）。
 - 依赖：`Zan.Office.Core`（`Office` 模型 + `Office.Commands` 写回钩子可选）、
-  `Zan.IO`（Zip）、`Zan.Xml`（DOM）。**不依赖 Zan.Gui**（headless 硬约束）。
+  `Zan.IO`（Zip）、`Zan.Xml`（DOM）、`Zan.Office.Format`（W5a 起：TEXT 的格式
+  代码引擎；Format 仅依赖 Core，无环）。**不依赖 Zan.Gui**（headless 硬约束）。
 - 坐标/日期口径：全部沿用 Core 冻结口径（0 基坐标；日期 = 序列值 double，
   是否按日期呈现由样式 numberFormat 决定）。
 
@@ -107,7 +109,7 @@ static string ColorText(Argb)               // "FFRRGGBB"；None → ""
 | 类型 | 形态 | 职责 |
 |---|---|---|
 | `FormulaEngine` | class（每 Workbook 一份） | 依赖图 + 惰性求值 + 脏标记重算 + 环检测 |
-| `FormulaFuncs` | class（引擎内一份） | 函数表：内置 45 函数 + `Register` 扩展位 |
+| `FormulaFuncs` | class（引擎内一份） | 函数表：内置 45 + 扩展 70（`FormulaFuncsExt.RegisterAll` 追加）= 115 处注册；TEXT 扩展版覆盖内置同名注册，去重 114 个不同函数名 |
 | `FormulaParser` | class | 公式文本 → AST（`error` 可查询） |
 | `FormulaEval` | static class | AST 求值 + Excel 强转口径 + 区域遍历 |
 | `FormulaValue` | class | 运行期值：Number/Text/Bool/Error/Range/Blank |
@@ -135,6 +137,17 @@ static long PackKey(int sheetId,int row,int col) / UnpackSheet/UnpackRow/UnpackC
 //   ISERROR ISBLANK ISNUMBER ISTEXT TRUE FALSE ROUND ABS SQRT INT MOD POWER
 //   LEFT RIGHT MID LEN TRIM UPPER LOWER CONCATENATE TEXT TODAY NOW DATE YEAR
 //   MONTH DAY VLOOKUP HLOOKUP INDEX MATCH COUNTIF SUMIF AVERAGEIF）
+// FormulaFuncsExt.RegisterAll 构造器末尾追加 70（W4b 68 + W5a TEXT/FIXED）：
+//   数学 24：ROUNDUP ROUNDDOWN TRUNC MROUND EXP LN LOG LOG10 PRODUCT SUMPRODUCT
+//     SIGN GCD LCM RAND RANDBETWEEN SUMSQ PI DEGREES RADIANS FACT FLOOR CEILING EVEN ODD
+//   统计 12：COUNTBLANK LARGE SMALL RANK MAXIFS MINIFS MINA MAXA COUNTIFS SUMIFS
+//     AVERAGEIFS MEDIAN
+//   文本 14：PROPER CONCAT TEXTJOIN SUBSTITUTE REPLACE FIND SEARCH REPT VALUE CHAR
+//     CODE EXACT TEXT FIXED
+//   日期时间 9：HOUR MINUTE SECOND WEEKDAY WEEKNUM EDATE EOMONTH DATEDIF DATEVALUE
+//   逻辑/信息 11：XOR IFS SWITCH ISNA ISERR ISNONTEXT ISEVEN ISODD N T NA
+// 总数口径：115 处注册（45+70）；TEXT 扩展版覆盖内置同名注册（构造器序：内置先、
+//   扩展后）→ 去重 114 个不同函数名。
 void Register(string name, Fn impl)   // 扩展位（实例级；键大写归一，可覆盖内置）
 delegate FormulaValue Fn(List<FormulaValue> args, FormulaEval.Ctx ctx)
 static FormulaValue Call(string name, List<FormulaValue> args, Ctx ctx)  // 未知 → #NAME?
@@ -168,6 +181,41 @@ FValKind { Number, Text, Bool, Error, Range, Blank }
 TRUE/FALSE；比较"数值域（数/布尔/空格）< 文本"，文本对文本不区分大小写。
 聚合口径：区域参数只取数字格（文本/布尔跳过）；直接文本参数可解析才收
 （失败 `#VALUE!`）；COUNTA 数一切非空；AVERAGE 无数字 `#DIV/0!`。
+
+### TEXT / FIXED（W5a 接线，Excel COM 定标 79 行，语料 `_scratch/w5a/`）
+
+**TEXT(value, format_text)** → 文本。底层 = `Zan.Office.Format` 的 `FormatCode`
+引擎（依赖方向 Xlsx → Format 合法：Format 仅依赖 Core）：
+
+| value 形态 | 口径 |
+|---|---|
+| Number | `FormatCode.Format`：四节/条件节/日期 serial/百分比/千分位缩放/科学计数/分数/elapsed 全引擎承接（显示舍入含 15 位有效数字收敛：2.675 + `"0.00"` → "2.68"） |
+| Text | 代码含**未引号 @** → `FormatText`（@ 节替换）；否则原样（`"0.00"` + "abc" → "abc"；全引号 `"pre @ post"` 里的 @ 是字面量、不替换 → 原样） |
+| Bool | 同 Text：无未引号 @ → "TRUE"/"FALSE"；有 → @ 节渲染（`"@""x"""` → "TRUEx"） |
+| Blank | 按 0 走数值路（`TEXT(空格,"@")` → "0"——无数值节回落 General） |
+| 错误 | 原样传播（`TEXT(1/0,…)` → #DIV/0!，格式参数同） |
+
+- **空代码 → `""`**（实测；与单元格显示"空格式 = General"口径不同）。
+- `"General"` 关键字：本机 Excel TEXT 拒收（#VALUE!）；引擎按 W4a 单元格契约
+  General 兜底——差分边界，已记录。
+- 条件节负号（Format 引擎待修项，W5a 新证据）：`[<0]` 命中不另加 `-`（W4a 实测，
+  仍成立）；`[<=0]` 命中 Excel 实测仍前置 `-`（`[<=0]"neg"` + -1234.5 → "-neg"，
+  证伪 W4a 抑制规则的 `<=0` 半边）；2 节条件格式回落段对负值渲染 \|v\| **无负号**
+  （`[>0]"pos";0.00` + -1234.5 → "1234.50"；3 节回落段带负号，W4a golden 不变）。
+
+**FIXED(number, [decimals], [no_commas])** → 文本。自实现十进制核心，**不走格式
+码**（区别于 TEXT）：
+
+- decimals 默认 2；小数截断取整（2.9 → 2）；**> 127 → #VALUE!**（本机 Excel COM
+  实测；MS 文档写 #NUM!，按本机证据）；负值 → 整数位舍入（-1 → "1,230"、
+  -200 → "0"——舍入到 0 时只出 "0"）。
+- 舍入 = 先 15 位有效数字收敛（显示口径）再按目标小数位 half-away：
+  FIXED(1.005,2) → "1.01"、FIXED(2.675,2) → "2.68"。
+- 千分位逗号默认加；no_commas 为真（TRUE/非零数字）去除；舍入到 0 丢符号
+  （FIXED(-0.001,2) → "0.00"；FIXED(-0.5,0) → "-1"）。
+- 十进制核心：frexp → m·2^53 精确整数 → ×2^k / ×5^k 抵 2^k 分母 → 精确十进制
+  展开（无累乘 ULP 误差）→ 15 位 half-up 收敛 → 目标位 half-away；127 位
+  decimals 与 10^307 级整数位均可达。
 
 ## 使用范式（下游对接提示）
 
@@ -210,5 +258,8 @@ if (out == null) { show(writer.error); }
   定位）；不支持数组公式溢出（#SPILL! 检测）、不支持定义名、交叉运算符
   （空格交集）、`INDIRECT/OFFSET` 动态引用。函数表 `Register` 是扩展点。
 - **XML 1.0 非法控制字符**（除 \t\n\r）在写出时剔除（极少见）。
-- **`TEXT()` 数字段**支持 0/#/,/% 子集；科学计数/分数段回落 General 编码。
+- **`TEXT()`** 数字段全量走 `FormatCode`（W5a 起，W2a 的 0/#/,/% 子集实现已被
+  覆盖）；边界见"TEXT / FIXED"节（General 关键字、条件节负号两条差分边界）。
+- **`FIXED`** decimals > 127 给 #VALUE!（本机 Excel 实测，与 MS 文档 #NUM! 不符）；
+  区域实参不接受（`FIXED(A1:B1)` → #VALUE!，与 W4b 舍入族 ArgNumber 口径一致）。
 - 大表性能未做基准（依赖图区域展开有 100k 帽 + 常脏兜底，语义正确优先）。
