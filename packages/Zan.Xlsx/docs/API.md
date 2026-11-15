@@ -111,6 +111,7 @@ static string ColorText(Argb)               // "FFRRGGBB"；None → ""
 | `FormulaEngine` | class（每 Workbook 一份） | 依赖图 + 惰性求值 + 脏标记重算 + 环检测 |
 | `FormulaFuncs` | class（引擎内一份） | 函数表：内置 45 + 扩展 70（`FormulaFuncsExt.RegisterAll` 追加）= 115 处注册；TEXT 扩展版覆盖内置同名注册，去重 114 个不同函数名 |
 | `FormulaParser` | class | 公式文本 → AST（`error` 可查询） |
+| `FormulaShift` | static class | 公式引用平移（填充柄地基）：相对/绝对/混合/区域/跨表/全行全列/出界 `#REF!` |
 | `FormulaEval` | static class | AST 求值 + Excel 强转口径 + 区域遍历 |
 | `FormulaValue` | class | 运行期值：Number/Text/Bool/Error/Range/Blank |
 | `FNode` | class | AST 节点（Number/Text/Bool/ErrorLit/CellRef/RangeRef/Unary/Binary/Call） |
@@ -160,6 +161,9 @@ FNode Parse(string text)           // 失败 null；error 必读；容忍前导 
 static bool TryParseRefWord(string, out row, out col)
 // 文法：比较 → & → + - → * / → ^（左结合，Excel 口径）→ 前缀 -/+ → 后缀 % → 原子
 // 引用：A1、$A$1、Sheet1!A1、'My Sheet'!A1:B2、区域、全列 A:B、全行 1:5
+
+// FormulaShift（W6a）——契约见下节
+static string Shift(string formulaText, int originRow, int originCol, int dRow, int dCol)
 
 // FormulaEval
 static FormulaValue Eval(FNode, Ctx)
@@ -217,6 +221,38 @@ TRUE/FALSE；比较"数值域（数/布尔/空格）< 文本"，文本对文本�
   展开（无累乘 ULP 误差）→ 15 位 half-up 收敛 → 目标位 half-away；127 位
   decimals 与 10^307 级整数位均可达。
 
+### FormulaShift 公式引用平移（W6a 新增，Excel COM 定标 213 条，语料 `_scratch/w6a/`）
+
+```
+static string Shift(string formulaText, int originRow, int originCol, int dRow, int dCol) -> string
+```
+
+把公式文本里的单元格引用按填充位移 `(dRow, dCol)` 平移，产出新公式文本（填充柄/
+复制粘贴的地基件）。**失败不抛异常**：null 入 null 出；无法理解的字符序列逐字节
+原样返回。`originRow/originCol` 为公式所在格 0 基坐标，A1 语义下平移只依赖位移量
+（与 Excel 填充一致），参数保留为契约对称/未来 R1C1 扩展位。
+
+| 语法形 | 平移口径（Excel COM 实证） |
+|---|---|
+| `A1` 相对单格 | 两轴各加位移；出界 → 整引用变 `#REF!`（`=A1` 向上填出第 1 行 → `=#REF!`） |
+| `$A$1` / `$A1` / `A$1` | 绝对轴不动、相对轴平移；混合引用相对轴出界同样塌缩 |
+| `A1:B2` 区域 | 两端各自按各自的 `$` 标志平移；**任一端出界 → 整段塌缩 `#REF!`**（`SUM(A1:B3)` 上填 → `SUM(#REF!)`） |
+| `A1:B` 列通配混合形 | **末端列词钉住**（横移不动、纵移无行可动）；首端整平移，首端出界只首端变 `#REF!`（`#REF!:B`），不整段塌缩 |
+| `A:A` / `1:5` 全列/全行 | 只动对应轴（含 `$` 端点）；端点出界 → 整对塌缩 `#REF!` |
+| `Sheet1!A1` / `'My Sheet'!A1:B2` | 表前缀原样保留（`''` 转义保真），其后引用同规则；塌缩保前缀（`Sheet1!#REF!`） |
+
+- **不动项**：字符串字面量（`"A1"` 是文本）、函数名（词后紧跟 `(`，含 `LOG10`
+  这类引用形词）、既有错误字面量（`#REF!` 等）、空白与全部其余字节。
+- **裸引用形词**（不带 `(`，如 `LOG10+1`）：Excel 按相对单元格引用平移
+  （`LOG10+1` 右填 → `LOH10+1`，COM 实证）；引擎同口径。假列名 `XFE1` 不是
+  引用、四向不动（Excel #NAME? 名称不随填充平移，实证一致）。
+- **归一**：引用词统一输出大写规范形（`a1`→`A1`、`a001`→`A1`，Excel 录入口径）；
+  列字母双射 26 进制（`Z9` 右移 → `AA9`、`AAA1` 左移 → `ZZ1`）。
+- **恒等保证**：`Shift(text, 0, 0)` 对规范输入逐字符相等（conformance C 组 26 断言）。
+- 实现走**词法跨距重写**、不走 FormulaParser AST：AST 不携带 `$` 标志
+  （`FNode.CellRef` 丢弃 rowAbs/colAbs），且 `$A$1`/`A$1`/`1:5` 现状解析不过
+  （W6a 前置实证，见"已知边界"）——AST 渲染路对绝对/混合引用必失真。
+
 ## 使用范式（下游对接提示）
 
 ```
@@ -257,6 +293,21 @@ if (out == null) { show(writer.error); }
 - **公式求值是值语义**：INDEX/MATCH 返回值不是引用（不支持 `INDEX:A1` 二次
   定位）；不支持数组公式溢出（#SPILL! 检测）、不支持定义名、交叉运算符
   （空格交集）、`INDIRECT/OFFSET` 动态引用。函数表 `Register` 是扩展点。
+- **绝对/混合引用求值缺口（W6a 实证，M2 扩展位）**：`FormulaParser` 对 `$A$1`/
+  `A$1`/`Sheet1!$A$1` 解析失败（#NAME_TOKEN / 文法失败）、全行 `1:5` 词法可达但
+  文法分支被数字字面量分支遮蔽（死代码）——即**求值引擎现状不接受绝对/混合
+  引用与全行引用**；`$A1` 能解析但 `$` 旗标被丢弃（`FNode.CellRef` 无旗标字段
+  生效）。FormulaShift（文本层）全支持这些形态，不依赖解析器；求值侧补齐属
+  M2（AST 加旗标 + TryParseRefWord 严格化），本波次未动。
+- **TryParseRefWord 多字母列累加非双射（W6a 实证）**：`colV = colV*26 + d` 使
+  `AA1`→col 0（应 26）、`XFD1`→col 15681（应 16383）、`XFE1` 被误收为引用——
+  求值期多字母列（AA..XFD）全部错位。FormulaShift 自带双射解析不受影响；
+  解析器修复随 M2 一起做。
+- **`FormulaShift` 差分边界**：Excel 365 对"裸区域表达式塌缩 `#REF!`"会在录入
+  通道前置隐式交集 `@`（`A1:B2` 上填 → `=@#REF!`；SUM 包裹或单格塌缩无 @）——
+  引擎不产出 `@`（对拍按剥 @ 后语义断言，8 条边界记档）。`colOnly:cell` 形
+  （`A:B1`）与 3-D 引用（`Sheet1:Sheet2!A1`）不在平移支持面（前者按词逐个处理、
+  后者 sheet 词段原样保留，均不在 COM 语料内）。
 - **XML 1.0 非法控制字符**（除 \t\n\r）在写出时剔除（极少见）。
 - **`TEXT()`** 数字段全量走 `FormatCode`（W5a 起，W2a 的 0/#/,/% 子集实现已被
   覆盖）；边界见"TEXT / FIXED"节（General 关键字、条件节负号两条差分边界）。
