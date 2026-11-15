@@ -23,10 +23,10 @@
 
 ## 缺陷
 
-- [ ] FormulaParser 跨表区域误捕（W4b 发现，未修）：带表前缀的区域 `Sheet!A1:B2` 在
-  `ParseRefAfterSheet` 被全列分支误捕（`ColumnIndex("A1")=-1` → 整式解析失败 #NAME?）；
-  同表区域正常。修法：全列分支先试 `TryParseRefWord` 再回落。属冻结外引擎缺陷，
-  下波次修并补 conformance
+- [ ] 编译器嵌套三元类型缺陷（W5b 实证）：嵌套三元表达式对结构体/枚举类型
+  （Argb/HAlign）触发 LLVM 校验失败 `E3090 PHI node operands are not the same
+  type as the result`（FormatPanel_BuildSpec 现场规避为 if/else 语句赋值，
+  注释在 Dialogs.zan）。与 D1 同属上游 zan-lang 缺陷，随 D1 一起择机修
 - [ ] 既有 ROUND 半值浮点毛边（W4b 记录）：`ROUND(1.005,2)` Excel=1.01、本实现=1.00
   （既有 ROUND 未做 15 位有效数字校正）；新舍入族已带 Sig15 不受影响。修则触冻结
   变更评审
@@ -47,6 +47,16 @@
 （波次 4 已结单：W4a 数字格式代码引擎新包 `Zan.Office.Format`，COM 差分 3564 断言
 全过/54 SKIP 记录在案；W4b 函数库 45→113，纯增量例外授权履行完毕——既有 conformance
 117+probe4 62 全绿、roundtrip 36/36、COM 差分 370/8 SKIP，摘要见提交正文。）
+
+（W5a-fix 已结单 2026-11-15：W5a 差分证伪的条件节负号两缺陷修复，均在
+`Zan.Office.Format` PickSection——① 负号抑制收窄为恰好 `<0`（condOp < 且阈值 0；
+`[<=0]"neg";0.00` + -1234.5 → "-neg"，`[<=10]` 命中照旧前置）；② 两节格式回落段
+autoMinus 关闭按负节语义（`[>0]"pos";0.00` + -1234.5 → "1234.50"），三节及以上
+回落段行为不变。三重闸门全绿：W5a diffprobe 77 PASS/0 FAIL/2 SKIP（两条条件节行
+转断言，General 关键字两行保持口径 SKIP）；W4a conformance 3564/0/54 ALL PASS
+不回退（--check-leaks 同结果零报告）；fp roundtrip 36/36。API.md 实测口径/已知
+边界节同步改写；diffprobe.zan 边界清单移出两行并补记修复，com_expect.facts 证据
+未动。）
 
 ## M1 表格编辑器（进行中里程碑）
 
