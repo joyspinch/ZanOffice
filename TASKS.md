@@ -23,7 +23,14 @@
 
 ## 缺陷
 
-- [ ] D1 编译器 binder 双层缺陷（已根因定位，IR 实证）：**① 扩展方法可见性泄漏**——编译单元合并 using（§一.8 同族残留）使未 import Linq 的文件看到 Enumerable 系扩展；**② void 接收者漏闸**——扩展候选的接收者兼容检查对"类型判不出"放行。合成效应：Gui 导入 + 链式 `StringBuilder.Append`（内建签名 `void Append(object)`，builtin_api.c:52）→ 第二环被 `Enumerable.Append<T>(this List<T>,T)`（Zan.Linq Enumerable.Modern.zan:257）接住，StringBuilder 当 this 传入 → 运行期段错误。IR 铁证：Main 内 `Enumerable_Append$$string(%sb,…)`（g6.ll:2199878 附近）。污染面：生态扩展方法 243 个。修复：扩展可见性按文件 using 快照过滤 + void 接收者在扩展候选前直接拒绝；conformance 用 g11（必须 E3068）/g9 形态（必须通过）。复现矩阵 `_scratch/m0/g1~g12`；上游 zan-lang 闭包在途（call/binder 大波改动未落库），补丁草案已备、待落库合入
+- [ ] FormulaParser 跨表区域误捕（W4b 发现，未修）：带表前缀的区域 `Sheet!A1:B2` 在
+  `ParseRefAfterSheet` 被全列分支误捕（`ColumnIndex("A1")=-1` → 整式解析失败 #NAME?）；
+  同表区域正常。修法：全列分支先试 `TryParseRefWord` 再回落。属冻结外引擎缺陷，
+  下波次修并补 conformance
+- [ ] 既有 ROUND 半值浮点毛边（W4b 记录）：`ROUND(1.005,2)` Excel=1.01、本实现=1.00
+  （既有 ROUND 未做 15 位有效数字校正）；新舍入族已带 Sig15 不受影响。修则触冻结
+  变更评审
+- [ ] D1 编译器 binder 双层缺陷（已根因定位，IR 实证）：**① 扩展方法可见性泄漏**——编译单元合并 using（§一.8 同族残留）使未 import Linq 的文件看到 Enumerable 系扩展；**② void 接收者漏闸**——扩展候选的接收者兼容检查对"类型判不出"放行。合成效应：Gui 导入 + 链式 `StringBuilder.Append`（内建签名 `void Append(object)`，builtin_api.c:52）→ 第二环被 `Enumerable.Append<T>(this List<T>,T)`（Zan.Linq Enumerable.Modern.zan:257）接住，StringBuilder 当 this 传入 → 运行期段错误。IR 铁证：Main 内 `Enumerable_Append$$string(%sb,…)`（g6.ll:2199878 附近）。污染面：生态扩展方法 243 个。修复：扩展可见性按文件 using 快照过滤 + void 接收者在扩展候选前直接拒绝；conformance 用 g11（必须 E3068）/g9 形态（必须通过）。复现矩阵 `_scratch/m0/g1~g12`；上游 zan-lang 闭包在途（call/binder 大波改动未落库，2026-11-15 复查仍 663 脏文件），补丁草案已备、待落库合入
 
 ## 引擎波次（波次 2 全部结单）
 
@@ -36,6 +43,10 @@
 > PASS / 零泄漏 / CLI 9 组实跑留证，编排会话独立复跑一致。
 > W2d 已结单：Pptx 19 文件，round-trip 97 + 边缘容错 34（含模型往返 43）全 PASS /
 > 零泄漏，编排会话独立复跑一致。
+
+（波次 4 已结单：W4a 数字格式代码引擎新包 `Zan.Office.Format`，COM 差分 3564 断言
+全过/54 SKIP 记录在案；W4b 函数库 45→113，纯增量例外授权履行完毕——既有 conformance
+117+probe4 62 全绿、roundtrip 36/36、COM 差分 370/8 SKIP，摘要见提交正文。）
 
 ## M1 表格编辑器（进行中里程碑）
 
