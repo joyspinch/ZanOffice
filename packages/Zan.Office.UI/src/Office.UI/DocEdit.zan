@@ -1,0 +1,1086 @@
+using System;
+using System.Collections.Generic;
+using Office;
+using Office.Docx;
+
+namespace Office.UI;
+
+// 文字窗体编辑模型（W12 功能波）：光标 + 文本编辑 + 选区 + 撤销。
+//
+// 零 Gui 依赖（只依赖 Docx 模型）——headless 可断言：探针直构本类，驱动
+// 插入/退格/删除/分段/合并/选区/剪贴/格式切换/撤销重做，并断言段落 run 序列。
+//
+// 口径：
+// - 光标位置 = （段落序号, 段内**码点**偏移）。段序 = DocDocument.blocks 里
+//   DocParagraph 的出现次序（表格块不参与编辑，v1 不进表格）。码点口径与
+//   TextLayout（AdvanceOf 按码点）对齐，避免中文/emoji 半字命中。
+// - 段内 run 序列是编辑的最小单位：插入在 run 中间时**劈开**该 run（左右各一段
+//   同格式），新文本 run 继承光标处格式（除非有 pending 格式，如加粗态）。
+// - 撤销粒度 = 一次编辑动作一个快照（快照式：段落块结构 + run 文本/格式 + 光标）。
+//   连续输入合并为一次撤销单位由调用方决定（本类提供 MergeLastUndo 钩子）。
+
+// 码点工具（字节串 ↔ 码点偏移换算）。
+public static class DocCp {
+    // 码点总数。
+    public static int CpLen(string s) {
+        if (s == null || s.Length == 0) { return 0; }
+        int n = 0;
+        int i = 0;
+        int[] cp = new int[1];
+        while (i < s.Length) {
+            int used = Encoding.DecodeCodePoint(s, i, cp);
+            if (used <= 0) { break; }
+            n = n + 1;
+            i = i + used;
+        }
+        return n;
+    }
+
+    // 码点偏移 → 字节偏移（cp 可等于 CpLen → 返回字节长度）。
+    public static int CpToByte(string s, int cpIndex) {
+        if (s == null || s.Length == 0) { return 0; }
+        int n = 0;
+        int i = 0;
+        int[] cp = new int[1];
+        while (i < s.Length && n < cpIndex) {
+            int used = Encoding.DecodeCodePoint(s, i, cp);
+            if (used <= 0) { break; }
+            n = n + 1;
+            i = i + used;
+        }
+        return i;
+    }
+
+    // 码点区间切片 [from, to)。
+    public static string CpSlice(string s, int from, int to) {
+        if (s == null || s.Length == 0) { return ""; }
+        int b0 = DocCp.CpToByte(s, from);
+        int b1 = DocCp.CpToByte(s, to);
+        if (b1 <= b0) { return ""; }
+        return s.Substring(b0, b1 - b0);
+    }
+}
+
+// run 位置（段内 run 序号 + run 内字节偏移）。
+public class DocRunPos {
+    public int runIdx;
+    public int byteInRun;
+
+    public DocRunPos() {
+        this.runIdx = 0;
+        this.byteInRun = 0;
+    }
+}
+
+// 段落快照（run 文本 + 格式 + 换行/图片引用）。
+public class DocRunState {
+    public string text;
+    public DocRunFormat fmt;
+    public DocBreakKind br;
+    public string rid;
+
+    public DocRunState() {
+        this.text = "";
+        this.fmt = new DocRunFormat();
+        this.br = DocBreakKind.None;
+        this.rid = "";
+    }
+}
+
+// 段落快照（格式 + run 序列）。
+public class DocParaState {
+    public DocParaFormat fmt;
+    public List<DocRunState> runs;
+
+    public DocParaState() {
+        this.fmt = new DocParaFormat();
+        this.runs = new List<DocRunState>();
+    }
+}
+
+// 文档快照（块序列：段落快照 + 表格引用）。
+public class DocSnapshot {
+    public List<DocParaState> paras;
+    public List<DocBlock> tables;     // 与 paras 交错的位置由 blocks 序还原
+    public List<bool> isTable;
+    public int caretPara;
+    public int caretCp;
+
+    public DocSnapshot() {
+        this.paras = new List<DocParaState>();
+        this.tables = new List<DocBlock>();
+        this.isTable = new List<bool>();
+        this.caretPara = 0;
+        this.caretCp = 0;
+    }
+}
+
+// 文字编辑模型（headless）。
+public class DocEditModel {
+    public DocDocument doc;
+    // 光标（段落序号 + 段内码点偏移）。
+    public int caretPara;
+    public int caretCp;
+    // 选区锚（段落序号 + 码点偏移）；hasSelection=false 时忽略。
+    public int anchorPara;
+    public int anchorCp;
+    public bool hasSelection;
+    // 文档已改（未保存）。
+    public bool dirty;
+    // 待输入格式（加粗/斜体/下划线切换后，新输入继承它）；null = 继承光标处格式。
+    public DocRunFormat pendingFmt;
+    // 最近一次编辑动作分类（"type"/"del"/"para"/"fmt"/"other"）——连续键入
+    // 合并为一个撤销单位用（Word 口径：连续键入 = 一次撤销）。
+    public string lastAction;
+
+    List<DocSnapshot> undoStack;
+    List<DocSnapshot> redoStack;
+
+    public DocEditModel(DocDocument d) {
+        this.doc = d;
+        this.caretPara = 0;
+        this.caretCp = 0;
+        this.anchorPara = 0;
+        this.anchorCp = 0;
+        this.hasSelection = false;
+        this.dirty = false;
+        this.pendingFmt = null;
+        this.lastAction = "other";
+        this.undoStack = new List<DocSnapshot>();
+        this.redoStack = new List<DocSnapshot>();
+    }
+
+    // ---- 段落访问 ----
+
+    public int ParaCount() {
+        int n = 0;
+        for (int i = 0; i < this.doc.blocks.Count; i = i + 1) {
+            if (this.doc.blocks[i] is DocParagraph) { n = n + 1; }
+        }
+        return n;
+    }
+
+    // 第 n 个段落块（n 为段序；不存在返回 null）。
+    public DocParagraph ParaAt(int n) {
+        int k = 0;
+        for (int i = 0; i < this.doc.blocks.Count; i = i + 1) {
+            DocBlock b = this.doc.blocks[i];
+            if (b is DocParagraph) {
+                if (k == n) { return (DocParagraph)b; }
+                k = k + 1;
+            }
+        }
+        return null;
+    }
+
+    // 段内全文（run 文本拼接）。
+    public string ParaText(int n) {
+        DocParagraph p = this.ParaAt(n);
+        if (p == null) { return ""; }
+        string s = "";
+        for (int i = 0; i < p.runs.Count; i = i + 1) {
+            s = s + p.runs[i].text;
+        }
+        return s;
+    }
+
+    // 段内码点数。
+    public int ParaCpLen(int n) { return DocCp.CpLen(this.ParaText(n)); }
+
+    // ---- 布局码点空间 ↔ 模型码点空间 ----
+    //
+    // 模型码点空间 = 段内 run 文本的码点（不含 <w:br/> 换行占位）；
+    // 布局码点空间 = TextLayout 排版输入的码点（DocText.ParaText：换行 run
+    // 之前插一个 "\n"）。两者按 run 序一一对应，换行占位只存在于布局空间。
+    // 光标映射（像素 ↔ 码点）与复制文本都要经这两个换算，否则带软换行的
+    // 段落光标会错位、复制会丢换行。
+
+    // 布局文本（与排版输入同源）。
+    public string LayoutText(int para) {
+        DocParagraph p = this.ParaAt(para);
+        if (p == null) { return ""; }
+        return DocText.ParaText(p);
+    }
+
+    // 模型码点 → 布局码点（段尾返回布局码点总数）。
+    //
+    // 段内边界（模型 cp 正好落在两个 run 之间）映射到**下一个 run 文本起点**
+    // ——与编辑插入点一致（插入发生在下一 run 开头，即换行占位之后）。
+    public int LayoutCpOf(int para, int modelCp) {
+        DocParagraph p = this.ParaAt(para);
+        if (p == null) { return 0; }
+        int cpModel = 0;
+        int cpLayout = 0;
+        int sbLen = 0;      // 已输出文本字节数（换行占位只在已有内容后插）
+        for (int i = 0; i < p.runs.Count; i = i + 1) {
+            DocRun r = p.runs[i];
+            if (r.brType != DocBreakKind.None && sbLen > 0) {
+                cpLayout = cpLayout + 1;
+                sbLen = sbLen + 1;
+            }
+            int n = DocCp.CpLen(r.text);
+            if (modelCp < cpModel + n) {
+                return cpLayout + (modelCp - cpModel);
+            }
+            if (modelCp == cpModel + n) {
+                int nextBreak = 0;
+                if (i + 1 < p.runs.Count) {
+                    DocRun nx = p.runs[i + 1];
+                    int sbAfter = sbLen + r.text.Length;
+                    if (nx.brType != DocBreakKind.None && sbAfter > 0) { nextBreak = 1; }
+                }
+                return cpLayout + n + nextBreak;
+            }
+            cpModel = cpModel + n;
+            cpLayout = cpLayout + n;
+            sbLen = sbLen + r.text.Length;
+        }
+        return cpLayout;
+    }
+
+    // 布局码点 → 模型码点（换行占位归到该 run 之前的边界）。
+    public int ModelCpOf(int para, int layoutCp) {
+        DocParagraph p = this.ParaAt(para);
+        if (p == null) { return 0; }
+        int cpModel = 0;
+        int cpLayout = 0;
+        int sbLen = 0;
+        for (int i = 0; i < p.runs.Count; i = i + 1) {
+            DocRun r = p.runs[i];
+            if (r.brType != DocBreakKind.None && sbLen > 0) {
+                if (layoutCp <= cpLayout) { return cpModel; }
+                cpLayout = cpLayout + 1;
+                sbLen = sbLen + 1;
+            }
+            int n = DocCp.CpLen(r.text);
+            if (layoutCp <= cpLayout + n) { return cpModel + (layoutCp - cpLayout); }
+            cpModel = cpModel + n;
+            cpLayout = cpLayout + n;
+            sbLen = sbLen + r.text.Length;
+        }
+        return cpModel;
+    }
+
+    // ---- 光标 ----
+
+    // 置光标（越界自动钳制；段落序号钳到 [0, ParaCount-1]）。
+    public void SetCaret(int para, int cp) {
+        int n = this.ParaCount();
+        if (n == 0) {
+            this.caretPara = 0;
+            this.caretCp = 0;
+            return;
+        }
+        if (para < 0) { para = 0; }
+        if (para >= n) { para = n - 1; }
+        int max = this.ParaCpLen(para);
+        if (cp < 0) { cp = 0; }
+        if (cp > max) { cp = max; }
+        this.caretPara = para;
+        this.caretCp = cp;
+    }
+
+    // 选区规范化：返回 (起段, 起码点, 止段, 止码点)——起 ≤ 止。
+    public void NormSel(int[] outStartPara, int[] outStartCp, int[] outEndPara, int[] outEndCp) {
+        int sp = this.anchorPara;
+        int sc = this.anchorCp;
+        int ep = this.caretPara;
+        int ec = this.caretCp;
+        if (sp > ep || (sp == ep && sc > ec)) {
+            int tp = sp; int tc = sc;
+            sp = ep; sc = ec;
+            ep = tp; ec = tc;
+        }
+        outStartPara[0] = sp;
+        outStartCp[0] = sc;
+        outEndPara[0] = ep;
+        outEndCp[0] = ec;
+    }
+
+    // 选区是否非空。
+    public bool SelEmpty() {
+        if (!this.hasSelection) { return true; }
+        return this.anchorPara == this.caretPara && this.anchorCp == this.caretCp;
+    }
+
+    // 选区文本（跨段用 \n 连接；Word 口径）。用**布局文本**切片——段内软换行
+    // （<w:br/>）复制出去仍是换行，不会把两行粘成一行。
+    public string SelectedText() {
+        if (this.SelEmpty()) { return ""; }
+        int[] sp = new int[1];
+        int[] sc = new int[1];
+        int[] ep = new int[1];
+        int[] ec = new int[1];
+        this.NormSel(sp, sc, ep, ec);
+        if (sp[0] == ep[0]) {
+            string t1 = this.LayoutText(sp[0]);
+            return DocCp.CpSlice(t1, this.LayoutCpOf(sp[0], sc[0]),
+                this.LayoutCpOf(sp[0], ec[0]));
+        }
+        string s = DocCp.CpSlice(this.LayoutText(sp[0]), this.LayoutCpOf(sp[0], sc[0]),
+            this.LayoutCpOf(sp[0], this.ParaCpLen(sp[0])));
+        for (int p = sp[0] + 1; p < ep[0]; p = p + 1) {
+            s = s + "\n" + this.LayoutText(p);
+        }
+        s = s + "\n" + DocCp.CpSlice(this.LayoutText(ep[0]), 0,
+            this.LayoutCpOf(ep[0], ec[0]));
+        return s;
+    }
+
+    // 选区起点（规范化后）——返回 {段序, 码点}。
+    public int[] SelStart() {
+        int[] sp = new int[1];
+        int[] sc = new int[1];
+        int[] ep = new int[1];
+        int[] ec = new int[1];
+        this.NormSel(sp, sc, ep, ec);
+        return new int[] { sp[0], sc[0] };
+    }
+
+    // 选区终点（规范化后）——返回 {段序, 码点}。
+    public int[] SelEnd() {
+        int[] sp = new int[1];
+        int[] sc = new int[1];
+        int[] ep = new int[1];
+        int[] ec = new int[1];
+        this.NormSel(sp, sc, ep, ec);
+        return new int[] { ep[0], ec[0] };
+    }
+
+    // 全选（文档首 → 末）。
+    public void SelectAll() {
+        int n = this.ParaCount();
+        if (n == 0) {
+            this.hasSelection = false;
+            return;
+        }
+        this.anchorPara = 0;
+        this.anchorCp = 0;
+        this.caretPara = n - 1;
+        this.caretCp = this.ParaCpLen(n - 1);
+        this.hasSelection = true;
+    }
+
+    // 设选区（锚 = 起点，光标 = 终点；两端越界自动钳制）。
+    public void SetSelection(int sp, int sc, int ep, int ec) {
+        int n = this.ParaCount();
+        if (n == 0) {
+            this.hasSelection = false;
+            return;
+        }
+        this.anchorPara = this.ClampPara(sp);
+        this.anchorCp = this.ClampCp(this.anchorPara, sc);
+        this.caretPara = this.ClampPara(ep);
+        this.caretCp = this.ClampCp(this.caretPara, ec);
+        this.hasSelection = true;
+    }
+
+    // 扩展选区到（para, cp）——Shift+方向键 / Shift+点选。无选区时以
+    // 当前光标为锚。
+    public void ExtendSelectionTo(int para, int cp) {
+        if (!this.hasSelection) {
+            this.anchorPara = this.caretPara;
+            this.anchorCp = this.caretCp;
+            this.hasSelection = true;
+        }
+        this.SetCaret(para, cp);
+    }
+
+    // 段序钳制。
+    int ClampPara(int para) {
+        int n = this.ParaCount();
+        if (n == 0) { return 0; }
+        if (para < 0) { para = 0; }
+        if (para >= n) { para = n - 1; }
+        return para;
+    }
+
+    // 段内码点钳制。
+    int ClampCp(int para, int cp) {
+        int max = this.ParaCpLen(para);
+        if (cp < 0) { cp = 0; }
+        if (cp > max) { cp = max; }
+        return cp;
+    }
+
+    // ---- 光标移动（码点口径；上下行由 Gui 层按布局行给出）----
+
+    // 左移一个码点（段首则到上一段末）。返回是否移动。
+    public bool MoveCaretLeft() {
+        if (this.caretCp > 0) {
+            this.caretCp = this.caretCp - 1;
+            return true;
+        }
+        if (this.caretPara > 0) {
+            this.caretPara = this.caretPara - 1;
+            this.caretCp = this.ParaCpLen(this.caretPara);
+            return true;
+        }
+        return false;
+    }
+
+    // 右移一个码点（段尾则到下一段首）。
+    public bool MoveCaretRight() {
+        if (this.caretCp < this.ParaCpLen(this.caretPara)) {
+            this.caretCp = this.caretCp + 1;
+            return true;
+        }
+        if (this.caretPara + 1 < this.ParaCount()) {
+            this.caretPara = this.caretPara + 1;
+            this.caretCp = 0;
+            return true;
+        }
+        return false;
+    }
+
+    // 文档首 / 文档末（Ctrl+Home / Ctrl+End）。
+    public bool MoveToDocStart() {
+        if (this.ParaCount() == 0) { return false; }
+        this.caretPara = 0;
+        this.caretCp = 0;
+        return true;
+    }
+
+    public bool MoveToDocEnd() {
+        int n = this.ParaCount();
+        if (n == 0) { return false; }
+        this.caretPara = n - 1;
+        this.caretCp = this.ParaCpLen(n - 1);
+        return true;
+    }
+
+    // 水平移动（方向键）：dir 0 = 左，1 = 右；extend = Shift 扩展选区。
+    // 有选区且不扩展 → 收缩到选区边缘（Office 口径）。
+    public bool MoveCaretHorizontal(int dir, bool extend) {
+        if (!extend && !this.SelEmpty()) {
+            int[] st = this.SelStart();
+            int[] en = this.SelEnd();
+            if (dir == 0) {
+                this.caretPara = st[0];
+                this.caretCp = st[1];
+            } else {
+                this.caretPara = en[0];
+                this.caretCp = en[1];
+            }
+            this.hasSelection = false;
+            return true;
+        }
+        if (extend) {
+            if (!this.hasSelection) {
+                this.anchorPara = this.caretPara;
+                this.anchorCp = this.caretCp;
+                this.hasSelection = true;
+            }
+        }
+        if (dir == 0) { return this.MoveCaretLeft(); }
+        return this.MoveCaretRight();
+    }
+
+    // ---- 快照 / 撤销 ----
+
+    // 当前文档快照（含光标）。
+    public DocSnapshot Snapshot() {
+        DocSnapshot s = new DocSnapshot();
+        for (int i = 0; i < this.doc.blocks.Count; i = i + 1) {
+            DocBlock b = this.doc.blocks[i];
+            if (b is DocParagraph) {
+                DocParagraph p = (DocParagraph)b;
+                DocParaState st = new DocParaState();
+                st.fmt = DocEditModel.CopyParaFmt(p.paraFormat);
+                for (int j = 0; j < p.runs.Count; j = j + 1) {
+                    DocRun r = p.runs[j];
+                    DocRunState rs = new DocRunState();
+                    rs.text = r.text;
+                    rs.fmt = r.runFormat.Clone();
+                    rs.br = r.brType;
+                    rs.rid = r.imageRid;
+                    st.runs.Add(rs);
+                }
+                s.paras.Add(st);
+                s.tables.Add(null);
+                s.isTable.Add(false);
+            } else {
+                s.paras.Add(null);
+                s.tables.Add(b);
+                s.isTable.Add(true);
+            }
+        }
+        s.caretPara = this.caretPara;
+        s.caretCp = this.caretCp;
+        return s;
+    }
+
+    // 快照回写（撤销/重做）。
+    public void Restore(DocSnapshot s) {
+        this.doc.blocks.Clear();
+        for (int i = 0; i < s.isTable.Count; i = i + 1) {
+            if (s.isTable[i]) {
+                this.doc.blocks.Add(s.tables[i]);
+            } else {
+                DocParagraph p = new DocParagraph();
+                p.paraFormat = DocEditModel.CopyParaFmt(s.paras[i].fmt);
+                for (int j = 0; j < s.paras[i].runs.Count; j = j + 1) {
+                    DocRunState rs = s.paras[i].runs[j];
+                    DocRun r = new DocRun();
+                    r.text = rs.text;
+                    r.runFormat = rs.fmt.Clone();
+                    r.brType = rs.br;
+                    r.imageRid = rs.rid;
+                    p.runs.Add(r);
+                }
+                this.doc.blocks.Add(p);
+            }
+        }
+        this.SetCaret(s.caretPara, s.caretCp);
+        this.hasSelection = false;
+        this.dirty = true;
+    }
+
+    // 记录撤销点（编辑动作前调用）。
+    public void PushUndo() {
+        this.undoStack.Add(this.Snapshot());
+        if (this.undoStack.Count > 200) { this.undoStack.RemoveAt(0); }
+        this.redoStack.Clear();
+    }
+
+    // 连续键入合并撤销（Word 口径：连续键入 = 一次撤销）：本次插入前若紧邻
+    // 上一次也是键入（prevAction == "type"），则丢掉中间的撤销点（撤销回到
+    // 第一次键入之前）。prevAction 由调用方在动作前取。
+    public void MergeIfTyping(string prevAction) {
+        if (this.undoStack.Count >= 2 && prevAction == "type") {
+            this.undoStack.RemoveAt(this.undoStack.Count - 1);
+        }
+    }
+
+    public bool CanUndo() { return this.undoStack.Count > 0; }
+    public bool CanRedo() { return this.redoStack.Count > 0; }
+
+    public bool Undo() {
+        if (this.undoStack.Count == 0) { return false; }
+        DocSnapshot cur = this.Snapshot();
+        DocSnapshot s = this.undoStack[this.undoStack.Count - 1];
+        this.undoStack.RemoveAt(this.undoStack.Count - 1);
+        this.redoStack.Add(cur);
+        this.Restore(s);
+        this.lastAction = "other";
+        return true;
+    }
+
+    public bool Redo() {
+        if (this.redoStack.Count == 0) { return false; }
+        DocSnapshot cur = this.Snapshot();
+        DocSnapshot s = this.redoStack[this.redoStack.Count - 1];
+        this.redoStack.RemoveAt(this.redoStack.Count - 1);
+        this.undoStack.Add(cur);
+        this.Restore(s);
+        this.lastAction = "other";
+        return true;
+    }
+
+    // ---- 编辑动作 ----
+
+    // 插入文本（UTF-8 字节串）。有选区先删选区。
+    public bool InsertText(string s) {
+        if (s == null || s.Length == 0) { return false; }
+        if (!this.SelEmpty()) { this.DeleteSelection(); }
+        this.PushUndo();
+        this.InsertAtCaret(s);
+        this.dirty = true;
+        // 分类：含换行 = 段落动作，否则 = 键入（可与上次键入合并撤销）。
+        if (s.IndexOf("\n") >= 0 || s.IndexOf("\r") >= 0) {
+            this.lastAction = "para";
+        } else {
+            this.lastAction = "type";
+        }
+        return true;
+    }
+
+    // 光标处插入（不记撤销点——调用方已记）。
+    void InsertAtCaret(string s) {
+        DocParagraph p = this.ParaAt(this.caretPara);
+        if (p == null) {
+            // 空文档：建首段。
+            p = new DocParagraph();
+            this.doc.blocks.Add(p);
+            this.caretPara = 0;
+            this.caretCp = 0;
+        }
+        int gByte = DocCp.CpToByte(this.ParaText(this.caretPara), this.caretCp);
+        DocRunPos pos = this.Locate(p, gByte);
+        // 格式：pending 优先，否则光标处 run 格式。
+        DocRunFormat fmt = this.pendingFmt;
+        if (fmt == null) {
+            if (pos.runIdx < p.runs.Count) { fmt = p.runs[pos.runIdx].runFormat; }
+        }
+        if (fmt == null) { fmt = new DocRunFormat(); }
+        // 插入位：光标落在 run 中间 → 劈开该 run，新 run 插在右半段之前；
+        // 落在 run 边界 → 插在该 run 之前；段尾 → 追加。
+        int insertAt = pos.runIdx;
+        if (pos.runIdx < p.runs.Count) {
+            int len = p.runs[pos.runIdx].text.Length;
+            if (pos.byteInRun > 0 && pos.byteInRun < len) {
+                this.SplitRunAt(p, pos);
+                insertAt = pos.runIdx + 1;
+            }
+        }
+        DocRun nr = new DocRun();
+        nr.text = s;
+        nr.runFormat = fmt.Clone();
+        p.runs.Insert(insertAt, nr);
+        this.caretCp = this.caretCp + DocCp.CpLen(s);
+    }
+
+    // 定位全局字节偏移所在 run（runIdx 可能 == runs.Count = 末尾追加位）。
+    DocRunPos Locate(DocParagraph p, int gByte) {
+        DocRunPos pos = new DocRunPos();
+        int acc = 0;
+        for (int i = 0; i < p.runs.Count; i = i + 1) {
+            int len = p.runs[i].text.Length;
+            if (gByte < acc + len) {
+                pos.runIdx = i;
+                pos.byteInRun = gByte - acc;
+                return pos;
+            }
+            acc = acc + len;
+        }
+        pos.runIdx = p.runs.Count;
+        pos.byteInRun = 0;
+        return pos;
+    }
+
+    // 在字节偏移处劈开 run（命中 run 中间才劈；边界不劈）。
+    void SplitRunAt(DocParagraph p, DocRunPos pos) {
+        if (pos.runIdx >= p.runs.Count) { return; }
+        DocRun r = p.runs[pos.runIdx];
+        if (pos.byteInRun <= 0 || pos.byteInRun >= r.text.Length) { return; }
+        DocRun left = new DocRun();
+        left.text = r.text.Substring(0, pos.byteInRun);
+        left.runFormat = r.runFormat.Clone();
+        left.brType = r.brType;
+        left.imageRid = r.imageRid;
+        DocRun right = new DocRun();
+        right.text = r.text.Substring(pos.byteInRun);
+        right.runFormat = r.runFormat.Clone();
+        right.brType = DocBreakKind.None;
+        right.imageRid = "";
+        p.runs[pos.runIdx] = left;
+        p.runs.Insert(pos.runIdx + 1, right);
+    }
+
+    // 退格：删光标前一个码点；段首则并入上一段。
+    public bool Backspace() {
+        if (!this.SelEmpty()) { return this.DeleteSelection(); }
+        if (this.caretCp > 0) {
+            this.PushUndo();
+            this.DeleteRange(this.caretPara, this.caretCp - 1, this.caretPara, this.caretCp);
+            this.caretCp = this.caretCp - 1;
+            this.dirty = true;
+            this.lastAction = "del";
+            return true;
+        }
+        if (this.caretPara > 0) {
+            this.PushUndo();
+            int prevLen = this.ParaCpLen(this.caretPara - 1);
+            this.MergePara(this.caretPara - 1, this.caretPara);
+            this.caretPara = this.caretPara - 1;
+            this.caretCp = prevLen;
+            this.dirty = true;
+            this.lastAction = "del";
+            return true;
+        }
+        return false;
+    }
+
+    // 前向删除：删光标处码点；段尾则并入下一段。
+    public bool DeleteForward() {
+        if (!this.SelEmpty()) { return this.DeleteSelection(); }
+        int len = this.ParaCpLen(this.caretPara);
+        if (this.caretCp < len) {
+            this.PushUndo();
+            this.DeleteRange(this.caretPara, this.caretCp, this.caretPara, this.caretCp + 1);
+            this.dirty = true;
+            this.lastAction = "del";
+            return true;
+        }
+        if (this.caretPara + 1 < this.ParaCount()) {
+            this.PushUndo();
+            this.MergePara(this.caretPara, this.caretPara + 1);
+            this.dirty = true;
+            this.lastAction = "del";
+            return true;
+        }
+        return false;
+    }
+
+    // 回车分段：光标处劈成两段（新段继承段落格式）。
+    public bool SplitParagraph() {
+        if (!this.SelEmpty()) { this.DeleteSelection(); }
+        this.PushUndo();
+        DocParagraph p = this.ParaAt(this.caretPara);
+        if (p == null) { return false; }
+        int gByte = DocCp.CpToByte(this.ParaText(this.caretPara), this.caretCp);
+        DocRunPos pos = this.Locate(p, gByte);
+        // 迁移起点：光标落在 run 中间 → 劈开后右半段起迁；落在 run 边界 → 该
+        // run 起迁；段尾 → 无可迁。
+        int moveFrom = pos.runIdx;
+        bool inside = false;
+        if (pos.runIdx < p.runs.Count) {
+            int len = p.runs[pos.runIdx].text.Length;
+            if (pos.byteInRun > 0 && pos.byteInRun < len) {
+                inside = true;
+                moveFrom = pos.runIdx + 1;
+            }
+        }
+        if (inside) { this.SplitRunAt(p, pos); }
+        DocParagraph np = new DocParagraph();
+        np.paraFormat = DocEditModel.CopyParaFmt(p.paraFormat);
+        for (int i = p.runs.Count - 1; i >= moveFrom; i = i - 1) {
+            DocRun r = p.runs[i];
+            p.runs.RemoveAt(i);
+            np.runs.Insert(0, r);
+        }
+        // 新段插到原段之后（块序位置）。
+        int blockIdx = this.BlockIndexOfPara(this.caretPara);
+        this.doc.blocks.Insert(blockIdx + 1, np);
+        this.caretPara = this.caretPara + 1;
+        this.caretCp = 0;
+        this.dirty = true;
+        this.lastAction = "para";
+        return true;
+    }
+
+    // 段序 → 块下标。
+    int BlockIndexOfPara(int para) {
+        int k = 0;
+        for (int i = 0; i < this.doc.blocks.Count; i = i + 1) {
+            if (this.doc.blocks[i] is DocParagraph) {
+                if (k == para) { return i; }
+                k = k + 1;
+            }
+        }
+        return this.doc.blocks.Count - 1;
+    }
+
+    // 合并两段：把 b 段的 run 追加到 a 段尾，删 b 段。
+    void MergePara(int a, int b) {
+        DocParagraph pa = this.ParaAt(a);
+        DocParagraph pb = this.ParaAt(b);
+        if (pa == null || pb == null) { return; }
+        for (int i = 0; i < pb.runs.Count; i = i + 1) {
+            pa.runs.Add(pb.runs[i]);
+        }
+        int idx = this.BlockIndexOfPara(b);
+        this.doc.blocks.RemoveAt(idx);
+    }
+
+    // 删除码点区间 [sp, sc) .. [ep, ec)（同段或跨段）。
+    void DeleteRange(int sp, int sc, int ep, int ec) {
+        if (sp == ep) {
+            this.DeleteInPara(sp, sc, ec);
+            return;
+        }
+        // 尾段：删 [sc, 段尾)。
+        this.DeleteInPara(sp, sc, this.ParaCpLen(sp));
+        // 中间整段删除。
+        for (int p = ep - 1; p > sp; p = p - 1) {
+            int idx = this.BlockIndexOfPara(p);
+            this.doc.blocks.RemoveAt(idx);
+        }
+        // 首段剩余 + 末段头部合并。
+        DocParagraph pa = this.ParaAt(sp);
+        DocParagraph pb = this.ParaAt(ep);
+        if (pa == null || pb == null) { return; }
+        this.DeleteInPara(ep, 0, ec);
+        for (int i = 0; i < pb.runs.Count; i = i + 1) {
+            pa.runs.Add(pb.runs[i]);
+        }
+        int idx = this.BlockIndexOfPara(ep);
+        this.doc.blocks.RemoveAt(idx);
+    }
+
+    // 段内删除码点区间 [from, to)。
+    void DeleteInPara(int para, int from, int to) {
+        if (to <= from) { return; }
+        DocParagraph p = this.ParaAt(para);
+        if (p == null) { return; }
+        int b0 = DocCp.CpToByte(this.ParaText(para), from);
+        int b1 = DocCp.CpToByte(this.ParaText(para), to);
+        int acc = 0;
+        for (int i = 0; i < p.runs.Count; i = i + 1) {
+            int len = p.runs[i].text.Length;
+            int rs = acc;
+            int re = acc + len;
+            if (re <= b0) { acc = re; continue; }
+            if (rs >= b1) { break; }
+            int cut0 = 0;
+            int cut1 = len;
+            if (rs < b0) { cut0 = b0 - rs; }
+            if (re > b1) { cut1 = b1 - rs; }
+            string nt = p.runs[i].text.Substring(0, cut0) + p.runs[i].text.Substring(cut1);
+            p.runs[i].text = nt;
+            acc = re;
+        }
+        // 清空 run（无文本且无换行/图片的 run 保留格式占位——Word 语义：
+        // 带格式的空 run 是合法承载；此处只删完全空且无格式的 run）。
+        for (int i = p.runs.Count - 1; i >= 0; i = i - 1) {
+            DocRun r = p.runs[i];
+            if (r.text.Length == 0 && r.brType == DocBreakKind.None
+                && r.imageRid.Length == 0 && !r.runFormat.HasAny()) {
+                p.runs.RemoveAt(i);
+            }
+        }
+    }
+
+    // 删除选区（光标落到选区起点）。
+    public bool DeleteSelection() {
+        if (this.SelEmpty()) { return false; }
+        int[] start = this.SelStart();
+        int sp = start[0];
+        int sc = start[1];
+        int ep = this.caretPara;
+        int ec = this.caretCp;
+        // 规范化后终点可能在锚之前 → 取两端。
+        if (sp == ep && sc > ec) {
+            int t = sc; sc = ec; ec = t;
+        }
+        this.PushUndo();
+        this.DeleteRange(sp, sc, ep, ec);
+        this.hasSelection = false;
+        this.caretPara = sp;
+        this.caretCp = sc;
+        this.dirty = true;
+        this.lastAction = "del";
+        return true;
+    }
+
+    // ---- 剪贴板（纯文本；HTML 富文本为 M0-10 平台缺口） ----
+
+    // 复制：返回选区文本（无选区返回 ""）。
+    public string CopyText() {
+        if (this.SelEmpty()) { return ""; }
+        return this.SelectedText();
+    }
+
+    // 剪切：取文本并删选区。
+    public string CutText() {
+        if (this.SelEmpty()) { return ""; }
+        string s = this.SelectedText();
+        this.DeleteSelection();
+        return s;
+    }
+
+    // 粘贴：插入文本（替换选区）。
+    public bool PasteText(string s) {
+        if (s == null || s.Length == 0) { return false; }
+        return this.InsertText(s);
+    }
+
+    // ---- 格式切换（加粗/斜体/下划线） ----
+
+    // 当前光标处 run 格式（无 run 时返回空格式对象）。
+    public DocRunFormat CaretFormat() {
+        DocParagraph p = this.ParaAt(this.caretPara);
+        if (p == null) { return new DocRunFormat(); }
+        int gByte = DocCp.CpToByte(this.ParaText(this.caretPara), this.caretCp);
+        DocRunPos pos = this.Locate(p, gByte);
+        int idx = pos.runIdx;
+        if (idx >= p.runs.Count) { idx = p.runs.Count - 1; }
+        if (idx < 0 || p.runs.Count == 0) { return new DocRunFormat(); }
+        return p.runs[idx].runFormat;
+    }
+
+    // 切换加粗：无选区 = 设待输入格式；有选区 = 直接改选区 run 格式。
+    public bool ToggleBold() {
+        return this.ToggleFormat(0);
+    }
+
+    public bool ToggleItalic() {
+        return this.ToggleFormat(1);
+    }
+
+    public bool ToggleUnderline() {
+        return this.ToggleFormat(2);
+    }
+
+    // kind: 0 加粗 / 1 斜体 / 2 下划线。
+    bool ToggleFormat(int kind) {
+        if (!this.SelEmpty()) {
+            this.PushUndo();
+            // 选区整体已带该格式 → 取消；否则施加（Word 口径：再按一次取消）。
+            bool on = !this.SelectionAllHas(kind);
+            this.ApplyFormatToSelection(kind, on);
+            this.dirty = true;
+            this.lastAction = "fmt";
+            return true;
+        }
+        // 无选区：切待输入格式（取光标处格式做基准）。
+        DocRunFormat fmtBase = this.CaretFormat().Clone();
+        bool cur = false;
+        if (kind == 0) { cur = fmtBase.bold == DocTriState.On; }
+        else if (kind == 1) { cur = fmtBase.italic == DocTriState.On; }
+        else { cur = fmtBase.underline != null && fmtBase.underline != "" && fmtBase.underline != "none"; }
+        if (kind == 0) {
+            if (cur) { fmtBase.SetBold(false); } else { fmtBase.SetBold(true); }
+        } else if (kind == 1) {
+            if (cur) { fmtBase.SetItalic(false); } else { fmtBase.SetItalic(true); }
+        } else {
+            if (cur) { fmtBase.SetUnderline("none"); } else { fmtBase.SetUnderline("single"); }
+        }
+        this.pendingFmt = fmtBase;
+        this.lastAction = "fmt";
+        return true;
+    }
+
+    // 选区是否整体已带某格式（无带格式的 run 记为未带）。
+    bool SelectionAllHas(int kind) {
+        int[] sp = new int[1];
+        int[] sc = new int[1];
+        int[] ep = new int[1];
+        int[] ec = new int[1];
+        this.NormSel(sp, sc, ep, ec);
+        bool any = false;
+        for (int p = sp[0]; p <= ep[0]; p = p + 1) {
+            DocParagraph para = this.ParaAt(p);
+            if (para == null) { continue; }
+            int from = 0;
+            int to = this.ParaCpLen(p);
+            if (p == sp[0]) { from = sc[0]; }
+            if (p == ep[0]) { to = ec[0]; }
+            if (to <= from) { continue; }
+            int b0 = DocCp.CpToByte(this.ParaText(p), from);
+            int b1 = DocCp.CpToByte(this.ParaText(p), to);
+            int acc = 0;
+            for (int i = 0; i < para.runs.Count; i = i + 1) {
+                int len = para.runs[i].text.Length;
+                int rs = acc;
+                int re = acc + len;
+                acc = re;
+                if (re <= b0 || rs >= b1) { continue; }
+                any = true;
+                if (!this.RunHasFormat(para.runs[i], kind)) { return false; }
+            }
+        }
+        return any;
+    }
+
+    // run 是否带某格式。
+    bool RunHasFormat(DocRun r, int kind) {
+        if (kind == 0) { return r.runFormat.bold == DocTriState.On; }
+        if (kind == 1) { return r.runFormat.italic == DocTriState.On; }
+        string u = r.runFormat.underline;
+        return u != null && u != "" && u != "none";
+    }
+
+    // 选区加格式（覆盖式，Word 口径：显式开/关）。
+    void ApplyFormatToSelection(int kind, bool on) {
+        int[] sp = new int[1];
+        int[] sc = new int[1];
+        int[] ep = new int[1];
+        int[] ec = new int[1];
+        this.NormSel(sp, sc, ep, ec);
+        for (int p = sp[0]; p <= ep[0]; p = p + 1) {
+            DocParagraph para = this.ParaAt(p);
+            if (para == null) { continue; }
+            int from = 0;
+            int to = this.ParaCpLen(p);
+            if (p == sp[0]) { from = sc[0]; }
+            if (p == ep[0]) { to = ec[0]; }
+            if (to <= from) { continue; }
+            int b0 = DocCp.CpToByte(this.ParaText(p), from);
+            int b1 = DocCp.CpToByte(this.ParaText(p), to);
+            int acc = 0;
+            for (int i = 0; i < para.runs.Count; i = i + 1) {
+                int len = para.runs[i].text.Length;
+                int rs = acc;
+                int re = acc + len;
+                acc = re;
+                if (re <= b0 || rs >= b1) { continue; }
+                if (kind == 0) { para.runs[i].runFormat.SetBold(on); }
+                else if (kind == 1) { para.runs[i].runFormat.SetItalic(on); }
+                else if (on) { para.runs[i].runFormat.SetUnderline("single"); }
+                else { para.runs[i].runFormat.SetUnderline("none"); }
+            }
+        }
+    }
+
+    // ---- 段落格式 ----
+
+    // 段对齐（left/center/right/both）——写段落直接格式 jc。
+    public bool SetParaAlign(int para, string jc) {
+        DocParagraph p = this.ParaAt(para);
+        if (p == null) { return false; }
+        this.PushUndo();
+        p.paraFormat.jc = jc;
+        this.dirty = true;
+        this.lastAction = "fmt";
+        return true;
+    }
+
+    // 对齐命令入口：有选区 → 选区覆盖的所有段；否则光标所在段。
+    public bool SetAlign(string jc) {
+        if (this.SelEmpty()) { return this.SetParaAlign(this.caretPara, jc); }
+        int[] sp = new int[1];
+        int[] sc = new int[1];
+        int[] ep = new int[1];
+        int[] ec = new int[1];
+        this.NormSel(sp, sc, ep, ec);
+        this.PushUndo();
+        for (int p = sp[0]; p <= ep[0]; p = p + 1) {
+            DocParagraph para = this.ParaAt(p);
+            if (para == null) { continue; }
+            para.paraFormat.jc = jc;
+        }
+        this.dirty = true;
+        this.lastAction = "fmt";
+        return true;
+    }
+
+    // ---- 工具 ----
+
+    // 段落格式深拷（字段逐个复制——无 Clone 的结构体/类）。
+    public static DocParaFormat CopyParaFmt(DocParaFormat src) {
+        DocParaFormat d = new DocParaFormat();
+        if (src == null) { return d; }
+        d.styleId = src.styleId;
+        d.pageBreakBefore = src.pageBreakBefore;
+        d.numId = src.numId;
+        d.ilvl = src.ilvl;
+        d.jc = src.jc;
+        d.before = src.before;
+        d.after = src.after;
+        d.line = src.line;
+        d.lineRule = src.lineRule;
+        d.indLeft = src.indLeft;
+        d.indRight = src.indRight;
+        d.firstLine = src.firstLine;
+        d.hanging = src.hanging;
+        return d;
+    }
+
+    // 全文字数（非空白码点，Word 口径近似——空白 = 空格/tab/换行）。
+    public int CharCount() {
+        int n = 0;
+        int p = this.ParaCount();
+        for (int i = 0; i < p; i = i + 1) {
+            n = n + DocEditModel.CountChars(this.ParaText(i));
+        }
+        return n;
+    }
+
+    // 段内非空白码点数（与 DocShell.CountChars 同口径，独立实现以保本文件
+    // 零 Gui/零窗体依赖）。
+    public static int CountChars(string s) {
+        if (s == null || s.Length == 0) { return 0; }
+        int n = 0;
+        int i = 0;
+        int[] cp = new int[1];
+        while (i < s.Length) {
+            int used = Encoding.DecodeCodePoint(s, i, cp);
+            if (used <= 0) { break; }
+            int c = cp[0];
+            if (c != 32 && c != 9 && c != 10 && c != 13) { n = n + 1; }
+            i = i + used;
+        }
+        return n;
+    }
+}

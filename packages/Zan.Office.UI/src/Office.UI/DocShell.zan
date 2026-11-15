@@ -89,9 +89,15 @@ public class DocDocState {
 // 占位（排版编辑模型后置）：其余全部灰显项 → NotImplemented 反馈。
 public class DocCommander {
     public MenuBarModel menus;     // 占位反馈取项标签用（可空）
+    // W12 编辑模型（headless）：撤销/重做/剪贴/格式/对齐的命令语义落这里。
+    public DocEditModel edit;
+    // 宿主传入的剪贴板文本（粘贴用；headless 探针直传）。
+    public string clipboardIn;
 
     public DocCommander() {
         this.menus = null;
+        this.edit = null;
+        this.clipboardIn = "";
     }
 
     public CmdResult Run(DocDocState state, string id) {
@@ -106,16 +112,23 @@ public class DocCommander {
             return ex;
         }
         if (id == DocCmd.ReviewWordCount) { return this.WordCount(state); }
+        // W12：编辑族命令（落 DocEditModel——headless 可断言）。
+        if (id == ShellCmd.EditUndo) { return this.Undo(); }
+        if (id == ShellCmd.EditRedo) { return this.Redo(); }
+        if (id == ShellCmd.EditCut) { return this.Cut(); }
+        if (id == ShellCmd.EditCopy) { return this.Copy(); }
+        if (id == ShellCmd.EditPaste) { return this.Paste(); }
+        if (id == DocCmd.FormatBold) { return this.ToggleFormat(0); }
+        if (id == DocCmd.FormatItalic) { return this.ToggleFormat(1); }
+        if (id == DocCmd.FormatUnderline) { return this.ToggleFormat(2); }
+        if (id == DocCmd.AlignLeft) { return this.Align("left"); }
+        if (id == DocCmd.AlignCenter) { return this.Align("center"); }
+        if (id == DocCmd.AlignRight) { return this.Align("right"); }
         if (id == ShellCmd.HelpAbout) {
             return CmdResult.Of(true,
                 "Zan Office 文字 — Docx 引擎（W2c）+ OfficeShell 壳层（W7）");
         }
-        if (id == ShellCmd.EditUndo || id == ShellCmd.EditRedo
-            || id == ShellCmd.EditCut || id == ShellCmd.EditCopy
-            || id == ShellCmd.EditPaste || id == ShellCmd.ViewZoom
-            || id == DocCmd.FormatBold || id == DocCmd.FormatItalic
-            || id == DocCmd.FormatUnderline || id == DocCmd.AlignLeft
-            || id == DocCmd.AlignCenter || id == DocCmd.AlignRight
+        if (id == ShellCmd.ViewZoom
             || id == DocCmd.HomeStyle || id == DocCmd.InsertPicture
             || id == DocCmd.InsertTable || id == DocCmd.InsertPageNum
             || id == DocCmd.LayoutMargin || id == DocCmd.LayoutOrient
@@ -184,6 +197,93 @@ public class DocCommander {
         return CmdResult.Of(true, "字数统计：" + state.charCount.ToString()
             + " 字（" + state.paraCount.ToString() + " 段 / "
             + state.pageCount.ToString() + " 页）");
+    }
+
+    // ---- W12 编辑族（落 DocEditModel；无编辑模型 → 明确反馈）----
+
+    // 无编辑模型（理论上不会发生——壳层构造即挂载）。
+    CmdResult NoEdit() {
+        return CmdResult.Of(false, "没有可编辑的文档");
+    }
+
+    public CmdResult Undo() {
+        if (this.edit == null) { return this.NoEdit(); }
+        if (!this.edit.Undo()) { return CmdResult.Of(true, "没有可撤销的操作"); }
+        CmdResult r = CmdResult.Of(true, "已撤销");
+        r.changed = true;
+        return r;
+    }
+
+    public CmdResult Redo() {
+        if (this.edit == null) { return this.NoEdit(); }
+        if (!this.edit.Redo()) { return CmdResult.Of(true, "没有可重做的操作"); }
+        CmdResult r = CmdResult.Of(true, "已重做");
+        r.changed = true;
+        return r;
+    }
+
+    // 复制：选区文本经 clipboardOut 交宿主写系统剪贴板。
+    public CmdResult Copy() {
+        if (this.edit == null) { return this.NoEdit(); }
+        string t = this.edit.CopyText();
+        if (t == "") { return CmdResult.Of(false, "没有选中的内容"); }
+        CmdResult r = CmdResult.Of(true, "已复制");
+        r.clipboardOut = t;
+        return r;
+    }
+
+    // 剪切：取文本 + 删选区（一个撤销单元）。
+    public CmdResult Cut() {
+        if (this.edit == null) { return this.NoEdit(); }
+        string t = this.edit.CutText();
+        if (t == "") { return CmdResult.Of(false, "没有选中的内容"); }
+        CmdResult r = CmdResult.Of(true, "已剪切");
+        r.clipboardOut = t;
+        r.changed = true;
+        return r;
+    }
+
+    // 粘贴：宿主把剪贴板文本经 clipboardIn 传入。
+    public CmdResult Paste() {
+        if (this.edit == null) { return this.NoEdit(); }
+        if (this.clipboardIn == null || this.clipboardIn == "") {
+            return CmdResult.Of(false, "剪贴板为空");
+        }
+        if (!this.edit.PasteText(this.clipboardIn)) {
+            return CmdResult.Of(false, "粘贴失败");
+        }
+        CmdResult r = CmdResult.Of(true, "已粘贴");
+        r.changed = true;
+        return r;
+    }
+
+    // 字符格式切换：kind 0 加粗 / 1 斜体 / 2 下划线。
+    public CmdResult ToggleFormat(int kind) {
+        if (this.edit == null) { return this.NoEdit(); }
+        bool ok = false;
+        string name = "加粗";
+        if (kind == 0) { ok = this.edit.ToggleBold(); name = "加粗"; }
+        else if (kind == 1) { ok = this.edit.ToggleItalic(); name = "斜体"; }
+        else { ok = this.edit.ToggleUnderline(); name = "下划线"; }
+        if (!ok) { return CmdResult.Of(false, name + "切换失败"); }
+        // 有选区 = 选区格式变了（文档变）；无选区 = 只是待输入格式（文档未变）。
+        bool sel = !this.edit.SelEmpty();
+        CmdResult r = CmdResult.Of(true, sel ? ("已切换" + name)
+            : (name + "已切换（后续输入生效）"));
+        r.changed = sel;
+        return r;
+    }
+
+    // 段落对齐（选区覆盖的所有段；否则光标所在段）。
+    public CmdResult Align(string jc) {
+        if (this.edit == null) { return this.NoEdit(); }
+        if (!this.edit.SetAlign(jc)) { return CmdResult.Of(false, "对齐失败"); }
+        string name = "左对齐";
+        if (jc == "center") { name = "居中"; }
+        else if (jc == "right") { name = "右对齐"; }
+        CmdResult r = CmdResult.Of(true, "已" + name);
+        r.changed = true;
+        return r;
     }
 
     // 占位反馈（与表格 NotImplemented 同文案口径）。
@@ -328,6 +428,15 @@ public class DocShell : Control {
     public ShellToolBar toolBar;
     // W8 文件选择器浮层（打开/另存为共用；确认/取消经 DocPickerRelay）。
     public FilePickerPanel filePanel;
+    // W12 编辑模型（headless 语义）+ 光标映射（像素 ↔ 码点，UI 层自建）。
+    public DocEditModel edit;
+    public DocCaretMap caretMap;
+    // 上下移动光标时保持的目标列 x（排版盒内坐标）。
+    public double caretPrefX;
+    // 窗体内剪贴板缓冲（系统剪贴板不可用时的回落——headless 探针可断言）。
+    public string clipBuffer;
+    // 最近一次剪贴板异常（无平台壳时记录，不打断编辑）。
+    public string clipError;
     // 最近反馈文案（状态栏）。
     public string statusText;
     // file.exit → 宿主退出（headless 探针断言位；实窗直接 RequestClose）。
@@ -360,6 +469,8 @@ public class DocShell : Control {
     public int colPageBorder = 0xFFABADB0;
     public int colInk = 0xFF222222;        // 正文墨色
     public int colHint = 0xFF8F939A;       // 页码提示
+    public int colCaret = 0xFF1A1A1A;      // 光标
+    public int colSelection = 0xFFCCE4FF;  // 选区高亮（Word 浅蓝口径）
 
     // 画布几何（Frame 写入，OnPaint/命中同源）。
     int bodyX;
@@ -376,6 +487,13 @@ public class DocShell : Control {
         this.InitControl("docshell");
         this.state = new DocDocState();
         this.commands = new DocCommander();
+        // W12：编辑模型挂在当前文档上（命令中心共用同一实例）。
+        this.edit = new DocEditModel(this.state.doc);
+        this.caretMap = new DocCaretMap();
+        this.commands.edit = this.edit;
+        this.caretPrefX = 0.0;
+        this.clipBuffer = "";
+        this.clipError = "";
         this.statusText = "";
         this.pendingExit = false;
         this.pageLines = new List<LayoutLine>();
@@ -438,6 +556,7 @@ public class DocShell : Control {
             }
         }
         if (!st.loadOk) { st.doc = new DocDocument(); }   // 失败 → 空文档
+        this.BindEditModel();
         this.RecomputeLayout(DocShell.BASE_FONT);
         this.statusText = st.loadOk ? "已打开 " + path
             : "打开失败：" + path + "（" + st.loadError + "）";
@@ -445,7 +564,14 @@ public class DocShell : Control {
 
     // 新建/换档：按当前 state 重算布局事实（命令中心已换 state.doc）。
     public void RebindDocument() {
+        this.BindEditModel();
         this.RecomputeLayout(DocShell.BASE_FONT);
+    }
+
+    // 换挂编辑模型（换文档后旧光标/撤销栈失效——重建）。
+    public void BindEditModel() {
+        this.edit = new DocEditModel(this.state.doc);
+        this.commands.edit = this.edit;
     }
 
     // 基准正文字号（像素；12pt @96dpi）。
@@ -489,6 +615,15 @@ public class DocShell : Control {
         if (facts.PageCount() > 0) {
             this.pageLines = facts.pages[0].lines;
         }
+        // W12 光标映射（全部页的行事实；段文本 = 排版输入文本——布局码点
+        // 空间，含段内换行占位）。
+        List<string> texts = new List<string>();
+        List<double> spacing = new List<double>();
+        for (int i = 0; i < paras.Count; i = i + 1) {
+            texts.Add(paras[i].text);
+            spacing.Add(paras[i].style.lineSpacing);
+        }
+        this.caretMap.Build(facts.lines, texts, spacing, fontPx);
     }
 
     // ---- 每帧入口（app.RunLoop 的 body 调用）----
@@ -546,7 +681,11 @@ public class DocShell : Control {
             this.filePanel.Render(app, fpx, top + this.menuH + this.toolH + 24);
         }
         this.menuBar.Render(app, 0, top, W, this.menuH);
-        if (this.firstFrame) { this.firstFrame = false; }
+        if (this.firstFrame) {
+            this.firstFrame = false;
+            // 首帧把键盘焦点给正文（键盘直接可打字——Word 口径）。
+            this.Focus(app);
+        }
     }
 
     // ---- 借根覆写：指针/焦点路由（v1 骨架无输入控件，正文只读）----
@@ -564,12 +703,17 @@ public class DocShell : Control {
         return this;
     }
 
+    // W12：正文可获键盘焦点（位 1 = 键盘，位 2 = 文本/IME）。
+    public override int InputFocusCapabilities() { return 3; }
+
     public override Control FindInputFocus(App app) {
         if (app == null) { return null; }
         // W8：文件名输入框（选择器打开且持焦时接键盘）。
         if (this.filePanel.visible && this.filePanel.nameInput.IsFocused(app)) {
             return this.filePanel.nameInput;
         }
+        // W12：正文持焦时键盘事件归本壳（输入/光标键位）。
+        if (this.IsFocused(app)) { return this; }
         return null;
     }
 
@@ -618,6 +762,8 @@ public class DocShell : Control {
         if (clipW < 1) { clipW = 1; }
         if (clipH < 1) { clipH = 1; }
         c.PushClip(clipX, clipY, clipW, clipH);
+        // W12：选区高亮（在文字之下，Word 口径）。
+        this.PaintSelection(c, mL, mT);
         for (int i = 0; i < this.pageLines.Count; i = i + 1) {
             LayoutLine ln = this.pageLines[i];
             if (ln.text == null || ln.text == "") { continue; }
@@ -625,6 +771,8 @@ public class DocShell : Control {
             int ty = this.pageY + mT + Units.RoundHalfUp(ln.baselineY) - ascent;
             c.DrawText(tx, ty, ln.text, this.colInk, font);
         }
+        // W12：光标（正文持焦时画竖线；并同步 IME 组合窗位置）。
+        this.PaintCaret(c, mL, mT, ascent, font);
         c.PopClip();
         // 页码提示（页底居中；多页 v1 只画第一页）。
         string pageHint = "第 1 / " + this.state.pageCount.ToString() + " 页";
@@ -663,19 +811,271 @@ public class DocShell : Control {
             t.textSecondary, sfont);
     }
 
-    // ---- 指针（菜单外点击关闭；正文无编辑语义）----
+    // ---- 指针（菜单外点击关闭；正文点选定位光标）----
 
     public override void OnPointerDown(RoutedEventArgs e) {
+        if (e == null || e.handled) { return; }
         App app = this.App;
-        if (app == null || e.handled) { return; }
         // 菜单打开时点空白处 = 关菜单（浮层语义；菜单条自身命中已在
         // HitTest 阶段路由给 menuBar）。
-        if (this.menuBar.model.IsOpen()) {
+        if (app != null && this.menuBar.model.IsOpen()) {
             this.menuBar.model.CloseAll();
             app.RequestRedraw();
             return;
         }
+        // 正文点选 = 定位光标（Shift+点 = 扩选）。右键留给浮层/菜单。
+        bool right = false;
+        if (app != null) { right = app.window.EventButton() == 1; }
+        if (!right) {
+            bool shift = Modifiers.HasShift(e.modifiers);
+            if (this.PlaceCaretAt(e.x, e.y, shift)) {
+                e.Handle();
+                if (app != null) {
+                    this.Focus(app);
+                    app.RequestRedraw();
+                }
+            }
+            return;
+        }
         e.Handle();
+    }
+
+    // 页面坐标 → 光标位置（命中页面内返回 true）。模型码点 ↔ 布局码点
+    // 经 edit 换算（段内软换行占位只存在于布局空间）。
+    public bool PlaceCaretAt(int px, int py, bool extend) {
+        if (this.edit == null || this.caretMap.LineCount() == 0) { return false; }
+        if (px < this.pageX || px >= this.pageX + this.pageW) { return false; }
+        if (py < this.pageY || py >= this.pageY + this.pageH) { return false; }
+        int font = this.layoutFont;
+        if (font < 6) { font = 6; }
+        double fitScale = font / (double)DocShell.BASE_FONT;
+        int mL = Units.RoundHalfUp(this.marginLNat * fitScale);
+        int mT = Units.RoundHalfUp(this.marginTNat * fitScale);
+        double bx = px - (this.pageX + mL);
+        double by = py - (this.pageY + mT);
+        return this.PlaceCaretInBox(bx, by, extend);
+    }
+
+    // 排版盒内坐标 → 光标位置（命中返回 true；无窗口可测）。
+    public bool PlaceCaretInBox(double bx, double by, bool extend) {
+        if (this.edit == null || this.caretMap.LineCount() == 0) { return false; }
+        int[] hit = this.caretMap.HitTest(bx, by);
+        if (hit[0] < 0) { return false; }
+        int para = hit[0];
+        int modelCp = this.edit.ModelCpOf(para, hit[1]);
+        if (extend) {
+            this.edit.ExtendSelectionTo(para, modelCp);
+        } else {
+            this.edit.SetCaret(para, modelCp);
+            this.edit.hasSelection = false;
+        }
+        this.caretPrefX = this.CaretBoxX();
+        return true;
+    }
+
+    // 光标在排版盒内的 x（无光标行 → 0）。
+    public double CaretBoxX() {
+        if (this.edit == null) { return 0.0; }
+        int lcp = this.edit.LayoutCpOf(this.edit.caretPara, this.edit.caretCp);
+        int line = this.caretMap.LineOfCaret(this.edit.caretPara, lcp);
+        if (line < 0) { return 0.0; }
+        return this.caretMap.CaretX(line, this.edit.caretPara, lcp);
+    }
+
+    // ---- 键盘（编辑键位；Ctrl 族走命令中心）----
+
+    public override void OnKeyDown(RoutedEventArgs e) {
+        if (e == null || e.handled) { return; }
+        App app = this.App;
+        int kc = e.keyCode;
+        bool ctrl = Modifiers.HasCtrl(e.modifiers);
+        bool shift = Modifiers.HasShift(e.modifiers);
+        bool alt = Modifiers.HasAlt(e.modifiers);
+        // 菜单键盘优先（下拉打开时方向/Esc/Enter 归菜单；Alt+字母激活菜单条）。
+        if (app != null && this.menuBar.model.IsOpen()) {
+            if (this.menuBar.HandleMenuKey(app, kc)) { e.Handle(); }
+            return;
+        }
+        if (alt) {
+            if (app != null && this.menuBar.ActivateAlt(app, kc)) { e.Handle(); }
+            return;
+        }
+        if (this.HandleEditKey(kc, ctrl, shift)) {
+            e.Handle();
+            if (app != null) { app.RequestRedraw(); }
+        }
+    }
+
+    // 编辑键位。返回是否消费。
+    bool HandleEditKey(int kc, bool ctrl, bool shift) {
+        if (ctrl) {
+            if (kc == 90) { this.RunCommand(ShellCmd.EditUndo); return true; }
+            if (kc == 89) { this.RunCommand(ShellCmd.EditRedo); return true; }
+            if (kc == 67) { this.RunCommand(ShellCmd.EditCopy); return true; }
+            if (kc == 88) { this.RunCommand(ShellCmd.EditCut); return true; }
+            if (kc == 86) { this.RunCommand(ShellCmd.EditPaste); return true; }
+            if (kc == 66) { this.RunCommand(DocCmd.FormatBold); return true; }
+            if (kc == 73) { this.RunCommand(DocCmd.FormatItalic); return true; }
+            if (kc == 85) { this.RunCommand(DocCmd.FormatUnderline); return true; }
+            if (kc == 65) { this.edit.SelectAll(); return true; }
+            if (kc == 83) { this.RunCommand(ShellCmd.FileSave); return true; }
+            if (kc == 36) { this.edit.MoveToDocStart(); this.edit.hasSelection = false; return true; }
+            if (kc == 35) { this.edit.MoveToDocEnd(); this.edit.hasSelection = false; return true; }
+            if (kc == 37) { return this.edit.MoveCaretHorizontal(0, shift); }
+            if (kc == 39) { return this.edit.MoveCaretHorizontal(1, shift); }
+            return false;
+        }
+        if (kc == 37) { return this.edit.MoveCaretHorizontal(0, shift); }
+        if (kc == 39) { return this.edit.MoveCaretHorizontal(1, shift); }
+        if (kc == 38) { return this.MoveCaretVertical(0 - 1, shift); }
+        if (kc == 40) { return this.MoveCaretVertical(1, shift); }
+        if (kc == 36) { return this.MoveCaretLineEdge(0, shift); }
+        if (kc == 35) { return this.MoveCaretLineEdge(1, shift); }
+        if (kc == 8) { this.ApplyEdit(this.edit.Backspace()); return true; }
+        if (kc == 46) { this.ApplyEdit(this.edit.DeleteForward()); return true; }
+        if (kc == 13) { this.ApplyEdit(this.edit.SplitParagraph()); return true; }
+        if (kc == 9) { this.ApplyEdit(this.edit.InsertText("\t")); return true; }
+        return false;
+    }
+
+    // 上下移动光标（保持目标列 x——Word 口径）。
+    bool MoveCaretVertical(int dir, bool shift) {
+        int para = this.edit.caretPara;
+        int lcp = this.edit.LayoutCpOf(para, this.edit.caretCp);
+        int line = this.caretMap.LineOfCaret(para, lcp);
+        if (line < 0) { return false; }
+        int target = line + dir;
+        if (target < 0 || target >= this.caretMap.LineCount()) { return false; }
+        int tpara = this.caretMap.lines[target].paragraphIndex;
+        int tcp = this.caretMap.CpAtX(target, tpara, this.caretPrefX);
+        int modelCp = this.edit.ModelCpOf(tpara, tcp);
+        if (shift) {
+            this.edit.ExtendSelectionTo(tpara, modelCp);
+        } else {
+            this.edit.SetCaret(tpara, modelCp);
+            this.edit.hasSelection = false;
+        }
+        this.caretPrefX = this.CaretBoxX();
+        return true;
+    }
+
+    // 行首/行尾（Home/End）。
+    bool MoveCaretLineEdge(int end, bool shift) {
+        int para = this.edit.caretPara;
+        int lcp = this.edit.LayoutCpOf(para, this.edit.caretCp);
+        int line = this.caretMap.LineOfCaret(para, lcp);
+        if (line < 0) { return false; }
+        LayoutLine ln = this.caretMap.lines[line];
+        int tpara = ln.paragraphIndex;
+        int tcp = end == 0 ? this.caretMap.CpOfByteInPara(tpara, ln.byteStart)
+            : this.caretMap.CpOfByteInPara(tpara, ln.byteEnd);
+        int modelCp = this.edit.ModelCpOf(tpara, tcp);
+        if (shift) {
+            this.edit.ExtendSelectionTo(tpara, modelCp);
+        } else {
+            this.edit.SetCaret(tpara, modelCp);
+            this.edit.hasSelection = false;
+        }
+        this.caretPrefX = this.CaretBoxX();
+        return true;
+    }
+
+    // ---- 字符输入（WM_CHAR 通路；控制键在 KeyDown 已处理）----
+
+    public override void OnTextInput(RoutedEventArgs e) {
+        if (e == null || e.handled) { return; }
+        int code = e.keyCode;
+        // 退格/回车/Tab/Esc 走 KeyDown 通路——不重复消费。
+        if (code == 8 || code == 9 || code == 13 || code == 27) { return; }
+        string ch = Text.CharStr(code);
+        if (ch == "") { return; }
+        bool hadSel = !this.edit.SelEmpty();
+        string prev = this.edit.lastAction;
+        this.edit.InsertText(ch);
+        // 连续键入合并为一个撤销单位（Word 口径）。
+        if (!hadSel) { this.edit.MergeIfTyping(prev); }
+        e.Handle();
+        this.AfterEdit();
+    }
+
+    // 编辑后：重排 + 重绘（状态栏字数随之更新）。
+    public void AfterEdit() {
+        this.RecomputeLayout(this.layoutFont);
+        App app = this.App;
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+    // 编辑动作落地（true = 文档变了）。
+    bool ApplyEdit(bool changed) {
+        if (changed) { this.AfterEdit(); }
+        return true;
+    }
+
+    // ---- W12 绘制：选区高亮 + 光标 ----
+
+    // 选区高亮（逐行矩形；只画第一页——v1 只渲染第一页）。
+    void PaintSelection(Canvas c, int mL, int mT) {
+        if (this.edit == null || this.edit.SelEmpty()) { return; }
+        int[] sp = new int[1];
+        int[] sc = new int[1];
+        int[] ep = new int[1];
+        int[] ec = new int[1];
+        this.edit.NormSel(sp, sc, ep, ec);
+        int lsp = this.edit.LayoutCpOf(sp[0], sc[0]);
+        int lep = this.edit.LayoutCpOf(ep[0], ec[0]);
+        for (int i = 0; i < this.caretMap.LineCount(); i = i + 1) {
+            LayoutLine ln = this.caretMap.lines[i];
+            if (ln.pageIndex != 0) { continue; }
+            int para = ln.paragraphIndex;
+            if (para < sp[0] || para > ep[0]) { continue; }
+            int lineFrom = this.caretMap.CpOfByteInPara(para, ln.byteStart);
+            int lineTo = this.caretMap.CpOfByteInPara(para, ln.byteEnd);
+            int selFrom = lineFrom;
+            int selTo = lineTo;
+            if (para == sp[0]) { selFrom = lsp; }
+            if (para == ep[0]) { selTo = lep; }
+            int a = lineFrom;
+            if (selFrom > a) { a = selFrom; }
+            int b = lineTo;
+            if (selTo < b) { b = selTo; }
+            if (b <= a) { continue; }
+            double x0 = this.caretMap.CaretX(i, para, a);
+            double x1 = this.caretMap.CaretX(i, para, b);
+            if (x1 <= x0) { continue; }
+            int rx = this.pageX + mL + Units.RoundHalfUp(x0);
+            int rw = Units.RoundHalfUp(x1 - x0);
+            if (rw < 1) { rw = 1; }
+            int ry = this.pageY + mT + Units.RoundHalfUp(ln.baselineY)
+                - Units.RoundHalfUp(this.caretMap.ascent);
+            int rh = Units.RoundHalfUp(this.caretMap.ascent + this.caretMap.descent);
+            if (rh < 1) { rh = 1; }
+            c.FillRect(rx, ry, rw, rh, this.colSelection);
+        }
+    }
+
+    // 光标竖线（持焦时画；并把 IME 组合窗放到光标处）。
+    void PaintCaret(Canvas c, int mL, int mT, int ascent, int font) {
+        if (this.edit == null) { return; }
+        App app = this.App;
+        if (app == null || !this.IsFocused(app)) { return; }
+        int para = this.edit.caretPara;
+        int lcp = this.edit.LayoutCpOf(para, this.edit.caretCp);
+        int line = this.caretMap.LineOfCaret(para, lcp);
+        if (line < 0) { return; }
+        LayoutLine ln = this.caretMap.lines[line];
+        if (ln.pageIndex != 0) { return; }    // v1 只渲染第一页
+        double x = this.caretMap.CaretX(line, para, lcp);
+        int cx = this.pageX + mL + Units.RoundHalfUp(x);
+        int cy = this.pageY + mT + Units.RoundHalfUp(ln.baselineY) - ascent;
+        int ch = Units.RoundHalfUp(this.caretMap.ascent + this.caretMap.descent);
+        if (ch < 4) { ch = 4; }
+        c.DrawLine(cx, cy, cx, cy + ch, this.colCaret, 1);
+        // IME 组合窗跟随光标（桌面端由系统画候选窗）。
+        try {
+            Ime.SetCaret(cx, cy + ch);
+        } catch (Exception ex) {
+            this.clipError = ex.Message;
+        }
     }
 
     // ---- 命令分发（壳层 Gui 胶水，语义全在 DocCommander）----
@@ -683,10 +1083,17 @@ public class DocShell : Control {
     // 菜单/工具栏统一入口：headless 分发 + 状态栏反馈 + 换档/退出胶水
     // + W8 文件选择器浮层（overlay=4 打开 / 5 另存为）。
     public void RunCommand(string id) {
+        if (id == ShellCmd.EditPaste) {
+            this.commands.clipboardIn = this.ReadClipboard();
+        }
         CmdResult r = this.commands.Run(this.state, id);
         if (!r.handled) { return; }
+        if (r.clipboardOut != null && r.clipboardOut != "") {
+            this.WriteClipboard(r.clipboardOut);
+        }
         if (r.status != null && r.status != "") { this.statusText = r.status; }
         if (r.rebindNew) { this.RebindDocument(); }
+        if (r.changed) { this.RecomputeLayout(this.layoutFont); }
         if (r.exit) {
             this.pendingExit = true;
             App appExit = this.App;
@@ -696,6 +1103,30 @@ public class DocShell : Control {
         else if (r.overlay == 5) { this.ShowFilePicker(true); }
         App app = this.App;
         if (app != null) { app.RequestRedraw(); }
+    }
+
+    // 读剪贴板（系统剪贴板优先；无平台壳时退回窗体内缓冲）。
+    public string ReadClipboard() {
+        try {
+            string s = Clipboard.GetText();
+            if (s != null && s != "") {
+                this.clipBuffer = s;
+                return s;
+            }
+        } catch (Exception ex) {
+            this.clipError = ex.Message;
+        }
+        return this.clipBuffer;
+    }
+
+    // 写剪贴板（系统剪贴板 + 窗体内缓冲）。
+    public void WriteClipboard(string s) {
+        this.clipBuffer = s == null ? "" : s;
+        try {
+            Clipboard.SetText(this.clipBuffer);
+        } catch (Exception ex) {
+            this.clipError = ex.Message;
+        }
     }
 
     // ---- W8：文件选择器（打开/另存为统一浮层）----

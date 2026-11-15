@@ -1,0 +1,261 @@
+using System;
+using System.Collections.Generic;
+using Office;
+using Office.TextLayout;
+using Gui;
+
+namespace Office.UI;
+
+// 光标 ↔ 像素映射（W12 Gui 接线；TextLayout 只出"行事实"，无命中测试 API，
+// 故命中/光标 x 映射在 UI 层自建）。
+//
+// 度量口径与排版引擎一致（否则光标会与文字错位）：
+//   - 逐码点 advance = Canvas.MeasureText(单码点, 像素字号)（M0-5 实证逐码点
+//     可加，差 0px）；
+//   - tab 按"下一制表位"步进（与 LineBreaker 同式：默认 8×空格宽）；
+//   - 两端对齐行按空格分摊附加宽（LayoutLine.spaceExtra）。
+//
+// 坐标口径：全部相对**排版盒原点**（盒 = 页面内容区左上角），与 LayoutLine
+// 的 startX/baselineY 同源——渲染时统一加页面原点。
+//
+// 无窗口可用：Canvas 的度量是静态度量（控制台可测），故探针可 headless 断言
+// 命中/光标映射的往返一致性。
+public class DocCaretMap {
+    // 全部行（跨页，顺序 = 版面顺序）。
+    public List<LayoutLine> lines;
+    // 段文本（码点口径源；与 lines 的 paragraphIndex 对齐）。
+    public List<string> paraTexts;
+    // 段行距系数（与 lines 的 paragraphIndex 对齐；≤0 按 1.0）。
+    public List<double> paraSpacing;
+    // 像素字号（布局所用）。
+    public int fontPx;
+    // 纵向度量（ascent/descent/lineGap，像素）。
+    public double ascent;
+    public double descent;
+    public double lineGap;
+
+    public DocCaretMap() {
+        this.lines = new List<LayoutLine>();
+        this.paraTexts = new List<string>();
+        this.paraSpacing = new List<double>();
+        this.fontPx = 16;
+        this.ascent = 0.0;
+        this.descent = 0.0;
+        this.lineGap = 0.0;
+    }
+
+    // 重建映射（布局事实变化后调用）。
+    public void Build(List<LayoutLine> allLines, List<string> texts,
+        List<double> spacing, int pxFont) {
+        this.lines = new List<LayoutLine>();
+        if (allLines != null) {
+            for (int i = 0; i < allLines.Count; i = i + 1) {
+                this.lines.Add(allLines[i]);
+            }
+        }
+        this.paraTexts = new List<string>();
+        if (texts != null) {
+            for (int i = 0; i < texts.Count; i = i + 1) {
+                this.paraTexts.Add(texts[i]);
+            }
+        }
+        this.paraSpacing = new List<double>();
+        if (spacing != null) {
+            for (int i = 0; i < spacing.Count; i = i + 1) {
+                this.paraSpacing.Add(spacing[i]);
+            }
+        }
+        this.fontPx = pxFont;
+        this.ascent = Canvas.FontAscent(pxFont);
+        this.descent = Canvas.FontHeight(pxFont) - Canvas.FontAscent(pxFont);
+        this.lineGap = 0.0;
+    }
+
+    public int LineCount() { return this.lines.Count; }
+
+    // 段文本（越界返回 ""）。
+    public string ParaText(int para) {
+        if (para < 0 || para >= this.paraTexts.Count) { return ""; }
+        string s = this.paraTexts[para];
+        if (s == null) { return ""; }
+        return s;
+    }
+
+    // 行顶（盒内 y）= 基线 − ascent。
+    public double LineTop(int i) {
+        if (i < 0 || i >= this.lines.Count) { return 0.0; }
+        return this.lines[i].baselineY - this.ascent;
+    }
+
+    // 行进距（按该行所在段的行距系数）。
+    public double LineAdvance(int i) {
+        if (i < 0 || i >= this.lines.Count) { return this.ascent + this.descent; }
+        int para = this.lines[i].paragraphIndex;
+        double factor = 1.0;
+        if (para >= 0 && para < this.paraSpacing.Count) {
+            factor = this.paraSpacing[para];
+        }
+        if (factor <= 0.0) { factor = 1.0; }
+        return (this.ascent + this.descent + this.lineGap) * factor;
+    }
+
+    // 行底（盒内 y）。
+    public double LineBottom(int i) { return this.LineTop(i) + this.LineAdvance(i); }
+
+    // y → 行号（超出上下界则钳到首/末行；无行返回 -1）。
+    public int LineAtY(double y) {
+        int n = this.lines.Count;
+        if (n == 0) { return 0 - 1; }
+        int last = 0;
+        for (int i = 0; i < n; i = i + 1) {
+            double top = this.LineTop(i);
+            double bottom = this.LineBottom(i);
+            if (y < top) { return i == 0 ? 0 : i - 1; }
+            if (y < bottom) { return i; }
+            last = i;
+        }
+        return last;
+    }
+
+    // 光标所在行（段序 + 段内码点 → 行号；无行返回 -1）。
+    //
+    // 行归属口径：字节落在行内 [byteStart, byteEnd) → 该行；正好在行末且下一
+    // 行同段从该字节起 → 下一行（CJK 折行处：光标在下一行行首）；行末但下一
+    // 行起点更靠后（行尾空格被丢弃）→ 仍归本行行末。
+    public int LineOfCaret(int para, int cp) {
+        string txt = this.ParaText(para);
+        int b = DocCp.CpToByte(txt, cp);
+        int prev = 0 - 1;
+        int n = this.lines.Count;
+        for (int i = 0; i < n; i = i + 1) {
+            LayoutLine ln = this.lines[i];
+            if (ln.paragraphIndex != para) { continue; }
+            if (b < ln.byteStart) {
+                return prev >= 0 ? prev : i;
+            }
+            if (b < ln.byteEnd) { return i; }
+            if (b == ln.byteEnd) {
+                int nxt = this.NextLineOfPara(i);
+                if (nxt >= 0 && this.lines[nxt].byteStart == b) { return nxt; }
+                return i;
+            }
+            prev = i;
+        }
+        return prev;
+    }
+
+    // 下一条同段行（无则 -1）。
+    int NextLineOfPara(int lineIdx) {
+        int para = this.lines[lineIdx].paragraphIndex;
+        for (int i = lineIdx + 1; i < this.lines.Count; i = i + 1) {
+            if (this.lines[i].paragraphIndex != para) { continue; }
+            return i;
+        }
+        return 0 - 1;
+    }
+
+    // 光标 x（盒内坐标；行号 -1 或段不存在 → 0）。
+    public double CaretX(int lineIdx, int para, int cp) {
+        if (lineIdx < 0 || lineIdx >= this.lines.Count) { return 0.0; }
+        LayoutLine ln = this.lines[lineIdx];
+        string txt = this.ParaText(para);
+        int b = DocCp.CpToByte(txt, cp);
+        return ln.startX + this.WidthToByte(lineIdx, para, b);
+    }
+
+    // 行内 x → 段内码点（就近吸附：落在码点前半 → 停在其前）。
+    public int CpAtX(int lineIdx, int para, double x) {
+        if (lineIdx < 0 || lineIdx >= this.lines.Count) { return 0; }
+        LayoutLine ln = this.lines[lineIdx];
+        string txt = this.ParaText(para);
+        double target = x - ln.startX;
+        if (target <= 0.0) { return this.CpOfByte(txt, ln.byteStart); }
+        int baseCp = this.CpOfByte(txt, ln.byteStart);
+        double tabStep = this.TabStep();
+        double w = 0.0;
+        int i = ln.byteStart;
+        int n = 0;
+        int[] cpBuf = new int[1];
+        while (i < ln.byteEnd && i < txt.Length) {
+            int used = Encoding.DecodeCodePoint(txt, i, cpBuf);
+            if (used <= 0) { break; }
+            int cp = cpBuf[0];
+            double adv = this.AdvanceOf(cp, w, ln, tabStep);
+            if (target <= w + adv / 2.0) { return baseCp + n; }
+            w = w + adv;
+            i = i + used;
+            n = n + 1;
+        }
+        return baseCp + n;
+    }
+
+    // 命中测试：盒内坐标 → {段序, 码点}（无行返回 {-1, 0}）。
+    public int[] HitTest(double x, double y) {
+        int lineIdx = this.LineAtY(y);
+        if (lineIdx < 0) { return new int[] { 0 - 1, 0 }; }
+        int para = this.lines[lineIdx].paragraphIndex;
+        int cp = this.CpAtX(lineIdx, para, x);
+        return new int[] { para, cp };
+    }
+
+    // 行起点到指定字节的宽度（盒内相对宽；tab/两端对齐按引擎口径）。
+    double WidthToByte(int lineIdx, int para, int byteOff) {
+        LayoutLine ln = this.lines[lineIdx];
+        string txt = this.ParaText(para);
+        int b0 = ln.byteStart;
+        int b1 = ln.byteEnd;
+        if (byteOff <= b0) { return 0.0; }
+        if (byteOff > b1) { byteOff = b1; }
+        double tabStep = this.TabStep();
+        double w = 0.0;
+        int i = b0;
+        int[] cpBuf = new int[1];
+        while (i < byteOff && i < txt.Length) {
+            int used = Encoding.DecodeCodePoint(txt, i, cpBuf);
+            if (used <= 0) { break; }
+            int cp = cpBuf[0];
+            w = w + this.AdvanceOf(cp, w, ln, tabStep);
+            i = i + used;
+        }
+        return w;
+    }
+
+    // 单码点 advance（tab 按制表位；两端对齐空格附加 spaceExtra）。
+    double AdvanceOf(int cp, double curWidth, LayoutLine ln, double tabStep) {
+        if (cp == 9) {
+            double stop = (Math.Floor(curWidth / tabStep) + 1.0) * tabStep;
+            return stop - curWidth;
+        }
+        if (cp == 10 || cp == 13) { return 0.0; }
+        double adv = Canvas.MeasureText(Encoding.Utf8FromCodePoint(cp), this.fontPx);
+        if (cp == 32 && ln.spaceExtra > 0.0) { adv = adv + ln.spaceExtra; }
+        return adv;
+    }
+
+    // 制表位步进（默认 8×空格宽——与 LineBreaker 同口径）。
+    double TabStep() {
+        double space = Canvas.MeasureText(" ", this.fontPx);
+        if (space <= 0.0) { space = 1.0; }
+        return space * 8.0;
+    }
+
+    // 段内字节偏移 → 码点序号（按本映射的段文本）。
+    public int CpOfByteInPara(int para, int byteOff) {
+        return this.CpOfByte(this.ParaText(para), byteOff);
+    }
+
+    // 字节偏移 → 码点序号（字节须在码点边界）。
+    public int CpOfByte(string txt, int byteOff) {
+        if (txt == null || txt.Length == 0) { return 0; }
+        int n = 0;
+        int i = 0;
+        int[] cpBuf = new int[1];
+        while (i < byteOff && i < txt.Length) {
+            int used = Encoding.DecodeCodePoint(txt, i, cpBuf);
+            if (used <= 0) { break; }
+            n = n + 1;
+            i = i + used;
+        }
+        return n;
+    }
+}

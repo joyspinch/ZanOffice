@@ -409,8 +409,8 @@ void   RunCommand(string id)       // 菜单/工具栏统一入口 → DocComman
 | 文件(F) | 保存（Ctrl+S） | file.save | 已接 | `DocxWriter.SaveFile`（路径写死：原路径或 untitled.docx） |
 | 文件(F) | 另存为 | file.saveas | 已接 | 派生"<原名>-副本.docx"（选择器 W8） |
 | 文件(F) | 退出 | file.exit | 已接 | `pendingExit` + `app.RequestClose()` |
-| 开始(H) | 粘贴/剪切/复制（Ctrl+V/X/C） | edit.paste/cut/copy | **占位** | 文字编辑模型 W8 后置 |
-| 开始(H) | 加粗/斜体/下划线（Ctrl+B/I/U） | doc.format.bold/italic/underline | **占位** | run 级格式编辑模型未建（TODO） |
+| 开始(H) | 粘贴/剪切/复制（Ctrl+V/X/C） | edit.paste/cut/copy | 已接 | `DocEditModel.PasteText/CutText/CopyText`（选区文本经 `clipboardOut` 交宿主写系统剪贴板；纯文本，富文本缺口同表格） |
+| 开始(H) | 加粗/斜体/下划线（Ctrl+B/I/U） | doc.format.bold/italic/underline | 已接 | `DocEditModel.ToggleBold/Italic/Underline`（有选区 = 直接改 run 格式，再按一次取消；无选区 = 设待输入格式，新输入继承） |
 | 开始(H) | 样式 | doc.home.style | **占位** | 样式应用模型未建（TODO） |
 | 插入(I) | 图片/表格/页码 | doc.insert.picture/table/pagenum | **占位** | 插入命令层未建（TODO） |
 | 布局(L) | 页边距/纸张方向/分页符 | doc.layout.margin/orient/pagebreak | **占位** | 页面设置编辑未建（TODO） |
@@ -419,10 +419,40 @@ void   RunCommand(string id)       // 菜单/工具栏统一入口 → DocComman
 | 审阅(U) | 字数统计 | doc.review.wordcount | 已接 | `DocPipeline.CountChars`（非空白码点）→ 状态栏反馈 |
 | 视图(V) | 页面视图 | doc.view.pageview | **占位** | 视图切换 v1 只有页面视图（TODO：Web 版式/阅读版式） |
 | 视图(V) | 缩放 | view.zoom | **占位** | 缩放模型未建（与表格同口径 TODO） |
-| 工具栏 | 新建/打开/保存 | file.new/open/save | 已接/占位/已接 | 同菜单（打开占位，点击给"未实现"反馈） |
-| 工具栏 | 撤销/重做 | edit.undo/redo | **占位** | 文字撤销域未建（TODO） |
-| 工具栏 | 加粗/斜体/下划线 | doc.format.* | **占位** | 同开始菜单 |
-| 工具栏 | 左对齐/居中/右对齐 | doc.align.left/center/right | **占位** | 段落对齐编辑未建（渲染已按 jc 映射，只读） |
+| 工具栏 | 新建/打开/保存 | file.new/open/save | 已接/已接/已接 | 同菜单（W8 起打开走文件选择器浮层） |
+| 工具栏 | 撤销/重做 | edit.undo/redo | 已接 | `DocEditModel.Undo/Redo`（快照式撤销域：一个编辑动作一个快照；连续键入合并为一个撤销单位） |
+| 工具栏 | 加粗/斜体/下划线 | doc.format.* | 已接 | 同开始菜单 |
+| 工具栏 | 左对齐/居中/右对齐 | doc.align.left/center/right | 已接 | `DocEditModel.SetAlign`（选区覆盖的所有段；否则光标所在段 → 写段落直接格式 jc） |
+
+### W12 文字编辑模型与光标映射（DocEdit.zan / DocCaret.zan）
+
+文字窗体的编辑语义分两层：**模型层 headless**（`DocEditModel`，零 Gui 依赖，
+探针可直构断言）+ **映射层**（`DocCaretMap`，像素 ↔ 码点，UI 层自建）。
+
+| 类型 | 形态 | 职责 |
+|---|---|---|
+| `DocCp` | static（headless） | 码点工具：`CpLen`/`CpToByte`/`CpSlice`（UTF-8 字节串 ↔ 码点偏移） |
+| `DocEditModel` | class（headless） | 编辑状态机：`doc` + 光标（段序 + 段内**码点**）+ 选区锚 + `pendingFmt` + 脏标 + 撤销/重做栈。动作：插入/退格/前删/分段/并段/删选区/复制/剪切/粘贴/加粗斜体下划线/段落对齐/全选/光标移动。撤销粒度 = 一个编辑动作一个快照；连续键入经 `MergeIfTyping` 合并为一个撤销单位（Word 口径） |
+| `DocCaretMap` | class（Gui 依赖仅 `Canvas` 静态度量） | 像素 ↔ 码点映射：行带（`LineAtY`）、光标 x（`CaretX`）、行内 x → 码点（`CpAtX`，就近吸附）、命中测试（`HitTest`）、光标所在行（`LineOfCaret`）。度量口径与排版引擎一致（逐码点 `Canvas.MeasureText`、tab 按制表位、两端对齐空格附加 `spaceExtra`） |
+
+**口径与边界**
+
+- 光标位置 = （段落序号, 段内码点）。段序 = `DocDocument.blocks` 里 `DocParagraph`
+  的出现次序（表格块不进编辑，v1）。
+- **两套码点空间**：模型码点空间 = 段内 run 文本码点；布局码点空间 =
+  `DocText.ParaText`（段内软换行 `<w:br/>` 占一个 `"\n"`）。二者经
+  `DocEditModel.LayoutCpOf`/`ModelCpOf` 精确换算——光标映射与复制都走换算，
+  故带软换行的段落光标不错位、复制不丢换行。段内边界（模型 cp 落在两个 run
+  之间）映射到**下一个 run 文本起点**（= 换行占位之后），与编辑插入点一致。
+- 插入落在 run 中间 → **劈开**该 run（左右各一段同格式），新 run 继承光标处
+  格式（除非有 `pendingFmt`）。
+- 撤销 = 快照式（段落块结构 + run 文本/格式 + 光标），上限 200 步；`Undo`
+  后 `dirty=true`（v1 不区分"撤销回初始态"）。
+- 选区格式切换为覆盖式：选区整体已带该格式 → 再按一次取消（Office 口径）。
+- **TextLayout 无命中测试 API**（引擎只出"行事实"），故命中/光标 x 映射在 UI
+  层自建（`DocCaretMap`）；表格块与图片 run 不参与命中（v1）。
+- 多页：排版事实覆盖全部页，但**渲染与光标只画第一页**（v1 渲染边界，见下）。
+- 纯文本剪贴板（富文本缺口同表格窗体 M0-10）。
 
 ## namespace Office.UI — 演示窗体骨架（PresShell，W7b）
 
@@ -564,12 +594,15 @@ void   RunCommand(string id)       // 菜单/工具栏统一入口 → PresComma
   - 填充色快捷固定单色（快捷黄 0xFFFFFF00，FormatPanel palette[0] 同源），
     色板下拉 v2。
 - **W7b 文字/演示窗体骨架（布局先完成、深度功能占位——调功能阶段的账）**：
-  - **文字窗体（DocShell）只读静态渲染**：无编辑缓冲/光标/选区（文字编辑
-    模型 W8 后置）；只排 DocParagraph 块——表格块、图片 run、编号定义
-    （numbering.xml）不排；run 级混排格式（加粗/字号/颜色/高亮）v1 不渲染
-    （整段统一墨色 16px，样式语义已在 DocStyles 备好）；run 级分页符
-    （DocBreakKind.Page）未拆段（ParaText 落 '\n'，页数提示为近似值）；
-    jc=distribute 按 Left 近似（TextLayout v1 边界同源）。
+  - **文字窗体（DocShell）已可编辑（W12）**：光标/选区/键入/撤销/格式/对齐
+    已接（见上节 W12 文字编辑模型与光标映射）。剩余只读项：只排 DocParagraph
+    块——表格块、图片 run、编号定义（numbering.xml）不排；run 级混排格式
+    （字号/颜色/高亮）v1 不渲染（整段统一墨色 16px，样式语义已在 DocStyles
+    备好）；run 级分页符（DocBreakKind.Page）未拆段（ParaText 落 '\n'，页数
+    提示为近似值）；jc=distribute 按 Left 近似（TextLayout v1 边界同源）。
+  - **多页只渲染第一页**：排版事实覆盖全部页（页数提示准确），但页面画布与
+    光标/选区高亮只画第一页——翻页/滚动 v1 未建（光标在第二页时正文区不画
+    光标线）。
   - 页面 fit：页像素口径超窗等比缩小且字号随 fit 重排（resize 触发一次
     TextLayout 重排；缩放倍率 v1 无用户入口）。
   - **演示窗体（PresShell）形状描边渲染**：roundRect/任意 prstGeom 都按矩形
@@ -581,10 +614,11 @@ void   RunCommand(string id)       // 菜单/工具栏统一入口 → PresComma
     （不解码媒体字节）。
   - 缩略图 v1 无滚动（页数超出可视高度截断）、无拖拽重排；切页点击为唯一
     交互。
-  - 两窗体撤销域/剪贴板/查找替换/对话框全部未建（菜单占位灰显 + "未实现"
+  - 演示窗体撤销域/剪贴板/查找替换/对话框未建（菜单占位灰显 + "未实现"
     反馈，与表格口径一致）；保存路径写死派生（选择器 W8 接 FilePicker 后
-    统一替换）。
-  - 文字/演示窗体无键盘路由（无输入控件；Ctrl 系快捷键 W8 随编辑模型接线）。
+    统一替换）。文字窗体的撤销域与剪贴板已建（W12）。
+  - 文字窗体已接键盘路由（W12：字符输入 WM_CHAR + 键位 + Ctrl 族快捷键）；
+    演示窗体仍无键盘路由（无输入控件；Ctrl 系快捷键随演示编辑模型接线）。
 - 结构命令（插入/删除行列）后公式引用不随移（Core 未做引用翻译，UI 撤销后
   全量重算保证缓存一致；引用翻译属 Core M2 扩展位）。
 - 公式栏编辑期间无单元格实时预览；公式栏有未提交内容时切换选区将静默丢弃
