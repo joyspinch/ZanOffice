@@ -1,0 +1,702 @@
+using System;
+using System.Collections.Generic;
+using Office;
+using Office.Commands;
+using Office.Pptx;
+using Gui;
+using Gui.Backend;
+
+namespace Office.UI;
+
+// ---- W7b 演示窗体骨架（PPT 型）----
+//
+// 消费 W7a OfficeShell 壳层：菜单条/工具条用 ShellMenuBar/ShellToolBar，
+// 菜单树/命令 id 用 ShellMenu（PresMenus/PresCmd，headless），命令语义在
+// PresCommander（headless，本文件）——Gui 依赖收敛在本文件（三栏布局绘制
+// + 幻灯片画布/缩略图 Canvas 直画）。布局先完成、深度功能全部占位
+// （能力映射表见 docs/API.md）。
+//
+// 渲染管线（只读静态渲染，v1）：
+//   PptxReader.Load → Presentation → 首张（活动）幻灯片形状清单
+//   → PptInherit.EffectiveXfrm/EffectiveTextBody（占位符两级回退唯一入口）
+//   → EMU → 画布 px 等比映射 → 形状描边（矩形/椭圆/线）+ 文本框文字。
+// 左栏缩略图 v1 只画"第 N 页"占位块（点击切换活动页）；右栏属性占位。
+//
+// ARC 纪律：菜单/工具条事件经 PresShellSink（weak 背向引用宿主）接线；
+// 状态全部实例级，无包级 static。
+public class PresShellSink {
+    weak PresShell owner;
+
+    public PresShellSink(PresShell s) {
+        this.owner = s;
+    }
+
+    public void Run(string id) {
+        PresShell sh = this.owner;
+        if (sh != null) { sh.RunCommand(id); }
+    }
+}
+
+// 演示窗体文档状态（headless，探针可直构）：PptxReader 产物 + 活动页。
+public class PresDocState {
+    public Presentation pres;      // 失败时 = 空 16:9 演示（一页占位）
+    public bool loadOk;
+    public string loadError;       // "阶段: 细节"；"" = 成功
+    public string filePath;
+    public int slideIndex;         // 活动页（0 起）
+
+    public PresDocState() {
+        this.pres = new Presentation();
+        this.pres.AddSlide();
+        this.loadOk = false;
+        this.loadError = "";
+        this.filePath = null;
+        this.slideIndex = 0;
+    }
+}
+
+// 演示窗体命令中心（headless，零 Gui 依赖——对齐 ShellCommandCenter 口径）。
+// 已接：file.new/file.save/file.saveas/file.exit；占位（编辑/放映模型
+// W8 后置）：其余全部灰显项 → NotImplemented 反馈。
+public class PresCommander {
+    public MenuBarModel menus;     // 占位反馈取项标签用（可空）
+
+    public PresCommander() {
+        this.menus = null;
+    }
+
+    public CmdResult Run(PresDocState state, string id) {
+        if (id == null) { return CmdResult.Of(false, ""); }
+        if (id == ShellCmd.FileNew) { return this.NewDocument(state); }
+        if (id == ShellCmd.FileOpen) { return this.NotImplemented(id); }
+        if (id == ShellCmd.FileSave) { return this.Save(state, false); }
+        if (id == ShellCmd.FileSaveAs) { return this.Save(state, true); }
+        if (id == ShellCmd.FileExit) {
+            CmdResult ex = CmdResult.Of(true, "");
+            ex.exit = true;
+            return ex;
+        }
+        if (id == ShellCmd.HelpAbout) {
+            return CmdResult.Of(true,
+                "Zan Office 演示 — Pptx 引擎（W2d）+ OfficeShell 壳层（W7）");
+        }
+        if (id == ShellCmd.EditUndo || id == ShellCmd.EditRedo
+            || id == ShellCmd.EditCut || id == ShellCmd.EditCopy
+            || id == ShellCmd.EditPaste || id == ShellCmd.ViewZoom
+            || id == PresCmd.NewSlide || id == PresCmd.TextBox
+            || id == PresCmd.Shape || id == PresCmd.InsertPicture
+            || id == PresCmd.InsertTable || id == PresCmd.InsertChart
+            || id == PresCmd.DesignTheme || id == PresCmd.DesignPageSetup
+            || id == PresCmd.TransEffect || id == PresCmd.TransSound
+            || id == PresCmd.ShowBegin || id == PresCmd.ShowCurrent
+            || id == PresCmd.ShowSetup || id == PresCmd.ViewNormal) {
+            return this.NotImplemented(id);
+        }
+        CmdResult unknown = CmdResult.Of(false, "未知命令 " + id);
+        unknown.handled = false;
+        return unknown;
+    }
+
+    // 新建：换空演示（16:9 默认页面 + 一张占位空页），壳层重挂。
+    public CmdResult NewDocument(PresDocState state) {
+        Presentation p = new Presentation();
+        p.AddSlide();
+        state.pres = p;
+        state.filePath = null;
+        state.loadOk = true;
+        state.loadError = "";
+        state.slideIndex = 0;
+        CmdResult r = CmdResult.Of(true, "已新建（未命名演示文稿）");
+        r.rebindNew = true;
+        r.changed = true;
+        return r;
+    }
+
+    // 保存：当前路径（无路径落 untitled.pptx）；另存为派生"<原名>-副本.pptx"。
+    // v1 无文件选择器（M0-10 同族缺口），路径写死派生——见能力映射表。
+    public CmdResult Save(PresDocState state, bool saveAs) {
+        string path = state.filePath;
+        if (path == null || path == "") { path = "untitled.pptx"; }
+        if (saveAs) {
+            string derived = DocPipeline.DerivePath(path);
+            if (derived != "") { path = derived; }
+        }
+        PptxWriter w = new PptxWriter();
+        if (w.SaveFile(state.pres, path)) {
+            return CmdResult.Of(true, "已保存 " + path);
+        }
+        return CmdResult.Of(false, "保存失败：" + w.error);
+    }
+
+    // 占位反馈（与表格 NotImplemented 同文案口径）。
+    public CmdResult NotImplemented(string id) {
+        string label = "";
+        if (this.menus != null) {
+            MenuItem it = this.menus.FindItem(id);
+            if (it != null && it.label != null) { label = it.label; }
+        }
+        string status = label == "" ? "未实现（W7 布局波次占位项）"
+            : "未实现：" + label + "（W7 布局波次占位项）";
+        return CmdResult.Of(true, status);
+    }
+}
+
+// 幻灯片形状渲染事实（headless 纯几何，探针可断言）：EMU → 画布 px 等比
+// 映射后的形状盒 + 文本段落 + 字号。
+public class PresShapeView {
+    public int kind;               // 0=矩形 1=椭圆 2=线 3=其它几何→矩形近似
+    public int x;                  // 画布相对 px
+    public int y;
+    public int w;
+    public int h;
+    public List<string> texts;     // txBody 每段一行（PlainText；br 记 '\n'）
+    public int fontPx;             // 文本像素字号（sz 缺省 18pt）
+    public string anchor;          // bodyPr anchor 原文（""/t/ctr/b）
+
+    public PresShapeView() {
+        this.kind = 0;
+        this.x = 0;
+        this.y = 0;
+        this.w = 0;
+        this.h = 0;
+        this.texts = new List<string>();
+        this.fontPx = 14;
+        this.anchor = "";
+    }
+
+    public bool HasText() { return this.texts.Count > 0; }
+}
+
+// 演示渲染几何（headless 纯函数：幻灯片 → 画布形状清单）。
+// 有效 xfrm/txBody 一律走 PptInherit（占位符两级回退唯一入口，Pptx 对接口径）；
+// 占位符链上无 xfrm 的形状不可定位 → 跳过（对接提示 #4）。
+public static class PresLayout {
+    // 画布等比 fit：幻灯片 EMU 页面 → 区域内居中的最大 16:9-ish 矩形。
+    public static void FitCanvas(int areaX, int areaY, int areaW, int areaH,
+        double slideWEmu, double slideHEmu,
+        out int cx, out int cy, out int cw, out int ch) {
+        double wEmu = slideWEmu;
+        double hEmu = slideHEmu;
+        if (wEmu <= 0 || hEmu <= 0) {
+            wEmu = 12192000;
+            hEmu = 6858000;        // 16:9 缺省
+        }
+        double aspect = wEmu / hEmu;
+        int w = areaW;
+        int h = (int)(w / aspect);
+        if (h > areaH) {
+            h = areaH;
+            w = (int)(h * aspect);
+        }
+        if (w < 1) { w = 1; }
+        if (h < 1) { h = 1; }
+        cx = areaX + (areaW - w) / 2;
+        cy = areaY + (areaH - h) / 2;
+        cw = w;
+        ch = h;
+    }
+
+    // 形状清单（画布相对 px）：prstGeom 分型（rect/roundRect→矩形、ellipse→
+    // 椭圆、line→线、缺省→矩形、其它→矩形近似）；txBody 段落文本 + 字号
+    // （首个已设 sz 的 run 定字号，全段同字号——v1 简化）。
+    public static List<PresShapeView> ShapeViews(Presentation pres, Slide slide,
+        int cx, int cy, int cw, int ch) {
+        List<PresShapeView> views = new List<PresShapeView>();
+        if (pres == null || slide == null || cw <= 0) { return views; }
+        double pxPerEmu = cw / (double)pres.slideW;
+        double pxPerPt = cw / (pres.slideW / Units.EmuPerPoint);
+        int n = slide.shapes.Count;
+        for (int i = 0; i < n; i = i + 1) {
+            PptShape sp = slide.shapes[i];
+            PptXfrm xf = PptInherit.EffectiveXfrm(pres, slide, sp);
+            if (xf == null) { continue; }       // 不可定位 → 跳过
+            PresShapeView v = new PresShapeView();
+            v.x = cx + Units.RoundHalfUp(xf.x * pxPerEmu);
+            v.y = cy + Units.RoundHalfUp(xf.y * pxPerEmu);
+            v.w = Units.RoundHalfUp(xf.cx * pxPerEmu);
+            v.h = Units.RoundHalfUp(xf.cy * pxPerEmu);
+            if (v.w < 1) { v.w = 1; }
+            if (v.h < 0) { v.h = 0; }
+            v.kind = PresLayout.KindOf(sp.prstGeom);
+            PptTextBody tb = PptInherit.EffectiveTextBody(pres, slide, sp);
+            if (tb != null && tb.paras.Count > 0) {
+                v.anchor = tb.anchor == null ? "" : tb.anchor;
+                int sz = 0;
+                for (int k = 0; k < tb.paras.Count && sz == 0; k = k + 1) {
+                    PptParagraph para = tb.paras[k];
+                    for (int r = 0; r < para.runs.Count; r = r + 1) {
+                        PptRun run = para.runs[r];
+                        if (run.isBr) { continue; }
+                        if (run.runFormat != null && run.runFormat.sz > 0) {
+                            sz = run.runFormat.sz;
+                            break;
+                        }
+                    }
+                }
+                double pt = sz > 0 ? sz / 100.0 : 18.0;   // 缺省 18pt
+                int fpx = Units.RoundHalfUp(pt * pxPerPt);
+                if (fpx < 8) { fpx = 8; }
+                if (fpx > 120) { fpx = 120; }
+                v.fontPx = fpx;
+                for (int k = 0; k < tb.paras.Count; k = k + 1) {
+                    v.texts.Add(tb.paras[k].PlainText());
+                }
+            }
+            views.Add(v);
+        }
+        return views;
+    }
+
+    // prstGeom 原文 → 描边分型。
+    public static int KindOf(string prstGeom) {
+        string g = prstGeom;
+        if (g == null) { g = ""; }
+        if (g == "ellipse") { return 1; }
+        if (g == "line") { return 2; }
+        return 0;    // rect/roundRect/缺省/其它 → 矩形描边（roundRect 近似直角）
+    }
+}
+
+// 演示窗体外壳（app.rootControl 借根，W7b）：
+// 菜单条（ShellMenuBar + PresMenus.BuildDefaults，PPT 惯例七菜单）
+// + 工具条（ShellToolBar + PresMenus.BuildToolbar）
+// + 三栏布局：左幻灯片缩略图栏（"第 N 页"占位块列表，点击切页）
+//   / 中央幻灯片画布（16:9 白底等比 + 形状描边 + 文本框文字）
+//   / 右侧属性占位栏
+// + 底部状态栏（幻灯片序号 / 放映占位 / 反馈）。
+// 布局每帧手工摆位；指针路由经借根覆写（v1 正文只读，缩略图可点切页）。
+public class PresShell : Control {
+    public PresDocState state;
+    public PresCommander commands;
+    public ShellMenuBar menuBar;
+    public ShellToolBar toolBar;
+    // 最近反馈文案（状态栏）。
+    public string statusText;
+    // file.exit → 宿主退出（headless 探针断言位；实窗直接 RequestClose）。
+    public bool pendingExit;
+
+    // 布局基数（Frame 时按 DPI 缩放）。
+    public int menuBase;
+    public int toolBase;
+    public int statusBase;
+    public int leftBase;
+    public int rightBase;
+    public int menuH;
+    public int toolH;
+    public int statusH;
+    public int leftW;
+    public int rightW;
+
+    // 文档面色板（恒浅色，W3 口径——不随主题变暗）。
+    public int colSurround = 0xFF8E9094;   // 画布区衬底灰
+    public int colShadow = 0xFF6A6C70;     // 页面阴影
+    public int colPageBg = 0xFFFFFFFF;
+    public int colPageBorder = 0xFFABADB0;
+    public int colStrip = 0xFF9C9EA2;      // 缩略图栏底
+    public int colShapeLine = 0xFF2E75B6;  // 形状描边（Office 蓝灰）
+    public int colInk = 0xFF333333;        // 文本框墨色
+    public int colHint = 0xFF8F939A;       // 空页提示
+
+    // 画布/缩略图几何（Frame 写入，OnPaint/命中同源）。
+    int bodyY;
+    int bodyH;                             // 内容区高（菜单+工具之下、状态栏之上）
+    int thumbX;                            // 左栏内容起点（缩略图块）
+    int thumbY;
+    int thumbW;
+    int thumbH;
+    int thumbGap;
+    int canvasX;                           // 中央画布区（衬底区）
+    int canvasY;
+    int canvasW;
+    int canvasH;
+    int slideX;                            // 幻灯片白页（等比 fit 后）
+    int slideY;
+    int slideW;
+    int slideH;
+    List<PresShapeView> views;             // 活动页形状清单（Frame 重建）
+    bool firstFrame;
+
+    public PresShell(string path) {
+        this.InitControl("presshell");
+        this.state = new PresDocState();
+        this.commands = new PresCommander();
+        this.statusText = "";
+        this.pendingExit = false;
+        this.menuBase = 24;
+        this.toolBase = 28;
+        this.statusBase = 24;
+        this.leftBase = 176;
+        this.rightBase = 200;
+        this.menuH = 24;
+        this.toolH = 28;
+        this.statusH = 24;
+        this.leftW = 176;
+        this.rightW = 200;
+        this.views = new List<PresShapeView>();
+        this.firstFrame = true;
+        this.wiresOwnEvents = true;
+        // 壳层件（W7a 消费）：菜单树/工具条 PPT 惯例；事件经 weak relay
+        // 转宿主 RunCommand（ARC：壳→sink→委托→relay→(weak)壳 无环）。
+        PresShellSink sink = new PresShellSink(this);
+        this.menuBar = new ShellMenuBar(PresMenus.BuildDefaults(),
+            new ShellCmdSink(new ShellCmdAction(sink.Run)));
+        this.commands.menus = this.menuBar.model;
+        this.toolBar = new ShellToolBar(PresMenus.BuildToolbar(),
+            new ShellCmdSink(new ShellCmdAction(sink.Run)));
+        if (path != null && path != "") { this.LoadFile(path); }
+    }
+
+    public override string Kind() { return "PresShell"; }
+
+    // ---- 打开/换档 ----
+
+    // 打开 pptx：成功 → 首张幻灯片形状描边渲染；失败 → 空白片 + 反馈。
+    // 调用方以 state.loadOk/loadError 判定（EditorDoc.OpenFile 同口径）。
+    public void LoadFile(string path) {
+        PresDocState st = this.state;
+        st.filePath = path;
+        st.loadOk = false;
+        st.loadError = "";
+        st.slideIndex = 0;
+        byte[] data = null;
+        try {
+            data = File.ReadAllBytes(path);
+        } catch (Exception ex) {
+            st.loadError = "io: " + ex.Message;
+        }
+        if (st.loadError == "") {
+            if (data == null) {
+                st.loadError = "io: 无法读取文件 " + path;
+            } else {
+                PptxReader reader = new PptxReader();
+                Presentation p = reader.Load(data);
+                if (p == null) {
+                    st.loadError = reader.error;
+                } else {
+                    st.pres = p;
+                    st.loadOk = true;
+                }
+            }
+        }
+        if (!st.loadOk) {
+            Presentation empty = new Presentation();
+            empty.AddSlide();
+            st.pres = empty;               // 失败 → 一张空白片
+            st.slideIndex = 0;
+        }
+        this.statusText = st.loadOk ? "已打开 " + path
+            : "打开失败：" + path + "（" + st.loadError + "）";
+    }
+
+    // 新建/换档：按当前 state 重挂（命令中心已换 state.pres）。
+    public void RebindDocument() {
+        this.state.slideIndex = 0;
+    }
+
+    // 活动页（越界回落第一页；空演示有占位页）。
+    public Slide ActiveSlide() {
+        Presentation p = this.state.pres;
+        if (p == null || p.SlideCount() == 0) { return null; }
+        int idx = this.state.slideIndex;
+        if (idx < 0 || idx >= p.SlideCount()) { idx = 0; }
+        return p.slides[idx];
+    }
+
+    // 切页（缩略图点击）：更新活动页 + 反馈。
+    public void SelectSlide(int index) {
+        Presentation p = this.state.pres;
+        if (p == null || index < 0 || index >= p.SlideCount()) { return; }
+        this.state.slideIndex = index;
+        this.statusText = "已切换到幻灯片 " + (index + 1).ToString();
+        App app = this.App;
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+    // ---- 每帧入口（app.RunLoop 的 body 调用）----
+
+    public void Frame(App app) {
+        this.UseApp(app);
+        int top = app.ContentTop();
+        int W = app.canvas.Width();
+        int H = app.canvas.Height();
+        int h = H - top;
+        if (h < 0) { h = 0; }
+        this.menuH = app.Scale(this.menuBase);
+        this.toolH = app.Scale(this.toolBase);
+        this.statusH = app.Scale(this.statusBase);
+        this.leftW = app.Scale(this.leftBase);
+        this.rightW = app.Scale(this.rightBase);
+        this.bx = 0;
+        this.by = top;
+        this.bw = W;
+        this.bh = h;
+        // 三栏几何：左缩略图栏 / 中央画布 / 右属性栏（状态栏之上）。
+        this.bodyY = top + this.menuH + this.toolH;
+        this.bodyH = h - this.menuH - this.toolH - this.statusH;
+        if (this.bodyH < 0) { this.bodyH = 0; }
+        int unit = app.Scale(1);
+        int pad = app.Scale(12);
+        this.thumbX = this.leftW + app.Scale(10);
+        this.thumbW = this.leftW - app.Scale(24);
+        if (this.thumbW < 40) { this.thumbW = 40; }
+        int stripInnerH = this.bodyH - pad * 2;
+        int n = this.state.pres == null ? 0 : this.state.pres.SlideCount();
+        if (n <= 0) { n = 1; }
+        // 缩略图块高按 16:9 估计（实际比例按页面设置在 OnPaint 修正）；
+        // 间距与块高在此统一算好（命中与绘制同源）。
+        double thAspect = this.ThumbAspect();
+        this.thumbH = (int)(this.thumbW / thAspect);
+        if (this.thumbH < 20) { this.thumbH = 20; }
+        this.thumbGap = app.Scale(12);
+        this.thumbY = this.bodyY + pad;
+        this.canvasX = this.leftW;
+        this.canvasY = this.bodyY;
+        this.canvasW = W - this.leftW - this.rightW;
+        this.canvasH = this.bodyH;
+        if (this.canvasW < 0) { this.canvasW = 0; }
+        // 幻灯片白页（画布区内等比 fit + 居中）。
+        double swEmu = this.state.pres == null ? 0 : this.state.pres.slideW;
+        double shEmu = this.state.pres == null ? 0 : this.state.pres.slideH;
+        int capX;
+        int capY;
+        int capW;
+        int capH;
+        PresLayout.FitCanvas(this.canvasX + pad, this.canvasY + pad,
+            this.canvasW - pad * 2, this.canvasH - pad * 2,
+            swEmu, shEmu, out capX, out capY, out capW, out capH);
+        this.slideX = capX;
+        this.slideY = capY;
+        this.slideW = capW;
+        this.slideH = capH;
+        // 活动页形状清单（几何变化/切页后重建；绘制与命中同源）。
+        Slide slide = this.ActiveSlide();
+        this.views = PresLayout.ShapeViews(this.state.pres, slide,
+            this.slideX, this.slideY, this.slideW, this.slideH);
+        this.MeasureTree(app);
+        this.RenderTree(app);
+        // 渲染次序：三栏/状态栏（OnPaint 已画）→ 工具条 → 菜单条最后画
+        // （下拉浮层压在全部内容之上）。
+        this.toolBar.Render(app, 0, top + this.menuH, W, this.toolH);
+        this.menuBar.Render(app, 0, top, W, this.menuH);
+        if (this.firstFrame) { this.firstFrame = false; }
+    }
+
+    // 缩略图块宽高比（随演示页面设置；缺省 16:9）。
+    double ThumbAspect() {
+        Presentation p = this.state.pres;
+        if (p != null && p.slideW > 0 && p.slideH > 0) {
+            return p.slideW / (double)p.slideH;
+        }
+        return 12192000.0 / 6858000.0;
+    }
+
+    // ---- 借根覆写：指针/焦点路由 ----
+
+    public override Control HitTest(int x, int y, int pointerType) {
+        if (!this.StyleVisible()) { return null; }
+        if (!this.ContainsPoint(x, y, pointerType)) { return null; }
+        // 菜单条（含下拉浮层/右键菜单）优先——浮层语义在最上层。
+        if (this.menuBar.HitAny(x, y) != 0) { return this.menuBar; }
+        if (this.toolBar.ContainsPoint(x, y, pointerType)) { return this.toolBar; }
+        return this;
+    }
+
+    public override Control FindInputFocus(App app) {
+        return null;    // v1 无输入控件
+    }
+
+    public override bool ContainsInputControl(Control control) {
+        return control == this;
+    }
+
+    public override bool ContainsHostedControl(Control control) {
+        return this.ContainsInputControl(control);
+    }
+
+    // ---- 绘制（三栏 + 状态栏；壳层件自绘）----
+
+    public override void OnPaint(App app) {
+        Canvas c = app.canvas;
+        Theme t = app.theme;
+        int x0 = this.bx;
+        int y0 = this.by;
+        int w = this.bw;
+        int h = this.bh;
+        int sfont = app.Scale(12);
+        if (sfont < 9) { sfont = 9; }
+        int unit = app.Scale(1);
+        // 中央画布区：衬底灰 + 幻灯片白页（阴影 + 描边）。
+        c.FillRect(this.canvasX, this.canvasY, this.canvasW, this.canvasH,
+            this.colSurround);
+        c.FillRect(this.slideX + 3, this.slideY + 3, this.slideW, this.slideH,
+            this.colShadow);
+        c.FillRect(this.slideX, this.slideY, this.slideW, this.slideH,
+            this.colPageBg);
+        c.DrawRect(this.slideX, this.slideY, this.slideW, this.slideH,
+            this.colPageBorder, 1);
+        // 形状描边渲染（矩形/椭圆/线）+ 文本框文字。
+        for (int i = 0; i < this.views.Count; i = i + 1) {
+            PresShapeView v = this.views[i];
+            if (v.kind == 2) {
+                // 线：对角线（flipH/flipV/rot v1 未建模——Pptx 边界）。
+                c.DrawLine(v.x, v.y, v.x + v.w, v.y + v.h,
+                    this.colShapeLine, 1);
+                continue;
+            }
+            if (v.kind == 1) {
+                this.PaintEllipse(c, v.x, v.y, v.w, v.h, this.colShapeLine);
+            } else {
+                c.DrawRect(v.x, v.y, v.w, v.h, this.colShapeLine, 1);
+            }
+            if (v.HasText()) { this.PaintShapeText(c, v, unit); }
+        }
+        // 空页提示（无形状时给方向）。
+        if (this.views.Count == 0) {
+            c.DrawTextCentered(this.slideX, this.slideY, this.slideW,
+                this.slideH, "（空幻灯片）", this.colHint, sfont);
+        }
+        // 左栏：缩略图占位块列表（"第 N 页"；点击切页）。
+        c.FillRect(x0, this.bodyY, this.leftW, this.bodyH, this.colStrip);
+        c.DrawLine(x0 + this.leftW, this.bodyY, x0 + this.leftW,
+            this.bodyY + this.bodyH, this.colPageBorder, 1);
+        Presentation pres = this.state.pres;
+        int count = pres == null ? 0 : pres.SlideCount();
+        int ty = this.thumbY;
+        for (int i = 0; i < count; i = i + 1) {
+            if (ty + this.thumbH > this.bodyY + this.bodyH) { break; }   // 溢出截断（v1 无滚动）
+            int tx = this.thumbX;
+            bool active = i == this.state.slideIndex;
+            c.FillRect(tx + 2, ty + 2, this.thumbW, this.thumbH,
+                this.colShadow);
+            c.FillRect(tx, ty, this.thumbW, this.thumbH, this.colPageBg);
+            if (active) {
+                c.DrawRect(tx, ty, this.thumbW, this.thumbH, t.primary, 2);
+            } else {
+                c.DrawRect(tx, ty, this.thumbW, this.thumbH,
+                    this.colPageBorder, 1);
+            }
+            c.DrawTextCentered(tx, ty, this.thumbW, this.thumbH,
+                "第 " + (i + 1).ToString() + " 页",
+                active ? t.primary : t.textSecondary, sfont);
+            ty = ty + this.thumbH + this.thumbGap;
+        }
+        // 右栏：属性占位面板（壳层主题色）。
+        int rx = x0 + w - this.rightW;
+        c.FillRect(rx, this.bodyY, this.rightW, this.bodyH, t.bgSecondary);
+        c.DrawLine(rx, this.bodyY, rx, this.bodyY + this.bodyH, t.divider, 1);
+        c.DrawText(rx + 12 * unit, this.bodyY + 10 * unit, "属性",
+            t.textSecondary, sfont);
+        c.DrawText(rx + 12 * unit, this.bodyY + 28 * unit, "（占位）",
+            t.textDisabled, sfont);
+        int barY = this.bodyY + 52 * unit;
+        for (int i = 0; i < 5; i = i + 1) {
+            int bw2 = this.rightW - 24 * unit - (i % 2) * 20 * unit;
+            c.FillRect(rx + 12 * unit, barY, bw2, app.Scale(10), t.divider);
+            barY = barY + app.Scale(24);
+        }
+        // 状态栏（底部：幻灯片序号 / 放映占位 / 反馈）。
+        int sy = y0 + h - this.statusH;
+        c.FillRect(x0, sy, w, this.statusH, t.bgSecondary);
+        c.DrawLine(x0, sy, x0 + w, sy, t.divider, 1);
+        string left = "幻灯片 " + (this.state.slideIndex + 1).ToString() + "/"
+            + (count > 0 ? count.ToString() : "1") + "  放映: 未实现（占位）";
+        if (this.statusText != null && this.statusText != "") {
+            left = left + "  |  " + this.statusText;
+        }
+        c.DrawText(x0 + 10, Canvas.CenterTextY(sy, this.statusH, sfont), left,
+            t.textSecondary, sfont);
+    }
+
+    // 椭圆描边：48 段折线近似（Canvas 无椭圆原语；亚像素走 DrawPolyline）。
+    void PaintEllipse(Canvas c, int x, int y, int w, int h, int color) {
+        int rx = w / 2;
+        int ry = h / 2;
+        if (rx <= 0 || ry <= 0) {
+            if (rx <= 0 && ry <= 0) { return; }
+            c.DrawLine(x, y + ry, x + w, y + ry, color, 1);
+            return;
+        }
+        int cx = x + rx;
+        int cy = y + ry;
+        const int SEG = 48;
+        List<int> xs = new List<int>();
+        List<int> ys = new List<int>();
+        for (int i = 0; i <= SEG; i = i + 1) {
+            double a = i * 6.283185307179586 / SEG;
+            xs.Add(cx + (int)Math.Round(rx * Math.Cos(a)));
+            ys.Add(cy + (int)Math.Round(ry * Math.Sin(a)));
+        }
+        c.DrawPolyline(xs, ys, color, 1);
+    }
+
+    // 形状文本（txBody 段落；裁剪到形状盒；anchor t/ctr/b 粗定位）。
+    void PaintShapeText(Canvas c, PresShapeView v, int unit) {
+        int pad = 4 * unit;
+        int lineH = v.fontPx + 4 * unit;
+        int total = v.texts.Count * lineH;
+        int ty = v.y + pad;
+        if (v.anchor == "ctr") { ty = v.y + (v.h - total) / 2; }
+        else if (v.anchor == "b") { ty = v.y + v.h - pad - total; }
+        if (ty < v.y) { ty = v.y; }
+        c.PushClip(v.x, v.y, v.w, v.h + 1);
+        for (int i = 0; i < v.texts.Count; i = i + 1) {
+            string s = v.texts[i];
+            if (s == null || s == "") { continue; }
+            c.DrawText(v.x + pad, ty, s, this.colInk, v.fontPx);
+            ty = ty + lineH;
+        }
+        c.PopClip();
+    }
+
+    // ---- 指针（缩略图切页；菜单外点击关闭）----
+
+    // 缩略图命中：页下标或 -1（几何与 Paint 同源：thumbY 起步 + gap 步进）。
+    int ThumbAt(int x, int y) {
+        if (x < this.thumbX || x >= this.thumbX + this.thumbW) { return 0 - 1; }
+        int count = this.state.pres == null ? 0 : this.state.pres.SlideCount();
+        int ty = this.thumbY;
+        for (int i = 0; i < count; i = i + 1) {
+            if (ty + this.thumbH > this.bodyY + this.bodyH) { break; }
+            if (y >= ty && y < ty + this.thumbH) { return i; }
+            ty = ty + this.thumbH + this.thumbGap;
+        }
+        return 0 - 1;
+    }
+
+    public override void OnPointerDown(RoutedEventArgs e) {
+        App app = this.App;
+        if (app == null || e.handled) { return; }
+        // 菜单打开时点空白处 = 关菜单（浮层语义；菜单条自身命中已在
+        // HitTest 阶段路由给 menuBar）。
+        if (this.menuBar.model.IsOpen()) {
+            this.menuBar.model.CloseAll();
+            app.RequestRedraw();
+            return;
+        }
+        // 缩略图命中 → 切页（占位块列表的轻交互）。
+        int at = this.ThumbAt(e.x, e.y);
+        if (at >= 0) {
+            e.Handle();
+            this.SelectSlide(at);
+            return;
+        }
+        e.Handle();
+    }
+
+    // ---- 命令分发（壳层 Gui 胶水，语义全在 PresCommander）----
+
+    // 菜单/工具栏统一入口：headless 分发 + 状态栏反馈 + 换档/退出胶水。
+    public void RunCommand(string id) {
+        CmdResult r = this.commands.Run(this.state, id);
+        if (!r.handled) { return; }
+        if (r.status != null && r.status != "") { this.statusText = r.status; }
+        if (r.rebindNew) { this.RebindDocument(); }
+        if (r.exit) {
+            this.pendingExit = true;
+            App appExit = this.App;
+            if (appExit != null) { appExit.RequestClose(); }
+        }
+        App app = this.App;
+        if (app != null) { app.RequestRedraw(); }
+    }
+}

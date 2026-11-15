@@ -1,0 +1,633 @@
+using System;
+using System.Collections.Generic;
+using Office;
+using Office.Commands;
+using Office.Docx;
+using Office.TextLayout;
+using Gui;
+using Gui.Backend;
+
+namespace Office.UI;
+
+// ---- W7b 文字窗体骨架（Word 型）----
+//
+// 消费 W7a OfficeShell 壳层：菜单条/工具条用 ShellMenuBar/ShellToolBar
+// （ShellWidgets），菜单树/命令 id 用 ShellMenu（DocMenus/DocCmd，headless），
+// 命令语义在 DocCommander（headless，本文件）——Gui 依赖收敛在本文件
+// （页面画布绘制 + 文字度量适配器）。布局先完成、深度功能全部占位
+// （能力映射表见 docs/API.md）。
+//
+// 渲染管线（只读静态渲染，v1）：
+//   DocxReader.Load → DocDocument → 首段/全段落平文本 → Zan.TextLayout
+//   （DocCanvasMetrics：码点 advance = Canvas.MeasureText 单码点，M0-5 口径）
+//   → LayoutFacts（行/页事实）→ 第一页静态排进页面画布。
+// 多页 v1 只画第一页 + 页数提示；段落游标口径（表格块、图片 run 不排）。
+//
+// ARC 纪律：菜单/工具条事件经 DocShellSink（weak 背向引用宿主）接线，
+// 壳→sink→委托→relay→(weak)壳 无强环；状态全部实例级，无包级 static。
+public class DocShellSink {
+    weak DocShell owner;
+
+    public DocShellSink(DocShell s) {
+        this.owner = s;
+    }
+
+    public void Run(string id) {
+        DocShell sh = this.owner;
+        if (sh != null) { sh.RunCommand(id); }
+    }
+}
+
+// 文字窗体文档状态（headless，探针可直构）：DocxReader 产物 + 布局事实
+// 摘要（页数/段数/字数）+ 打开成败。DocCommander 与 DocShell 共用。
+public class DocDocState {
+    public DocDocument doc;        // 失败时 = 空文档（构造默认 A4）
+    public bool loadOk;
+    public string loadError;       // "阶段: 细节"；"" = 成功
+    public string filePath;
+    public string firstPara;       // 首段文本（渲染输入）
+    public int paraCount;          // 布局输入段数（表格块不排，v1）
+    public int charCount;          // 字数（非空白码点，含表格文本）
+    public int pageCount;          // TextLayout 分页数
+
+    public DocDocState() {
+        this.doc = new DocDocument();
+        this.loadOk = false;
+        this.loadError = "";
+        this.filePath = null;
+        this.firstPara = "";
+        this.paraCount = 0;
+        this.charCount = 0;
+        this.pageCount = 1;
+    }
+}
+
+// 文字窗体命令中心（headless，零 Gui 依赖——对齐 ShellCommandCenter 口径）。
+// 已接：file.new/file.save/file.saveas/file.exit + doc.review.wordcount；
+// 占位（排版编辑模型 W8 后置）：其余全部灰显项 → NotImplemented 反馈。
+public class DocCommander {
+    public MenuBarModel menus;     // 占位反馈取项标签用（可空）
+
+    public DocCommander() {
+        this.menus = null;
+    }
+
+    public CmdResult Run(DocDocState state, string id) {
+        if (id == null) { return CmdResult.Of(false, ""); }
+        if (id == ShellCmd.FileNew) { return this.NewDocument(state); }
+        if (id == ShellCmd.FileOpen) { return this.NotImplemented(id); }
+        if (id == ShellCmd.FileSave) { return this.Save(state, false); }
+        if (id == ShellCmd.FileSaveAs) { return this.Save(state, true); }
+        if (id == ShellCmd.FileExit) {
+            CmdResult ex = CmdResult.Of(true, "");
+            ex.exit = true;
+            return ex;
+        }
+        if (id == DocCmd.ReviewWordCount) { return this.WordCount(state); }
+        if (id == ShellCmd.HelpAbout) {
+            return CmdResult.Of(true,
+                "Zan Office 文字 — Docx 引擎（W2c）+ OfficeShell 壳层（W7）");
+        }
+        if (id == ShellCmd.EditUndo || id == ShellCmd.EditRedo
+            || id == ShellCmd.EditCut || id == ShellCmd.EditCopy
+            || id == ShellCmd.EditPaste || id == ShellCmd.ViewZoom
+            || id == DocCmd.FormatBold || id == DocCmd.FormatItalic
+            || id == DocCmd.FormatUnderline || id == DocCmd.AlignLeft
+            || id == DocCmd.AlignCenter || id == DocCmd.AlignRight
+            || id == DocCmd.HomeStyle || id == DocCmd.InsertPicture
+            || id == DocCmd.InsertTable || id == DocCmd.InsertPageNum
+            || id == DocCmd.LayoutMargin || id == DocCmd.LayoutOrient
+            || id == DocCmd.LayoutPageBreak || id == DocCmd.RefToc
+            || id == DocCmd.RefFootnote || id == DocCmd.ReviewSpelling
+            || id == DocCmd.ViewPageView) {
+            return this.NotImplemented(id);
+        }
+        CmdResult unknown = CmdResult.Of(false, "未知命令 " + id);
+        unknown.handled = false;
+        return unknown;
+    }
+
+    // 新建：换空文档（构造默认 A4 + 常规边距），壳层按 rebindNew 重算布局。
+    public CmdResult NewDocument(DocDocState state) {
+        state.doc = new DocDocument();
+        state.filePath = null;
+        state.loadOk = true;
+        state.loadError = "";
+        state.firstPara = "";
+        state.paraCount = 0;
+        state.charCount = 0;
+        state.pageCount = 1;
+        CmdResult r = CmdResult.Of(true, "已新建（未命名文档）");
+        r.rebindNew = true;
+        r.changed = true;
+        return r;
+    }
+
+    // 保存：当前路径（无路径落 untitled.docx）；另存为派生"<原名>-副本.docx"。
+    // v1 无文件选择器（M0-10 同族缺口），路径写死派生——见能力映射表。
+    public CmdResult Save(DocDocState state, bool saveAs) {
+        string path = state.filePath;
+        if (path == null || path == "") { path = "untitled.docx"; }
+        if (saveAs) {
+            string derived = DocPipeline.DerivePath(path);
+            if (derived != "") { path = derived; }
+        }
+        DocxWriter w = new DocxWriter();
+        if (w.SaveFile(state.doc, path)) {
+            return CmdResult.Of(true, "已保存 " + path);
+        }
+        return CmdResult.Of(false, "保存失败：" + w.error);
+    }
+
+    // 字数统计（已接）：非空白码点数（含表格文本）+ 段数 + 页数。
+    public CmdResult WordCount(DocDocState state) {
+        return CmdResult.Of(true, "字数统计：" + state.charCount.ToString()
+            + " 字（" + state.paraCount.ToString() + " 段 / "
+            + state.pageCount.ToString() + " 页）");
+    }
+
+    // 占位反馈（与表格 NotImplemented 同文案口径）。
+    public CmdResult NotImplemented(string id) {
+        string label = "";
+        if (this.menus != null) {
+            MenuItem it = this.menus.FindItem(id);
+            if (it != null && it.label != null) { label = it.label; }
+        }
+        string status = label == "" ? "未实现（W7 布局波次占位项）"
+            : "未实现：" + label + "（W7 布局波次占位项）";
+        return CmdResult.Of(true, status);
+    }
+}
+
+// 文字渲染管线（headless 纯函数：Docx 文档 → TextLayout 输入）。
+// 段落游标口径：只排 DocParagraph 块（表格块 v1 不排——见 API.md 边界）；
+// 段落有效格式走 DocStyles.EffectivePara（三级合并唯一入口，Docx 对接口径）。
+public static class DocPipeline {
+    // 首段文本（首个 DocParagraph 块；空文档 ""）。
+    public static string FirstParagraph(DocDocument doc) {
+        if (doc == null) { return ""; }
+        int n = doc.BlockCount();
+        for (int i = 0; i < n; i = i + 1) {
+            DocBlock b = doc.BlockAt(i);
+            if (b is DocParagraph) {
+                DocParagraph p = (DocParagraph)b;
+                return DocText.ParaText(p);
+            }
+        }
+        return "";
+    }
+
+    // jc（OOXML 原文）→ HAlign（Docx 对接提示 #2 口径）。
+    public static HAlign AlignOfJc(string jc) {
+        if (jc == "center") { return HAlign.Center; }
+        if (jc == "right" || jc == "end") { return HAlign.Right; }
+        if (jc == "both") { return HAlign.Justify; }
+        return HAlign.Left;    // left/start/distribute/未设 → Left
+    }
+
+    // 全段落 → TextParagraph 输入（pxPerTwip：twip→当前字号像素的换算，
+    // 16px 基准字号时 = 1/15；页高/盒宽由调用方按同字号换算）。
+    public static List<TextParagraph> BuildParaInputs(DocDocument doc,
+        double pxPerTwip) {
+        List<TextParagraph> paras = new List<TextParagraph>();
+        if (doc == null) { return paras; }
+        int n = doc.BlockCount();
+        for (int i = 0; i < n; i = i + 1) {
+            DocBlock b = doc.BlockAt(i);
+            if (!(b is DocParagraph)) { continue; }
+            DocParagraph p = (DocParagraph)b;
+            DocParaFormat pf = DocStyles.EffectivePara(doc.styles,
+                p.paraFormat.styleId, p.paraFormat);
+            ParagraphStyle st = new ParagraphStyle();
+            st.align = DocPipeline.AlignOfJc(pf.jc);
+            st.leftIndent = pf.indLeft * pxPerTwip;
+            st.rightIndent = pf.indRight * pxPerTwip;
+            // hanging 优先于 firstLine（Docx 对接提示 #4）。
+            if (pf.hanging > 0) {
+                st.firstLineIndent = 0 - pf.hanging * pxPerTwip;
+            } else {
+                st.firstLineIndent = pf.firstLine * pxPerTwip;
+            }
+            if (pf.lineRule == "auto" && pf.line > 0) {
+                st.lineSpacing = pf.line / 240.0;
+            }
+            if (pf.pageBreakBefore == DocTriState.On) { st.pageBreakBefore = true; }
+            paras.Add(new TextParagraph(DocText.ParaText(p), st));
+        }
+        return paras;
+    }
+
+    // 字数：非空白码点数（Word 口径近似；空白 = 空格/tab/换行）。
+    public static int CountChars(string s) {
+        if (s == null) { return 0; }
+        int n = 0;
+        int i = 0;
+        int[] cpBuf = new int[1];
+        while (i < s.Length) {
+            int used = Encoding.DecodeCodePoint(s, i, cpBuf);
+            if (used <= 0) { break; }
+            int cp = cpBuf[0];
+            if (cp != 32 && cp != 9 && cp != 10 && cp != 13) { n = n + 1; }
+            i = i + used;
+        }
+        return n;
+    }
+
+    // 另存为派生路径：扩展名前插"-副本"（无扩展名尾接）；空路径返回 ""
+    // （调用方先落缺省名再派生——扩展名由窗体各定：docx/pptx）。
+    public static string DerivePath(string path) {
+        string p = path;
+        if (p == null || p == "") { return ""; }
+        int dot = p.LastIndexOf(".");
+        if (dot > 0) {
+            return p.Substring(0, dot) + "-副本" + p.Substring(dot);
+        }
+        return p + "-副本";
+    }
+}
+
+// TextLayout 度量适配器（Gui 依赖点）：码点 advance = Canvas.MeasureText
+// 单码点像素（M0-5 实证逐码点可加性成立），纵向度量走 Canvas.FontAscent/
+// FontHeight（descent = FontHeight − FontAscent）。全部像素口径——排版盒
+// 与输出坐标同为像素。
+public class DocCanvasMetrics : IFontMetrics {
+    public int pxFont;             // 像素字号
+
+    public DocCanvasMetrics(int pxFont) {
+        this.pxFont = pxFont;
+    }
+
+    public double AdvanceOf(int codePoint) {
+        if (codePoint == 9 || codePoint == 10 || codePoint == 13) { return 0; }
+        return Canvas.MeasureText(Encoding.Utf8FromCodePoint(codePoint),
+            this.pxFont);
+    }
+
+    public double Ascent() { return Canvas.FontAscent(this.pxFont); }
+
+    public double Descent() {
+        return Canvas.FontHeight(this.pxFont) - Canvas.FontAscent(this.pxFont);
+    }
+
+    public double LineGap() { return 0; }
+
+    public double Size() { return this.pxFont; }
+}
+
+// 文字窗体外壳（app.rootControl 借根，W7b）：
+// 菜单条（ShellMenuBar + DocMenus.BuildDefaults，Word 惯例七菜单）
+// + 工具条（ShellToolBar + DocMenus.BuildToolbar）
+// + 文档画布（A4/文档页像素口径：灰色衬底 + 白页 + 阴影描边 + 首页静态排文）
+// + 右侧样式窗格位（占位面板）
+// + 底部状态栏（页码/字数 + 反馈文本）。
+// 布局每帧手工摆位；指针/焦点路由经借根覆写（v1 无输入控件，正文只读）。
+public class DocShell : Control {
+    public DocDocState state;
+    public DocCommander commands;
+    public ShellMenuBar menuBar;
+    public ShellToolBar toolBar;
+    // 最近反馈文案（状态栏）。
+    public string statusText;
+    // file.exit → 宿主退出（headless 探针断言位；实窗直接 RequestClose）。
+    public bool pendingExit;
+
+    // 渲染事实（RecomputeLayout 维护；像素口径）。
+    public List<LayoutLine> pageLines;   // 第一页的行（只读渲染）
+    public int layoutFont;               // 布局所用像素字号（fit 缩放后）
+    double pageWNat;                     // 页面自然像素尺寸（twip/15）
+    double pageHNat;
+    double marginLNat;
+    double marginRNat;
+    double marginTNat;
+    double marginBNat;
+
+    // 布局基数（Frame 时按 DPI 缩放）。
+    public int menuBase;
+    public int toolBase;
+    public int statusBase;
+    public int sideBase;
+    public int menuH;
+    public int toolH;
+    public int statusH;
+    public int sideW;
+
+    // 文档面色板（恒浅色，W3 口径——不随主题变暗）。
+    public int colSurround = 0xFF8E9094;   // 页面外衬底灰
+    public int colShadow = 0xFF6A6C70;     // 页面阴影
+    public int colPageBg = 0xFFFFFFFF;
+    public int colPageBorder = 0xFFABADB0;
+    public int colInk = 0xFF222222;        // 正文墨色
+    public int colHint = 0xFF8F939A;       // 页码提示
+
+    // 画布几何（Frame 写入，OnPaint/命中同源）。
+    int bodyX;
+    int bodyY;
+    int bodyW;
+    int bodyH;
+    int pageX;
+    int pageY;
+    int pageW;
+    int pageH;
+    bool firstFrame;
+
+    public DocShell(string path) {
+        this.InitControl("docshell");
+        this.state = new DocDocState();
+        this.commands = new DocCommander();
+        this.statusText = "";
+        this.pendingExit = false;
+        this.pageLines = new List<LayoutLine>();
+        this.layoutFont = 16;
+        this.menuBase = 24;
+        this.toolBase = 28;
+        this.statusBase = 24;
+        this.sideBase = 200;
+        this.menuH = 24;
+        this.toolH = 28;
+        this.statusH = 24;
+        this.sideW = 200;
+        this.firstFrame = true;
+        this.wiresOwnEvents = true;
+        // 壳层件（W7a 消费）：菜单树/工具条 Word 惯例；事件经 weak relay
+        // 转宿主 RunCommand（ARC：壳→sink→委托→relay→(weak)壳 无环）。
+        DocShellSink sink = new DocShellSink(this);
+        this.menuBar = new ShellMenuBar(DocMenus.BuildDefaults(),
+            new ShellCmdSink(new ShellCmdAction(sink.Run)));
+        this.commands.menus = this.menuBar.model;
+        this.toolBar = new ShellToolBar(DocMenus.BuildToolbar(),
+            new ShellCmdSink(new ShellCmdAction(sink.Run)));
+        if (path != null && path != "") { this.LoadFile(path); }
+    }
+
+    public override string Kind() { return "DocShell"; }
+
+    // ---- 打开/换档 ----
+
+    // 打开 docx：成功 → 渲染首段/全文档分页；失败 → 空文档 + "打开失败"反馈。
+    // 调用方以 state.loadOk/loadError 判定（EditorDoc.OpenFile 同口径）。
+    public void LoadFile(string path) {
+        DocDocState st = this.state;
+        st.filePath = path;
+        st.loadOk = false;
+        st.loadError = "";
+        byte[] data = null;
+        try {
+            data = File.ReadAllBytes(path);
+        } catch (Exception ex) {
+            st.loadError = "io: " + ex.Message;
+        }
+        if (st.loadError == "") {
+            if (data == null) {
+                st.loadError = "io: 无法读取文件 " + path;
+            } else {
+                DocxReader reader = new DocxReader();
+                DocDocument d = reader.Load(data);
+                if (d == null) {
+                    st.loadError = reader.error;
+                } else {
+                    st.doc = d;
+                    st.loadOk = true;
+                }
+            }
+        }
+        if (!st.loadOk) { st.doc = new DocDocument(); }   // 失败 → 空文档
+        this.RecomputeLayout(DocShell.BASE_FONT);
+        this.statusText = st.loadOk ? "已打开 " + path
+            : "打开失败：" + path + "（" + st.loadError + "）";
+    }
+
+    // 新建/换档：按当前 state 重算布局事实（命令中心已换 state.doc）。
+    public void RebindDocument() {
+        this.RecomputeLayout(DocShell.BASE_FONT);
+    }
+
+    // 基准正文字号（像素；12pt @96dpi）。
+    public const int BASE_FONT = 16;
+
+    // 重算布局事实：页面像素口径 = 文档 page setup（twip/15，96dpi）；
+    // 段落输入 → TextLayout 全文档分页 → 第一页行集合。
+    // fontPx 为当前布局字号（fit 缩放后）；缩进同字号换算（pxPerTwip =
+    // fontPx/240，16px 基准时 = 1/15）。
+    public void RecomputeLayout(int fontPx) {
+        DocDocument doc = this.state.doc;
+        DocPageSetup page = doc.page;
+        double pxPerTwip = fontPx / 240.0;
+        this.pageWNat = page.pageW / 15.0;
+        this.pageHNat = page.pageH / 15.0;
+        this.marginLNat = page.marginLeft / 15.0;
+        this.marginRNat = page.marginRight / 15.0;
+        this.marginTNat = page.marginTop / 15.0;
+        this.marginBNat = page.marginBottom / 15.0;
+        // 排版盒随 fit 同缩（fit = fontPx/BASE_FONT）：文字、缩进、盒宽与
+        // 缩放后的页面始终同口径（fit=1 时即自然像素口径）。
+        double fitScale = fontPx / (double)DocShell.BASE_FONT;
+        double boxW = (this.pageWNat - this.marginLNat - this.marginRNat) * fitScale;
+        double boxH = (this.pageHNat - this.marginTNat - this.marginBNat) * fitScale;
+        if (boxW <= 0) { boxW = 1; }
+        if (boxH <= 0) { boxH = 1; }
+        List<TextParagraph> paras = DocPipeline.BuildParaInputs(doc, pxPerTwip);
+        this.state.paraCount = paras.Count;
+        this.state.charCount = DocPipeline.CountChars(DocText.PlainText(doc));
+        this.state.firstPara = DocPipeline.FirstParagraph(doc);
+        this.layoutFont = fontPx;
+        this.pageLines = new List<LayoutLine>();
+        if (paras.Count == 0) {
+            this.state.pageCount = 1;      // 空文档：一页白纸
+            return;
+        }
+        DocCanvasMetrics fm = new DocCanvasMetrics(fontPx);
+        LayoutFacts facts = TextLayoutEngine.Layout(paras, fm, boxW, boxH);
+        this.state.pageCount = facts.PageCount();
+        if (this.state.pageCount <= 0) { this.state.pageCount = 1; }
+        if (facts.PageCount() > 0) {
+            this.pageLines = facts.pages[0].lines;
+        }
+    }
+
+    // ---- 每帧入口（app.RunLoop 的 body 调用）----
+
+    public void Frame(App app) {
+        this.UseApp(app);
+        int top = app.ContentTop();
+        int W = app.canvas.Width();
+        int H = app.canvas.Height();
+        int h = H - top;
+        if (h < 0) { h = 0; }
+        this.menuH = app.Scale(this.menuBase);
+        this.toolH = app.Scale(this.toolBase);
+        this.statusH = app.Scale(this.statusBase);
+        this.sideW = app.Scale(this.sideBase);
+        this.bx = 0;
+        this.by = top;
+        this.bw = W;
+        this.bh = h;
+        // 文档画布区（菜单+工具之下、状态栏之上、侧栏之左）。
+        this.bodyX = 0;
+        this.bodyY = top + this.menuH + this.toolH;
+        this.bodyW = W - this.sideW;
+        this.bodyH = h - this.menuH - this.toolH - this.statusH;
+        if (this.bodyW < 0) { this.bodyW = 0; }
+        if (this.bodyH < 0) { this.bodyH = 0; }
+        // 页面等比 fit（页像素口径超窗时缩小；字号随 fit 重排保持一致）。
+        int pad = app.Scale(24);
+        int availW = this.bodyW - pad * 2;
+        int availH = this.bodyH - pad * 2;
+        double fit = 1.0;
+        if (this.pageWNat > availW && this.pageWNat > 0) { fit = availW / this.pageWNat; }
+        if (this.pageHNat * fit > availH && this.pageHNat > 0) {
+            fit = availH / this.pageHNat;
+        }
+        if (fit <= 0 || fit > 1) { fit = 1; }
+        int wantFont = (int)(DocShell.BASE_FONT * fit);
+        if (wantFont < 6) { wantFont = 6; }
+        if (wantFont != this.layoutFont) { this.RecomputeLayout(wantFont); }
+        this.pageW = Units.RoundHalfUp(this.pageWNat * fit);
+        this.pageH = Units.RoundHalfUp(this.pageHNat * fit);
+        if (this.pageW < 1) { this.pageW = 1; }
+        if (this.pageH < 1) { this.pageH = 1; }
+        this.pageX = this.bodyX + (this.bodyW - this.pageW) / 2;
+        this.pageY = this.bodyY + (this.bodyH - this.pageH) / 2;
+        // 几何就绪后渲染（OnPaint 画文档面/侧栏/状态栏）→ 工具条 → 菜单条
+        // 最后画（下拉浮层压在全部内容之上）。
+        this.MeasureTree(app);
+        this.RenderTree(app);
+        this.toolBar.Render(app, 0, top + this.menuH, W, this.toolH);
+        this.menuBar.Render(app, 0, top, W, this.menuH);
+        if (this.firstFrame) { this.firstFrame = false; }
+    }
+
+    // ---- 借根覆写：指针/焦点路由（v1 骨架无输入控件，正文只读）----
+
+    public override Control HitTest(int x, int y, int pointerType) {
+        if (!this.StyleVisible()) { return null; }
+        if (!this.ContainsPoint(x, y, pointerType)) { return null; }
+        // 菜单条（含下拉浮层/右键菜单）优先——浮层语义在最上层。
+        if (this.menuBar.HitAny(x, y) != 0) { return this.menuBar; }
+        if (this.toolBar.ContainsPoint(x, y, pointerType)) { return this.toolBar; }
+        return this;
+    }
+
+    public override Control FindInputFocus(App app) {
+        return null;    // v1 无输入控件
+    }
+
+    public override bool ContainsInputControl(Control control) {
+        return control == this;
+    }
+
+    public override bool ContainsHostedControl(Control control) {
+        return this.ContainsInputControl(control);
+    }
+
+    // ---- 绘制（文档画布 + 样式窗格位 + 状态栏；壳层件自绘）----
+
+    public override void OnPaint(App app) {
+        Canvas c = app.canvas;
+        Theme t = app.theme;
+        int x0 = this.bx;
+        int y0 = this.by;
+        int w = this.bw;
+        int h = this.bh;
+        // 文档画布：灰色页边距衬底（恒浅色）。
+        c.FillRect(x0, this.bodyY, this.bodyW, this.bodyH, this.colSurround);
+        // 页面阴影描边 + 白页。
+        c.FillRect(this.pageX + 3, this.pageY + 3, this.pageW, this.pageH,
+            this.colShadow);
+        c.FillRect(this.pageX, this.pageY, this.pageW, this.pageH,
+            this.colPageBg);
+        c.DrawRect(this.pageX, this.pageY, this.pageW, this.pageH,
+            this.colPageBorder, 1);
+        // 首页静态排文（TextLayout 行事实；基线 → 顶部 y 换算）。
+        // 页边距按 fit 同缩（与 RecomputeLayout 的盒宽口径一致）。
+        int font = this.layoutFont;
+        if (font < 6) { font = 6; }
+        double fitScale = font / (double)DocShell.BASE_FONT;
+        int ascent = Canvas.FontAscent(font);
+        int mL = Units.RoundHalfUp(this.marginLNat * fitScale);
+        int mR = Units.RoundHalfUp(this.marginRNat * fitScale);
+        int mT = Units.RoundHalfUp(this.marginTNat * fitScale);
+        int mB = Units.RoundHalfUp(this.marginBNat * fitScale);
+        int clipX = this.pageX + mL - 2;
+        int clipY = this.pageY + mT - 2;
+        int clipW = this.pageW - mL - mR + 4;
+        int clipH = this.pageH - mT - mB + 4;
+        if (clipW < 1) { clipW = 1; }
+        if (clipH < 1) { clipH = 1; }
+        c.PushClip(clipX, clipY, clipW, clipH);
+        for (int i = 0; i < this.pageLines.Count; i = i + 1) {
+            LayoutLine ln = this.pageLines[i];
+            if (ln.text == null || ln.text == "") { continue; }
+            int tx = this.pageX + mL + Units.RoundHalfUp(ln.startX);
+            int ty = this.pageY + mT + Units.RoundHalfUp(ln.baselineY) - ascent;
+            c.DrawText(tx, ty, ln.text, this.colInk, font);
+        }
+        c.PopClip();
+        // 页码提示（页底居中；多页 v1 只画第一页）。
+        string pageHint = "第 1 / " + this.state.pageCount.ToString() + " 页";
+        int hintY = this.pageY + this.pageH - app.Scale(24);
+        if (hintY < this.pageY) { hintY = this.pageY; }
+        c.DrawTextCentered(this.pageX, hintY, this.pageW, app.Scale(16),
+            pageHint, this.colHint, 12);
+        // 右侧样式窗格位（占位面板，壳层主题色）。
+        int sx = x0 + this.bodyW;
+        c.FillRect(sx, this.bodyY, this.sideW, this.bodyH, t.bgSecondary);
+        c.DrawLine(sx, this.bodyY, sx, this.bodyY + this.bodyH, t.divider, 1);
+        int sfont = app.Scale(12);
+        if (sfont < 9) { sfont = 9; }
+        c.DrawText(sx + app.Scale(12), this.bodyY + app.Scale(10), "样式",
+            t.textSecondary, sfont);
+        c.DrawText(sx + app.Scale(12), this.bodyY + app.Scale(28), "（占位）",
+            t.textDisabled, sfont);
+        // 占位条（样式库骨架视觉）。
+        int unit = app.Scale(1);
+        int barY = this.bodyY + app.Scale(52);
+        for (int i = 0; i < 5; i = i + 1) {
+            int bw2 = this.sideW - 24 * unit - (i % 2) * 20 * unit;
+            c.FillRect(sx + 12 * unit, barY, bw2, app.Scale(10), t.divider);
+            barY = barY + app.Scale(24);
+        }
+        // 状态栏（底部：页码 / 字数 / 反馈）。
+        int sy = y0 + h - this.statusH;
+        c.FillRect(x0, sy, w, this.statusH, t.bgSecondary);
+        c.DrawLine(x0, sy, x0 + w, sy, t.divider, 1);
+        string left = "第 1 / " + this.state.pageCount.ToString() + " 页  字数: "
+            + this.state.charCount.ToString();
+        if (this.statusText != null && this.statusText != "") {
+            left = left + "  |  " + this.statusText;
+        }
+        c.DrawText(x0 + 10, Canvas.CenterTextY(sy, this.statusH, sfont), left,
+            t.textSecondary, sfont);
+    }
+
+    // ---- 指针（菜单外点击关闭；正文无编辑语义）----
+
+    public override void OnPointerDown(RoutedEventArgs e) {
+        App app = this.App;
+        if (app == null || e.handled) { return; }
+        // 菜单打开时点空白处 = 关菜单（浮层语义；菜单条自身命中已在
+        // HitTest 阶段路由给 menuBar）。
+        if (this.menuBar.model.IsOpen()) {
+            this.menuBar.model.CloseAll();
+            app.RequestRedraw();
+            return;
+        }
+        e.Handle();
+    }
+
+    // ---- 命令分发（壳层 Gui 胶水，语义全在 DocCommander）----
+
+    // 菜单/工具栏统一入口：headless 分发 + 状态栏反馈 + 换档/退出胶水。
+    public void RunCommand(string id) {
+        CmdResult r = this.commands.Run(this.state, id);
+        if (!r.handled) { return; }
+        if (r.status != null && r.status != "") { this.statusText = r.status; }
+        if (r.rebindNew) { this.RebindDocument(); }
+        if (r.exit) {
+            this.pendingExit = true;
+            App appExit = this.App;
+            if (appExit != null) { appExit.RequestClose(); }
+        }
+        App app = this.App;
+        if (app != null) { app.RequestRedraw(); }
+    }
+}

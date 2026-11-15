@@ -1,22 +1,30 @@
-# Zan.Office.UI — 公开 API 清单（W7）
+# Zan.Office.UI — 公开 API 清单（W7 / W7b）
 
-- 版本：W7（2026-11-15，OfficeShell 统一壳层框架 + 表格应用完整布局）
+- 版本：W7b（2026-11-15，W7a OfficeShell 壳层 + W7b 文字/演示窗体骨架）
 - 状态：草案——随里程碑迭代演进；Core/Xlsx/Format 对接口径以各自 docs/API.md 为准。
 - 命名空间：`Office.UI`（唯一）。
-- 依赖方向：`Zan.Gui` + `Zan.Office.Core` + `Zan.Xlsx`（NumText）+ `Zan.Office.Format`
-  （FormatCode，W5b 展示接线；单向，无反向）。
+- 依赖方向：`Zan.Gui` + `Zan.Office.Core` + `Zan.Xlsx`（NumText）+
+  `Zan.Office.Format`（FormatCode，W5b 展示接线）+ **W7b 起 `Zan.Docx` +
+  `Zan.Pptx` + `Zan.TextLayout`**（文字/演示窗体的格式层与排版引擎；单向，
+  无反向——引擎包零 Gui/零 UI 依赖不变）。
 - **headless 分层**：`GridMetrics` / `EditorDoc` / `GridModel` / `ClipboardOps` /
-  `FindReplace` / `SelectionStats`（+ EditorDoc.zan 内的 `StyleApplySpec`）与
-  **W7 壳层模型** `ShellMenu`（MenuBarModel/MenuItem/MenuSpec/ShellCmd/ShellMenus/
-  ToolItemSpec）+ `ShellCommands`（ShellCommandCenter/CmdResult）**零 Gui 依赖**，
-  可独立编译进 CLI/服务端/AI 自动化；`GridControl` / `EditorShell` /
-  `ShellWidgets`（ShellMenuBar/ShellToolBar/ShellStatusBar/ShellDialog +
-  ShellCmdSink）/ `Dialogs`（FindPanel/FormatPanel，ShellDialog 消费者）是 Gui
-  层皮。headless conformance（`_scratch/w3-ui/conformance.zan`，109 PASS /
-  零泄漏）只枚举 W3 三件；W5b 探针（`_scratch/w5b-ui/w5b.zan`，131 PASS /
-  零泄漏）枚举 headless 五件；W6b 探针（`_scratch/w6b-ui/w6b.zan`，228 PASS /
-  零泄漏）枚举 headless 六件；W7 探针（`_scratch/w7-shell/w7.zan`）枚举全件
-  （含 Gui 层件的无窗构造回归）。
+  `FindReplace` / `SelectionStats`（+ EditorDoc.zan 内的 `StyleApplySpec`）、
+  **W7 壳层模型** `ShellMenu`（MenuBarModel/MenuItem/MenuSpec/ShellCmd/DocCmd/
+  PresCmd/MenuSpec/ShellMenus/DocMenus/PresMenus/ToolItemSpec）+
+  `ShellCommands`（ShellCommandCenter/CmdResult）、**W7b 窗体 headless 面**
+  `DocShell.zan` 内的 `DocDocState`/`DocCommander`/`DocPipeline` 与
+  `PresShell.zan` 内的 `PresDocState`/`PresCommander`/`PresShapeView`/
+  `PresLayout`（全部零 Gui 依赖，可独立编译进 CLI/服务端/AI 自动化）；
+  `GridControl` / `EditorShell` / `ShellWidgets`（ShellMenuBar/ShellToolBar/
+  ShellStatusBar/ShellDialog + ShellCmdSink）/ `Dialogs`（FindPanel/FormatPanel，
+  ShellDialog 消费者）/ **W7b `DocShell`/`PresShell`（含 DocCanvasMetrics 度量
+  适配器）** 是 Gui 层皮。headless conformance（`_scratch/w3-ui/conformance.zan`，
+  109 PASS / 零泄漏）只枚举 W3 三件；W5b 探针（`_scratch/w5b-ui/w5b.zan`，
+  131 PASS / 零泄漏）枚举 headless 五件；W6b 探针（`_scratch/w6b-ui/w6b.zan`，
+  228 PASS / 零泄漏）枚举 headless 六件；W7 探针（`_scratch/w7-shell/w7.zan`）
+  枚举全件（含 Gui 层件的无窗构造回归）；**W7b 探针（`_scratch/w7-docs/w7docs.zan`，
+  288 PASS / 零泄漏）枚举全件但不实例化 Gui 对象（泄漏闸门），无窗构造回归在
+  `w7docs_gui.zan`（65 PASS，行为闸门）——与 w7/w7_dialog 分工同形**。
 - **W7 壳层策略（用户口径：布局先完成、功能最后调）**：三件套共用的壳层框架
   一次做在 OfficeShell，Gui 依赖收敛到这一处；深度交互行为后置，等 Gui 上游
   清理落定再调（适配点清单见交付报告）。
@@ -217,7 +225,7 @@ void  ClampScroll()
 
 | 类型 | 形态 | 职责 |
 |---|---|---|
-| `ShellCmd` | static const | 命令 id 常量（菜单/工具栏/右键/快捷键共用一套）：`FileNew/FileOpen/FileSave/FileSaveAs/FileExit`、`EditUndo/EditRedo/EditCut/EditCopy/EditPaste/EditFindReplace`、`ViewFreezeRow/ViewFreezeCol/ViewZoom`、`InsertRow/InsertCol/InsertSheet`、`FormatCell/FormatRowHeight/FormatColWidth/FormatBold/FormatItalic/FormatQuickFill`、`DataSort/DataFilter`、`HelpAbout`、`CellClear` |
+| `ShellCmd` | static const | 命令 id 常量（菜单/工具栏/右键/快捷键共用一套）：`FileNew/FileOpen/FileSave/FileSaveAs/FileExit`、`EditUndo/EditRedo/EditCut/EditCopy/EditPaste/EditFindReplace`、`ViewFreezeRow/ViewFreezeCol/ViewZoom`、`InsertRow/InsertCol/InsertSheet`、`FormatCell/FormatRowHeight/FormatColWidth/FormatBold/FormatItalic/FormatQuickFill`、`DataSort/DataFilter`、`HelpAbout`、`CellClear`；**W7b 同文件增补 `DocCmd`**（doc.* 18 个）**与 `PresCmd`**（pres.* 14 个，见文字/演示窗体节） |
 | `MenuItem` | class | 菜单项：`id/label/accel/accelKey/accelMods/enabled/separator`；工厂 `Cmd(id,label,enabled)`、`Accel(...,key,mods,enabled)`、`Sep()`。enabled=false = 禁用占位（灰显可点但不动作 → "未实现"状态栏反馈） |
 | `MenuSpec` | class | 下拉菜单：`id/label/mnemonic（ASCII 助记，Alt+字母）/items` |
 | `MenuBarModel` | class | 菜单条模型：树 + 下拉/右键状态 + 键盘路由（headless 可测）。`Add/MenuCount/MenuAt/FindItem/IsOpen/OpenMenu/CloseAll/OpenContext/SelectItem/ActivateByAlt/HandleKey`；`lastAction/lastEnabled` 携带最近执行 |
@@ -353,6 +361,141 @@ void OnOverlayClosed()               // 浮层关闭统一收口（焦点回网�
 //   statsText/statsKey 缓存随 ShellStatusBar 迁入。
 ```
 
+## namespace Office.UI — 文字窗体骨架（DocShell，W7b）
+
+消费 W7a 壳层（ShellMenuBar/ShellToolBar + DocMenus/DocCmd 菜单模型）+ Zan.Docx
+（DocxReader/DocText/DocStyles）+ Zan.TextLayout（TextLayoutEngine/LayoutFacts，
+固定 pgSz 像素口径）的**只读静态渲染骨架**。布局先完成、深度功能全部占位
+（能力映射表见下）；Gui 依赖收敛在 DocShell.zan 单文件。
+
+| 类型 | 形态 | 职责 |
+|---|---|---|
+| `DocDocState` | class（headless，探针可直构） | 文档状态：doc（失败回落空文档）+ loadOk/loadError/filePath + firstPara/paraCount/charCount/pageCount 布局事实摘要 |
+| `DocCommander` | class（headless） | 文字窗体命令中心：`Run(state, id)` 中央分发（对齐 ShellCommandCenter 口径）；`menus` 字段供占位反馈取标签 |
+| `DocPipeline` | static class（headless） | 渲染管线纯函数：`FirstParagraph`（首段文本）/ `AlignOfJc`（jc→HAlign，Docx 对接提示 #2 口径）/ `BuildParaInputs`（全段落→TextParagraph，缩进/行距/分页按 EffectivePara 三级合并映射，hanging 优先 firstLine）/ `CountChars`（非空白码点字数）/ `DerivePath`（另存为派生"-副本"路径） |
+| `DocCanvasMetrics` | class : IFontMetrics（Gui 层皮） | TextLayout 度量适配器：`AdvanceOf(cp)` = `Canvas.MeasureText` 单码点像素（M0-5 逐码点可加口径）；ascent/descent 走 `Canvas.FontAscent/FontHeight`；全像素口径（排版盒与输出坐标同单位） |
+| `DocShellSink` | relay（weak） | 控件 → 宿主 weak 转发（`Run(id)` → `DocShell.RunCommand`） |
+| `DocShell : Control` | 借根外壳 | 菜单条/工具条/文档画布/样式窗格位/状态栏五段布局；`Frame(app)` 每帧摆位；`RunCommand(id)` 分发入口；`LoadFile(path)`/`RebindDocument()`/`RecomputeLayout(fontPx)` |
+
+```
+// DocShell 关键签名
+DocShell(string path)              // 构造即装载（path 空 = 空文档）
+void   Frame(App app)              // 布局：菜单条/工具条/文档画布/样式窗格位/
+                                   // 状态栏；几何就绪 → RenderTree → 工具条 →
+                                   // 菜单条最后画（下拉浮层最上层）
+string statusText { get; set; }    // 状态栏反馈文案
+bool   pendingExit                 // file.exit 断言位（实窗直接 RequestClose）
+void   LoadFile(string path)       // 成功 → 渲染事实；失败 → 空文档 +
+                                   // "打开失败：path（error）"反馈（OpenFile 同口径）
+void   RebindDocument()            // 新建/换档后重算布局事实
+void   RecomputeLayout(int fontPx) // 页面像素口径 = page setup（twip/15，96dpi；
+                                   // A4 = 794×1123px）；pxPerTwip = fontPx/240；
+                                   // TextLayout 全文档分页 → 第一页行集合
+void   RunCommand(string id)       // 菜单/工具栏统一入口 → DocCommander.Run
+
+// 布局口径（v1）：
+//   页面 = 文档 DocPageSetup（twip/15 → px，96dpi；超窗等比 fit 缩小且字号随
+//   fit 重排，保证文字与页面同口径）；正文基准 16px（12pt @96dpi）；
+//   衬底灰/白页/阴影描边 = 固定浅色板（文档面恒浅色，W3 口径）；
+//   多页只画第一页 + 页码提示（第 1 / N 页）；表格块不排（见边界）。
+```
+
+### DocShell 能力映射表（Word 惯例七菜单；探针 _scratch/w7-docs 逐项验证）
+
+| 菜单 | 项（加速键） | 命令 id | 状态 | 落点 |
+|---|---|---|---|---|
+| 文件(F) | 新建（Ctrl+N） | file.new | 已接 | `NewDocument`：换空文档（默认 A4）+ rebindNew → 重算布局 |
+| 文件(F) | 打开（Ctrl+O） | file.open | **占位** | 无文件选择器（M0-10 同族缺口，W8 接）；灰显反馈 |
+| 文件(F) | 保存（Ctrl+S） | file.save | 已接 | `DocxWriter.SaveFile`（路径写死：原路径或 untitled.docx） |
+| 文件(F) | 另存为 | file.saveas | 已接 | 派生"<原名>-副本.docx"（选择器 W8） |
+| 文件(F) | 退出 | file.exit | 已接 | `pendingExit` + `app.RequestClose()` |
+| 开始(H) | 粘贴/剪切/复制（Ctrl+V/X/C） | edit.paste/cut/copy | **占位** | 文字编辑模型 W8 后置 |
+| 开始(H) | 加粗/斜体/下划线（Ctrl+B/I/U） | doc.format.bold/italic/underline | **占位** | run 级格式编辑模型未建（TODO） |
+| 开始(H) | 样式 | doc.home.style | **占位** | 样式应用模型未建（TODO） |
+| 插入(I) | 图片/表格/页码 | doc.insert.picture/table/pagenum | **占位** | 插入命令层未建（TODO） |
+| 布局(L) | 页边距/纸张方向/分页符 | doc.layout.margin/orient/pagebreak | **占位** | 页面设置编辑未建（TODO） |
+| 引用(R) | 目录/脚注 | doc.ref.toc/footnote | **占位** | 引用功能未建（TODO） |
+| 审阅(U) | 拼写检查 | doc.review.spelling | **占位** | 拼写引擎未建（TODO） |
+| 审阅(U) | 字数统计 | doc.review.wordcount | 已接 | `DocPipeline.CountChars`（非空白码点）→ 状态栏反馈 |
+| 视图(V) | 页面视图 | doc.view.pageview | **占位** | 视图切换 v1 只有页面视图（TODO：Web 版式/阅读版式） |
+| 视图(V) | 缩放 | view.zoom | **占位** | 缩放模型未建（与表格同口径 TODO） |
+| 工具栏 | 新建/打开/保存 | file.new/open/save | 已接/占位/已接 | 同菜单（打开占位，点击给"未实现"反馈） |
+| 工具栏 | 撤销/重做 | edit.undo/redo | **占位** | 文字撤销域未建（TODO） |
+| 工具栏 | 加粗/斜体/下划线 | doc.format.* | **占位** | 同开始菜单 |
+| 工具栏 | 左对齐/居中/右对齐 | doc.align.left/center/right | **占位** | 段落对齐编辑未建（渲染已按 jc 映射，只读） |
+
+## namespace Office.UI — 演示窗体骨架（PresShell，W7b）
+
+消费 W7a 壳层（ShellMenuBar/ShellToolBar + PresMenus/PresCmd 菜单模型）+
+Zan.Pptx（PptxReader/PptInherit/Units）的**只读静态渲染骨架**。三栏布局 +
+形状描边渲染；Gui 依赖收敛在 PresShell.zan 单文件。
+
+| 类型 | 形态 | 职责 |
+|---|---|---|
+| `PresDocState` | class（headless，探针可直构） | 演示状态：pres（失败回落空 16:9 一页）+ loadOk/loadError/filePath + slideIndex（活动页） |
+| `PresCommander` | class（headless） | 演示窗体命令中心：`Run(state, id)` 中央分发；`menus` 字段供占位反馈取标签 |
+| `PresShapeView` | class（headless） | 形状渲染事实：kind（0 矩形/1 椭圆/2 线/3 其它→矩形近似）+ x/y/w/h（画布相对 px）+ texts（txBody 每段一行）+ fontPx（sz 缺省 18pt）+ anchor |
+| `PresLayout` | static class（headless） | 几何纯函数：`FitCanvas`（幻灯片 EMU → 区域内等比居中矩形，零/负页面回落 16:9）/ `ShapeViews`（`PptInherit.EffectiveXfrm/EffectiveTextBody` 唯一入口 → EMU 等比映射 px；不可定位形状跳过；`Units.RoundHalfUp` 取整）/ `KindOf`（prstGeom → 分型） |
+| `PresShellSink` | relay（weak） | 控件 → 宿主 weak 转发 |
+| `PresShell : Control` | 借根外壳 | 菜单条/工具条/左缩略图栏/中央幻灯片画布/右属性占位栏/状态栏；`Frame(app)`；`RunCommand(id)`；`LoadFile(path)`/`ActiveSlide()`/`SelectSlide(index)`（缩略图点击切页） |
+
+```
+// PresShell 关键签名
+PresShell(string path)             // 构造即装载（path 空 = 空 16:9 一页）
+void   Frame(App app)              // 三栏几何（缩略图块/画布/幻灯片页）每帧
+                                   // 同源重算 → RenderTree → 工具条 → 菜单条
+string statusText { get; set; }
+bool   pendingExit                 // file.exit 断言位
+void   LoadFile(string path)       // 成功 → 首张形状清单；失败 → 空白片 +
+                                   // "打开失败：path（error）"反馈
+Slide  ActiveSlide()               // 活动页（越界回落第一页）
+void   SelectSlide(int index)      // 缩略图点击切页 + "已切换到幻灯片 N"反馈
+void   RunCommand(string id)       // 菜单/工具栏统一入口 → PresCommander.Run
+
+// 渲染口径（v1）：
+//   幻灯片画布 = slideW×slideH EMU 等比 fit（pxPerEmu = cw/slideW）；
+//   形状盒 = EffectiveXfrm EMU→px；描边 = rect/roundRect→DrawRect、
+//   ellipse→48 段 DrawPolyline 近似、line→对角 DrawLine（flipH/V/rot 未建模）；
+//   文本框 = txBody 段落 DrawText（PushClip 形状盒裁剪；anchor t/ctr/b 粗定位；
+//   字号 = 首个已设 sz 的 run，缺省 18pt，pxPerPt 等比）；
+//   缩略图 = "第 N 页"占位块列表（块宽高比随页面设置；点击切页）；
+//   文档面恒浅色（W3 口径）；右侧属性栏/状态栏走 app 主题。
+```
+
+### PresShell 能力映射表（PPT 惯例七菜单；探针 _scratch/w7-docs 逐项验证）
+
+| 菜单 | 项（加速键） | 命令 id | 状态 | 落点 |
+|---|---|---|---|---|
+| 文件(F) | 新建（Ctrl+N） | file.new | 已接 | `NewDocument`：换空 16:9 演示（占位空页）+ rebindNew |
+| 文件(F) | 打开（Ctrl+O） | file.open | **占位** | 无文件选择器（M0-10 同族缺口，W8 接） |
+| 文件(F) | 保存（Ctrl+S） | file.save | 已接 | `PptxWriter.SaveFile`（路径写死：原路径或 untitled.pptx） |
+| 文件(F) | 另存为 | file.saveas | 已接 | 派生"<原名>-副本.pptx"（选择器 W8） |
+| 文件(F) | 退出 | file.exit | 已接 | `pendingExit` + `app.RequestClose()` |
+| 开始(H) | 粘贴/剪切/复制（Ctrl+V/X/C） | edit.paste/cut/copy | **占位** | 形状编辑模型 W8 后置 |
+| 开始(H) | 新建幻灯片/文本框/形状 | pres.start.newslide/textbox/shape | **占位** | 形状插入命令层未建（TODO） |
+| 插入(I) | 图片/表格/图表 | pres.insert.picture/table/chart | **占位** | 同上 |
+| 设计(D) | 主题/页面设置 | pres.design.theme/pagesetup | **占位** | 主题/页面设置模型未建（TODO） |
+| 切换(T) | 切换效果/声音 | pres.trans.effect/sound | **占位** | 切换动画未建（TODO） |
+| 放映(S) | 从头开始/从当前开始/设置放映方式 | pres.show.begin/current/setup | **占位** | 放映引擎未建（TODO；状态栏恒显"放映: 未实现（占位）"） |
+| 视图(V) | 普通视图 | pres.view.normal | **占位** | v1 只有普通视图（TODO：排序视图/母版视图） |
+| 视图(V) | 缩放 | view.zoom | **占位** | 缩放模型未建 |
+| 工具栏 | 新建/打开/保存 | file.new/open/save | 已接/占位/已接 | 同菜单 |
+| 工具栏 | 撤销/重做 | edit.undo/redo | **占位** | 形状撤销域未建 |
+| 工具栏 | 新建幻灯片/文本框/形状 | pres.start.* | **占位** | 同开始菜单 |
+| 工具栏 | 放映 | pres.show.begin | **占位** | 同放映菜单 |
+
+### W7b 壳层消费增补（ShellMenu.zan / ShellWidgets.zan 最小增量）
+
+- `ShellCmd` 同文件新增 **`DocCmd`**（doc.* 前缀 18 个 id）与 **`PresCmd`**
+  （pres.* 前缀 14 个 id）命令常量；`ShellMenus` 同文件新增
+  **`DocMenus.BuildDefaults/BuildToolbar`**（Word 惯例七菜单树 + 工具栏）与
+  **`PresMenus.BuildDefaults/BuildToolbar`**（PPT 惯例七菜单树 + 工具栏）——
+  菜单模型仍在 headless 层（w7docs 探针直接断言树结构/导航/分发闭合）。
+- `ShellCmdSink` 增补 **`ShellCmdAction` 委托构造**：非 EditorShell 壳宿主
+  （DocShell/PresShell）自建 weak relay（DocShellSink/PresShellSink），
+  壳→sink→委托→relay→(weak)壳 无强环（ARC 纪律同既有 sink）；EditorShell
+  既有路径不变（w7/w7_dialog 探针回归通过）。
+
 ## 使用范式
 
 - **UI 交互编辑**：一律 GridModel → EditorDoc（→ CommandHistory）。控件层不直接
@@ -420,6 +563,28 @@ void OnOverlayClosed()               // 浮层关闭统一收口（焦点回网�
     既有边界。
   - 填充色快捷固定单色（快捷黄 0xFFFFFF00，FormatPanel palette[0] 同源），
     色板下拉 v2。
+- **W7b 文字/演示窗体骨架（布局先完成、深度功能占位——调功能阶段的账）**：
+  - **文字窗体（DocShell）只读静态渲染**：无编辑缓冲/光标/选区（文字编辑
+    模型 W8 后置）；只排 DocParagraph 块——表格块、图片 run、编号定义
+    （numbering.xml）不排；run 级混排格式（加粗/字号/颜色/高亮）v1 不渲染
+    （整段统一墨色 16px，样式语义已在 DocStyles 备好）；run 级分页符
+    （DocBreakKind.Page）未拆段（ParaText 落 '\n'，页数提示为近似值）；
+    jc=distribute 按 Left 近似（TextLayout v1 边界同源）。
+  - 页面 fit：页像素口径超窗等比缩小且字号随 fit 重排（resize 触发一次
+    TextLayout 重排；缩放倍率 v1 无用户入口）。
+  - **演示窗体（PresShell）形状描边渲染**：roundRect/任意 prstGeom 都按矩形
+    描边（v1 无 prst 路径表）；椭圆 = 48 段折线近似（Canvas 无椭圆原语）；
+    线 = 左上→右下对角（flipH/flipV/rot 未建模——Pptx 边界同源）；形状
+    填充/线条样式（solidFill/ln）不渲染（Pptx 未建模）；rPr 字号取首个
+    已设 sz 的 run 且整形状同字号（逐 run 混排 v1 不做）；anchor 只做
+    t/ctr/b 粗定位（无 m/锚点计算）；图片形状（PptPicture）v1 只画矩形框
+    （不解码媒体字节）。
+  - 缩略图 v1 无滚动（页数超出可视高度截断）、无拖拽重排；切页点击为唯一
+    交互。
+  - 两窗体撤销域/剪贴板/查找替换/对话框全部未建（菜单占位灰显 + "未实现"
+    反馈，与表格口径一致）；保存路径写死派生（选择器 W8 接 FilePicker 后
+    统一替换）。
+  - 文字/演示窗体无键盘路由（无输入控件；Ctrl 系快捷键 W8 随编辑模型接线）。
 - 结构命令（插入/删除行列）后公式引用不随移（Core 未做引用翻译，UI 撤销后
   全量重算保证缓存一致；引用翻译属 Core M2 扩展位）。
 - 公式栏编辑期间无单元格实时预览；公式栏有未提交内容时切换选区将静默丢弃
