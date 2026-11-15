@@ -292,6 +292,61 @@ byte[] out = writer.Save(doc);
 if (out == null) { show(writer.error); }
 ```
 
+## Pass-through 保真契约（W10a）
+
+> 目标：打开真实文件再保存，**未建模部件不得丢失**（图表/绘图/图片/批注/条件格式/
+> 数据验证/表/主题/VML/打印设置等）。实现分两层：`XlsxReader.package`（透传包上下文）
+> + `XlsxWriter.package`（透传回写装配）。
+
+### 装配上下文（Office.Xlsx）
+
+```zan
+public class XlsxReader {
+    public XlsxPackage package;   // Load 成功后非 null；失败保持 null
+}
+public class XlsxWriter {
+    public XlsxPackage package;   // 置入 reader.package 即走"透传 + 剪贴"路径
+}
+```
+
+### 写侧装配顺序（W10a）
+
+1. **建模部件重生成**：`[Content_Types].xml`、`xl/workbook.xml`（+ rels）、
+   `xl/styles.xml`、`xl/sharedStrings.xml`、`xl/worksheets/sheetN.xml`。
+2. **剪贴（splice）**：工作表 XML 里引擎未建模的未知元素按 **ECMA-376 schema 顺序**
+   原位保留（与建模元素混排时以 schema 序为准）。
+3. **透传部件**：未被建模的 ZIP 条目**原样字节回写**（含二进制，如
+   `xl/printerSettings/*.bin`、`xl/media/*`）。
+4. **`[Content_Types].xml` 合并**：重生成文本 + 透传部件的 `Default`/`Override`
+   条目去重合并（`XlsxPackage.MergeContentTypes`）。
+5. **关系补齐**：根关系与工作簿/工作表关系表按需补入透传部件的关系项。
+
+### 冲突规则
+
+| 情形 | 处理 |
+|---|---|
+| 透传部件名与建模部件名冲突 | 建模部件优先（模型是唯一事实源），透传部件跳过并在 `warnings` 记名 |
+| 工作表 XML 同一元素既建模又残留原文 | 以建模输出为准（剪贴时丢弃旧片） |
+| 关系指向不存在的部件 | 丢弃该关系并在 `warnings` 记名（不产出悬空关系） |
+| chartsheet / dialogsheet / macrosheet | 不建模，按部件透传保留；原 `<sheet>` 元素与关系一并合并写回 |
+
+### 已知边界
+
+- **结构级编辑**（插删行列）会使工作表 XML 的未知元素拼接点偏移，需重新对齐。
+- **`calcChain.xml`** 原样透传；引擎不重建计算链，由 Excel 重开时自行重算。
+- **主题色仍降级为 None**（reader 未建模主题色板），但 `xl/theme/theme1.xml` 原样透传，
+  Excel 重新打开时着色正确。
+- **共享公式从属格偏移不翻译**（编辑后重算语义不完整，缓存值读入正确）。
+- docx / pptx 的同类透传尚未实现（见 W10b 台账）。
+
+### 验证
+
+- 语料：`tests/baseline/xlsx/com_passthrough_v1/`（Excel COM 生成，含 10 类未建模部件；
+  清单与证据边界见其 `provenance.md`）。
+- 闸门：`fp --roundtrip` 全量 **38/38 PASS**（事实级：读入→透传回写→再读入全等）。
+- Excel COM 重开矩阵（组件计数/内容逐项相等、无修复提示）由 W10a 执行方报 37/37；
+  其证据目录已被工作区清理，**当前不可复跑**，需在有 Excel 的机器上重跑补记。
+
 ## 已知边界（W2a 明确不做 / 未决问题）
 
 - **共享公式**（`<f t="shared" si="n">）从属格不翻译相对引用偏移——缓存值仍正确

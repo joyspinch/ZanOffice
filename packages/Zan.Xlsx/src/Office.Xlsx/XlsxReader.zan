@@ -25,6 +25,8 @@ public class XlsxReader {
     public string error;
     // 非致命问题清单（每次 Load 开始清空）。
     public List<string> warnings;
+    // 透传包上下文（Load 成功后非 null；写侧 XlsxWriter.package 接此对象）。
+    public XlsxPackage package;
 
     private byte[] zipData;
     private List<ZipEntry> zipEntries;
@@ -34,6 +36,7 @@ public class XlsxReader {
     public XlsxReader() {
         this.error = "";
         this.warnings = new List<string>();
+        this.package = null;
         this.zipData = null;
         this.zipEntries = null;
         this.sharedStrings = null;
@@ -57,6 +60,11 @@ public class XlsxReader {
         }
         this.zipData = data;
         this.zipEntries = entries;
+        // 透传上下文（部件路径随后按关系补全；Load 失败则保持 null）。
+        XlsxPackage pkg = new XlsxPackage();
+        pkg.zipData = data;
+        pkg.zipEntries = entries;
+        this.package = pkg;
 
         // 1) 根关系 → 主部件（xl/workbook.xml）。
         XmlDocument rootRels = this.TryLoadXml("_rels/.rels", true);
@@ -66,6 +74,7 @@ public class XlsxReader {
             this.error = "package: _rels/.rels 里没有 officeDocument 关系";
             return null;
         }
+        pkg.workbookPath = workbookPath;
 
         // 2) workbook.xml。
         XmlDocument wbDoc = this.TryLoadXml(workbookPath, true);
@@ -78,6 +87,7 @@ public class XlsxReader {
 
         // 3) workbook 级关系表（sheet/sharedStrings/styles 的路径都在这）。
         string relsPath = XlsxReader.DirName(workbookPath) + "_rels/" + XlsxReader.BaseName(workbookPath) + ".rels";
+        pkg.workbookRelsPath = relsPath;
         XmlDocument wbRels = this.TryLoadXml(relsPath, false);
         Dictionary<string, XlsxRel> rels = new Dictionary<string, XlsxRel>();
         if (wbRels != null) { this.CollectRels(wbRels, rels); }
@@ -90,6 +100,7 @@ public class XlsxReader {
         XlsxRel stylesRel = this.FindRelByType(rels, "styles");
         if (stylesRel != null) {
             string path = XlsxReader.JoinPath(workbookPath, stylesRel.target);
+            pkg.stylesPath = path;
             XmlDocument stDoc = this.TryLoadXml(path, false);
             if (stDoc != null) {
                 try {
@@ -113,6 +124,7 @@ public class XlsxReader {
         XlsxRel ssRel = this.FindRelByType(rels, "sharedStrings");
         if (ssRel != null) {
             string path = XlsxReader.JoinPath(workbookPath, ssRel.target);
+            pkg.sharedStringsPath = path;
             this.LoadSharedStrings(path);
         }
 
@@ -148,6 +160,13 @@ public class XlsxReader {
             string partPath = "";
             XlsxRel rel = null;
             if (rid.Length > 0 && rels.TryGetValue(rid, out rel)) {
+                // chartsheet/dialogsheet/macrosheet 不是 worksheet：不建模，按部件透传
+                // 保留（workbook.xml 原 <sheet> 元素与 workbook rels 关系一并合并写回）。
+                if (rel.type != "worksheet") {
+                    this.warnings.Add("sheet '" + name + "': 关系类型 '" + rel.type +
+                        "' 未建模，按部件透传保留");
+                    continue;
+                }
                 partPath = XlsxReader.JoinPath(workbookPath, rel.target);
             } else {
                 this.warnings.Add("xml[" + workbookPath + "]: sheet '" + name + "' 的 r:id '" + rid + "' 无关系，部件按缺失处理");
@@ -161,6 +180,12 @@ public class XlsxReader {
                 sheet = placeholderSheet;
                 placeholderUsed = true;
             } else {
+                // 首表 fileSheetId != 1 时占位表还占着 "Sheet1" 这个名字；先把占位表临时
+                // 改名腾出（收尾时若占位未顶用会整张摘除），否则 AddSheetWithId/AddSheet
+                // 会因重名双双失败。i==0 时簿里只有占位表，名字命中即它。
+                if (i == 0 && placeholderSheet != null && doc.GetSheetByName(name) != null) {
+                    doc.RenameSheet(placeholderSheet.id, XlsxReader.TempSheetName(doc, name));
+                }
                 sheet = fileSheetId >= 1 ? doc.AddSheetWithId(fileSheetId, name) : null;
                 if (sheet == null) { sheet = doc.AddSheet(name); }
             }
@@ -170,6 +195,8 @@ public class XlsxReader {
             }
             // sheetFormatPr 先于单元格（默认宽高）。
             if (partPath.Length > 0) {
+                pkg.sheetParts.Add(new XlsxSheetPart(sheet.id, partPath,
+                    XlsxPackage.RelsPathFor(partPath)));
                 XmlDocument partDoc = this.TryLoadXml(partPath, false);
                 if (partDoc == null) { return null; }
                 try {
@@ -214,6 +241,16 @@ public class XlsxReader {
     }
 
     // ---- zip / xml 小件 ----
+
+    // 占位表临时名（不与簿内现有表重名）。
+    private static string TempSheetName(Workbook doc, string name) {
+        int n = 1;
+        while (true) {
+            string t = name + "~" + n.ToString();
+            if (doc.GetSheetByName(t) == null) { return t; }
+            n = n + 1;
+        }
+    }
 
     // 按名找 zip 条目（线性扫；部件数少）。
     private ZipEntry FindEntry(string name) {
