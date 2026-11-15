@@ -24,6 +24,15 @@
 已在走（GridControl/ShellWidgets 均自绘），不欠账。）
 - [ ] M0-10 剪贴板 HTML 格式缺口：Gui.Backend.Clipboard 仅纯文本（实测），Excel 式富文本粘贴需平台驱动扩展（M1 编辑器时启动）
 
+## 保真架构缺口（未开工，优先级高）
+
+- [ ] 未建模部件 pass-through（T2 真保真）：XlsxWriter/DocxWriter/PptxWriter 均从模型
+  重建整包，只写 ~6 个建模部件——打开带图表/图片/条件格式/数据验证/批注/媒体的真实
+  文件再保存即丢失（XlsxWriter.zan:103-143 实证；fp 36 类 facts 测不出）。需：读侧
+  保留未建模 ZIP 部件原文 + 写侧透传 + rels/[Content_Types] 修补 + 与模型化部件
+  冲突规则；xlsx 先行（charts/drawings/media/CF/DV 一组），docx/pptx 随后。语料：
+  每格式加 2~3 份带未建模部件的语料，闸门加"部件存在性+字节保真"事实类
+
 ## 缺陷
 
 - [ ] 编译器嵌套三元类型缺陷（W5b 实证）：嵌套三元表达式对结构体/枚举类型
