@@ -60,7 +60,10 @@ public class NumText {
             if (eneg) { x = x / mul; } else { x = x * mul; }
         }
         if (i != s.Length) { return false; }
-        value = neg ? (0.0 - x) : x;
+        // D2：数值本体交 strtod（正确舍入）——上方累乘 x 在 ≥16 位有效数字时
+        // 有 ULP 误差（26.082031249999996 曾解析成 26.08203124999999）。结构
+        // 校验已确认整串是干净数字，strtod 全串解析即精确值。
+        value = s.ToDouble();
         return true;
     }
 
@@ -103,9 +106,81 @@ public class NumText {
             text = n.ToString();
             return true;
         }
+        // D2：|v| ∈ [1e-15, 1e15) 走精确十进制展开 + 解析回验——
+        // ToString 只给 ~16 位（0.856 → "0.8560000000000001"，往返丢 ULP）；
+        // 逐位提取给 Excel 同形的最短精确串（0.1+0.2 → "0.30000000000000004"）。
+        double a = v < 0 ? 0 - v : v;
+        if (a >= 1e-15 && a < 1.0e15) {
+            string exact = NumText.ExactDecimal(v);
+            if (exact != null) {
+                double back = 0.0;
+                if (NumText.TryParse(exact, out back) && back == v) {
+                    text = NumText.NormalizeExponent(exact);
+                    return true;
+                }
+            }
+        }
+        // 极端量级（|v| ≥ 1e15 或 ≤ 1e-15）：ToString + 指数归一。ULP 漂移在该
+        // 量级无语义；基准闸门由 fp.Num 的 15 位有效数字量化吸收（见 fp.zan）。
         string s = v.ToString();
         text = NumText.NormalizeExponent(s);
         return true;
+    }
+
+    // D2：|v| ∈ [1e-15, 1e15) 的精确十进制展开。整数位 long 直取（精确），
+    // 小数位逐位提取 18 位后四舍五入到 17 位有效数字（进位可传播进整数段）。
+    // 深位提取可能有漂移——调用方必须 TryParse 回验，失败回落 ToString。
+    static string ExactDecimal(double v) {
+        bool neg = v < 0;
+        double a = neg ? 0 - v : v;
+        long ip = (long)a;
+        double frac = a - ip;
+        string ipDigits = ip.ToString();
+        StringBuilder d = new StringBuilder();
+        d.Append(ipDigits);
+        int intLen = ipDigits.Length;
+        int total = intLen;
+        if (frac > 0) {
+            while (total < 18 && frac > 0) {
+                frac = frac * 10;
+                int dg = (int)frac;
+                if (dg > 9) { dg = 9; }
+                d.Append(dg.ToString());
+                total++;
+                frac = frac - dg;
+            }
+        }
+        string digits = d.ToString();
+        // 四舍五入到 17 位有效数字：第 18 位 ≥5 则向第 17 位进位（可传播到整数段）。
+        if (total > 17 && digits[17] >= 53) {
+            byte[] arr = new byte[17];
+            for (int i = 0; i < 17; i++) { arr[i] = (byte)digits[i]; }
+            int p = 16;
+            bool overflow = false;
+            while (p >= 0) {
+                arr[p] = (byte)(arr[p] + 1);
+                if (arr[p] <= 57) { break; }
+                arr[p] = 48;
+                if (p == 0) { overflow = true; break; }
+                p--;
+            }
+            digits = overflow ? "1" + arr.ToStr(0, 17) : arr.ToStr(0, 17);
+            total = 17;
+        } else if (total > 17) {
+            digits = digits.Substring(0, 17);
+            total = 17;
+        }
+        // 按整数段长度回插小数点，裁小数尾零。
+        string outp;
+        if (total <= intLen) {
+            outp = digits.Substring(0, intLen);
+        } else {
+            string fp2 = digits.Substring(intLen, total - intLen);
+            int end = fp2.Length;
+            while (end > 0 && fp2[end - 1] == 48) { end--; }
+            outp = end == 0 ? ipDigits : ipDigits + "." + fp2.Substring(0, end);
+        }
+        return neg ? "-" + outp : outp;
     }
 
     // "1E-06" → "1E-6"（xlsx/Excel 指数无前导零口径）。无 E 或指数无前导零则原样返回。
