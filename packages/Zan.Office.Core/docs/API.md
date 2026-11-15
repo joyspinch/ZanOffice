@@ -95,6 +95,12 @@ static string A1.ColumnName(int col)                       // 0 基→"A".."XFD"
 static int    A1.ColumnIndex(string name)                  // →0 基；非法 -1
 static string A1.CellName(int row, int col)                // (2,1)→"B3"
 static bool   A1.TryParseCell(string text, out int row, out int col)
+//   列字母**双射 26 进制**（W6d 修复，ColumnIndex/TryParseCell 与
+//   Office.Formula 求值侧 ParseRefShape 同口径）：位值 +1 累积、末尾整体 -1——
+//   A=0..Z=25、AA=26、ZZ=701、AAA=702、XFD=16383。CellName ↔ TryParseCell
+//   全域（列 0..16383 × 行 0..1048575）往返恒等。拒绝面：假列（>XFD）、
+//   ≥4 列字母、悬空 $、尾部杂字符、越界行、行号 >8 位；$ 旗标不在本面
+//   （公式词走 Office.Formula.FormulaParser.TryParseRefWordEx）。
 static string A1.RangeName(RangeRef r)                     // "A1" 或 "A1:C4"
 
 // CellValue（工厂构造，创建后不得改字段）
