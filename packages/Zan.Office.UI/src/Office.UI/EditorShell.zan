@@ -1,0 +1,462 @@
+using System;
+using Office;
+using Office.Commands;
+using Gui;
+using Gui.Widget;
+using Gui.Backend;
+
+namespace Office.UI;
+
+// 公式栏输入框：Input 之上补全局键（Ctrl+S/Z/Y），避免焦点在公式栏时
+// 保存/撤销丢失。Enter 提交由 Input.Submit 承接。
+public class FormulaInput : Input {
+    public EditorShell shell;
+
+    public FormulaInput(EditorShell s) : base("") {
+        this.shell = s;
+        this.SetHint("输入内容或公式（= 开头），Enter 提交");
+    }
+
+    public override void OnKeyDown(RoutedEventArgs e) {
+        if (e.handled) { return; }
+        bool ctrl = Modifiers.HasCtrl(e.modifiers);
+        if (ctrl && this.shell != null) {
+            if (e.keyCode == 83) { e.Handle(); this.shell.SaveDocument(); return; }
+            if (e.keyCode == 90) { e.Handle(); this.shell.Undo(); return; }
+            if (e.keyCode == 89) { e.Handle(); this.shell.Redo(); return; }
+        }
+        base.OnKeyDown(e);
+    }
+}
+
+// 表重命名输入框：Esc 取消，Enter 走 Input.Submit。
+public class RenameInput : Input {
+    public EditorShell shell;
+
+    public RenameInput(EditorShell s) : base("") {
+        this.shell = s;
+        this.SetHint("表名");
+    }
+
+    public override void OnKeyDown(RoutedEventArgs e) {
+        if (!e.handled && e.keyCode == 27 && this.shell != null) {
+            e.Handle();
+            this.shell.CancelRename();
+            return;
+        }
+        base.OnKeyDown(e);
+    }
+}
+
+// 编辑器外壳（app.rootControl 借根）：公式栏（名称框 + fx + 输入框）
+// + 画布网格 + 底部 sheet 标签带（切换/新增/双击重命名）。
+// 布局每帧手工摆位；子件（公式栏/重命名框）用各自的立即 Render 宿主，
+// 网格走自己的 Render。指针/焦点路由经借根覆写（HitTest/FindInputFocus/
+// ContainsInputControl）进到这三个宿主件。
+public class EditorShell : Control {
+    public EditorDoc doc;
+    public GridModel model;
+    public GridControl grid;
+    public FormulaInput formulaInput;
+    public RenameInput renameInput;
+
+    // 外壳布局基数（Frame 时按 DPI 缩放成 barH/tabH/nameW 生效）。
+    public int barBase;
+    public int tabBase;
+    public int nameBase;
+    public int barH;
+    public int tabH;
+    public int nameW;
+
+    // 重命名态。
+    public bool renameVisible;
+    public int renameSheetId;
+    int renameX;
+    int renameY;
+    int renameW;
+    int renameH;
+
+    bool firstFrame;
+    // 状态条文案（保存结果等反馈；v1 仅文本）。
+    public string statusText;
+    // 名称框当前文本（SyncFormulaBar 维护）。
+    string nameText;
+
+    public EditorShell(EditorDoc d) {
+        this.InitControl("officeshell");
+        this.doc = d;
+        this.model = new GridModel(d);
+        this.grid = new GridControl(this.model, this);
+        this.formulaInput = new FormulaInput(this);
+        this.renameInput = new RenameInput(this);
+        this.barBase = 32;
+        this.tabBase = 28;
+        this.nameBase = 88;
+        this.barH = 32;
+        this.tabH = 28;
+        this.nameW = 88;
+        this.renameVisible = false;
+        this.renameSheetId = 0 - 1;
+        this.renameX = 0;
+        this.renameY = 0;
+        this.renameW = 0;
+        this.renameH = 0;
+        this.firstFrame = true;
+        this.statusText = "";
+        this.wiresOwnEvents = true;
+        this.formulaInput.Submit += this.OnFormulaSubmit;
+        this.renameInput.Submit += this.OnRenameSubmit;
+    }
+
+    public override string Kind() { return "EditorShell"; }
+
+    // 每帧入口（app.RunLoop 的 body 调用）。
+    public void Frame(App app) {
+        this.UseApp(app);
+        int top = app.ContentTop();
+        int W = app.canvas.Width();
+        int H = app.canvas.Height();
+        int h = H - top;
+        if (h < 0) { h = 0; }
+        this.barH = app.Scale(this.barBase);
+        this.tabH = app.Scale(this.tabBase);
+        this.nameW = app.Scale(this.nameBase);
+        this.bx = 0;
+        this.by = top;
+        this.bw = W;
+        this.bh = h;
+        this.MeasureTree(app);
+        this.RenderTree(app);
+        // 网格（公式栏之下、标签带之上）。
+        int gridY = top + this.barH;
+        int gridH = h - this.barH - this.tabH;
+        if (gridH < 0) { gridH = 0; }
+        this.grid.Render(app, 0, gridY, W, gridH);
+        // 公式栏输入框。
+        int inH = app.Scale(26);
+        int fy = top + (this.barH - inH) / 2;
+        int fx = this.nameW + app.Scale(34);
+        int fw = W - fx - app.Scale(8);
+        if (fw < 0) { fw = 0; }
+        this.formulaInput.Render(app, fx, fy, fw, inH);
+        // 重命名框（仅重命名态显示）。
+        if (this.renameVisible) {
+            this.renameInput.Render(app, this.renameX, this.renameY, this.renameW, this.renameH);
+        }
+        if (this.firstFrame) {
+            this.firstFrame = false;
+            this.SyncFormulaBar();
+            this.grid.Focus(app);
+        }
+    }
+
+    // ---- 借根覆写：指针/焦点路由进三个宿主件 ----
+
+    public override Control HitTest(int x, int y, int pointerType) {
+        if (!this.StyleVisible()) { return null; }
+        if (!this.ContainsPoint(x, y, pointerType)) { return null; }
+        if (this.renameVisible && this.renameInput.ContainsPoint(x, y, pointerType)) {
+            return this.renameInput;
+        }
+        if (this.formulaInput.ContainsPoint(x, y, pointerType)) { return this.formulaInput; }
+        if (this.grid.ContainsPoint(x, y, pointerType)) { return this.grid; }
+        return this;
+    }
+
+    public override Control FindInputFocus(App app) {
+        if (app == null) { return null; }
+        if (this.renameVisible && this.renameInput.IsFocused(app)) { return this.renameInput; }
+        if (this.formulaInput.IsFocused(app)) { return this.formulaInput; }
+        if (this.grid.IsFocused(app)) { return this.grid; }
+        return null;
+    }
+
+    public override bool ContainsInputControl(Control control) {
+        if (control == null) { return false; }
+        if (control == this) { return true; }
+        return control == this.grid || control == this.formulaInput
+            || control == this.renameInput;
+    }
+
+    public override bool ContainsHostedControl(Control control) {
+        return this.ContainsInputControl(control);
+    }
+
+    // ---- 外壳绘制（公式栏带 / 名称框 / fx / 标签带）----
+
+    public override void OnPaint(App app) {
+        Canvas c = app.canvas;
+        Theme t = app.theme;
+        int x0 = bx;
+        int y0 = by;
+        int w = bw;
+        // 公式栏带。
+        c.FillRect(x0, y0, w, this.barH, t.bgSecondary);
+        // 名称框。
+        string name = this.NameBoxText();
+        c.FillRect(x0 + 4, y0 + 4, this.nameW, this.barH - 8, t.bgPrimary);
+        c.DrawRect(x0 + 4, y0 + 4, this.nameW, this.barH - 8, t.borderSecondary, 1);
+        c.DrawTextCentered(x0 + 4, y0 + 4, this.nameW, this.barH - 8, name,
+            t.textPrimary, 12);
+        // fx 记号。
+        c.DrawText(x0 + this.nameW + 10, y0 + (this.barH - 14) / 2, "fx",
+            t.textSecondary, 12);
+        // 标签带。
+        int ty = y0 + this.bh - this.tabH;
+        c.FillRect(x0, ty, w, this.tabH, t.bgSecondary);
+        c.DrawLine(x0, ty, x0 + w, ty, t.divider, 1);
+        this.PaintTabs(app, c, x0, ty, w, this.tabH);
+        // 状态文案（标签带右端）。
+        if (this.statusText != "") {
+            int tw = Canvas.MeasureText(this.statusText, 12);
+            c.DrawText(x0 + w - tw - 10, ty + (this.tabH - 14) / 2, this.statusText,
+                t.textSecondary, 12);
+        }
+    }
+
+    void PaintTabs(App app, Canvas c, int x0, int y0, int w, int h) {
+        Theme t = app.theme;
+        int font = app.Scale(12);
+        if (font < 9) { font = 9; }
+        int x = x0 + app.Scale(6);
+        int count = this.doc.wb.SheetCount;
+        int active = this.doc.ActiveSheetIndex();
+        for (int i = 0; i < count; i = i + 1) {
+            Sheet s = this.doc.wb.SheetAt(i);
+            if (s == null) { continue; }
+            string name = s.name == null ? "" : s.name;
+            int tw = Canvas.MeasureText(name, font) + app.Scale(20);
+            int tabY = y0 + app.Scale(3);
+            int tabH2 = h - app.Scale(6);
+            if (this.renameVisible && this.renameSheetId == s.id) {
+                // 重命名中：该位置画底、输入框由 Frame 叠上。
+                this.renameX = x;
+                this.renameY = tabY;
+                this.renameW = tw < app.Scale(90) ? app.Scale(90) : tw;
+                this.renameH = tabH2;
+                c.FillRect(x, tabY, this.renameW, tabH2, t.bgPrimary);
+            } else if (i == active) {
+                c.FillRect(x, tabY, tw, tabH2, t.bgPrimary);
+                c.FillRect(x, tabY + tabH2 - 2, tw, 2, t.primary);
+            } else {
+                c.FillRect(x, tabY, tw, tabH2, t.bgTertiary);
+            }
+            c.DrawText(x + app.Scale(10), Canvas.CenterTextY(tabY, tabH2, font),
+                name, i == active ? t.textPrimary : t.textSecondary, font);
+            x = x + tw + app.Scale(2);
+        }
+        // "+" 新增表。
+        c.DrawRect(x, y0 + app.Scale(3), app.Scale(22), h - app.Scale(6),
+            t.borderSecondary, 1);
+        c.DrawTextCentered(x, y0 + app.Scale(3), app.Scale(22), h - app.Scale(6),
+            "+", t.textSecondary, font);
+    }
+
+    // 标签带命中：返回 (tab 下标 | -1=无 | -2=加号)。度量与 PaintTabs 同源
+    // （同 Scale 基准与字号），保证非 100% DPI 下命中不漂移。
+    int TabAt(int xInStrip) {
+        App app = this.App;
+        int font = app != null ? app.Scale(12) : 12;
+        if (font < 9) { font = 9; }
+        int unit = app != null ? app.Scale(1) : 1;
+        if (unit < 1) { unit = 1; }
+        int x = 6 * unit;
+        int count = this.doc.wb.SheetCount;
+        for (int i = 0; i < count; i = i + 1) {
+            Sheet s = this.doc.wb.SheetAt(i);
+            if (s == null) { continue; }
+            int tw = Canvas.MeasureText(s.name == null ? "" : s.name, font) + 20 * unit;
+            if (xInStrip >= x && xInStrip < x + tw) { return i; }
+            x = x + tw + 2 * unit;
+        }
+        if (xInStrip >= x && xInStrip < x + 22 * unit) { return 0 - 2; }
+        return 0 - 1;
+    }
+
+    // ---- 指针（标签带 / 名称框 / 空白区）----
+
+    public override void OnPointerDown(RoutedEventArgs e) {
+        App app = this.App;
+        if (app == null || e.handled) { return; }
+        int ly = e.y - by;
+        int lx = e.x - bx;
+        int stripY = this.bh - this.tabH;
+        if (ly >= stripY && !this.renameVisible) {
+            e.Handle();
+            int at = this.TabAt(lx);
+            if (at >= 0) {
+                if (e.isDoubleClick) {
+                    Sheet s = this.doc.wb.SheetAt(at);
+                    if (s != null) { this.BeginRename(s.id); }
+                } else {
+                    this.ActivateSheet(at);
+                }
+            } else if (at == 0 - 2) {
+                this.AddSheetAction();
+            }
+            app.RequestRedraw();
+            return;
+        }
+        // 重命名态：点外面提交。
+        if (this.renameVisible) {
+            e.Handle();
+            this.CommitRename();
+            return;
+        }
+        // 名称框/其余空白：焦点回网格。
+        e.Handle();
+        this.grid.Focus(app);
+        app.RequestRedraw();
+    }
+
+    // ---- 动作 ----
+
+    // 切换活动表。
+    public void ActivateSheet(int index) {
+        Sheet s = this.doc.wb.SheetAt(index);
+        if (s == null) { return; }
+        if (s.id == this.model.sheetId && this.doc.wb.activeSheetId == s.id) { return; }
+        this.doc.SetActiveSheet(index);
+        this.model.ResetView(s.id);
+        this.SyncFormulaBar();
+        App app = this.App;
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+    // 新增表：默认名 SheetN（顺延避让）。
+    public void AddSheetAction() {
+        int n = this.doc.wb.SheetCount + 1;
+        string name = "Sheet" + n.ToString();
+        while (this.doc.wb.GetSheetByName(name) != null) {
+            n = n + 1;
+            name = "Sheet" + n.ToString();
+        }
+        int id = this.doc.AddSheet(name);
+        if (id < 0) { return; }
+        int idx = this.doc.wb.IndexOfSheet(id);
+        this.doc.SetActiveSheet(idx);
+        this.model.ResetView(id);
+        this.statusText = "已新增 " + name;
+        this.SyncFormulaBar();
+        App app = this.App;
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+    // 双击标签进入重命名。
+    public void BeginRename(int sheetId) {
+        Sheet s = this.doc.wb.GetSheet(sheetId);
+        if (s == null) { return; }
+        this.renameVisible = true;
+        this.renameSheetId = sheetId;
+        this.renameInput.SetText(s.name == null ? "" : s.name);
+        this.renameInput.SelectAll();
+        this.renameInput.Focus();
+        App app = this.App;
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+    public void CancelRename() {
+        this.renameVisible = false;
+        this.renameSheetId = 0 - 1;
+        App app = this.App;
+        if (app != null) {
+            this.grid.Focus(app);
+            app.RequestRedraw();
+        }
+    }
+
+    void OnRenameSubmit() {
+        this.CommitRename();
+    }
+
+    // 重命名提交（Enter 或点击框外）。
+    public void CommitRename() {
+        if (!this.renameVisible) { return; }
+        string name = this.renameInput.GetText();
+        if (name != null && name != "") {
+            if (this.doc.RenameSheet(this.renameSheetId, name)) {
+                this.statusText = "已重命名";
+            }
+        }
+        this.renameVisible = false;
+        this.renameSheetId = 0 - 1;
+        App app = this.App;
+        if (app != null) {
+            this.grid.Focus(app);
+            app.RequestRedraw();
+        }
+    }
+
+    // 公式栏 Enter：提交到活动格，选区下移，焦点回网格。
+    void OnFormulaSubmit() {
+        string text = this.formulaInput.GetText();
+        bool ok = this.model.SubmitText(this.model.activeRow, this.model.activeCol, text);
+        if (ok) {
+            this.model.MoveActive(1, 0, false, false);
+        }
+        App app = this.App;
+        if (app != null) {
+            this.grid.Focus(app);
+            this.SyncFormulaBar();
+            app.RequestRedraw();
+        }
+    }
+
+    // 网格变化（选区/编辑/命令）后由 GridControl 回调。
+    public void OnGridChanged() {
+        this.SyncFormulaBar();
+    }
+
+    // 名称框与公式栏同步自活动格。
+    public void SyncFormulaBar() {
+        Sheet sheet = this.model.Sheet();
+        string name;
+        if (this.model.HasRange()) {
+            name = A1.RangeName(this.model.Selection());
+        } else {
+            name = A1.CellName(this.model.activeRow, this.model.activeCol);
+        }
+        string barText = GridMetrics.BarText(this.doc.wb, sheet,
+            this.model.activeRow, this.model.activeCol);
+        string cur = this.formulaInput.GetText();
+        if (cur != barText) { this.formulaInput.SetText(barText); }
+        this.nameText = name;
+    }
+
+    string NameBoxText() {
+        if (this.nameText == null || this.nameText == "") { return "A1"; }
+        return this.nameText;
+    }
+
+    // 撤销/重做（公式栏 Ctrl+Z/Y 与网格共用）。
+    public void Undo() {
+        if (this.doc.history.Undo(this.doc.wb)) {
+            this.doc.SyncAfterHistory();
+            this.SyncFormulaBar();
+        }
+        App app = this.App;
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+    public void Redo() {
+        if (this.doc.history.Redo(this.doc.wb)) {
+            this.doc.SyncAfterHistory();
+            this.SyncFormulaBar();
+        }
+        App app = this.App;
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+    // Ctrl+S：保存到当前路径；无路径落 untitled.xlsx。
+    public void SaveDocument() {
+        string path = this.doc.filePath;
+        if (path == null || path == "") { path = "untitled.xlsx"; }
+        if (this.doc.SaveTo(path)) {
+            this.statusText = "已保存 " + path;
+        } else {
+            this.statusText = "保存失败：" + this.doc.lastError;
+        }
+        App app = this.App;
+        if (app != null) { app.RequestRedraw(); }
+    }
+}

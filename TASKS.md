@@ -37,4 +37,14 @@
 > W2d 已结单：Pptx 19 文件，round-trip 97 + 边缘容错 34（含模型往返 43）全 PASS /
 > 零泄漏，编排会话独立复跑一致。
 
-（引擎五包全部冻结交付，波次 3 待 M0-5/6/7 spike 出结论后启动。）
+## M1 表格编辑器（进行中里程碑）
+
+> W3 已结单：`Zan.Office.UI` v1（GridMetrics/EditorDoc/GridModel headless 三件 +
+> GridControl/EditorShell Gui 层）+ `app/OfficeSmoke` 冒烟窗体。headless conformance
+> 109 PASS / 零泄漏（编排会话独立复编复跑一致），roundtrip 基准 36/36 不回退，
+> 冻结五包零改动，实机冒烟待用户验收（步骤见提交正文/交付报告）。
+
+- [ ] 剪贴板 Ctrl+C/V/X（依赖 M0-10 剪贴板 HTML 平台扩展）
+- [ ] 滚动条、状态栏统计（求和/均值/计数）、冻结窗格 UI 接通、填充柄、公式栏实时预览与函数提示
+- [ ] 结构命令（插删行列）公式引用翻译——Core 未做，属冻结变更，需评审后才动
+- [ ] 重算结果进撤销域的步数语义（"撤销一次输入"需两步）——根治需 Core 跨格事务语义，同上需评审

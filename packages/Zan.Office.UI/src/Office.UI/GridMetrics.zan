@@ -1,0 +1,145 @@
+using System;
+using Office;
+using Office.Xlsx;
+
+namespace Office.UI;
+
+// 像素与模型单位的换算 + 单元格展示文本/输入解析（纯计算，无 Gui 依赖）。
+// 列宽：模型存 xlsx 口径的"字符单位"（Sheet.defaultColWidth=8.43），
+//   像素换算用 Calibri 11 的 MDW=7 经验公式 px = round(chars*7+5)；
+// 行高：模型存磅（defaultRowHeight=15），像素 = round(pt*96/72)。
+// UI 绘制、命中测试、双击列界自适应宽度全部经由这里换算。
+// 注意：Sheet 不反指 Workbook（所有权单向），展示文本一律显式传 wb。
+public static class GridMetrics {
+    // 最大数字宽（Calibri 11 @96dpi 的 "0" 宽像素），Excel 列宽公式的锚。
+    public const int MDW = 7;
+    // 列宽像素换算的固定内边距（Excel 口径：px = chars*MDW + 5）。
+    public const int COL_PAD_PX = 5;
+    // 8.43 字符默认列宽 → 64px；15 磅默认行高 → 20px。
+    public const int DEFAULT_COL_PX = 64;
+    public const int DEFAULT_ROW_PX = 20;
+
+    // 字符单位 → 像素（四舍五入）。
+    public static int ColPx(double chars) {
+        if (chars < 0.0) { chars = 0.0; }
+        return (int)(chars * MDW + COL_PAD_PX + 0.5);
+    }
+
+    // 像素 → 字符单位（双击列界自适应时写回模型用）。
+    public static double ColChars(int px) {
+        int inner = px - COL_PAD_PX;
+        if (inner < MDW) { inner = MDW; }
+        return inner / (double)MDW;
+    }
+
+    // 磅 → 像素（96dpi）。
+    public static int RowPx(double points) {
+        if (points < 0.0) { points = 0.0; }
+        return (int)(points * 96.0 / 72.0 + 0.5);
+    }
+
+    // 像素 → 磅。
+    public static double RowPoints(int px) {
+        if (px < 0) { px = 0; }
+        return px * 72.0 / 96.0;
+    }
+
+    // 该列的像素宽（自定义或默认）。
+    public static int ColWidthPx(Sheet sheet, int col) {
+        return ColPx(sheet.GetColWidth(col));
+    }
+
+    // 该行的像素高（自定义或默认）。
+    public static int RowHeightPx(Sheet sheet, int row) {
+        return RowPx(sheet.GetRowHeight(row));
+    }
+
+    // 选中单元格在公式栏的"原文"：公式显示公式（Office 惯例，带 '='），
+    // 其余显示缓存值的格式化文本。空格返回 ""。
+    public static string BarText(Workbook wb, Sheet sheet, int row, int col) {
+        Cell cell = sheet.GetCell(row, col);
+        if (cell == null) { return ""; }
+        if (cell.HasFormula) { return "=" + cell.formula; }
+        return CellDisplay(wb, sheet, row, col);
+    }
+
+    // 单元格缓存值的展示文本（不含公式原文）。空格 ""。
+    public static string CellDisplay(Workbook wb, Sheet sheet, int row, int col) {
+        Cell cell = sheet.GetCell(row, col);
+        if (cell == null) { return ""; }
+        return ValueDisplay(wb, sheet, cell.kind, cell.number, cell.flag,
+            cell.err, cell.textId, cell.styleId);
+    }
+
+    // 展示文本的公共出口：数字走样式 numberFormat（日期/小数），
+    // 布尔 TRUE/FALSE，错误 "#XXX!"，文本原样。
+    // 文本经 Sheet 级 StringPool 解析；样式经 Workbook 样式表解析。
+    public static string ValueDisplay(Workbook wb, Sheet sheet, CellValueKind kind,
+        double number, bool flag, CellError err, int textId, int styleId) {
+        if (kind == CellValueKind.Blank) { return ""; }
+        if (kind == CellValueKind.Text) {
+            string s = sheet.strings.Get(textId);
+            return s == null ? "" : s;
+        }
+        if (kind == CellValueKind.Bool) {
+            return flag ? "TRUE" : "FALSE";
+        }
+        if (kind == CellValueKind.Error) {
+            return CellErrorText.Display(err);
+        }
+        // Number：有日期格式串按日期；有普通格式串走最小格式化；
+        // 否则 General（整数纯形/最短小数）。
+        string code = NumberFormatOf(wb, styleId);
+        if (code != null && code != "") {
+            bool isDate = NumFmt.IsDateFormat(0, code);
+            if (isDate) { return NumFmt.ApplyDateCode(code, number); }
+            bool wasDate = false;
+            return NumFmt.Apply(code, number, out wasDate);
+        }
+        return GeneralNumber(number);
+    }
+
+    // General 数字展示：整数纯形；其余走 NumText 最短编码，兜底 ToString。
+    public static string GeneralNumber(double v) {
+        if (v != v) { return "#NUM!"; }
+        if (v >= 9.2e18 || v <= -9.2e18) { return v.ToString(); }
+        if (v == (long)v && v > -1.0e15 && v < 1.0e15) {
+            return ((long)v).ToString();
+        }
+        string enc = NumText.Encode(v);
+        if (enc != "") { return enc; }
+        return v.ToString();
+    }
+
+    // styleId（>0）经 Workbook 样式表解析 numberFormat；0 号/缺省给 ""。
+    public static string NumberFormatOf(Workbook wb, int styleId) {
+        if (wb == null || styleId <= 0) { return ""; }
+        CellStyle style = wb.styles.Get(styleId);
+        if (style == null || style.numberFormat == null) { return ""; }
+        return style.numberFormat;
+    }
+
+    // styleId（>0）经 Workbook 样式表解析 CellStyle；否则 null。
+    public static CellStyle StyleOf(Workbook wb, int styleId) {
+        if (wb == null || styleId <= 0) { return null; }
+        return wb.styles.Get(styleId);
+    }
+
+    // 输入文本是否按公式处理（Office 惯例：'=' 开头）。
+    public static bool IsFormulaText(string text) {
+        if (text == null || text.Length < 2) { return false; }
+        return text[0] == 61;   // '='
+    }
+
+    // 非公式输入 → 值：严格数字解析成 Number；TRUE/FALSE 成 Bool；
+    // 其余 Text（空串 → Blank）。解析用 NumText（strtod 核心，D2 口径）。
+    public static CellValue ParseInput(string text) {
+        if (text == null || text == "") { return CellValue.Blank(); }
+        double n = 0.0;
+        if (NumText.TryParse(text, out n)) { return CellValue.Number(n); }
+        string up = text.ToUpper();
+        if (up == "TRUE") { return CellValue.Bool(true); }
+        if (up == "FALSE") { return CellValue.Bool(false); }
+        return CellValue.Text(text);
+    }
+}

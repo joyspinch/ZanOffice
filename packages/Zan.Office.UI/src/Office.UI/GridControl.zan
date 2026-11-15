@@ -1,0 +1,745 @@
+using System;
+using Office;
+using Office.Commands;
+using Gui;
+using Gui.Backend;
+
+namespace Office.UI;
+
+// 画布网格控件：Canvas 直接绘制网格线/行列头/单元格文本/选区/编辑框。
+// 输入：指针（单击选中/拖拽选区/双击编辑/双击列界自适应宽/滚轮滚动）
+// + 键盘（方向/Ctrl+方向/F2/Enter/Tab/Esc/Delete/Ctrl+Home/End/Ctrl+Z/Y/S）。
+// 所有编辑经 GridModel → EditorDoc → CommandHistory；本控件只把键码与
+// 坐标翻译成模型调用并请求重绘。文档面恒浅色（Office 惯例：不随皮肤变暗）。
+public class GridControl : Control {
+    public GridModel model;
+    public EditorShell shell;
+
+    // 布局常量（像素，未走 Scale——文档面希望 DPI 下的行高与 Excel 接近）。
+    public int headerW = 48;
+    public int headerH = 22;
+    public int cellFont = 13;
+    public int headFont = 12;
+
+    // 色板（0xAARRGGBB）。
+    public int colGridLine = 0xFFD4D4D4;
+    public int colHeaderBg = 0xFFF3F3F3;
+    public int colHeaderText = 0xFF5A5A5A;
+    public int colHeaderLine = 0xFFC8C8C8;
+    public int colWhite = 0xFFFFFFFF;
+    public int colSelFill = 0x1E217346;
+    public int colSelBorder = 0xFF217346;
+    public int colActiveBorder = 0xFF1B5E38;
+    public int colHeaderTextSel = 0xFF217346;
+    public int colHeadSelBg = 0xFFE2EFE8;
+    public int colText = 0xFF1F1F1F;
+    public int colEditBorder = 0xFF217346;
+    public int colCaret = 0xFF111111;
+
+    // 拖拽选区进行中（PointerDown 起到 Up）。
+    public bool dragging;
+    // 拖拽起点在行/列头（头选拖拽扩展）。
+    bool dragCols;
+    bool dragRows;
+
+    public GridControl(GridModel m, EditorShell host) {
+        this.InitControl("officegrid");
+        this.model = m;
+        this.shell = host;
+        this.wiresOwnEvents = true;
+        this.dragging = false;
+        this.dragCols = false;
+        this.dragRows = false;
+    }
+
+    public override string Kind() { return "GridControl"; }
+
+    // 键盘焦点 + 文本/IME 能力（与 Input 同档）。
+    public override int InputFocusCapabilities() { return 3; }
+
+    // 立即模式宿主入口：直接设界渲染（叶子控件，无子树，不需要
+    // Measure/Arrange；样式经 RenderTree 内的正常解析走默认）。
+    public void Render(App app, int x, int y, int w, int h) {
+        this.UseApp(app);
+        this.bx = x;
+        this.by = y;
+        this.bw = w;
+        this.bh = h;
+        this.RenderTree(app);
+    }
+
+    // ---- 几何 ----
+
+    // 网格体区域（控件内坐标）。
+    public int BodyX() { return this.headerW; }
+    public int BodyY() { return this.headerH; }
+    public int BodyW() {
+        int w = this.bw - this.headerW;
+        return w > 0 ? w : 0;
+    }
+    public int BodyH() {
+        int h = this.bh - this.headerH;
+        return h > 0 ? h : 0;
+    }
+
+    // 列左缘相对网格体左缘的 x（含冻结/滚动）。可负（滚出左缘）。
+    int ColLeftX(Sheet sheet, int col) {
+        int fc = model.freezeCols;
+        if (col < fc) {
+            int x = 0;
+            for (int i = 0; i < col; i = i + 1) { x = x + GridMetrics.ColWidthPx(sheet, i); }
+            return x;
+        }
+        int frozen = 0;
+        for (int i = 0; i < fc; i = i + 1) { frozen = frozen + GridMetrics.ColWidthPx(sheet, i); }
+        int x2 = frozen - model.firstColOff;
+        for (int i = model.firstCol; i < col; i = i + 1) {
+            x2 = x2 + GridMetrics.ColWidthPx(sheet, i);
+        }
+        return x2;
+    }
+
+    // 行顶缘相对网格体顶缘的 y。
+    int RowTopY(Sheet sheet, int row) {
+        int fr = model.freezeRows;
+        if (row < fr) {
+            int y = 0;
+            for (int i = 0; i < row; i = i + 1) { y = y + GridMetrics.RowHeightPx(sheet, i); }
+            return y;
+        }
+        int frozen = 0;
+        for (int i = 0; i < fr; i = i + 1) { frozen = frozen + GridMetrics.RowHeightPx(sheet, i); }
+        int y2 = frozen - model.firstRowOff;
+        for (int i = model.firstRow; i < row; i = i + 1) {
+            y2 = y2 + GridMetrics.RowHeightPx(sheet, i);
+        }
+        return y2;
+    }
+
+    // 网格体坐标 → 列（命中测试；入参为**控件相对** x；-1 = 不在列区）。
+    int ColAt(int lx) {
+        int px = lx - this.headerW;
+        if (px < 0) { return -1; }
+        Sheet sheet = model.Sheet();
+        int fc = model.freezeCols;
+        int frozen = 0;
+        for (int i = 0; i < fc; i = i + 1) {
+            int w = GridMetrics.ColWidthPx(sheet, i);
+            if (px < frozen + w) { return i; }
+            frozen = frozen + w;
+        }
+        int x = frozen - model.firstColOff;
+        int c = model.firstCol;
+        while (c < Sheet.MaxCols) {
+            int w = GridMetrics.ColWidthPx(sheet, c);
+            if (x + w > px) { return c; }
+            x = x + w;
+            c = c + 1;
+        }
+        return -1;
+    }
+
+    // 网格体坐标 → 行（入参为**控件相对** y；-1 = 不在行区）。
+    int RowAt(int ly) {
+        int py = ly - this.headerH;
+        if (py < 0) { return -1; }
+        Sheet sheet = model.Sheet();
+        int fr = model.freezeRows;
+        int frozen = 0;
+        for (int i = 0; i < fr; i = i + 1) {
+            int h = GridMetrics.RowHeightPx(sheet, i);
+            if (py < frozen + h) { return i; }
+            frozen = frozen + h;
+        }
+        int y = frozen - model.firstRowOff;
+        int r = model.firstRow;
+        while (r < Sheet.MaxRows) {
+            int h = GridMetrics.RowHeightPx(sheet, r);
+            if (y + h > py) { return r; }
+            y = y + h;
+            r = r + 1;
+        }
+        return -1;
+    }
+
+    // ---- 绘制 ----
+
+    public override void OnPaint(App app) {
+        Canvas c = app.canvas;
+        Sheet sheet = model.Sheet();
+        int gx = bx + BodyX();
+        int gy = by + BodyY();
+        int gw = BodyW();
+        int gh = BodyH();
+        if (gw <= 0 || gh <= 0) { return; }
+        RangeRef sel = model.Selection();
+
+        // 1) 网格体白底 + 裁剪（后续单元格层都不出界）。
+        c.FillRect(gx, gy, gw, gh, colWhite);
+        c.PushClip(gx, gy, gw, gh);
+
+        // 2) 选区底色（与网格线的交叠无所谓——线后画）。
+        this.PaintSelectionFill(app, c, sheet, sel, gx, gy, gw, gh);
+
+        // 3) 网格线（画满视口；行/列数随滚动推进，天然终止于 MaxRows/Cols）。
+        this.PaintGridLines(app, c, sheet, gx, gy, gw, gh);
+
+        // 4) 单元格文本。
+        this.PaintCells(app, c, sheet, gx, gy, gw, gh);
+
+        c.PopClip();
+
+        // 5) 行列头（不随网格体裁剪；自带绘制范围）。
+        this.PaintHeaders(app, c, sheet, sel, gx, gy, gw, gh);
+
+        // 6) 选区边框 + 活动格边框（压在头之上、编辑框之下）。
+        this.PaintSelectionBorder(app, c, sheet, sel, gx, gy, gw, gh);
+
+        // 7) 编辑框。
+        if (model.editing) {
+            this.PaintEditBox(app, c, sheet, gx, gy, gw, gh);
+        }
+    }
+
+    // 选区与视口的交集矩形（相对网格体）。不可见给 w/h<=0。
+    void SelRect(Sheet sheet, RangeRef sel, int gx, int gy, int gw, int gh,
+        out int rx, out int ry, out int rw, out int rh) {
+        int x0 = ColLeftX(sheet, sel.minCol);
+        int x1 = ColLeftX(sheet, sel.maxCol) + GridMetrics.ColWidthPx(sheet, sel.maxCol);
+        int y0 = RowTopY(sheet, sel.minRow);
+        int y1 = RowTopY(sheet, sel.maxRow) + GridMetrics.RowHeightPx(sheet, sel.maxRow);
+        rx = gx + x0;
+        ry = gy + y0;
+        rw = x1 - x0;
+        rh = y1 - y0;
+    }
+
+    void PaintSelectionFill(App app, Canvas c, Sheet sheet, RangeRef sel,
+        int gx, int gy, int gw, int gh) {
+        int rx;
+        int ry;
+        int rw;
+        int rh;
+        this.SelRect(sheet, sel, gx, gy, gw, gh, out rx, out ry, out rw, out rh);
+        if (rw <= 0 || rh <= 0) { return; }
+        int x0 = rx > gx ? rx : gx;
+        int y0 = ry > gy ? ry : gy;
+        int x1 = rx + rw < gx + gw ? rx + rw : gx + gw;
+        int y1 = ry + rh < gy + gh ? ry + rh : gy + gh;
+        if (x1 <= x0 || y1 <= y0) { return; }
+        c.FillRect(x0, y0, x1 - x0, y1 - y0, colSelFill);
+    }
+
+    void PaintGridLines(App app, Canvas c, Sheet sheet, int gx, int gy, int gw, int gh) {
+        int fc = model.freezeCols;
+        int fr = model.freezeRows;
+        // 竖线：从 firstCol 起走到视口右缘（冻结列先画）。
+        int frozenW = 0;
+        for (int i = 0; i < fc; i = i + 1) { frozenW = frozenW + GridMetrics.ColWidthPx(sheet, i); }
+        int x = gx + frozenW - model.firstColOff;
+        int col = model.firstCol;
+        while (x <= gx + gw && col < Sheet.MaxCols) {
+            if (x >= gx) { c.DrawLine(x, gy, x, gy + gh, colGridLine, 1); }
+            x = x + GridMetrics.ColWidthPx(sheet, col);
+            col = col + 1;
+        }
+        // 冻结列区竖线（v1 fc=0，此循环不执行）。
+        x = gx;
+        for (int i = 0; i < fc; i = i + 1) {
+            x = x + GridMetrics.ColWidthPx(sheet, i);
+            if (x <= gx + gw) { c.DrawLine(x, gy, x, gy + gh, colGridLine, 1); }
+        }
+        // 横线。
+        int frozenH = 0;
+        for (int i = 0; i < fr; i = i + 1) { frozenH = frozenH + GridMetrics.RowHeightPx(sheet, i); }
+        int y = gy + frozenH - model.firstRowOff;
+        int row = model.firstRow;
+        while (y <= gy + gh && row < Sheet.MaxRows) {
+            if (y >= gy) { c.DrawLine(gx, y, gx + gw, y, colGridLine, 1); }
+            y = y + GridMetrics.RowHeightPx(sheet, row);
+            row = row + 1;
+        }
+        y = gy;
+        for (int i = 0; i < fr; i = i + 1) {
+            y = y + GridMetrics.RowHeightPx(sheet, i);
+            if (y <= gy + gh) { c.DrawLine(gx, y, gx + gw, y, colGridLine, 1); }
+        }
+    }
+
+    void PaintCells(App app, Canvas c, Sheet sheet, int gx, int gy, int gw, int gh) {
+        Workbook wb = model.doc.wb;
+        int fc = model.freezeCols;
+        int fr = model.freezeRows;
+        int frozenW = 0;
+        for (int i = 0; i < fc; i = i + 1) { frozenW = frozenW + GridMetrics.ColWidthPx(sheet, i); }
+        int frozenH = 0;
+        for (int i = 0; i < fr; i = i + 1) { frozenH = frozenH + GridMetrics.RowHeightPx(sheet, i); }
+        // 列循环：冻结列 + 滚动列。
+        int x = gx;
+        for (int col = 0; col < fc && x < gx + gw; col = col + 1) {
+            int w = GridMetrics.ColWidthPx(sheet, col);
+            this.PaintColCells(app, c, wb, sheet, col, gx, gy, gw, gh, x, gy, w, gh);
+            x = x + w;
+        }
+        x = gx + frozenW - model.firstColOff;
+        int maxCol = Sheet.MaxCols - 1;
+        for (int col = model.firstCol; col <= maxCol && x < gx + gw; col = col + 1) {
+            int w = GridMetrics.ColWidthPx(sheet, col);
+            if (x + w > gx) {
+                this.PaintColCells(app, c, wb, sheet, col, gx, gy, gw, gh, x, gy, w, gh);
+            }
+            x = x + w;
+        }
+    }
+
+    // 画一列在视口内的所有单元格文本。
+    void PaintColCells(App app, Canvas c, Workbook wb, Sheet sheet, int col,
+        int gx, int gy, int gw, int gh, int cellX, int visY, int colW, int visH) {
+        int fr = model.freezeRows;
+        int frozenH = 0;
+        for (int i = 0; i < fr; i = i + 1) { frozenH = frozenH + GridMetrics.RowHeightPx(sheet, i); }
+        int y = visY;
+        int maxRow = Sheet.MaxRows - 1;
+        // 冻结行
+        for (int row = 0; row < fr && y < visY + visH; row = row + 1) {
+            int rh = GridMetrics.RowHeightPx(sheet, row);
+            this.PaintOneCell(app, c, wb, sheet, row, col, cellX, y, colW, rh);
+            y = y + rh;
+        }
+        // 滚动行
+        y = visY + frozenH - model.firstRowOff;
+        for (int row = model.firstRow; row <= maxRow && y < visY + visH; row = row + 1) {
+            int rh = GridMetrics.RowHeightPx(sheet, row);
+            if (y + rh > visY) {
+                this.PaintOneCell(app, c, wb, sheet, row, col, cellX, y, colW, rh);
+            }
+            y = y + rh;
+        }
+    }
+
+    // 画单个单元格文本（按样式着色/加粗/对齐；溢出走裁剪）。
+    void PaintOneCell(App app, Canvas c, Workbook wb, Sheet sheet, int row, int col,
+        int x, int y, int w, int h) {
+        Cell cell = sheet.GetCell(row, col);
+        if (cell == null) { return; }
+        if (!cell.HasFormula && cell.kind == CellValueKind.Blank) { return; }
+        string text = GridMetrics.CellDisplay(wb, sheet, row, col);
+        if (text == "") { return; }
+        int pad = 3;
+        int fs = cellFont;
+        int fg = colText;
+        int align = 0;   // 0 General 1 左 2 中 3 右
+        bool bold = false;
+        CellStyle style = GridMetrics.StyleOf(wb, cell.styleId);
+        if (style != null) {
+            if (!style.fontColor.IsNone()) {
+                fg = style.fontColor.value;
+            }
+            bold = style.bold;
+            if (style.horizontal == HAlign.Left) { align = 1; }
+            else if (style.horizontal == HAlign.Center) { align = 2; }
+            else if (style.horizontal == HAlign.Right) { align = 3; }
+        }
+        if (align == 0) {
+            // General：数字右、文本左、布尔/错误居中。
+            if (cell.kind == CellValueKind.Number) { align = 3; }
+            else if (cell.kind == CellValueKind.Text) { align = 1; }
+            else { align = 2; }
+        }
+        int tw = Canvas.MeasureText(text, fs);
+        int ty = Canvas.CenterTextY(y, h, fs);
+        int tx = x + pad;
+        if (align == 2) { tx = x + (w - tw) / 2; }
+        else if (align == 3) { tx = x + w - pad - tw; }
+        bool clipped = tx < x + 1 || tx + tw > x + w - 1;
+        if (clipped) { c.PushClip(x + 1, y, w - 2, h); }
+        if (bold) { c.DrawTextBold(tx, ty, text, fg, fs); }
+        else { c.DrawText(tx, ty, text, fg, fs); }
+        if (clipped) { c.PopClip(); }
+    }
+
+    void PaintHeaders(App app, Canvas c, Sheet sheet, RangeRef sel,
+        int gx, int gy, int gw, int gh) {
+        int x0 = bx;
+        int y0 = by;
+        // 列头带。
+        c.FillRect(x0 + headerW, y0, gw, headerH, colHeaderBg);
+        // 行头带。
+        c.FillRect(x0, y0 + headerH, headerW, gh, colHeaderBg);
+        // 角块。
+        c.FillRect(x0, y0, headerW, headerH, colHeaderBg);
+        int fc = model.freezeCols;
+        int fr = model.freezeRows;
+        // 列头：字母 + 选中高亮（整列在选区内或单格所在列）。
+        int frozenW = 0;
+        for (int i = 0; i < fc; i = i + 1) { frozenW = frozenW + GridMetrics.ColWidthPx(sheet, i); }
+        int x = x0 + headerW + frozenW - model.firstColOff;
+        int maxCol = Sheet.MaxCols - 1;
+        for (int col = model.firstCol; col <= maxCol && x < x0 + headerW + gw; col = col + 1) {
+            int w = GridMetrics.ColWidthPx(sheet, col);
+            if (x + w > x0 + headerW) {
+                bool on = sel.minCol <= col && col <= sel.maxCol;
+                if (on) { c.FillRect(x, y0, w, headerH, colHeadSelBg); }
+                string name = A1.ColumnName(col);
+                c.DrawTextCentered(x, y0, w, headerH, name,
+                    on ? colHeaderTextSel : colHeaderText, headFont);
+                c.DrawLine(x + w, y0, x + w, y0 + headerH, colHeaderLine, 1);
+            }
+            x = x + w;
+        }
+        // 行头：序号。
+        int frozenH = 0;
+        for (int i = 0; i < fr; i = i + 1) { frozenH = frozenH + GridMetrics.RowHeightPx(sheet, i); }
+        int y = y0 + headerH + frozenH - model.firstRowOff;
+        int maxRow = Sheet.MaxRows - 1;
+        for (int row = model.firstRow; row <= maxRow && y < y0 + headerH + gh; row = row + 1) {
+            int h = GridMetrics.RowHeightPx(sheet, row);
+            if (y + h > y0 + headerH) {
+                bool on = sel.minRow <= row && row <= sel.maxRow;
+                if (on) { c.FillRect(x0, y, headerW, h, colHeadSelBg); }
+                string num = (row + 1).ToString();
+                c.DrawTextCentered(x0, y, headerW, h, num,
+                    on ? colHeaderTextSel : colHeaderText, headFont);
+                c.DrawLine(x0, y + h, x0 + headerW, y + h, colHeaderLine, 1);
+            }
+            y = y + h;
+        }
+        // 头带边线。
+        c.DrawLine(x0, y0 + headerH, x0 + headerW + gw, y0 + headerH, colHeaderLine, 1);
+        c.DrawLine(x0 + headerW, y0, x0 + headerW, y0 + headerH + gh, colHeaderLine, 1);
+    }
+
+    void PaintSelectionBorder(App app, Canvas c, Sheet sheet, RangeRef sel,
+        int gx, int gy, int gw, int gh) {
+        int rx;
+        int ry;
+        int rw;
+        int rh;
+        this.SelRect(sheet, sel, gx, gy, gw, gh, out rx, out ry, out rw, out rh);
+        if (rw <= 0 || rh <= 0) { return; }
+        if (model.HasRange()) {
+            // 多格选区：外框加粗（四边线，超出视口的边被裁在网格体外——
+            // 外框画在网格体 clip 之外，这里手动钳到网格体矩形）。
+            int x0 = rx > gx ? rx : gx;
+            int y0 = ry > gy ? ry : gy;
+            int x1 = rx + rw < gx + gw ? rx + rw : gx + gw;
+            int y1 = ry + rh < gy + gh ? ry + rh : gy + gh;
+            if (x1 > x0 && y1 > y0) {
+                c.DrawRect(x0, y0, x1 - x0, y1 - y0, colSelBorder, 2);
+            }
+        }
+        // 活动格边框（3px 视觉重点；活动格必在锚..活动范围内）。
+        int ar = model.activeRow;
+        int ac = model.activeCol;
+        int ax = gx + ColLeftX(sheet, ac);
+        int ay = gy + RowTopY(sheet, ar);
+        int aw = GridMetrics.ColWidthPx(sheet, ac);
+        int ah = GridMetrics.RowHeightPx(sheet, ar);
+        if (ax + aw > gx && ay + ah > gy && ax < gx + gw && ay < gy + gh) {
+            c.DrawRect(ax, ay, aw, ah, colActiveBorder, 2);
+            // 右下填充柄（视觉位，拖拽填充 v2）。
+            c.FillRect(ax + aw - 4, ay + ah - 4, 5, 5, colSelBorder);
+        }
+    }
+
+    void PaintEditBox(App app, Canvas c, Sheet sheet, int gx, int gy, int gw, int gh) {
+        int row = model.editRow;
+        int col = model.editCol;
+        int x = gx + ColLeftX(sheet, col);
+        int y = gy + RowTopY(sheet, row);
+        int w = GridMetrics.ColWidthPx(sheet, col);
+        int h = GridMetrics.RowHeightPx(sheet, row);
+        if (x + w < gx || y + h < gy || x > gx + gw || y > gy + gh) { return; }
+        int fs = cellFont;
+        int minH = Canvas.FontHeight(fs) + 8;
+        if (h < minH) { h = minH; }
+        // 宽：随内容扩展到视口右缘（Office 编辑框溢出惯例）。
+        int need = Canvas.MeasureText(model.editText, fs) + 14;
+        if (w < need) { w = need; }
+        if (x + w > gx + gw) { w = gx + gw - x; }
+        if (y + h > gy + gh) { h = gy + gh - y; }
+        if (w <= 4 || h <= 4) { return; }
+        c.FillRect(x, y, w, h, colWhite);
+        c.DrawRect(x, y, w, h, colEditBorder, 1);
+        int pad = 4;
+        int ty = Canvas.CenterTextY(y, h, fs);
+        c.DrawText(x + pad, ty, model.editText, colText, fs);
+        // 插入点（1px 竖线；前缀按字节截取到码点边界）。
+        int cx = x + pad + Canvas.MeasureText(model.editText.Substring(0, model.editCaret), fs);
+        c.DrawLine(cx, y + 3, cx, y + h - 3, colCaret, 1);
+        // IME 组合窗跟随（客户区坐标 ≈ 画布坐标）。
+        if (this.IsFocused(app)) {
+            Ime.SetCaret(cx, y + h);
+        }
+    }
+
+    // ---- 指针 ----
+
+    public override void OnPointerDown(RoutedEventArgs e) {
+        App app = this.App;
+        if (app == null || e.handled) { return; }
+        e.Handle();
+        this.Focus(app);
+        app.RequestRedraw();
+        int lx = e.x - bx;
+        int ly = e.y - by;
+        if (model.editing) {
+            // 编辑中点到别的格：提交（Enter 语义不移动）后按新格处理。
+            if (!this.CommitEditing(0, 0)) { model.CancelEdit(); }
+        }
+        if (lx < headerW && ly < headerH) { return; }   // 全选角：v1 不处理
+        if (ly < headerH && lx >= headerW) {
+            int col = this.ColAt(lx);
+            if (col < 0) { return; }
+            if (e.isDoubleClick) { this.AutoFitCol(col); return; }
+            dragCols = true;
+            dragRows = false;
+            dragging = true;
+            model.anchorRow = 0;
+            model.anchorCol = col;
+            model.activeRow = Sheet.MaxRows - 1;
+            model.activeCol = col;
+            app.CapturePointer(this);
+            this.SyncShell();
+            return;
+        }
+        if (lx < headerW && ly >= headerH) {
+            int row = this.RowAt(ly);
+            if (row < 0) { return; }
+            dragRows = true;
+            dragCols = false;
+            dragging = true;
+            model.anchorRow = row;
+            model.anchorCol = 0;
+            model.activeRow = row;
+            model.activeCol = Sheet.MaxCols - 1;
+            app.CapturePointer(this);
+            this.SyncShell();
+            return;
+        }
+        int c2 = this.ColAt(lx);
+        int r2 = this.RowAt(ly);
+        if (c2 < 0 || r2 < 0) { return; }
+        dragCols = false;
+        dragRows = false;
+        dragging = true;
+        if (Modifiers.HasShift(e.modifiers)) {
+            model.activeRow = r2;
+            model.activeCol = c2;
+        } else {
+            model.anchorRow = r2;
+            model.anchorCol = c2;
+            model.activeRow = r2;
+            model.activeCol = c2;
+        }
+        app.CapturePointer(this);
+        this.SyncShell();
+    }
+
+    public override void OnPointerMove(RoutedEventArgs e) {
+        if (!dragging) { return; }
+        App app = this.App;
+        if (app == null) { return; }
+        int lx = e.x - bx;
+        int ly = e.y - by;
+        if (dragCols) {
+            int col = this.ColAt(lx);
+            if (col >= 0) {
+                model.activeCol = col;
+                model.activeRow = Sheet.MaxRows - 1;
+                app.RequestRedraw();
+            }
+            return;
+        }
+        if (dragRows) {
+            int row = this.RowAt(ly);
+            if (row >= 0) {
+                model.activeRow = row;
+                model.activeCol = Sheet.MaxCols - 1;
+                app.RequestRedraw();
+            }
+            return;
+        }
+        int c2 = this.ColAt(lx);
+        int r2 = this.RowAt(ly);
+        if (c2 >= 0 && r2 >= 0) {
+            model.activeRow = r2;
+            model.activeCol = c2;
+            app.RequestRedraw();
+        }
+    }
+
+    public override void OnPointerUp(RoutedEventArgs e) {
+        if (!dragging) { return; }
+        dragging = false;
+        dragCols = false;
+        dragRows = false;
+        App app = this.App;
+        if (app != null) { app.ReleasePointerCapture(); }
+        this.SyncShell();
+    }
+
+    public override void OnWheel(RoutedEventArgs e) {
+        App app = this.App;
+        if (app == null || e.handled) { return; }
+        e.Handle();
+        // 正 delta = 上滚（ScrollState 惯例：scrollY - step）。
+        model.ScrollByPx(0 - e.delta, 0);
+        app.RequestRedraw();
+    }
+
+    // ---- 键盘 ----
+
+    public override void OnKeyDown(RoutedEventArgs e) {
+        App app = this.App;
+        if (app == null || e.handled) { return; }
+        int kc = e.keyCode;
+        bool ctrl = Modifiers.HasCtrl(e.modifiers);
+        bool shift = Modifiers.HasShift(e.modifiers);
+        bool used = false;
+        if (model.editing) {
+            used = this.OnKeyDownEditing(app, kc, ctrl, shift);
+        } else {
+            used = this.OnKeyDownBrowsing(app, kc, ctrl, shift);
+        }
+        if (used) {
+            e.Handle();
+            app.RequestRedraw();
+            this.SyncShell();
+        }
+    }
+
+    // 编辑态键位。返回是否消费。
+    bool OnKeyDownEditing(App app, int kc, bool ctrl, bool shift) {
+        if (kc == 13) {
+            // Enter：提交后下移（Shift 上移）。
+            return this.CommitEditing(shift ? 0 - 1 : 1, 0);
+        }
+        if (kc == 9) {
+            // Tab：提交后右移（Shift 左移）。
+            return this.CommitEditing(0, shift ? 0 - 1 : 1);
+        }
+        if (kc == 27) { model.CancelEdit(); return true; }
+        if (kc == 37) {
+            if (ctrl) { return false; }
+            return model.EditMoveCaret(0 - 1);
+        }
+        if (kc == 39) {
+            if (ctrl) { return false; }
+            return model.EditMoveCaret(1);
+        }
+        if (kc == 38) { return this.CommitEditing(0 - 1, 0); }
+        if (kc == 40) { return this.CommitEditing(1, 0); }
+        if (kc == 36) { return model.EditHome(); }
+        if (kc == 35) { return model.EditEnd(); }
+        if (kc == 8) { return model.EditBackspace(); }
+        if (kc == 46) { return model.EditDeleteChar(); }
+        if (kc == 113) { return true; }   // F2 编辑中忽略
+        return false;
+    }
+
+    // 浏览态键位。返回是否消费。
+    bool OnKeyDownBrowsing(App app, int kc, bool ctrl, bool shift) {
+        if (kc == 37) { return model.MoveActive(0, 0 - 1, shift, ctrl); }
+        if (kc == 39) { return model.MoveActive(0, 1, shift, ctrl); }
+        if (kc == 38) { return model.MoveActive(0 - 1, 0, shift, ctrl); }
+        if (kc == 40) { return model.MoveActive(1, 0, shift, ctrl); }
+        if (kc == 13) { model.MoveWithin(1, 0); return true; }
+        if (kc == 9) {
+            model.MoveWithin(0, shift ? 0 - 1 : 1);
+            return true;
+        }
+        if (kc == 113) { model.BeginEdit(true, ""); return true; }   // F2
+        if (kc == 27) { return false; }
+        if (kc == 36) { model.MoveHome(ctrl); return true; }
+        if (kc == 35) { model.MoveEnd(ctrl); return true; }
+        if (kc == 33) { model.MovePage(20, 0 - 1); return true; }    // PageUp
+        if (kc == 34) { model.MovePage(20, 1); return true; }        // PageDown
+        if (kc == 46) { return model.DeleteSelection(); }
+        if (ctrl && kc == 90) {
+            // Ctrl+Z：撤销 + 缓存同步。
+            if (model.doc.history.Undo(model.doc.wb)) {
+                model.doc.SyncAfterHistory();
+                return true;
+            }
+            return false;
+        }
+        if (ctrl && kc == 89) {
+            if (model.doc.history.Redo(model.doc.wb)) {
+                model.doc.SyncAfterHistory();
+                return true;
+            }
+            return false;
+        }
+        if (ctrl && kc == 83) {
+            // Ctrl+S：交给外壳保存。
+            if (shell != null) { shell.SaveDocument(); }
+            return true;
+        }
+        return false;
+    }
+
+    // 字符/IME 直通：编辑中插入；未编辑时以该字符起编辑（替换模式，
+    // Office 惯例）。Enter/Tab 在 KeyDown 已消费。
+    public override void OnTextInput(RoutedEventArgs e) {
+        App app = this.App;
+        if (app == null || e.handled) { return; }
+        int code = e.keyCode;
+        if (code == 13 || code == 9 || code == 27 || code == 8) { return; }
+        string ch = Text.CharStr(code);
+        if (ch == "") { return; }
+        if (model.editing) {
+            if (model.EditInsertText(ch)) {
+                e.Handle();
+                app.RequestRedraw();
+            }
+            return;
+        }
+        // 可打印字符起编辑；控制字符忽略。
+        if (code < 32) { return; }
+        model.BeginEdit(false, ch);
+        e.Handle();
+        app.RequestRedraw();
+        this.SyncShell();
+    }
+
+    // 提交当前编辑（dRow/dCol 为提交后的移动量）。
+    bool CommitEditing(int dRow, int dCol) {
+        if (!model.editing) { return false; }
+        bool ok = model.CommitEdit(dRow, dCol);
+        if (!ok) { model.CancelEdit(); }
+        this.SyncShell();
+        return true;
+    }
+
+    // 双击列界自适应宽：以展示文本最大宽为准（扫已用区，帽 256 行）。
+    void AutoFitCol(int col) {
+        App app = this.App;
+        if (app == null) { return; }
+        Sheet sheet = model.Sheet();
+        RangeRef used = sheet.GetUsedRange();
+        if (used.maxRow < 0) { return; }
+        int maxRow = used.maxRow < 256 ? used.maxRow : 256;
+        int maxW = 0;
+        for (int r = 0; r <= maxRow; r = r + 1) {
+            string text = GridMetrics.CellDisplay(model.doc.wb, sheet, r, col);
+            if (text == "") { continue; }
+            int tw = Canvas.MeasureText(text, cellFont) + 10;
+            if (tw > maxW) { maxW = tw; }
+        }
+        if (maxW < 36) { maxW = 36; }
+        if (maxW > 420) { maxW = 420; }
+        double chars = GridMetrics.ColChars(maxW);
+        SetColumnWidthCommand cmd = new SetColumnWidthCommand(model.sheetId, col, 1, chars);
+        if (model.doc.history.Execute(model.doc.wb, cmd)) {
+            app.RequestRedraw();
+        }
+    }
+
+    // 选区/编辑状态变化后通知外壳（公式栏/名称框同步）。
+    void SyncShell() {
+        if (this.shell != null) { this.shell.OnGridChanged(); }
+        App app = this.App;
+        if (app != null) { app.RequestRedraw(); }
+    }
+}

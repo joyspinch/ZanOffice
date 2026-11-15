@@ -1,0 +1,494 @@
+using System;
+using Office;
+using Office.Commands;
+
+namespace Office.UI;
+
+// 网格视图模型（headless）：选区/活动格/滚动/编辑态的全部逻辑，
+// 交互编辑一律经 EditorDoc（→ CommandHistory）执行，不碰渲染。
+// 坐标口径：0 基行/列；像素几何（列宽/行高/视口）由调用方以参数
+// 注入或经 GridMetrics 从 Sheet 换算，本类不引用任何 Gui 类型。
+// 滚动模型：整行/列步进 + 滚轮像素偏移（firstRow/firstRowOff）；
+// 移动类方法不自动滚屏——滚入视口由控件在移动后调 EnsureVisibleIn。
+public class GridModel {
+    public EditorDoc doc;
+    // 本视图绑定的表 id（切表经 ResetView）。
+    public int sheetId;
+
+    // 选区：锚点 + 活动格（Office 语义：active 是键盘焦点格）。
+    // 锚点 == 活动格 ⇒ 单格选区。
+    public int anchorRow;
+    public int anchorCol;
+    public int activeRow;
+    public int activeCol;
+
+    // 滚动：首条可见行/列 + 该行/列已被滚过去的像素数（滚轮用）。
+    public int firstRow;
+    public int firstRowOff;
+    public int firstCol;
+    public int firstColOff;
+
+    // 编辑态：编辑中的格 + 文本缓冲 + 插入点（UTF-8 字节下标，恒在码点边界）。
+    public bool editing;
+    public int editRow;
+    public int editCol;
+    public string editText;
+    public int editCaret;
+
+    // 预留结构位：冻结窗格（首行首列）。v1 值恒 0；绘制/滚动/命中都
+    // 从这里读，接通 Sheet.freezeRows/freezeCols 即生效。
+    public int freezeRows;
+    public int freezeCols;
+
+    public GridModel(EditorDoc doc) {
+        this.doc = doc;
+        this.sheetId = doc.ActiveSheet().id;
+        this.anchorRow = 0;
+        this.anchorCol = 0;
+        this.activeRow = 0;
+        this.activeCol = 0;
+        this.firstRow = 0;
+        this.firstRowOff = 0;
+        this.firstCol = 0;
+        this.firstColOff = 0;
+        this.editing = false;
+        this.editRow = 0;
+        this.editCol = 0;
+        this.editText = "";
+        this.editCaret = 0;
+        this.freezeRows = 0;
+        this.freezeCols = 0;
+    }
+
+    // 当前表（sheetId 失效回落活动表——撤销可能删表）。
+    public Sheet Sheet() {
+        Sheet s = this.doc.wb.GetSheet(this.sheetId);
+        if (s != null) { return s; }
+        return this.doc.ActiveSheet();
+    }
+
+    // 切表复位：选区回 A1、滚动归零、退出编辑。
+    public void ResetView(int newSheetId) {
+        this.sheetId = newSheetId;
+        this.anchorRow = 0;
+        this.anchorCol = 0;
+        this.activeRow = 0;
+        this.activeCol = 0;
+        this.firstRow = 0;
+        this.firstRowOff = 0;
+        this.firstCol = 0;
+        this.firstColOff = 0;
+        this.CancelEdit();
+    }
+
+    // 归一化选区（含端点）。
+    public RangeRef Selection() {
+        return RangeRef.Rect(this.anchorRow, this.anchorCol,
+            this.activeRow, this.activeCol).Normalized();
+    }
+
+    // 是否多格选区。
+    public bool HasRange() {
+        return this.anchorRow != this.activeRow || this.anchorCol != this.activeCol;
+    }
+
+    // ---- 选区移动 ----
+
+    // 方向键移动活动格。extend=true 扩展选区（Shift），否则收起单格。
+    // jump=true（Ctrl+方向）按数据区跳边。返回是否移动。
+    public bool MoveActive(int dRow, int dCol, bool extend, bool jump) {
+        int r = this.activeRow;
+        int c = this.activeCol;
+        if (jump) {
+            int tr;
+            int tc;
+            this.JumpEdge(dRow, dCol, out tr, out tc);
+            r = tr;
+            c = tc;
+        } else {
+            r = r + dRow;
+            c = c + dCol;
+        }
+        r = this.ClampRow(r);
+        c = this.ClampCol(c);
+        if (r == this.activeRow && c == this.activeCol && !extend) { return false; }
+        this.activeRow = r;
+        this.activeCol = c;
+        if (!extend) {
+            this.anchorRow = r;
+            this.anchorCol = c;
+        }
+        return true;
+    }
+
+    // Ctrl+方向的数据区跳边（Office 口径）：
+    //   相邻格有数据 → 一路走到连续数据段的末端；
+    //   相邻格无数据 → 跳到该方向第一个有数据的格；全程无数据走到边界。
+    void JumpEdge(int dRow, int dCol, out int outRow, out int outCol) {
+        Sheet sheet = this.Sheet();
+        int r = this.activeRow;
+        int c = this.activeCol;
+        bool startHas = sheet.HasCell(this.ClampRow(r + dRow), this.ClampCol(c + dCol));
+        int guard = 0;
+        if (startHas) {
+            while (guard < 1048576) {
+                guard = guard + 1;
+                int nr = this.ClampRow(r + dRow);
+                int nc = this.ClampCol(c + dCol);
+                if (nr == r && nc == c) { break; }
+                if (!sheet.HasCell(nr, nc)) { break; }
+                r = nr;
+                c = nc;
+            }
+        } else {
+            while (guard < 1048576) {
+                guard = guard + 1;
+                int nr = this.ClampRow(r + dRow);
+                int nc = this.ClampCol(c + dCol);
+                if (nr == r && nc == c) { break; }
+                r = nr;
+                c = nc;
+                if (sheet.HasCell(r, c)) { break; }
+            }
+        }
+        outRow = r;
+        outCol = c;
+    }
+
+    // Home：行首；Ctrl+Home：A1。
+    public void MoveHome(bool ctrl) {
+        this.activeCol = 0;
+        if (ctrl) { this.activeRow = 0; }
+        this.anchorRow = this.activeRow;
+        this.anchorCol = this.activeCol;
+    }
+
+    // End：本行数据末（无数据回行首）；Ctrl+End：已用区右下角。
+    public void MoveEnd(bool ctrl) {
+        Sheet sheet = this.Sheet();
+        if (ctrl) {
+            RangeRef used = sheet.GetUsedRange();
+            this.activeRow = used.maxRow > 0 ? used.maxRow : 0;
+            this.activeCol = used.maxCol > 0 ? used.maxCol : 0;
+        } else {
+            int last = -1;
+            int guard = 0;
+            for (int i = this.activeCol; i < Sheet.MaxCols && guard < 4096; i = i + 1) {
+                guard = guard + 1;
+                if (sheet.HasCell(this.activeRow, i)) { last = i; }
+                if (last >= 0 && i > last + 256) { break; }
+            }
+            this.activeCol = last >= 0 ? last : 0;
+        }
+        this.activeRow = this.ClampRow(this.activeRow);
+        this.activeCol = this.ClampCol(this.activeCol);
+        this.anchorRow = this.activeRow;
+        this.anchorCol = this.activeCol;
+    }
+
+    // PageUp/PageDown：按 rows 行翻页（dir = +1 下 / -1 上）。
+    public void MovePage(int rows, int dir) {
+        this.activeRow = this.ClampRow(this.activeRow + dir * rows);
+        this.anchorRow = this.activeRow;
+        this.anchorCol = this.activeCol;
+    }
+
+    // 选区内循环走格（Office：多格选区中 Enter 下移、Tab 右移，
+    // 越过选区边缘回绕）。单格选区等价普通移动。
+    public void MoveWithin(int dRow, int dCol) {
+        if (!this.HasRange()) {
+            this.MoveActive(dRow, dCol, false, false);
+            return;
+        }
+        RangeRef sel = this.Selection();
+        int r = this.activeRow + dRow;
+        int c = this.activeCol + dCol;
+        if (r > sel.maxRow) {
+            r = sel.minRow;
+            c = c + 1;
+            if (c > sel.maxCol) { c = sel.minCol; }
+        }
+        if (c > sel.maxCol) {
+            c = sel.minCol;
+            r = r + 1;
+            if (r > sel.maxRow) { r = sel.minRow; }
+        }
+        this.activeRow = this.ClampRow(r);
+        this.activeCol = this.ClampCol(c);
+    }
+
+    public int ClampRow(int r) {
+        if (r < 0) { return 0; }
+        if (r >= Sheet.MaxRows) { return Sheet.MaxRows - 1; }
+        return r;
+    }
+
+    public int ClampCol(int c) {
+        if (c < 0) { return 0; }
+        if (c >= Sheet.MaxCols) { return Sheet.MaxCols - 1; }
+        return c;
+    }
+
+    // 滚动钳制：冻结窗格以下/以右才是可滚区（v1 冻结为 0，等价全表可滚）。
+    public void ClampScroll() {
+        if (this.firstRow < this.freezeRows) {
+            this.firstRow = this.freezeRows;
+            this.firstRowOff = 0;
+        }
+        if (this.firstCol < this.freezeCols) {
+            this.firstCol = this.freezeCols;
+            this.firstColOff = 0;
+        }
+        if (this.firstRowOff < 0) { this.firstRowOff = 0; }
+        if (this.firstColOff < 0) { this.firstColOff = 0; }
+    }
+
+    // 滚轮：按 px 滚动（dy>0 上滚露出更上面的行）。整行步进优先，
+    // 残量进像素偏移；钳制在 0 与首行/首列处。
+    public void ScrollByPx(int dy, int dx) {
+        Sheet sheet = this.Sheet();
+        if (dy != 0) {
+            int total = this.firstRowOff + dy;
+            int r = this.firstRow;
+            if (total < 0) {
+                // 向上滚：吸收整行
+                while (total < 0 && r > this.freezeRows) {
+                    r = r - 1;
+                    total = total + GridMetrics.RowHeightPx(sheet, r);
+                }
+                if (r == this.freezeRows && total < 0) { total = 0; }
+            } else {
+                // 向下滚：firstRow 前进
+                while (total >= GridMetrics.RowHeightPx(sheet, r)
+                       && r < Sheet.MaxRows - 1) {
+                    total = total - GridMetrics.RowHeightPx(sheet, r);
+                    r = r + 1;
+                }
+            }
+            this.firstRow = r;
+            this.firstRowOff = total;
+        }
+        if (dx != 0) {
+            int total = this.firstColOff + dx;
+            int c = this.firstCol;
+            if (total < 0) {
+                while (total < 0 && c > this.freezeCols) {
+                    c = c - 1;
+                    total = total + GridMetrics.ColWidthPx(sheet, c);
+                }
+                if (c == this.freezeCols && total < 0) { total = 0; }
+            } else {
+                while (total >= GridMetrics.ColWidthPx(sheet, c)
+                       && c < Sheet.MaxCols - 1) {
+                    total = total - GridMetrics.ColWidthPx(sheet, c);
+                    c = c + 1;
+                }
+            }
+            this.firstCol = c;
+            this.firstColOff = total;
+        }
+        this.ClampScroll();
+    }
+
+    // 活动格滚入视口（行向/列向最小滚动；越上/左缘整格对齐，
+    // 越下/右缘推进 first 行/列直到可见；网格体几何由控件注入）。
+    public void EnsureVisibleIn(int row, int col, int gridW, int gridH) {
+        Sheet sheet = this.Sheet();
+        // ---- 行 ----
+        if (row < this.firstRow) {
+            this.firstRow = row;
+            this.firstRowOff = 0;
+        } else {
+            int top = 0 - this.firstRowOff;
+            int r = this.firstRow;
+            while (r < row) {
+                top = top + GridMetrics.RowHeightPx(sheet, r);
+                r = r + 1;
+            }
+            int rowH = GridMetrics.RowHeightPx(sheet, row);
+            if (top < 0) {
+                this.firstRow = row;
+                this.firstRowOff = 0;
+            } else if (top + rowH > gridH) {
+                // 底超出：推进 firstRow（每步 x 减去让出的行高），
+                // 过冲（行比视口高）时顶对齐。
+                while (top + rowH > gridH && this.firstRow < row) {
+                    top = top - GridMetrics.RowHeightPx(sheet, this.firstRow);
+                    this.firstRow = this.firstRow + 1;
+                    this.firstRowOff = 0;
+                }
+                if (top + rowH > gridH && this.firstRow == row) {
+                    this.firstRowOff = 0;
+                }
+            }
+        }
+        // ---- 列 ----
+        if (col < this.firstCol) {
+            this.firstCol = col;
+            this.firstColOff = 0;
+        } else {
+            int x = 0 - this.firstColOff;
+            int c = this.firstCol;
+            while (c < col) {
+                x = x + GridMetrics.ColWidthPx(sheet, c);
+                c = c + 1;
+            }
+            int cw = GridMetrics.ColWidthPx(sheet, col);
+            if (x < 0) {
+                this.firstCol = col;
+                this.firstColOff = 0;
+            } else if (x + cw > gridW) {
+                while (x + cw > gridW && this.firstCol < col) {
+                    x = x - GridMetrics.ColWidthPx(sheet, this.firstCol);
+                    this.firstCol = this.firstCol + 1;
+                    this.firstColOff = 0;
+                }
+                if (x + cw > gridW && this.firstCol == col) {
+                    this.firstColOff = 0;
+                }
+            }
+        }
+        this.ClampScroll();
+    }
+
+    // ---- 编辑态 ----
+
+    // 进入编辑。keepText=true（F2/双击）带原文本、光标到尾；
+    // false（直接键入）以 seed 起步（替换模式）。
+    public void BeginEdit(bool keepText, string seed) {
+        this.editing = true;
+        this.editRow = this.activeRow;
+        this.editCol = this.activeCol;
+        if (keepText) {
+            Sheet sheet = this.Sheet();
+            this.editText = GridMetrics.BarText(this.doc.wb, sheet, this.editRow, this.editCol);
+        } else {
+            this.editText = seed == null ? "" : seed;
+        }
+        this.editCaret = this.editText.Length;
+    }
+
+    // 插入文本（字符/IME 提交直通），插入点推进相应字节数。
+    public bool EditInsertText(string s) {
+        if (!this.editing || s == null || s.Length == 0) { return false; }
+        int at = this.editCaret;
+        if (at < 0) { at = 0; }
+        if (at > this.editText.Length) { at = this.editText.Length; }
+        this.editText = this.editText.Substring(0, at) + s
+            + this.editText.Substring(at);
+        this.editCaret = at + s.Length;
+        return true;
+    }
+
+    // 退格：删除插入点前一个码点。
+    public bool EditBackspace() {
+        if (!this.editing || this.editCaret <= 0) { return false; }
+        int start = this.PrevCaret(this.editText, this.editCaret);
+        this.editText = this.editText.Substring(0, start)
+            + this.editText.Substring(this.editCaret);
+        this.editCaret = start;
+        return true;
+    }
+
+    // 编辑中 Delete：删除插入点后一个码点。
+    public bool EditDeleteChar() {
+        if (!this.editing || this.editCaret >= this.editText.Length) { return false; }
+        int end = this.NextCaret(this.editText, this.editCaret);
+        this.editText = this.editText.Substring(0, this.editCaret)
+            + this.editText.Substring(end);
+        return true;
+    }
+
+    // 光标移动 ±1 码点（dir<0 左 / >0 右）。
+    public bool EditMoveCaret(int dir) {
+        if (!this.editing) { return false; }
+        if (dir < 0) {
+            int p = this.PrevCaret(this.editText, this.editCaret);
+            if (p == this.editCaret) { return false; }
+            this.editCaret = p;
+            return true;
+        }
+        int n = this.NextCaret(this.editText, this.editCaret);
+        if (n == this.editCaret) { return false; }
+        this.editCaret = n;
+        return true;
+    }
+
+    public bool EditHome() {
+        if (!this.editing) { return false; }
+        this.editCaret = 0;
+        return true;
+    }
+
+    public bool EditEnd() {
+        if (!this.editing) { return false; }
+        this.editCaret = this.editText.Length;
+        return true;
+    }
+
+    // 提交编辑：内容送 ApplyCellInput，按 dRow/dCol 移动（Enter 下移、
+    // Tab 右移、Shift 反向），退出编辑态。提交失败保留编辑态待修正。
+    public bool CommitEdit(int dRow, int dCol) {
+        if (!this.editing) { return false; }
+        string text = this.editText;
+        int row = this.editRow;
+        int col = this.editCol;
+        if (!this.doc.ApplyCellInput(this.sheetId, row, col, text)) {
+            return false;
+        }
+        this.editing = false;
+        this.editText = "";
+        this.editCaret = 0;
+        this.activeRow = row;
+        this.activeCol = col;
+        if (dRow != 0 || dCol != 0) {
+            this.MoveActive(dRow, dCol, false, false);
+        }
+        return true;
+    }
+
+    // 取消编辑（Esc）：丢弃缓冲。
+    public void CancelEdit() {
+        this.editing = false;
+        this.editText = "";
+        this.editCaret = 0;
+    }
+
+    // 公式栏提交（无编辑态前提）：对指定格执行 ApplyCellInput。
+    public bool SubmitText(int row, int col, string text) {
+        return this.doc.ApplyCellInput(this.sheetId, row, col, text);
+    }
+
+    // Delete 键：清空选区内容（一个撤销单元）。
+    public bool DeleteSelection() {
+        if (this.editing) { return false; }
+        return this.doc.ClearCells(this.sheetId, this.Selection());
+    }
+
+    // ---- UTF-8 码点步进（headless，不依赖 Gui.Text）----
+
+    // 前一个码点边界（UTF-8 续字节 10xxxxxx 跳过）。
+    int PrevCaret(string s, int at) {
+        int i = at - 1;
+        while (i > 0) {
+            int b = s[i];
+            if ((b & 0xC0) != 0x80) { break; }
+            i = i - 1;
+        }
+        if (i < 0) { i = 0; }
+        return i;
+    }
+
+    // 后一个码点边界。
+    int NextCaret(string s, int at) {
+        int n = s.Length;
+        int i = at + 1;
+        while (i < n) {
+            int b = s[i];
+            if ((b & 0xC0) != 0x80) { break; }
+            i = i + 1;
+        }
+        if (i > n) { i = n; }
+        return i;
+    }
+}

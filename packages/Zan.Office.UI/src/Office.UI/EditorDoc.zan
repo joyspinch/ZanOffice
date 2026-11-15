@@ -1,0 +1,268 @@
+using System;
+using System.Collections.Generic;
+using Office;
+using Office.Commands;
+using Office.Formula;
+using Office.Xlsx;
+
+namespace Office.UI;
+
+// 编辑文档装配：Workbook（模型）+ CommandHistory（撤销域）+ FormulaEngine（重算）
+// 三件套的唯一持有者，外加文件路径与打开/保存。
+//
+// 撤销语义口径（Core 使用范式 + 重算进撤销域）：
+//   - 一切交互编辑走 history.Execute；打开文件走 Sheet 写原语（不在撤销域），
+//     打开完成后 history.Clear()。
+//   - 引擎 writeValue 钩子接到 SetCellValueCommand：重算结果与用户输入一样进
+//     撤销域（可撤销）。撤销/重做之后缓存值不再可信，SyncAfterHistory() 以
+//     "摘钩直写" 方式全量重算（不产生新命令），把缓存修回与事实一致。
+//   - ApplyCellInput / ClearCells / SubmitText 是 GridModel 与公式栏共用的
+//     提交出口，公式/值分流与复合清空都在这里收口。
+public class EditorDoc {
+    public Workbook wb;
+    public CommandHistory history;
+    public FormulaEngine engine;
+    // 关联文件路径（打开来源 / 保存目标）；未关联时 ""。
+    public string filePath;
+    // 最近一次打开/保存失败的诊断（"阶段: 细节"）。
+    public string lastError;
+    // 最近一次 Load 的降级清单（非致命）。
+    public List<string> warnings;
+
+    public EditorDoc() {
+        this.wb = new Workbook();
+        this.history = new CommandHistory();
+        this.engine = new FormulaEngine(this.wb);
+        this.WireEngine();
+        this.engine.RebuildGraph();
+        this.filePath = "";
+        this.lastError = "";
+        this.warnings = new List<string>();
+    }
+
+    // 引擎写回钩子 → 命令层（重算结果可撤销）。
+    // 捕获 wb/history 的字段快照而非 this：doc → engine → 闭包 → doc 的
+    // 引用环会把整张文档图钉死到进程退出（--check-leaks 实证）；捕获
+    // 两个局部对象后无环，EditorDoc 可随作用域回收。纪律：任何替换
+    // wb/engine 的路径（OpenFile）之后必须重调 WireEngine。
+    public void WireEngine() {
+        Workbook wbl = this.wb;
+        CommandHistory hist = this.history;
+        FormulaEngine.ValueWriter writer = (int sid, int row, int col, CellValue v) => {
+            hist.Execute(wbl, new SetCellValueCommand(sid, row, col, v));
+        };
+        this.engine.writeValue = writer;
+    }
+
+    // 打开 xlsx：Load → 建图 → 全量重算 → 清撤销历史（加载不在撤销域）。
+    // 总是返回 EditorDoc：失败时 wb 保持空簿、lastError 带出
+    // （"阶段: 细节"），调用方以 lastError 判定成败。
+    public static EditorDoc OpenFile(string path) {
+        EditorDoc doc = new EditorDoc();
+        byte[] data = null;
+        try {
+            data = File.ReadAllBytes(path);
+        } catch (Exception ex) {
+            doc.lastError = "io: " + ex.Message;
+            return doc;
+        }
+        if (data == null) {
+            doc.lastError = "io: 无法读取文件 " + path;
+            return doc;
+        }
+        XlsxReader reader = new XlsxReader();
+        Workbook loaded = reader.Load(data);
+        if (loaded == null) {
+            doc.lastError = reader.error;
+            return doc;
+        }
+        doc.wb = loaded;
+        doc.engine = new FormulaEngine(loaded);
+        doc.WireEngine();
+        doc.engine.RebuildGraph();
+        doc.engine.RecalculateAll();
+        doc.history.Clear();
+        doc.filePath = path;
+        doc.warnings = reader.warnings;
+        doc.lastError = "";
+        return doc;
+    }
+
+    // 保存 xlsx。成功 true；失败 false + lastError。
+    public bool SaveTo(string path) {
+        XlsxWriter writer = new XlsxWriter();
+        byte[] data = writer.Save(this.wb);
+        if (data == null) {
+            this.lastError = writer.error;
+            return false;
+        }
+        File.WriteAllBytes(path, data);
+        this.filePath = path;
+        this.lastError = "";
+        return true;
+    }
+
+    // 当前活动表（activeSheetId 失效时回落首表；空簿理论上不出现——
+    // Workbook 构造自带 Sheet1，且 RemoveSheet 拒绝删最后一张）。
+    public Sheet ActiveSheet() {
+        Sheet s = this.wb.GetSheet(this.wb.activeSheetId);
+        if (s != null) { return s; }
+        return this.wb.SheetAt(0);
+    }
+
+    // 活动表下标；无效 id 回落 0。
+    public int ActiveSheetIndex() {
+        int idx = this.wb.IndexOfSheet(this.wb.activeSheetId);
+        return idx >= 0 ? idx : 0;
+    }
+
+    // 按下标切换活动表；越界忽略。
+    public void SetActiveSheet(int index) {
+        Sheet s = this.wb.SheetAt(index);
+        if (s != null) {
+            this.wb.activeSheetId = s.id;
+        }
+    }
+
+    // 撤销/重做之后的缓存同步：摘除写回钩子直写模型，全量重算，
+    // 再把钩子接回。重算不产生命令——缓存是派生状态，撤销还原的是事实。
+    public void SyncAfterHistory() {
+        this.engine.writeValue = null;
+        this.engine.RebuildGraph();
+        this.engine.RecalculateAll();
+        this.WireEngine();
+    }
+
+    // 编辑提交的唯一出口：文本按 Office 惯例分流——
+    //   ""        → 清空（有公式时复合命令：清公式 + 清值，一步撤销）
+    //   "=..."    → 设公式文本（值交引擎重算刷新）
+    //   其余      → 解析成值；若原格有公式，复合命令一并清公式
+    // 返回是否全部执行成功。成功后 MarkDirty + RecalculateDirty。
+    public bool ApplyCellInput(int sheetId, int row, int col, string text) {
+        Sheet sheet = this.wb.GetSheet(sheetId);
+        if (sheet == null) { return false; }
+        string t = text == null ? "" : text;
+        bool ok = false;
+        bool droppedFormula = false;
+        if (t == "") {
+            Cell cell = sheet.GetCell(row, col);
+            bool hadFormula = cell != null && cell.HasFormula;
+            droppedFormula = hadFormula;
+            if (hadFormula) {
+                CompositeCommand clear = new CompositeCommand("清除内容");
+                clear.Add(new SetCellFormulaCommand(sheetId, row, col, null));
+                clear.Add(new SetCellValueCommand(sheetId, row, col, CellValue.Blank()));
+                ok = this.history.Execute(this.wb, clear);
+            } else {
+                ok = this.history.Execute(this.wb,
+                    new SetCellValueCommand(sheetId, row, col, CellValue.Blank()));
+            }
+        } else if (GridMetrics.IsFormulaText(t)) {
+            string formula = t.Substring(1);
+            ok = this.history.Execute(this.wb,
+                new SetCellFormulaCommand(sheetId, row, col, formula));
+        } else {
+            CellValue v = GridMetrics.ParseInput(t);
+            Cell cell = sheet.GetCell(row, col);
+            bool hadFormula = cell != null && cell.HasFormula;
+            droppedFormula = hadFormula;
+            if (hadFormula) {
+                // 输入普通值覆盖公式：值 + 清公式一个撤销单元。
+                CompositeCommand over = new CompositeCommand("输入");
+                over.Add(new SetCellValueCommand(sheetId, row, col, v));
+                over.Add(new SetCellFormulaCommand(sheetId, row, col, null));
+                ok = this.history.Execute(this.wb, over);
+            } else {
+                ok = this.history.Execute(this.wb,
+                    new SetCellValueCommand(sheetId, row, col, v));
+            }
+        }
+        if (ok) {
+            // 公式被清掉后依赖图里有死节点，先重建再增量重算，
+            // 避免引擎对"已无公式"的脏格写回 Blank 产生幻影命令。
+            if (droppedFormula) {
+                this.engine.RebuildGraph();
+            }
+            this.engine.MarkDirty(sheetId, row, col);
+            this.engine.RecalculateDirty();
+        }
+        return ok;
+    }
+
+    // 清空选区内容（Delete 键）：只对有记录的格子下发清空命令，
+    // 打包成一个撤销单元。选区巨大时按既有记录数收敛（遍历 rows 键控表）。
+    public bool ClearCells(int sheetId, RangeRef sel) {
+        Sheet sheet = this.wb.GetSheet(sheetId);
+        if (sheet == null) { return false; }
+        RangeRef range = sel.Normalized();
+        int count = 0;
+        List<int> rowKeys = sheet.rows.Keys;
+        List<long> keys = new List<long>();
+        for (int i = 0; i < rowKeys.Count; i = i + 1) {
+            int r = rowKeys[i];
+            if (r < range.minRow || r > range.maxRow) { continue; }
+            Row row = sheet.GetRow(r);
+            if (row == null) { continue; }
+            List<int> colKeys = row.cells.Keys;
+            for (int j = 0; j < colKeys.Count; j = j + 1) {
+                int c = colKeys[j];
+                if (c < range.minCol || c > range.maxCol) { continue; }
+                keys.Add(StructuralOps.PackRC(r, c));
+                count = count + 1;
+            }
+        }
+        if (count == 0) { return true; }
+        bool ok = false;
+        bool droppedFormula = false;
+        if (count == 1) {
+            int r0 = StructuralOps.UnpackRow(keys[0]);
+            int c0 = StructuralOps.UnpackCol(keys[0]);
+            Cell cell = sheet.GetCell(r0, c0);
+            if (cell != null && cell.HasFormula) {
+                droppedFormula = true;
+                CompositeCommand clear = new CompositeCommand("清除内容");
+                clear.Add(new SetCellFormulaCommand(sheetId, r0, c0, null));
+                clear.Add(new SetCellValueCommand(sheetId, r0, c0, CellValue.Blank()));
+                ok = this.history.Execute(this.wb, clear);
+            } else {
+                ok = this.history.Execute(this.wb,
+                    new SetCellValueCommand(sheetId, r0, c0, CellValue.Blank()));
+            }
+        } else {
+            CompositeCommand clearAll = new CompositeCommand("清除内容");
+            for (int i = 0; i < keys.Count; i = i + 1) {
+                int r = StructuralOps.UnpackRow(keys[i]);
+                int c = StructuralOps.UnpackCol(keys[i]);
+                Cell cell = sheet.GetCell(r, c);
+                if (cell != null && cell.HasFormula) {
+                    droppedFormula = true;
+                    clearAll.Add(new SetCellFormulaCommand(sheetId, r, c, null));
+                }
+                clearAll.Add(new SetCellValueCommand(sheetId, r, c, CellValue.Blank()));
+            }
+            ok = this.history.Execute(this.wb, clearAll);
+        }
+        if (ok) {
+            if (droppedFormula) {
+                this.engine.RebuildGraph();
+            }
+            for (int i = 0; i < keys.Count; i = i + 1) {
+                this.engine.MarkDirty(sheetId,
+                    StructuralOps.UnpackRow(keys[i]), StructuralOps.UnpackCol(keys[i]));
+            }
+            this.engine.RecalculateDirty();
+        }
+        return ok;
+    }
+
+    // 新增表（AddSheet 命令；重名/空名失败可查询）。成功返回表 id，失败 -1。
+    public int AddSheet(string name) {
+        AddSheetCommand cmd = new AddSheetCommand(name);
+        if (!this.history.Execute(this.wb, cmd)) { return -1; }
+        return cmd.sheetId;
+    }
+    // 重命名表（RenameSheet 命令；重名/空名失败）。
+    public bool RenameSheet(int sheetId, string newName) {
+        return this.history.Execute(this.wb, new RenameSheetCommand(sheetId, newName));
+    }
+}
