@@ -114,7 +114,7 @@ static string ColorText(Argb)               // "FFRRGGBB"；None → ""
 | `FormulaShift` | static class | 公式引用平移（填充柄地基）：相对/绝对/混合/区域/跨表/全行全列/出界 `#REF!` |
 | `FormulaEval` | static class | AST 求值 + Excel 强转口径 + 区域遍历 |
 | `FormulaValue` | class | 运行期值：Number/Text/Bool/Error/Range/Blank |
-| `FNode` | class | AST 节点（Number/Text/Bool/ErrorLit/CellRef/RangeRef/Unary/Binary/Call） |
+| `FNode` | class | AST 节点（Number/Text/Bool/ErrorLit/CellRef/RangeRef/Unary/Binary/Call）；CellRef 携带 rowAbs/colAbs 旗标（W6c，求值不消费） |
 | `FormulaLookup` | static class | VLOOKUP/HLOOKUP/INDEX/MATCH/COUNTIF/SUMIF/AVERAGEIF + criteria/通配 |
 
 ### 关键签名
@@ -158,9 +158,18 @@ static int ByteOffsetOfCodePoint(string, int)
 
 // FormulaParser
 FNode Parse(string text)           // 失败 null；error 必读；容忍前导 '='
-static bool TryParseRefWord(string, out row, out col)
+static bool TryParseRefWord(string, out row, out col)                 // 单格词（旗标丢弃兼容版）
+static bool TryParseRefWordEx(string, out row, out col, out rowAbs, out colAbs)  // 单格词四形 + $ 旗标
+static bool TryParseColWord(string, out col, out colAbs)              // 纯列词 A / $A（全列端点）
+static bool TryParseRowWord(string, out row, out rowAbs)              // 纯行词 1 / $1（全行端点）
+static bool TryRowNumber(double, out row)                             // 裸数字端点（1:5 的数字侧）
 // 文法：比较 → & → + - → * / → ^（左结合，Excel 口径）→ 前缀 -/+ → 后缀 % → 原子
-// 引用：A1、$A$1、Sheet1!A1、'My Sheet'!A1:B2、区域、全列 A:B、全行 1:5
+// 引用（W6c 起）：A1/$A1/A$1/$A$1 四形（单格旗标入 AST FNode.rowAbs/colAbs，求值
+//   语义与相对一致）；区域 A1:B2 / $A$1:B$2 / A1:B（端点旗标仅语法层接受，AST 不带）；
+//   跨表 Sheet1!$A$1 / 'My Sheet'!$A$1:B$2；全列 A:B / $A:$B；全行 1:5 / $1:$5
+//   （数字/词端点四组合，逆序端点按 Rect 归一）。列字母双射 26 进制（A=0..Z=25、
+//   AA=26、XFD=16383）；假列（XFE）/≥4 列字母（TRUE/ABCD）/越界行/悬空 $/尾部杂
+//   字符一律拒绝，与 FormulaShift 同口径（Excel COM 定标）。
 
 // FormulaShift（W6a）——契约见下节
 static string Shift(string formulaText, int originRow, int originCol, int dRow, int dCol)
@@ -249,9 +258,10 @@ static string Shift(string formulaText, int originRow, int originCol, int dRow, 
 - **归一**：引用词统一输出大写规范形（`a1`→`A1`、`a001`→`A1`，Excel 录入口径）；
   列字母双射 26 进制（`Z9` 右移 → `AA9`、`AAA1` 左移 → `ZZ1`）。
 - **恒等保证**：`Shift(text, 0, 0)` 对规范输入逐字符相等（conformance C 组 26 断言）。
-- 实现走**词法跨距重写**、不走 FormulaParser AST：AST 不携带 `$` 标志
-  （`FNode.CellRef` 丢弃 rowAbs/colAbs），且 `$A$1`/`A$1`/`1:5` 现状解析不过
-  （W6a 前置实证，见"已知边界"）——AST 渲染路对绝对/混合引用必失真。
+- 实现走**词法跨距重写**、不走 FormulaParser AST（W6a 决策，冻结维持）：W6a 时
+  AST 不携带 `$` 标志且 `$A$1`/`1:5` 解析不过（前置实证）；W6c 已补齐解析面
+  （四形旗标入 `FNode.rowAbs/colAbs` + 全列/全行，见 FormulaParser 节），但本模块
+  的恒等保证（`Shift(x,0,0)` 逐字符相等）与字节级保真不依赖解析器，实现不动。
 
 ## 使用范式（下游对接提示）
 
@@ -293,16 +303,19 @@ if (out == null) { show(writer.error); }
 - **公式求值是值语义**：INDEX/MATCH 返回值不是引用（不支持 `INDEX:A1` 二次
   定位）；不支持数组公式溢出（#SPILL! 检测）、不支持定义名、交叉运算符
   （空格交集）、`INDIRECT/OFFSET` 动态引用。函数表 `Register` 是扩展点。
-- **绝对/混合引用求值缺口（W6a 实证，M2 扩展位）**：`FormulaParser` 对 `$A$1`/
-  `A$1`/`Sheet1!$A$1` 解析失败（#NAME_TOKEN / 文法失败）、全行 `1:5` 词法可达但
-  文法分支被数字字面量分支遮蔽（死代码）——即**求值引擎现状不接受绝对/混合
-  引用与全行引用**；`$A1` 能解析但 `$` 旗标被丢弃（`FNode.CellRef` 无旗标字段
-  生效）。FormulaShift（文本层）全支持这些形态，不依赖解析器；求值侧补齐属
-  M2（AST 加旗标 + TryParseRefWord 严格化），本波次未动。
-- **TryParseRefWord 多字母列累加非双射（W6a 实证）**：`colV = colV*26 + d` 使
-  `AA1`→col 0（应 26）、`XFD1`→col 15681（应 16383）、`XFE1` 被误收为引用——
-  求值期多字母列（AA..XFD）全部错位。FormulaShift 自带双射解析不受影响；
-  解析器修复随 M2 一起做。
+- **公式引用面（W6a 实证 → W6c 已修，Excel COM 差分 41 条语料 `_scratch/w6c/`）**：
+  ① `TryParseRefWord` 多字母列非双射（修前 `colV = colV*26 + d` 使 `AA1`→col 0、
+  `XFD1`→col 15681、`XFE1` 误收）已修为**双射 26 进制**（A=0..Z=25、AA=26、
+  XFD=16383；位值 +1 累积末尾 -1，与 Core `A1.ColumnIndex`/FormulaShift 同口径），
+  假列/≥4 列字母/越界行/悬空 `$`/尾部杂字符拒绝；② 绝对/混合引用与全行/全列
+  （修前 `$A$1`/`A$1`→#NAME_TOKEN、`1:5` 文法死分支、`$A1` 旗标被丢）已修：解析层
+  接受四形 `$` 旗标（单格旗标入 `FNode.rowAbs/colAbs`；区域端点旗标仅语法层接受，
+  `RangeRef` 冻结不携带）、全列 `A:B`/`$A:$B`、全行 `1:5`/`$1:$5`（数字/词端点四
+  组合，含跨表前缀）。**求值语义与相对引用一致**（绝对性只影响 FormulaShift 式
+  平移）；SUM(A:A)/SUM(1:1) 大表口径=数据区（区域前驱按已用包络截断 + 100k 帽
+  常脏兜底，不物化 1048576 行）。**严格化 side effect**（对齐 FormulaShift）：
+  `$$A1`（修前剥全部前导 `$` 误收为 A1）现按名称形解析 → #NAME?；非整数全行
+  端点（`1.5:2`）与假列对（`XFE:XFF`）拒绝。
 - **`FormulaShift` 差分边界**：Excel 365 对"裸区域表达式塌缩 `#REF!`"会在录入
   通道前置隐式交集 `@`（`A1:B2` 上填 → `=@#REF!`；SUM 包裹或单格塌缩无 @）——
   引擎不产出 `@`（对拍按剥 @ 后语义断言，8 条边界记档）。`colOnly:cell` 形
