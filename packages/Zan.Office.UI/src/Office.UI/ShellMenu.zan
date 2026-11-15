@@ -1,0 +1,437 @@
+using System;
+using System.Collections.Generic;
+
+namespace Office.UI;
+
+// ---- W7 OfficeShell 统一壳层：菜单模型（headless，零 Gui 依赖）----
+//
+// 菜单定义模型 + 键盘导航语义全部在本文件（headless 探针可测：树结构 /
+// 加速键 / 禁用态 / 分隔线 / Alt 助记 / 方向与 Esc 路由）；Canvas 渲染与
+// 指针命中在 ShellWidgets.zan 的 ShellMenuBar（借根宿主），只消费这里的模型。
+// 命令语义一律走 ShellCommandCenter（ShellCommands.zan），壳层不内嵌业务。
+
+// ---- 命令 id 常量（菜单/工具栏/右键菜单/快捷键共用同一套）----
+public static class ShellCmd {
+    // 文件
+    public const string FileNew = "file.new";
+    public const string FileOpen = "file.open";
+    public const string FileSave = "file.save";
+    public const string FileSaveAs = "file.saveas";
+    public const string FileExit = "file.exit";
+    // 编辑
+    public const string EditUndo = "edit.undo";
+    public const string EditRedo = "edit.redo";
+    public const string EditCut = "edit.cut";
+    public const string EditCopy = "edit.copy";
+    public const string EditPaste = "edit.paste";
+    public const string EditFindReplace = "edit.findreplace";
+    // 视图
+    public const string ViewFreezeRow = "view.freezerow";
+    public const string ViewFreezeCol = "view.freezecol";
+    public const string ViewZoom = "view.zoom";
+    // 插入
+    public const string InsertRow = "insert.row";
+    public const string InsertCol = "insert.col";
+    public const string InsertSheet = "insert.sheet";
+    // 格式
+    public const string FormatCell = "format.cell";
+    public const string FormatRowHeight = "format.rowheight";
+    public const string FormatColWidth = "format.colwidth";
+    public const string FormatBold = "format.bold";
+    public const string FormatItalic = "format.italic";
+    public const string FormatQuickFill = "format.quickfill";
+    // 数据
+    public const string DataSort = "data.sort";
+    public const string DataFilter = "data.filter";
+    // 帮助
+    public const string HelpAbout = "help.about";
+    // 单元格右键
+    public const string CellClear = "cell.clear";
+}
+
+// 菜单项：命令项或分隔线（separator=true 时 id/label 恒空）。
+// enabled=false = 禁用占位（灰显；点击/回车给"未实现"状态栏反馈，不动作）。
+// accel 是展示文本（如 "Ctrl+S"）；accelKey/accelMods 是路由匹配位
+// （mods：1=Ctrl 2=Shift 4=Alt，0=无）。
+public class MenuItem {
+    public string id;
+    public string label;
+    public string accel;
+    public int accelKey;
+    public int accelMods;
+    public bool enabled;
+    public bool separator;
+
+    // 命令项。
+    public static MenuItem Cmd(string id, string label, bool enabled) {
+        MenuItem m = new MenuItem();
+        m.id = id;
+        m.label = label;
+        m.enabled = enabled;
+        m.accel = "";
+        m.accelKey = 0;
+        m.accelMods = 0;
+        m.separator = false;
+        return m;
+    }
+
+    // 命令项 + 加速键。
+    public static MenuItem Accel(string id, string label, string accelText,
+        int key, int mods, bool enabled) {
+        MenuItem m = MenuItem.Cmd(id, label, enabled);
+        m.accel = accelText;
+        m.accelKey = key;
+        m.accelMods = mods;
+        return m;
+    }
+
+    // 分隔线（Office 分组分隔惯例）。
+    public static MenuItem Sep() {
+        MenuItem m = new MenuItem();
+        m.id = "";
+        m.label = "";
+        m.accel = "";
+        m.accelKey = 0;
+        m.accelMods = 0;
+        m.enabled = false;
+        m.separator = true;
+        return m;
+    }
+}
+
+// 一个下拉菜单（菜单条上的一项）：标题 + 助记字母（Alt+字母激活，ASCII；
+// 0 = 无）+ 菜单项列表。
+public class MenuSpec {
+    public string id;
+    public string label;
+    public int mnemonic;            // ASCII 大写字母码点（'F'=70）；0 = 无
+    public List<MenuItem> items;
+
+    public MenuSpec(string id, string label, int mnemonic) {
+        this.id = id;
+        this.label = label;
+        this.mnemonic = mnemonic;
+        this.items = new List<MenuItem>();
+    }
+
+    public void Add(MenuItem item) { this.items.Add(item); }
+    public void AddSep() { this.items.Add(MenuItem.Sep()); }
+}
+
+// 菜单条模型（headless）：下拉状态 + 键盘导航 + 右键菜单列表。
+// 修饰键/键码语义与 Gui.Backend.Modifiers 对齐（1=Ctrl 2=Shift 4=Alt），
+// 但本类不引用 Gui 类型——控件层把 RoutedEventArgs 翻译成纯整数传入。
+public class MenuBarModel {
+    public List<MenuSpec> menus;
+    // 下拉：openIndex = 打开的菜单下标（-1 关闭）；highlight = 该菜单内高亮行。
+    public int openIndex;
+    public int highlight;
+    // 右键上下文菜单（与下拉共用列表渲染/键盘路由；几何归 Gui 层）。
+    public bool ctxOpen;
+    public List<MenuItem> ctxItems;
+    public int ctxHighlight;
+    // 最近一次路由执行的命令（HandleKey/SelectItem 写入；"" = 无）。
+    // lastEnabled = 该项是否可执行（禁用项调用方给"未实现"反馈）。
+    public string lastAction;
+    public bool lastEnabled;
+
+    public MenuBarModel() {
+        this.menus = new List<MenuSpec>();
+        this.openIndex = 0 - 1;
+        this.highlight = 0 - 1;
+        this.ctxOpen = false;
+        this.ctxItems = null;
+        this.ctxHighlight = 0 - 1;
+        this.lastAction = "";
+        this.lastEnabled = false;
+    }
+
+    public void Add(MenuSpec m) { this.menus.Add(m); }
+    public int MenuCount() { return this.menus.Count; }
+
+    public MenuSpec MenuAt(int i) {
+        if (i < 0 || i >= this.menus.Count) { return null; }
+        return this.menus[i];
+    }
+
+    // 全树查项（id 惟一性由构建方保证；返回首个命中）。
+    public MenuItem FindItem(string id) {
+        for (int i = 0; i < this.menus.Count; i = i + 1) {
+            List<MenuItem> items = this.menus[i].items;
+            for (int j = 0; j < items.Count; j = j + 1) {
+                if (items[j].id == id) { return items[j]; }
+            }
+        }
+        return null;
+    }
+
+    public bool IsOpen() { return this.openIndex >= 0 || this.ctxOpen; }
+
+    // 打开第 i 个菜单（Office 口径：高亮落在首个非分隔项）。
+    public void OpenMenu(int i) {
+        this.ctxOpen = false;
+        this.ctxHighlight = 0 - 1;
+        this.openIndex = i;
+        this.highlight = 0 - 1;
+        MenuSpec m = this.MenuAt(i);
+        if (m == null) { return; }
+        for (int j = 0; j < m.items.Count; j = j + 1) {
+            if (!m.items[j].separator) { this.highlight = j; break; }
+        }
+    }
+
+    public void CloseAll() {
+        this.openIndex = 0 - 1;
+        this.highlight = 0 - 1;
+        this.ctxOpen = false;
+        this.ctxHighlight = 0 - 1;
+    }
+
+    // 右键菜单打开/关闭（items 由构建方传入；模型只管状态与键盘）。
+    public void OpenContext(List<MenuItem> items) {
+        this.openIndex = 0 - 1;
+        this.highlight = 0 - 1;
+        this.ctxOpen = true;
+        this.ctxItems = items;
+        this.ctxHighlight = 0 - 1;
+        if (items != null) {
+            for (int j = 0; j < items.Count; j = j + 1) {
+                if (!items[j].separator) { this.ctxHighlight = j; break; }
+            }
+        }
+    }
+
+    // 点击路由（headless 可测）：菜单 mi 的第 ii 项 / 右键菜单第 ii 项。
+    // 记录 lastAction/lastEnabled；分隔线忽略；下拉选完关闭（Office 口径）。
+    public bool SelectItem(int mi, int ii) {
+        if (mi >= 0) {
+            MenuSpec m = this.MenuAt(mi);
+            if (m == null || ii < 0 || ii >= m.items.Count) { return false; }
+            MenuItem it = m.items[ii];
+            if (it.separator) { return false; }
+            this.lastAction = it.id;
+            this.lastEnabled = it.enabled;
+            this.CloseAll();
+            return true;
+        }
+        if (this.ctxItems != null && ii >= 0 && ii < this.ctxItems.Count) {
+            MenuItem it = this.ctxItems[ii];
+            if (it.separator) { return false; }
+            this.lastAction = it.id;
+            this.lastEnabled = it.enabled;
+            this.CloseAll();
+            return true;
+        }
+        return false;
+    }
+
+    // Alt 助记激活（headless 可测）：keyCode 是 ASCII 字母（'F'=70 等）。
+    // 命中（大小写均可）→ 打开该菜单返回 true；未命中 false（不关已开的）。
+    public bool ActivateByAlt(int keyCode) {
+        int k = keyCode;
+        if (k >= 97 && k <= 122) { k = k - 32; }   // 小写 → 大写
+        for (int i = 0; i < this.menus.Count; i = i + 1) {
+            if (this.menus[i].mnemonic == k) {
+                this.OpenMenu(i);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // 高亮移动：跳过分隔线；到端不回绕（Office 下拉口径），dir<0 上 / >0 下。
+    int MoveHighlight(List<MenuItem> items, int cur, int dir) {
+        int n = items.Count;
+        int j = cur;
+        for (int guard = 0; guard < n + 1; guard = guard + 1) {
+            j = j + dir;
+            if (j < 0 || j >= n) { return cur; }
+            if (!items[j].separator) { return j; }
+        }
+        return cur;
+    }
+
+    // 键盘路由（headless 可测；菜单或右键菜单打开时调用）。
+    // 返回 0 = 不消费（调用方回退既有键位）；1 = 消费；2 = 消费并执行
+    // （lastAction/lastEnabled 携带结果）。键码 = Windows VK：
+    // 13 Enter 27 Esc 37 左 38 上 39 右 40 下 36 Home 35 End。
+    public int HandleKey(int keyCode) {
+        if (this.openIndex >= 0) {
+            MenuSpec m = this.MenuAt(this.openIndex);
+            if (m == null) { this.CloseAll(); return 1; }
+            if (keyCode == 27) { this.CloseAll(); return 1; }          // Esc
+            if (keyCode == 37) {                                       // 左
+                int prev = this.openIndex;
+                this.OpenMenu((prev + this.menus.Count - 1) % this.menus.Count);
+                return 1;
+            }
+            if (keyCode == 39) {                                       // 右
+                this.OpenMenu((this.openIndex + 1) % this.menus.Count);
+                return 1;
+            }
+            if (keyCode == 38) {                                       // 上
+                this.highlight = this.MoveHighlight(m.items, this.highlight, 0 - 1);
+                return 1;
+            }
+            if (keyCode == 40) {                                       // 下
+                this.highlight = this.MoveHighlight(m.items, this.highlight, 1);
+                return 1;
+            }
+            if (keyCode == 36) {                                       // Home
+                this.highlight = 0 - 1;
+                this.highlight = this.MoveHighlight(m.items, 0 - 1, 1);
+                if (this.highlight < 0) { this.highlight = 0; }
+                return 1;
+            }
+            if (keyCode == 35) {                                       // End
+                this.highlight = this.MoveHighlight(m.items, m.items.Count, 0 - 1);
+                return 1;
+            }
+            if (keyCode == 13) {                                       // Enter
+                this.SelectItem(this.openIndex, this.highlight);
+                return 2;
+            }
+            return 0;
+        }
+        if (this.ctxOpen) {
+            List<MenuItem> items = this.ctxItems;
+            if (items == null) { this.CloseAll(); return 1; }
+            if (keyCode == 27) { this.CloseAll(); return 1; }
+            if (keyCode == 38) {
+                this.ctxHighlight = this.MoveHighlight(items, this.ctxHighlight, 0 - 1);
+                return 1;
+            }
+            if (keyCode == 40) {
+                this.ctxHighlight = this.MoveHighlight(items, this.ctxHighlight, 1);
+                return 1;
+            }
+            if (keyCode == 13) {
+                this.SelectItem(0 - 1, this.ctxHighlight);
+                return 2;
+            }
+            return 0;
+        }
+        return 0;
+    }
+}
+
+// ---- 表格应用默认菜单树 / 右键菜单 / 工具栏构建（headless，Gui 层与探针共用）----
+//
+// 菜单结构按 PLAN §6 Excel 惯例；每项映射 headless 能力（enabled=true，
+// ShellCommandCenter 分发）或禁用占位（enabled=false，TODO 清单见 API.md
+// 能力映射表）。
+public static class ShellMenus {
+    // 完整菜单树（7 菜单，Office 分组分隔线惯例）。
+    public static MenuBarModel BuildTableDefaults() {
+        MenuBarModel bar = new MenuBarModel();
+
+        MenuSpec file = new MenuSpec("file", "文件", 70);          // F
+        file.Add(MenuItem.Accel(ShellCmd.FileNew, "新建", "Ctrl+N", 78, 1, true));
+        file.Add(MenuItem.Accel(ShellCmd.FileOpen, "打开", "Ctrl+O", 79, 1, false));
+        file.Add(MenuItem.Accel(ShellCmd.FileSave, "保存", "Ctrl+S", 83, 1, true));
+        file.Add(MenuItem.Cmd(ShellCmd.FileSaveAs, "另存为", true));
+        file.AddSep();
+        file.Add(MenuItem.Cmd(ShellCmd.FileExit, "退出", true));
+        bar.Add(file);
+
+        MenuSpec edit = new MenuSpec("edit", "编辑", 69);          // E
+        edit.Add(MenuItem.Accel(ShellCmd.EditUndo, "撤销", "Ctrl+Z", 90, 1, true));
+        edit.Add(MenuItem.Accel(ShellCmd.EditRedo, "重做", "Ctrl+Y", 89, 1, true));
+        edit.AddSep();
+        edit.Add(MenuItem.Accel(ShellCmd.EditCut, "剪切", "Ctrl+X", 88, 1, true));
+        edit.Add(MenuItem.Accel(ShellCmd.EditCopy, "复制", "Ctrl+C", 67, 1, true));
+        edit.Add(MenuItem.Accel(ShellCmd.EditPaste, "粘贴", "Ctrl+V", 86, 1, true));
+        edit.Add(MenuItem.Accel(ShellCmd.EditFindReplace, "查找替换", "Ctrl+F", 70, 1, true));
+        bar.Add(edit);
+
+        MenuSpec view = new MenuSpec("view", "视图", 86);          // V
+        view.Add(MenuItem.Cmd(ShellCmd.ViewFreezeRow, "冻结首行", true));
+        view.Add(MenuItem.Cmd(ShellCmd.ViewFreezeCol, "冻结首列", true));
+        view.AddSep();
+        view.Add(MenuItem.Cmd(ShellCmd.ViewZoom, "缩放", false));
+        bar.Add(view);
+
+        MenuSpec insert = new MenuSpec("insert", "插入", 73);      // I
+        insert.Add(MenuItem.Cmd(ShellCmd.InsertRow, "插入行", true));
+        insert.Add(MenuItem.Cmd(ShellCmd.InsertCol, "插入列", true));
+        insert.Add(MenuItem.Cmd(ShellCmd.InsertSheet, "插入工作表", true));
+        bar.Add(insert);
+
+        MenuSpec format = new MenuSpec("format", "格式", 79);      // O
+        format.Add(MenuItem.Accel(ShellCmd.FormatCell, "单元格...", "Ctrl+1", 49, 1, true));
+        format.AddSep();
+        format.Add(MenuItem.Cmd(ShellCmd.FormatRowHeight, "行高", false));
+        format.Add(MenuItem.Cmd(ShellCmd.FormatColWidth, "列宽", false));
+        bar.Add(format);
+
+        MenuSpec data = new MenuSpec("data", "数据", 68);          // D
+        data.Add(MenuItem.Cmd(ShellCmd.DataSort, "排序", false));
+        data.Add(MenuItem.Cmd(ShellCmd.DataFilter, "筛选", false));
+        bar.Add(data);
+
+        MenuSpec help = new MenuSpec("help", "帮助", 72);          // H
+        help.Add(MenuItem.Cmd(ShellCmd.HelpAbout, "关于", true));
+        bar.Add(help);
+
+        return bar;
+    }
+
+    // 单元格右键菜单（Office 惯例组序：剪贴板组 / 清除 / 格式）。
+    public static List<MenuItem> BuildCellContext() {
+        List<MenuItem> items = new List<MenuItem>();
+        items.Add(MenuItem.Accel(ShellCmd.EditCut, "剪切", "Ctrl+X", 0, 0, true));
+        items.Add(MenuItem.Accel(ShellCmd.EditCopy, "复制", "Ctrl+C", 0, 0, true));
+        items.Add(MenuItem.Accel(ShellCmd.EditPaste, "粘贴", "Ctrl+V", 0, 0, true));
+        items.Add(MenuItem.Cmd(ShellCmd.CellClear, "清除内容", true));
+        items.Add(MenuItem.Sep());
+        items.Add(MenuItem.Accel(ShellCmd.FormatCell, "设置单元格格式", "Ctrl+1", 0, 0, true));
+        return items;
+    }
+
+    // 工具栏按钮（单行：按钮组 + 分隔线；kind 0=按钮 1=分隔）。
+    // 与 ShellMenuBar 共用 ShellCmd id 与 ShellCommandCenter 分发。
+    public static List<ToolItemSpec> BuildTableToolbar() {
+        List<ToolItemSpec> items = new List<ToolItemSpec>();
+        items.Add(ToolItemSpec.Btn(ShellCmd.FileNew, "新建"));
+        items.Add(ToolItemSpec.Btn(ShellCmd.FileOpen, "打开"));
+        items.Add(ToolItemSpec.Btn(ShellCmd.FileSave, "保存"));
+        items.Add(ToolItemSpec.Sep());
+        items.Add(ToolItemSpec.Btn(ShellCmd.EditUndo, "撤销"));
+        items.Add(ToolItemSpec.Btn(ShellCmd.EditRedo, "重做"));
+        items.Add(ToolItemSpec.Sep());
+        items.Add(ToolItemSpec.Btn(ShellCmd.EditCopy, "复制"));
+        items.Add(ToolItemSpec.Btn(ShellCmd.EditPaste, "粘贴"));
+        items.Add(ToolItemSpec.Sep());
+        items.Add(ToolItemSpec.Btn(ShellCmd.FormatBold, "加粗"));
+        items.Add(ToolItemSpec.Btn(ShellCmd.FormatItalic, "斜体"));
+        items.Add(ToolItemSpec.Sep());
+        items.Add(ToolItemSpec.Btn(ShellCmd.FormatQuickFill, "填充色"));
+        return items;
+    }
+}
+
+// 工具栏项规格（headless 模型；渲染/命中在 ShellToolBar）。
+public class ToolItemSpec {
+    public string id;
+    public string label;
+    public int kind;               // 0 = 按钮，1 = 分隔线
+    public bool enabled;
+
+    public static ToolItemSpec Btn(string id, string label) {
+        ToolItemSpec t = new ToolItemSpec();
+        t.id = id;
+        t.label = label;
+        t.kind = 0;
+        t.enabled = true;
+        return t;
+    }
+
+    public static ToolItemSpec Sep() {
+        ToolItemSpec t = new ToolItemSpec();
+        t.id = "";
+        t.label = "";
+        t.kind = 1;
+        t.enabled = false;
+        return t;
+    }
+}

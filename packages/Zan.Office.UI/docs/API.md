@@ -1,17 +1,25 @@
-# Zan.Office.UI — 公开 API 清单（W6b）
+# Zan.Office.UI — 公开 API 清单（W7）
 
-- 版本：W6b（2026-11-15，滚动条 / 状态栏统计 / 填充柄 v1）
+- 版本：W7（2026-11-15，OfficeShell 统一壳层框架 + 表格应用完整布局）
 - 状态：草案——随里程碑迭代演进；Core/Xlsx/Format 对接口径以各自 docs/API.md 为准。
 - 命名空间：`Office.UI`（唯一）。
 - 依赖方向：`Zan.Gui` + `Zan.Office.Core` + `Zan.Xlsx`（NumText）+ `Zan.Office.Format`
   （FormatCode，W5b 展示接线；单向，无反向）。
 - **headless 分层**：`GridMetrics` / `EditorDoc` / `GridModel` / `ClipboardOps` /
-  `FindReplace` / `SelectionStats`（+ EditorDoc.zan 内的 `StyleApplySpec`）**零 Gui
-  依赖**，可独立编译进 CLI/服务端/AI 自动化；`GridControl` / `EditorShell` /
-  `Dialogs`（FindPanel/FormatPanel）是 Gui 层皮。headless conformance
-  （`_scratch/w3-ui/conformance.zan`，109 PASS / 零泄漏）只枚举 W3 三件；
-  W5b 探针（`_scratch/w5b-ui/w5b.zan`，131 PASS / 零泄漏）枚举 headless 五件；
-  W6b 探针（`_scratch/w6b-ui/w6b.zan`，162 PASS / 零泄漏）枚举 headless 六件。
+  `FindReplace` / `SelectionStats`（+ EditorDoc.zan 内的 `StyleApplySpec`）与
+  **W7 壳层模型** `ShellMenu`（MenuBarModel/MenuItem/MenuSpec/ShellCmd/ShellMenus/
+  ToolItemSpec）+ `ShellCommands`（ShellCommandCenter/CmdResult）**零 Gui 依赖**，
+  可独立编译进 CLI/服务端/AI 自动化；`GridControl` / `EditorShell` /
+  `ShellWidgets`（ShellMenuBar/ShellToolBar/ShellStatusBar/ShellDialog +
+  ShellCmdSink）/ `Dialogs`（FindPanel/FormatPanel，ShellDialog 消费者）是 Gui
+  层皮。headless conformance（`_scratch/w3-ui/conformance.zan`，109 PASS /
+  零泄漏）只枚举 W3 三件；W5b 探针（`_scratch/w5b-ui/w5b.zan`，131 PASS /
+  零泄漏）枚举 headless 五件；W6b 探针（`_scratch/w6b-ui/w6b.zan`，228 PASS /
+  零泄漏）枚举 headless 六件；W7 探针（`_scratch/w7-shell/w7.zan`）枚举全件
+  （含 Gui 层件的无窗构造回归）。
+- **W7 壳层策略（用户口径：布局先完成、功能最后调）**：三件套共用的壳层框架
+  一次做在 OfficeShell，Gui 依赖收敛到这一处；深度交互行为后置，等 Gui 上游
+  清理落定再调（适配点清单见交付报告）。
 - 坐标/单位口径：全部沿用 Core 冻结口径（0 基行列；列宽=字符单位；行高=磅）。
 
 ## 选型备忘（W3 落点）
@@ -203,17 +211,101 @@ void  ClampScroll()
 //       freezeRows, freezeCols（W5b 接通：随 Sheet 同步，滚动钳制生效）
 ```
 
-## namespace Office.UI — Gui 层
+## namespace Office.UI — 壳层框架（W7，headless 模型 + Gui 层皮）
+
+### 壳层模型（headless，零 Gui 依赖——ShellMenu.zan / ShellCommands.zan）
 
 | 类型 | 形态 | 职责 |
 |---|---|---|
-| `GridControl : Control` | 保留控件 | Canvas 画网格线/行列头/单元格文本/选区/编辑框/滚动条/填充预览；指针（选中/拖拽/双击编辑/列界自适应/滚轮/滚动条拖拽翻页/填充柄拖拽填充）与键盘全部键位；IME 光标定位 |
-| `EditorShell : Control` | 借根外壳 | 公式栏（名称框 + fx + FormulaInput）+ 网格 + sheet 标签带（切换/"+"新增/双击重命名/冻行冻列按钮）+ 状态栏（左地址/就绪-输入中/反馈，右选区统计）；查找/格式浮层宿主路由；Ctrl+S 保存；借根路由覆写 |
-| `FormulaInput : Input` | 输入框 | 公式栏；Enter 提交走 Submit；Ctrl+S/Z/Y 全局键代管 |
-| `RenameInput : Input` | 输入框 | 表重命名；Esc 取消 |
-| `FindPanel : Control`（W5b） | 浮层面板 | 查找替换（Ctrl+F/H 同面板）：查找/替换输入框 + 区分大小写/含公式原文复选框 + 查找下一个/全部替换/关闭；Enter=下一个、Esc=关闭 |
-| `FormatPanel : Control`（W5b） | 浮层对话框 | 单元格格式（Ctrl+1）：12 常用码 + 自定义码 + FormatCode 真引擎实时预览 + 对齐/加粗/斜体/8 色填充板；应用走 ApplyStyle 一次撤销 |
-| `FindInput` / `FormatCodeInput : Input`（W5b） | 输入框 | 浮层输入框：Enter 面板动作、Esc 关浮层（不走 Submit 委托，OnKeyDown 收口） |
+| `ShellCmd` | static const | 命令 id 常量（菜单/工具栏/右键/快捷键共用一套）：`FileNew/FileOpen/FileSave/FileSaveAs/FileExit`、`EditUndo/EditRedo/EditCut/EditCopy/EditPaste/EditFindReplace`、`ViewFreezeRow/ViewFreezeCol/ViewZoom`、`InsertRow/InsertCol/InsertSheet`、`FormatCell/FormatRowHeight/FormatColWidth/FormatBold/FormatItalic/FormatQuickFill`、`DataSort/DataFilter`、`HelpAbout`、`CellClear` |
+| `MenuItem` | class | 菜单项：`id/label/accel/accelKey/accelMods/enabled/separator`；工厂 `Cmd(id,label,enabled)`、`Accel(...,key,mods,enabled)`、`Sep()`。enabled=false = 禁用占位（灰显可点但不动作 → "未实现"状态栏反馈） |
+| `MenuSpec` | class | 下拉菜单：`id/label/mnemonic（ASCII 助记，Alt+字母）/items` |
+| `MenuBarModel` | class | 菜单条模型：树 + 下拉/右键状态 + 键盘路由（headless 可测）。`Add/MenuCount/MenuAt/FindItem/IsOpen/OpenMenu/CloseAll/OpenContext/SelectItem/ActivateByAlt/HandleKey`；`lastAction/lastEnabled` 携带最近执行 |
+| `ToolItemSpec` | class | 工具栏项：`id/label/kind（0 按钮 1 分隔）/enabled`；工厂 `Btn/Sep` |
+| `ShellMenus` | static | 默认构建：`BuildTableDefaults()`（七菜单全树）、`BuildCellContext()`（右键）、`BuildTableToolbar()`（单行工具条） |
+| `CmdResult` | class | 命令结果：`handled/ok/status/clipboardOut/overlay（0无 1查找 2替换 3格式）/rebindNew/exit/changed` |
+| `ShellCommandCenter` | class | 命令中心（壳层 Gui 依赖收敛点）：`Run(id, pasteTsv)` 中央分发 + 各命令直调方法（`Undo/Redo/Cut/Copy/Paste/ClearContents/FreezeRows/FreezeCols/InsertRow/InsertCol/InsertSheet/ToggleBold/ToggleItalic/ToggleQuickFill/FindReplace/CellFormat/Save/SaveAs/NewDocument/NotImplemented/About`）；字段 `doc/model/quickFill/menus` |
+
+```
+// MenuBarModel（headless 键盘路由；键码 = Windows VK，返回 0 不消费 / 1 消费 /
+// 2 消费并执行——lastAction/lastEnabled 携带结果）
+int  HandleKey(int keyCode)          // 下拉开：←→ 切换（回绕）、↑↓ 移高亮
+                                     //（跳过分隔线、端点不回绕）、Home/End、
+                                     // Enter 执行、Esc 关闭；右键开：↑↓/Enter/Esc
+bool ActivateByAlt(int keyCode)      // ASCII 字母（大小写均可）→ 助记菜单；
+                                     // 未命中 false 且不关已开的
+bool SelectItem(int mi, int ii)      // 点击路由（headless 可测）；分隔线忽略；
+                                     // 选完关闭（Office 口径）
+void OpenMenu(int i) / void CloseAll()
+void OpenContext(List<MenuItem> items)
+MenuItem FindItem(string id)
+
+// ShellCommandCenter（每个命令一个 CmdResult；语义见能力映射表）
+CmdResult Run(string id, string pasteTsv)
+// 已接命令全部落 EditorDoc/GridModel/Core 命令层真调用：
+//   file.save → SaveTo(路径或 untitled.xlsx)；file.saveas → "<原名>-副本.xlsx"；
+//   file.new → 命令中心内替换 doc/model + rebindNew=true（壳层换挂控件）；
+//   edit.cut/copy → TSV 走 clipboardOut（宿主写系统剪贴板）；edit.paste ← 宿主
+//   传 TSV；insert.row/col → InsertRowsCommand/InsertColumnsCommand 一个撤销
+//   单元 + SyncAfterHistory（公式引用不随移 = Core 已知边界）；format.bold/
+//   italic → ApplyFontFlags（单字段开关，其余按格保留）；format.quickfill →
+//   快捷黄施加/清除（活动格状态取反）；view.freezerow/col → Sheet 结构位 +
+//   视图同步（不进撤销域，W5b 口径）
+```
+
+### 壳层 Gui 层皮（ShellWidgets.zan / Dialogs.zan）
+
+| 类型 | 形态 | 职责 |
+|---|---|---|
+| `ShellMenuBar : Control` | 借根宿主件 | 顶部菜单条 + 下拉浮层 + 右键上下文菜单渲染；`Render(app,x,y,w,h)`（宿主每帧最后画 → 浮层最上层）、`HitAny`（1 条/2 下拉/3 右键）、`HandleMenuKey`、`ActivateAlt`、`OpenContextMenu`；绘制与命中同源同字段（ComputeStrip/ComputePopup/SyncCtxGeometry） |
+| `ShellToolBar : Control` | 借根宿主件 | 单行工具条：按钮组/分隔线/禁用态/按下态（Down 记录、Up 确认，拖出取消——Office 口径）+ 悬停高亮；`Render/ItemAt` |
+| `ShellStatusBar : Control` | 借根宿主件 | W6b 状态栏自 EditorShell 迁入（接口不变）：左地址/就绪-输入中/反馈（statusText），右选区统计（复用 SelectionStats，缓存键=撤销栈深度/表/选区）；点击回落网格焦点（weak host） |
+| `ShellDialog : Control` | 浮层基类 | 统一对话框框架：标题栏（标题 + 右上关闭块）+ 内容区（`PaintContent` 虚）+ 页脚 `[extra][confirm][cancel]` 右对齐（标签空则不画）+ Esc/Enter 路由（`OnConfirm/OnExtra/OnCancel` 虚，默认取消=关闭）；`Close()` 统一走 `shell.OnOverlayClosed()` |
+| `ShellCmdSink` | relay | 控件 → 宿主 weak 转发（`Run(id)` → `EditorShell.RunCommand`；子→父 weak 断环） |
+| `EditorShell : Control` | 借根外壳（W7 重排） | 菜单条/工具条/公式栏/网格/标签带/状态栏六段布局；命令分发入口 `RunCommand(id)`（headless 分发 + 胶水位转交：剪贴板/浮层/换档/退出）；`RebindDocument`（新建换档）；`MenuWantsKeys/HandleMenuKeys`（菜单键盘路由，网格焦点时转入）；查找/格式浮层宿主（W5b 行为不变） |
+| `FindPanel : ShellDialog`（W5b→W7） | 对话框 | 查找替换（Ctrl+F/H 同面板）：迁移为 ShellDialog 消费者（标题/页脚/关闭块由框架绘制），行为逐项不变：Enter=下一个、Esc=关闭、双复选框、BuildQuery 口径 |
+| `FormatPanel : ShellDialog`（W5b→W7） | 对话框 | 单元格格式（Ctrl+1）：迁移为 ShellDialog 消费者，12 常用码 + 自定义码 + FormatCode 真引擎实时预览 + 对齐/加粗/斜体/8 色填充板；应用走 ApplyStyle 一次撤销 |
+| `GridControl : Control` | 保留控件 | W3~W6b 全部键位指针 + W7 增补：右键 → 活动格移位（点在选区外先选中，Office 口径）+ `menuBar.OpenContextMenu`；Ctrl+B/I → 命令中心；菜单打开时键盘先路由外壳（`MenuWantsKeys/HandleMenuKeys`）；`shell` 改 weak 背向引用 |
+| `FormulaInput` / `RenameInput : Input` | 输入框 | 公式栏/表重命名；`shell` 改 weak；Submit 经 `ShellEventRelay`（weak）接线 |
+| `FindInput` / `FormatCodeInput : Input` | 输入框 | 浮层输入框（Enter 面板动作、Esc 关浮层）；`panel` 改 weak；FormatCodeInput.Change 经 `FormatPanelRelay`（weak）接线 |
+
+```
+// EditorShell（W7 关键签名；其余同 W5b/W6b）
+EditorShell(EditorDoc d)
+void   Frame(App app)               // 布局：菜单条/工具条/公式栏/网格/标签带/
+                                    // 状态栏；浮层随后；菜单条最后画（浮层最上层）
+string statusText { get; set; }     // 转发 ShellStatusBar（接口不变）
+void   RunCommand(string id)        // 菜单/工具栏/右键/快捷键统一入口：
+                                    // commands.Run → clipboardOut 置剪贴板 →
+                                    // status 落状态栏 → overlay 开浮层 →
+                                    // changed 同步公式栏/滚动 → rebindNew 换档 →
+                                    // exit RequestClose
+void   RebindDocument(EditorDoc d)  // 新建/换档：doc/model/grid.model/statusBar
+                                    // 全部重挂 + SyncFormulaBar
+bool   MenuWantsKeys(int kc, bool alt)
+bool   HandleMenuKeys(App app, int kc, bool alt)
+void   FocusGrid()                  // 状态栏点击回落焦点
+void   SaveDocument() / Undo() / Redo()   // 保留签名，内部转 RunCommand
+
+// 典型装配（app 侧，不变）
+EditorDoc doc = EditorDoc.OpenFile(path);
+EditorShell shell = new EditorShell(doc);
+App app = App.CreateDark(title, w, h);
+app.SetRootControl(shell);
+app.RunLoop(() => { shell.Frame(app); app.RenderChrome(title); });
+```
+
+**ARC 纪律（W7 全壳层贯彻）**：父→子强、子→父 weak——`GridControl.shell` /
+`FormulaInput.shell` / `RenameInput.shell` / `ShellDialog.shell` /
+`ShellStatusBar.host` / `ShellCmdSink.owner` / `ShellEventRelay.owner` /
+`FormatPanelRelay.owner` / `FindInput.panel` / `FormatCodeInput.panel` 全部
+weak 背向引用；子控件事件经 weak relay 对象接线（不捕宿主 this）。
+
+**主题约定**：文档面恒浅色（W3 口径，GridControl 自持色板）；壳层
+（菜单条/工具条/状态栏/对话框/浮层）走 app 主题（bgSecondary 族 + textDisabled
+灰显禁用项）。
+
+## namespace Office.UI — Gui 层（W7 前）
 
 ### 关键签名
 
@@ -236,42 +328,29 @@ void Render(App app, int x, int y, int w, int h)   // 立即宿主入口：设�
 //   W6b：滚动条（thumb 抓取拖拽平滑滚动、轨道点击翻页、角块吞点击）+
 //   填充柄（活动格右下角 5×5 视觉位按下 → 拖拽出单轴目标预览（高亮底色+
 //   边框，拖出边缘自动滚屏）→ 释放提交 FillTo；Esc 取消；一个撤销单元）
+// W7 增补：右键 = 单元格上下文菜单（点在选区外先把活动格移过去，Office 口径）；
+//   Ctrl+B/I（加粗/斜体，走命令中心）；菜单/右键打开时键盘先路由外壳。
 
-// EditorShell
-EditorShell(EditorDoc doc)
-void Frame(App app)            // 每帧入口（app.RunLoop 的 body 调用）：画壳+摆件+渲染
+// EditorShell（W5b/W6b 面保留；W7 增补签名见"壳层框架"节）
 void ActivateSheet(int index)  // 切表（SetActiveSheet + model.ResetView）
-void AddSheetAction()          // "+" 新增（默认名 SheetN 顺延避让）
+void AddSheetAction()          // "+" 新增（W7 起与"插入工作表"同走命令中心）
 void BeginRename(int sheetId) / CommitRename() / CancelRename()
-void Undo() / Redo()           // 含 SyncAfterHistory + 公式栏同步
-void SaveDocument()            // Ctrl+S；无路径落 untitled.xlsx
 void SyncFormulaBar()          // 名称框 + 公式栏 ← 活动格
 void OnGridChanged()           // GridControl 状态变化回调
-// W5b 浮层与冻结：
+// W5b 浮层（W7 起为 ShellDialog 消费者，行为不变）：
 void ShowFind(bool focusReplace)     // Ctrl+F/H；查找框空时以活动格展示文本预填
 bool CloseOverlays()                 // Esc：关全部浮层；返回是否有关闭
 void FindNextAction()                // 查找下一个（跳格 + EnsureVisible）
 void ReplaceAllAction()              // 全部替换（headless 引擎保证一个撤销单元）
 void ToggleFormatDialog()            // Ctrl+1 开/关；开时 LoadFromActiveCell 预填
 void ApplyFormatAction()             // 应用 → doc.ApplyStyle（一次撤销）→ 关闭
-void ToggleFreezeRows() / ToggleFreezeCols()   // 标签带"冻行/冻列"按钮
+void ToggleFreezeRows() / ToggleFreezeCols()   // （W7 起标签带按钮走命令中心）
 void OnOverlayClosed()               // 浮层关闭统一收口（焦点回网格）
-// 字段：doc, model, grid, formulaInput, renameInput, findPanel, formatPanel,
-//       statusText, barH/tabH/nameW + W6b：statusH（状态栏高，布局 = 公式栏带 /
-//       网格 / 标签带 / 状态栏自上而下）、statsText/statsKey（选区统计缓存——
-//       撤销栈深度/表/选区任一变化才重算）
-
-// W6b 状态栏（窗口底部一条）：
-//   左 = 活动格地址（A1 式）+ 就绪/输入中 + 最近反馈（statusText）；
-//   右 = 选区统计（SelectionStats.Summary，空选区隐藏）。
-//   标签带命中/重命名几何随 statusH 上移；状态栏点击回落焦点到网格。
-
-// 典型装配（app 侧）
-EditorDoc doc = EditorDoc.OpenFile(path);       // 或 new EditorDoc() 空簿
-EditorShell shell = new EditorShell(doc);
-App app = App.CreateDark(title, w, h);
-app.SetRootControl(shell);                      // 借根：指针/焦点路由经 shell 覆写
-app.RunLoop(() => { shell.Frame(app); app.RenderChrome(title); });
+// 字段（W7）：doc, model, grid, formulaInput, renameInput, findPanel,
+//   formatPanel, menuBar, toolBar, statusBar, commands + 布局基数
+//   menuBase/toolBase/barBase/tabBase/nameBase/statusBase（Frame 时 Scale）；
+//   statusText 为属性转发 ShellStatusBar（接口不变）；
+//   statsText/statsKey 缓存随 ShellStatusBar 迁入。
 ```
 
 ## 使用范式
@@ -316,13 +395,31 @@ app.RunLoop(() => { shell.Frame(app); app.RenderChrome(title); });
   文本（Office "Look in: Values" 同口径）；大小写不敏感在 ToUpper 变长字节串
   （个别 Unicode）时回落大小写敏感（正确性优先）；替换以展示文本为底稿，
   数字格被替换后按 ParseInput 重新解析落值。
-- **单元格格式（W5b）**：五字段全量落格（numberFormat/align/bold/italic/fill），
-  其余字段按格保留；板外填充色（不在 8 色板）以 setFill=false 保留；面积上限
-  65536 格（整列选区拒绝，v2 走列样式记录）；@ 文本节/布尔不走 FormatCode（v1
-  只接数字，见探针边界断言）。
+- **单元格格式（W5b，W7 增补）**：五字段全量落格（numberFormat/align/bold/
+  italic/fill），其余字段按格保留；W7 增补四个保留开关 `setNumberFormat/
+  setAlign/setBold/setItalic`（缺省 true = 既有全量落格口径不变）供工具栏单
+  字段切换（加粗/斜体/填充色快捷）只动一个字段、其余按格保留（Office 工具栏
+  口径）；板外填充色（不在 8 色板）以 setFill=false 保留；面积上限 65536 格
+  （整列选区拒绝，v2 走列样式记录）；@ 文本节/布尔不走 FormatCode（v1 只接
+  数字，见探针边界断言）。
 - **冻结（W5b）**：直接写 Sheet.freezeRows/freezeCols（Core 无冻结命令，属
   冻结评审位），不进撤销域；EnsureVisibleIn 未考虑冻结区偏移（活动格在冻结行
   内时可能轻微跳滚）。
+- **W7 壳层（布局先完成、功能最后调）**：
+  - Alt 助记激活的**平台位缺口**：Win32 后端只投递 WM_KEYDOWN（256），不投
+    WM_SYSKEYDOWN（264）——Alt/Alt+字母/F10 到不了应用，菜单 Alt 激活的模型
+    （`ActivateByAlt`）与路由钩子（`MenuWantsKeys/HandleMenuKeys`）已就位但
+    实机无效，等 Gui 上游补投递（见交付报告 Gui 适配点清单）。
+  - 菜单/工具栏/右键命令语义全部在 `ShellCommandCenter`（headless 可测）；
+    禁用占位项（打开/缩放/行高/列宽/排序/筛选）灰显可点但不动作，状态栏给
+    "未实现"反馈（任务口径）。
+  - 另存为 v1 无文件选择器，按 `<原名>-副本.xlsx` 派生路径落盘；打开 = 占位
+    （文件选择器缺口与 M0-10 平台扩展同族，W8 接）。
+  - 插入行/列已接 Core 结构命令（一个撤销单元），但**公式引用不随移**（Core
+    未做引用翻译，缓存经 SyncAfterHistory 直写全量重算保证一致）——见下条
+    既有边界。
+  - 填充色快捷固定单色（快捷黄 0xFFFFFF00，FormatPanel palette[0] 同源），
+    色板下拉 v2。
 - 结构命令（插入/删除行列）后公式引用不随移（Core 未做引用翻译，UI 撤销后
   全量重算保证缓存一致；引用翻译属 Core M2 扩展位）。
 - 公式栏编辑期间无单元格实时预览；公式栏有未提交内容时切换选区将静默丢弃
@@ -331,3 +428,48 @@ app.RunLoop(() => { shell.Frame(app); app.RenderChrome(title); });
   Ctrl+Z 先撤联动缓存刷新、第二次撤输入本身——最后状态一致，步数与 Office
   不同；若要"一步撤全程"需 Core 提供跨格合并语义（未决，见交付报告）。
   W5b 粘贴/全部替换同口径（合成命令 + 公式缓存写回各自一条）。
+
+## W7 能力映射表（菜单树 → headless 能力；探针 _scratch/w7-shell 逐项验证）
+
+每个菜单项/工具栏按钮/右键项 → 已接 headless 能力（可执行，分发到
+EditorDoc/Core 命令层真调用）或禁用占位（灰显可点但不动作，状态栏"未实现"
+反馈，TODO 清单）。命令 id 全集见 `ShellCmd`；分发入口 `ShellCommandCenter.Run`。
+
+| 菜单 | 项（加速键） | 命令 id | 状态 | 落点（headless 真调用） |
+|---|---|---|---|---|
+| 文件(F) | 新建（Ctrl+N） | file.new | 已接 | `NewDocument()`：命令中心内换新 EditorDoc/GridModel，壳层 RebindDocument 重挂控件 |
+| 文件(F) | 打开（Ctrl+O） | file.open | **占位** | 无文件选择器（M0-10 同族缺口）；灰显反馈，W8 接 FilePicker 浮层 |
+| 文件(F) | 保存（Ctrl+S） | file.save | 已接 | `doc.SaveTo(filePath 或 untitled.xlsx)` |
+| 文件(F) | 另存为 | file.saveas | 已接 | `doc.SaveTo("<原名>-副本.xlsx")`（派生路径；选择器 W8） |
+| 文件(F) | — | | | 分隔线 |
+| 文件(F) | 退出 | file.exit | 已接 | `app.RequestClose()`（壳层胶水；headless 给 exit 位） |
+| 编辑(E) | 撤销（Ctrl+Z） | edit.undo | 已接 | `history.Undo + SyncAfterHistory + InvalidateExtent` |
+| 编辑(E) | 重做（Ctrl+Y） | edit.redo | 已接 | `history.Redo + SyncAfterHistory` |
+| 编辑(E) | — | | | 分隔线 |
+| 编辑(E) | 剪切（Ctrl+X） | edit.cut | 已接 | `CopySelectionText → clipboardOut` + `ClearCells`（v1 = 复制+清除，非引用移动；与 Ctrl+X 同口径） |
+| 编辑(E) | 复制（Ctrl+C） | edit.copy | 已接 | `CopySelectionText → clipboardOut`（宿主置系统剪贴板） |
+| 编辑(E) | 粘贴（Ctrl+V） | edit.paste | 已接 | 宿主取系统剪贴板 → `model.PasteText(tsv)` → `doc.ApplyTsv`（多格一个撤销单元） |
+| 编辑(E) | 查找替换（Ctrl+F） | edit.findreplace | 已接 | overlay=1 → `ShowFind(false)`（Ctrl+H → overlay=2 焦点进替换框） |
+| 视图(V) | 冻结首行 | view.freezerow | 已接 | `Sheet.freezeRows` 写位 + `model.freezeRows` 同步 + ClampScroll（不进撤销域，W5b 口径） |
+| 视图(V) | 冻结首列 | view.freezecol | 已接 | 同上 freezeCols |
+| 视图(V) | — | | | 分隔线 |
+| 视图(V) | 缩放 | view.zoom | **占位** | 缩放模型 v1 未建（TODO：Ctrl+滚轮缩放 + 视图缩放因子） |
+| 插入(I) | 插入行 | insert.row | 已接 | `InsertRowsCommand(sheetId, activeRow, 1)` 一个撤销单元 + SyncAfterHistory；公式引用不随移（Core M2 扩展位） |
+| 插入(I) | 插入列 | insert.col | 已接 | `InsertColumnsCommand(sheetId, activeCol, 1)` 同上 |
+| 插入(I) | 插入工作表 | insert.sheet | 已接 | `doc.AddSheet("SheetN" 顺延避让) + SetActiveSheet + model.ResetView` |
+| 格式(O) | 单元格...（Ctrl+1） | format.cell | 已接 | overlay=3 → `ToggleFormatDialog` → FormatPanel → `ApplyStyle` 一次撤销 |
+| 格式(O) | — | | | 分隔线 |
+| 格式(O) | 行高 | format.rowheight | **占位** | 行高对话框 v1 未建（TODO：行高输入 + SetRowHeight 命令接线） |
+| 格式(O) | 列宽 | format.colwidth | **占位** | 列宽对话框 v1 未建（TODO：列宽输入；双击列界自适应已有） |
+| 数据(D) | 排序 | data.sort | **占位** | 排序引擎 v1 未建（TODO：选区排序 + 公式重算语义） |
+| 数据(D) | 筛选 | data.filter | **占位** | 筛选 v1 未建（TODO：AutoFilter 模型 + 筛选行掩码） |
+| 帮助(H) | 关于 | help.about | 已接 | 状态栏反馈产品信息 |
+| 右键 | 剪切/复制/粘贴/清除内容 | edit.cut/copy/paste、cell.clear | 已接 | 同上；`cell.clear` = `model.DeleteSelection()`（一个撤销单元） |
+| 右键 | — | | | 分隔线 |
+| 右键 | 设置单元格格式（Ctrl+1） | format.cell | 已接 | overlay=3（同上） |
+| 工具栏 | 新建/打开/保存 | file.new/open/save | 已接/占位/已接 | 同菜单（打开为占位） |
+| 工具栏 | 撤销/重做 | edit.undo/redo | 已接 | 同菜单 |
+| 工具栏 | 复制/粘贴 | edit.copy/paste | 已接 | 同菜单 |
+| 工具栏 | 加粗（Ctrl+B） | format.bold | 已接 | `ApplyFontFlags`：活动格状态取反应用到选区；`setNumberFormat/setAlign/setItalic/setFill=false` 其余按格保留（Office 工具栏口径）；一次撤销 |
+| 工具栏 | 斜体（Ctrl+I） | format.italic | 已接 | 同上斜体 |
+| 工具栏 | 填充色 | format.quickfill | 已接 | 活动格已是快捷黄 → 清除选区填充；否则施加（0xFFFFFF00，palette[0] 同源）；一次撤销 |

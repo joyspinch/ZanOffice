@@ -1,0 +1,411 @@
+using System;
+using Office;
+using Office.Commands;
+
+namespace Office.UI;
+
+// ---- W7 OfficeShell 统一壳层：命令中心（headless，零 Gui 依赖）----
+//
+// 壳层 Gui 依赖的收敛点：菜单栏/工具栏/右键菜单/快捷键的全部命令语义在
+// 这里落地，直接调 EditorDoc / GridModel / Core 命令层真能力（headless
+// 探针逐项验证"每个已接项分发到 EditorDoc 真调用"）。控件层（ShellWidgets）
+// 只翻译指针/键盘为 Run(id)，并把 CmdResult 的胶水位（剪贴板/浮层/换档/
+// 退出）转交 EditorShell——Gui 层不内嵌任何命令语义。
+//
+// 禁用占位项（菜单树 enabled=false 的 TODO 清单）统一走 NotImplemented：
+// 可点但不动作，状态栏给"未实现"反馈（任务口径）。
+
+// 命令执行结果：handled= id 已知；ok= 执行成功（占位项也 true）。
+// status= 状态栏反馈（""= 不改文案）；clipboardOut 非空 = 请宿主写入系统
+// 剪贴板（headless 探针直接断言该字段）；overlay = 请求打开的浮层
+// （0 无 / 1 查找 / 2 替换 / 3 单元格格式）；rebindNew = 壳层需换挂新文档；
+// exit = 退出应用；changed = 文档或选区已变（宿主同步公式栏与滚动范围）。
+public class CmdResult {
+    public bool handled;
+    public bool ok;
+    public string status;
+    public string clipboardOut;
+    public int overlay;
+    public bool rebindNew;
+    public bool exit;
+    public bool changed;
+
+    public static CmdResult Of(bool ok, string status) {
+        CmdResult r = new CmdResult();
+        r.handled = true;
+        r.ok = ok;
+        r.status = status == null ? "" : status;
+        r.clipboardOut = null;
+        r.overlay = 0;
+        r.rebindNew = false;
+        r.exit = false;
+        r.changed = false;
+        return r;
+    }
+}
+
+public class ShellCommandCenter {
+    public EditorDoc doc;
+    public GridModel model;
+    // 填充色快捷当前色（Office 常用黄；点"填充色"按活动格状态施加/清除）。
+    public int quickFill;
+    // 菜单模型引用（禁用占位反馈取项标签用；可空——空则给通用文案）。
+    public MenuBarModel menus;
+
+    public ShellCommandCenter(EditorDoc d, GridModel m) {
+        this.doc = d;
+        this.model = m;
+        this.quickFill = 0xFFFFFF00;   // 黄（FormatPanel palette[0] 同源）
+        this.menus = null;
+    }
+
+    // ---- 中央分发：菜单/工具栏/右键/快捷键共用 ----
+
+    public CmdResult Run(string id, string pasteTsv) {
+        if (id == null) { return CmdResult.Of(false, ""); }
+        if (id == ShellCmd.FileNew) { return this.NewDocument(); }
+        if (id == ShellCmd.FileOpen) { return this.OpenDocument(); }
+        if (id == ShellCmd.FileSave) { return this.Save(); }
+        if (id == ShellCmd.FileSaveAs) { return this.SaveAs(); }
+        if (id == ShellCmd.FileExit) { return this.ExitApp(); }
+        if (id == ShellCmd.EditUndo) { return this.Undo(); }
+        if (id == ShellCmd.EditRedo) { return this.Redo(); }
+        if (id == ShellCmd.EditCut) { return this.Cut(); }
+        if (id == ShellCmd.EditCopy) { return this.Copy(); }
+        if (id == ShellCmd.EditPaste) { return this.Paste(pasteTsv); }
+        if (id == ShellCmd.EditFindReplace) { return this.FindReplace(false); }
+        if (id == ShellCmd.ViewFreezeRow) { return this.FreezeRows(); }
+        if (id == ShellCmd.ViewFreezeCol) { return this.FreezeCols(); }
+        if (id == ShellCmd.ViewZoom) { return this.NotImplemented(id); }
+        if (id == ShellCmd.InsertRow) { return this.InsertRow(); }
+        if (id == ShellCmd.InsertCol) { return this.InsertCol(); }
+        if (id == ShellCmd.InsertSheet) { return this.InsertSheet(); }
+        if (id == ShellCmd.FormatCell) { return this.CellFormat(); }
+        if (id == ShellCmd.FormatRowHeight) { return this.NotImplemented(id); }
+        if (id == ShellCmd.FormatColWidth) { return this.NotImplemented(id); }
+        if (id == ShellCmd.FormatBold) { return this.ToggleBold(); }
+        if (id == ShellCmd.FormatItalic) { return this.ToggleItalic(); }
+        if (id == ShellCmd.FormatQuickFill) { return this.ToggleQuickFill(); }
+        if (id == ShellCmd.DataSort) { return this.NotImplemented(id); }
+        if (id == ShellCmd.DataFilter) { return this.NotImplemented(id); }
+        if (id == ShellCmd.HelpAbout) { return this.About(); }
+        if (id == ShellCmd.CellClear) { return this.ClearContents(); }
+        CmdResult unknown = CmdResult.Of(false, "未知命令 " + id);
+        unknown.handled = false;
+        return unknown;
+    }
+
+    // ---- 文件 ----
+
+    // 新建：headless 即可完成换档（命令中心内替换 doc/model），壳层按
+    // rebindNew 把新文档重新挂进控件（网格/状态栏/公式栏）。
+    public CmdResult NewDocument() {
+        this.doc = new EditorDoc();
+        this.model = new GridModel(this.doc);
+        CmdResult r = CmdResult.Of(true, "已新建（未命名工作簿）");
+        r.rebindNew = true;
+        r.changed = true;
+        return r;
+    }
+
+    // 打开：v1 占位（无文件选择器，M0-10 平台缺口同族）；灰显反馈不动作。
+    public CmdResult OpenDocument() {
+        return this.NotImplemented(ShellCmd.FileOpen);
+    }
+
+    // 保存：当前路径；无路径落 untitled.xlsx（与 W3 Ctrl+S 同口径）。
+    public CmdResult Save() {
+        string path = this.doc.filePath;
+        if (path == null || path == "") { path = "untitled.xlsx"; }
+        if (this.doc.SaveTo(path)) {
+            return CmdResult.Of(true, "已保存 " + path);
+        }
+        return CmdResult.Of(false, "保存失败：" + this.doc.lastError);
+    }
+
+    // 另存为：v1 无文件选择器，按"<原名>-副本.xlsx"派生路径落盘（headless
+    // 真保存，可测）；文件选择器接通后替换此策略。
+    public CmdResult SaveAs() {
+        string path = this.doc.filePath;
+        if (path == null || path == "") { path = "untitled.xlsx"; }
+        string target = path;
+        int dot = path.LastIndexOf(".");
+        if (dot > 0) {
+            target = path.Substring(0, dot) + "-副本" + path.Substring(dot);
+        } else {
+            target = path + "-副本";
+        }
+        if (this.doc.SaveTo(target)) {
+            return CmdResult.Of(true, "已另存为 " + target);
+        }
+        return CmdResult.Of(false, "另存为失败：" + this.doc.lastError);
+    }
+
+    public CmdResult ExitApp() {
+        CmdResult r = CmdResult.Of(true, "");
+        r.exit = true;
+        return r;
+    }
+
+    // ---- 编辑 ----
+
+    public CmdResult Undo() {
+        if (this.doc.history.Undo(this.doc.wb)) {
+            this.doc.SyncAfterHistory();
+            this.model.InvalidateExtent();
+            CmdResult r = CmdResult.Of(true, "");
+            r.changed = true;
+            return r;
+        }
+        return CmdResult.Of(true, "没有可撤销的操作");
+    }
+
+    public CmdResult Redo() {
+        if (this.doc.history.Redo(this.doc.wb)) {
+            this.doc.SyncAfterHistory();
+            this.model.InvalidateExtent();
+            CmdResult r = CmdResult.Of(true, "");
+            r.changed = true;
+            return r;
+        }
+        return CmdResult.Of(true, "没有可重做的操作");
+    }
+
+    // 剪切（v1 口径 = 复制 + 清除，非引用移动）：TSV 经 clipboardOut 交宿主
+    // 写系统剪贴板；清除走 ClearCells（一个撤销单元）。
+    public CmdResult Cut() {
+        string tsv = this.model.CopySelectionText();
+        if (tsv == null) {
+            return CmdResult.Of(false, "选区过大，剪切取消（上限 65536 格）");
+        }
+        if (!this.model.DeleteSelection()) {
+            return CmdResult.Of(false, "剪切失败：" + this.doc.lastError);
+        }
+        CmdResult r = CmdResult.Of(true, "已剪切（复制+清除，非引用移动）");
+        r.clipboardOut = tsv;
+        r.changed = true;
+        return r;
+    }
+
+    public CmdResult Copy() {
+        string tsv = this.model.CopySelectionText();
+        if (tsv == null) {
+            return CmdResult.Of(false, "选区过大，复制取消（上限 65536 格）");
+        }
+        RangeRef sel = this.model.Selection();
+        CmdResult r = CmdResult.Of(true, "已复制 " + sel.RowCount().ToString()
+            + "×" + sel.ColCount().ToString());
+        r.clipboardOut = tsv;
+        return r;
+    }
+
+    // 粘贴：宿主取系统剪贴板文本经 pasteTsv 传入（headless 探针直传 TSV）。
+    public CmdResult Paste(string tsv) {
+        if (tsv == null || tsv == "") {
+            return CmdResult.Of(false, "剪贴板为空");
+        }
+        if (!this.model.PasteText(tsv)) {
+            return CmdResult.Of(false, "粘贴失败：" + this.doc.lastError);
+        }
+        CmdResult r = CmdResult.Of(true, "已粘贴");
+        r.changed = true;
+        return r;
+    }
+
+    // 查找替换浮层（replaceFocus=true = Ctrl+H 口径，焦点进替换框）。
+    public CmdResult FindReplace(bool replaceFocus) {
+        CmdResult r = CmdResult.Of(true, "");
+        r.overlay = replaceFocus ? 2 : 1;
+        return r;
+    }
+
+    public CmdResult ClearContents() {
+        if (!this.model.DeleteSelection()) {
+            return CmdResult.Of(false, "清除失败：" + this.doc.lastError);
+        }
+        CmdResult r = CmdResult.Of(true, "已清除内容（一次撤销）");
+        r.changed = true;
+        return r;
+    }
+
+    // ---- 视图 ----
+
+    // 冻结首行/首列切换（W5b 口径：直接写 Sheet 结构位 + 视图同步，不进
+    // 撤销域——Core 无冻结命令，冻结评审位）。
+    public CmdResult FreezeRows() {
+        Sheet s = this.model.Sheet();
+        s.freezeRows = s.freezeRows > 0 ? 0 : 1;
+        this.model.freezeRows = s.freezeRows;
+        this.model.ClampScroll();
+        CmdResult r = CmdResult.Of(true,
+            s.freezeRows > 0 ? "已冻结首行" : "已取消冻结首行");
+        r.changed = true;
+        return r;
+    }
+
+    public CmdResult FreezeCols() {
+        Sheet s = this.model.Sheet();
+        s.freezeCols = s.freezeCols > 0 ? 0 : 1;
+        this.model.freezeCols = s.freezeCols;
+        this.model.ClampScroll();
+        CmdResult r = CmdResult.Of(true,
+            s.freezeCols > 0 ? "已冻结首列" : "已取消冻结首列");
+        r.changed = true;
+        return r;
+    }
+
+    // ---- 插入（结构命令走 Core 命令层，一个撤销单元）----
+    // 已知边界（Core M2 扩展位）：插入后公式引用不随移（Core 未做引用翻译），
+    // 缓存经 SyncAfterHistory 直写全量重算保证一致，不产生撤销命令。
+
+    public CmdResult InsertRow() {
+        InsertRowsCommand cmd = new InsertRowsCommand(this.model.sheetId,
+            this.model.activeRow, 1);
+        if (!this.doc.history.Execute(this.doc.wb, cmd)) {
+            return CmdResult.Of(false, "插入行失败：" + this.doc.lastError);
+        }
+        this.doc.SyncAfterHistory();
+        this.model.InvalidateExtent();
+        CmdResult r = CmdResult.Of(true, "已在第 " + (this.model.activeRow + 1).ToString()
+            + " 行前插入 1 行（公式引用不随移）");
+        r.changed = true;
+        return r;
+    }
+
+    public CmdResult InsertCol() {
+        InsertColumnsCommand cmd = new InsertColumnsCommand(this.model.sheetId,
+            this.model.activeCol, 1);
+        if (!this.doc.history.Execute(this.doc.wb, cmd)) {
+            return CmdResult.Of(false, "插入列失败：" + this.doc.lastError);
+        }
+        this.doc.SyncAfterHistory();
+        this.model.InvalidateExtent();
+        CmdResult r = CmdResult.Of(true, "已在第 " + A1.ColumnName(this.model.activeCol)
+            + " 列前插入 1 列（公式引用不随移）");
+        r.changed = true;
+        return r;
+    }
+
+    public CmdResult InsertSheet() {
+        int n = this.doc.wb.SheetCount + 1;
+        string name = "Sheet" + n.ToString();
+        while (this.doc.wb.GetSheetByName(name) != null) {
+            n = n + 1;
+            name = "Sheet" + n.ToString();
+        }
+        int id = this.doc.AddSheet(name);
+        if (id < 0) {
+            return CmdResult.Of(false, "插入工作表失败");
+        }
+        int idx = this.doc.wb.IndexOfSheet(id);
+        this.doc.SetActiveSheet(idx);
+        this.model.ResetView(id);
+        CmdResult r = CmdResult.Of(true, "已新增 " + name);
+        r.changed = true;
+        return r;
+    }
+
+    // ---- 格式 ----
+
+    // 单元格格式对话框（Ctrl+1 同一浮层）。
+    public CmdResult CellFormat() {
+        CmdResult r = CmdResult.Of(true, "");
+        r.overlay = 3;
+        return r;
+    }
+
+    // 工具栏加粗切换：以活动格状态取反，应用到整个选区（多格一次撤销）。
+    // 其余字段按格保留（setNumberFormat/setAlign/setItalic/setFill = false，
+    // Office 工具栏口径）；活动格无样式按"将加粗"处理。
+    public CmdResult ToggleBold() {
+        Sheet sheet = this.model.Sheet();
+        Cell cell = sheet.GetCell(this.model.activeRow, this.model.activeCol);
+        CellStyle st = cell != null
+            ? GridMetrics.StyleOf(this.doc.wb, cell.styleId) : null;
+        bool target = st == null || !st.bold;
+        return this.ApplyFontFlags(true, target, false, false, "加粗");
+    }
+
+    public CmdResult ToggleItalic() {
+        Sheet sheet = this.model.Sheet();
+        Cell cell = sheet.GetCell(this.model.activeRow, this.model.activeCol);
+        CellStyle st = cell != null
+            ? GridMetrics.StyleOf(this.doc.wb, cell.styleId) : null;
+        bool target = st == null || !st.italic;
+        return this.ApplyFontFlags(false, false, true, target, "斜体");
+    }
+
+    // 单字段字体开关应用：只把 set 开关打开的字段落规格值，其余字段按格
+    // 保留（StyleApplySpec 保留开关，W7）。一次撤销。
+    CmdResult ApplyFontFlags(bool setBold, bool bold, bool setItalic, bool italic,
+        string what) {
+        StyleApplySpec spec = new StyleApplySpec();
+        spec.setNumberFormat = false;
+        spec.setAlign = false;
+        spec.setFill = false;
+        spec.setBold = setBold;
+        spec.bold = bold;
+        spec.setItalic = setItalic;
+        spec.italic = italic;
+        if (!this.doc.ApplyStyle(this.model.sheetId, this.model.Selection(), spec)) {
+            return CmdResult.Of(false, "应用失败：" + this.doc.lastError);
+        }
+        string verb = what;
+        if (setBold) { verb = bold ? "加粗" : "取消加粗"; }
+        if (setItalic) { verb = italic ? "斜体" : "取消斜体"; }
+        CmdResult r = CmdResult.Of(true, "已" + verb + "（一次撤销）");
+        r.changed = true;
+        return r;
+    }
+
+    // 填充色快捷：活动格已是快捷色 → 清除选区填充；否则施加快捷色。
+    // 数字格式/对齐/字体按格保留（Office 工具栏口径）。
+    public CmdResult ToggleQuickFill() {
+        Sheet sheet = this.model.Sheet();
+        Cell cell = sheet.GetCell(this.model.activeRow, this.model.activeCol);
+        CellStyle st = cell != null
+            ? GridMetrics.StyleOf(this.doc.wb, cell.styleId) : null;
+        bool hasQuick = st != null && !st.fillColor.IsNone()
+            && st.fillColor.value == this.quickFill;
+        StyleApplySpec spec = new StyleApplySpec();
+        spec.setNumberFormat = false;
+        spec.setAlign = false;
+        spec.setBold = false;
+        spec.setItalic = false;
+        spec.setFill = true;
+        // Argb 是结构体——嵌套/结构体三元触发编译器 PHI 缺陷（E3090，W5b 实证
+        // 同族），一律 if/else 语句赋值。
+        if (hasQuick) {
+            spec.fill = Argb.None();
+        } else {
+            spec.fill = new Argb(this.quickFill);
+        }
+        if (!this.doc.ApplyStyle(this.model.sheetId, this.model.Selection(), spec)) {
+            return CmdResult.Of(false, "应用失败：" + this.doc.lastError);
+        }
+        CmdResult r = CmdResult.Of(true,
+            hasQuick ? "已清除填充色（一次撤销）" : "已应用填充色（一次撤销）");
+        r.changed = true;
+        return r;
+    }
+
+    // ---- 数据（占位）----
+
+    public CmdResult NotImplemented(string id) {
+        string label = "";
+        if (this.menus != null) {
+            MenuItem it = this.menus.FindItem(id);
+            if (it != null && it.label != null) { label = it.label; }
+        }
+        string status = label == "" ? "未实现（W7 布局波次占位项）"
+            : "未实现：" + label + "（W7 布局波次占位项）";
+        return CmdResult.Of(true, status);
+    }
+
+    // ---- 帮助 ----
+
+    public CmdResult About() {
+        return CmdResult.Of(true,
+            "Zan Office 表格 — headless 引擎包（Core/Xlsx/Format）+ OfficeShell 壳层（W7）");
+    }
+}

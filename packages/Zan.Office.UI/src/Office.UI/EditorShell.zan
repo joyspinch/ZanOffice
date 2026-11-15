@@ -8,9 +8,10 @@ using Gui.Backend;
 namespace Office.UI;
 
 // 公式栏输入框：Input 之上补全局键（Ctrl+S/Z/Y），避免焦点在公式栏时
-// 保存/撤销丢失。Enter 提交由 Input.Submit 承接。
+// 保存/撤销丢失。Enter 提交由 Input.Submit 承接。shell 为 weak 背向引用
+// （外壳强持有输入框；weak 断环——ARC 纪律，W7）。
 public class FormulaInput : Input {
-    public EditorShell shell;
+    public weak EditorShell shell;
 
     public FormulaInput(EditorShell s) : base("") {
         this.shell = s;
@@ -20,10 +21,13 @@ public class FormulaInput : Input {
     public override void OnKeyDown(RoutedEventArgs e) {
         if (e.handled) { return; }
         bool ctrl = Modifiers.HasCtrl(e.modifiers);
-        if (ctrl && this.shell != null) {
-            if (e.keyCode == 83) { e.Handle(); this.shell.SaveDocument(); return; }
-            if (e.keyCode == 90) { e.Handle(); this.shell.Undo(); return; }
-            if (e.keyCode == 89) { e.Handle(); this.shell.Redo(); return; }
+        if (ctrl) {
+            EditorShell sh = this.shell;
+            if (sh != null) {
+                if (e.keyCode == 83) { e.Handle(); sh.SaveDocument(); return; }
+                if (e.keyCode == 90) { e.Handle(); sh.Undo(); return; }
+                if (e.keyCode == 89) { e.Handle(); sh.Redo(); return; }
+            }
         }
         base.OnKeyDown(e);
     }
@@ -31,7 +35,7 @@ public class FormulaInput : Input {
 
 // 表重命名输入框：Esc 取消，Enter 走 Input.Submit。
 public class RenameInput : Input {
-    public EditorShell shell;
+    public weak EditorShell shell;
 
     public RenameInput(EditorShell s) : base("") {
         this.shell = s;
@@ -39,20 +43,51 @@ public class RenameInput : Input {
     }
 
     public override void OnKeyDown(RoutedEventArgs e) {
-        if (!e.handled && e.keyCode == 27 && this.shell != null) {
-            e.Handle();
-            this.shell.CancelRename();
-            return;
+        if (!e.handled) {
+            EditorShell sh = this.shell;
+            if (sh != null && e.keyCode == 27) {
+                e.Handle();
+                sh.CancelRename();
+                return;
+            }
         }
         base.OnKeyDown(e);
     }
 }
 
-// 编辑器外壳（app.rootControl 借根）：公式栏（名称框 + fx + 输入框）
-// + 画布网格 + 底部 sheet 标签带（切换/新增/双击重命名）。
-// 布局每帧手工摆位；子件（公式栏/重命名框）用各自的立即 Render 宿主，
-// 网格走自己的 Render。指针/焦点路由经借根覆写（HitTest/FindInputFocus/
-// ContainsInputControl）进到这三个宿主件。
+// 输入框 Submit relay：weak 外壳转发（避免 输入框→委托→外壳 强环；
+// gui ARC 纪律——父→子强、子→父 weak）。
+public class ShellEventRelay {
+    weak EditorShell owner;
+
+    public ShellEventRelay(EditorShell s) {
+        this.owner = s;
+    }
+
+    public void FormulaSubmit() {
+        EditorShell sh = this.owner;
+        if (sh != null) { sh.OnFormulaSubmit(); }
+    }
+
+    public void RenameSubmit() {
+        EditorShell sh = this.owner;
+        if (sh != null) { sh.CommitRename(); }
+    }
+}
+
+// 编辑器外壳（app.rootControl 借根，W7 消费 OfficeShell 统一壳层）：
+// 菜单条（ShellMenuBar + MenuBarModel，完整 Excel 惯例菜单树）
+// + 工具条（ShellToolBar）
+// + 公式栏（名称框 + fx + FormulaInput）
+// + 画布网格（GridControl，文档面恒浅色）
+// + sheet 标签带（切换/新增/双击重命名/冻结按钮）
+// + 状态栏（ShellStatusBar，SelectionStats 统计）
+// + 查找/格式浮层（ShellDialog 统一对话框框架）。
+//
+// 布局每帧手工摆位；指针/焦点路由经借根覆写（HitTest/FindInputFocus/
+// ContainsInputControl）进各宿主件。全部命令语义在 ShellCommandCenter
+// （headless，Gui 依赖收敛点）——外壳只把 CmdResult 胶水位（剪贴板/浮层/
+// 换档/退出）转交平台。
 public class EditorShell : Control {
     public EditorDoc doc;
     public GridModel model;
@@ -62,12 +97,23 @@ public class EditorShell : Control {
     // W5b 浮层（借根宿主最上层；visible 由各面板自持）。
     public FindPanel findPanel;
     public FormatPanel formatPanel;
+    // W7 统一壳层件。
+    public ShellMenuBar menuBar;
+    public ShellToolBar toolBar;
+    public ShellStatusBar statusBar;
+    // W7 命令中心（headless；壳层 Gui 依赖收敛点）。
+    public ShellCommandCenter commands;
 
-    // 外壳布局基数（Frame 时按 DPI 缩放成 barH/tabH/statusH/nameW 生效）。
+    // 外壳布局基数（Frame 时按 DPI 缩放成 menuH/toolH/barH/tabH/statusH/
+    // nameW 生效）。
+    public int menuBase;
+    public int toolBase;
     public int barBase;
     public int tabBase;
     public int nameBase;
     public int statusBase;
+    public int menuH;
+    public int toolH;
     public int barH;
     public int tabH;
     public int nameW;
@@ -82,13 +128,8 @@ public class EditorShell : Control {
     int renameH;
 
     bool firstFrame;
-    // 状态条文案（保存结果等反馈；v1 仅文本，画在状态栏左侧）。
-    public string statusText;
     // 名称框当前文本（SyncFormulaBar 维护）。
     string nameText;
-    // W6b 选区统计文本缓存（选区/表/撤销栈任一变化才重算——每帧重算代价大）。
-    string statsText;
-    long statsKey;
 
     public EditorShell(EditorDoc d) {
         this.InitControl("officeshell");
@@ -101,10 +142,22 @@ public class EditorShell : Control {
         this.findPanel.shell = this;
         this.formatPanel = new FormatPanel();
         this.formatPanel.shell = this;
+        // W7 壳层件与命令中心（sink/relay 全 weak 背向，无 ARC 环）。
+        this.commands = new ShellCommandCenter(this.doc, this.model);
+        ShellCmdSink sink = new ShellCmdSink(this);
+        this.menuBar = new ShellMenuBar(ShellMenus.BuildTableDefaults(), sink);
+        this.commands.menus = this.menuBar.model;
+        this.toolBar = new ShellToolBar(ShellMenus.BuildTableToolbar(), sink);
+        this.statusBar = new ShellStatusBar(this.doc, this.model);
+        this.statusBar.host = this;
+        this.menuBase = 24;
+        this.toolBase = 28;
         this.barBase = 32;
         this.tabBase = 28;
         this.nameBase = 88;
         this.statusBase = 24;
+        this.menuH = 24;
+        this.toolH = 28;
         this.barH = 32;
         this.tabH = 28;
         this.nameW = 88;
@@ -116,13 +169,19 @@ public class EditorShell : Control {
         this.renameW = 0;
         this.renameH = 0;
         this.firstFrame = true;
-        this.statusText = "";
         this.wiresOwnEvents = true;
-        this.formulaInput.Submit += this.OnFormulaSubmit;
-        this.renameInput.Submit += this.OnRenameSubmit;
+        ShellEventRelay relay = new ShellEventRelay(this);
+        this.formulaInput.Submit += relay.FormulaSubmit;
+        this.renameInput.Submit += relay.RenameSubmit;
     }
 
     public override string Kind() { return "EditorShell"; }
+
+    // 状态条文案（保存结果等反馈；接口不变——转发到 ShellStatusBar）。
+    public string statusText {
+        get { return this.statusBar.statusText; }
+        set { this.statusBar.statusText = value; }
+    }
 
     // 每帧入口（app.RunLoop 的 body 调用）。
     public void Frame(App app) {
@@ -132,6 +191,8 @@ public class EditorShell : Control {
         int H = app.canvas.Height();
         int h = H - top;
         if (h < 0) { h = 0; }
+        this.menuH = app.Scale(this.menuBase);
+        this.toolH = app.Scale(this.toolBase);
         this.barH = app.Scale(this.barBase);
         this.tabH = app.Scale(this.tabBase);
         this.nameW = app.Scale(this.nameBase);
@@ -142,14 +203,16 @@ public class EditorShell : Control {
         this.bh = h;
         this.MeasureTree(app);
         this.RenderTree(app);
-        // 网格（公式栏之下、标签带 + 状态栏之上）。
-        int gridY = top + this.barH;
-        int gridH = h - this.barH - this.tabH - this.statusH;
+        // 布局：菜单条 / 工具条 / 公式栏 / 网格 / 标签带 / 状态栏（自上而下）。
+        int chromeTop = this.menuH + this.toolH;
+        int gridY = top + chromeTop + this.barH;
+        int gridH = h - chromeTop - this.barH - this.tabH - this.statusH;
         if (gridH < 0) { gridH = 0; }
+        // 网格（文档面恒浅色）。
         this.grid.Render(app, 0, gridY, W, gridH);
         // 公式栏输入框。
         int inH = app.Scale(26);
-        int fy = top + (this.barH - inH) / 2;
+        int fy = top + chromeTop + (this.barH - inH) / 2;
         int fx = this.nameW + app.Scale(34);
         int fw = W - fx - app.Scale(8);
         if (fw < 0) { fw = 0; }
@@ -158,15 +221,21 @@ public class EditorShell : Control {
         if (this.renameVisible) {
             this.renameInput.Render(app, this.renameX, this.renameY, this.renameW, this.renameH);
         }
-        // 浮层面板（最上层；查找面板右上角、格式对话框居中）。
+        // 浮层面板（查找面板右上角、格式对话框居中）。
         if (this.findPanel.visible) {
-            this.findPanel.Render(app, W - this.findPanel.pw - 12, gridY + 8);
+            this.findPanel.Render(app, W - this.findPanel.pw - 12, top + chromeTop + this.barH + 8);
         }
         if (this.formatPanel.visible) {
             int fx2 = (W - this.formatPanel.pw) / 2;
             if (fx2 < 0) { fx2 = 0; }
-            this.formatPanel.Render(app, fx2, gridY + 20);
+            this.formatPanel.Render(app, fx2, top + chromeTop + this.barH + 20);
         }
+        // 状态栏（底部；状态/统计由 ShellStatusBar 自绘）。
+        this.statusBar.Render(app, 0, top + h - this.statusH, W, this.statusH);
+        // 菜单条最后画（下拉浮层/右键菜单压在全部内容之上）。
+        this.menuBar.Render(app, 0, top, W, this.menuH);
+        // 工具条。
+        this.toolBar.Render(app, 0, top + this.menuH, W, this.toolH);
         if (this.firstFrame) {
             this.firstFrame = false;
             this.SyncFormulaBar();
@@ -174,11 +243,14 @@ public class EditorShell : Control {
         }
     }
 
-    // ---- 借根覆写：指针/焦点路由进三个宿主件 ----
+    // ---- 借根覆写：指针/焦点路由进各宿主件 ----
 
     public override Control HitTest(int x, int y, int pointerType) {
         if (!this.StyleVisible()) { return null; }
         if (!this.ContainsPoint(x, y, pointerType)) { return null; }
+        // 菜单条（含下拉浮层/右键菜单）优先——浮层语义在最上层。
+        if (this.menuBar.HitAny(x, y) != 0) { return this.menuBar; }
+        if (this.toolBar.ContainsPoint(x, y, pointerType)) { return this.toolBar; }
         if (this.findPanel.visible && this.findPanel.ContainsPoint(x, y, pointerType)) {
             return this.findPanel;
         }
@@ -188,6 +260,7 @@ public class EditorShell : Control {
         if (this.renameVisible && this.renameInput.ContainsPoint(x, y, pointerType)) {
             return this.renameInput;
         }
+        if (this.statusBar.ContainsPoint(x, y, pointerType)) { return this.statusBar; }
         if (this.formulaInput.ContainsPoint(x, y, pointerType)) { return this.formulaInput; }
         if (this.grid.ContainsPoint(x, y, pointerType)) { return this.grid; }
         return this;
@@ -225,6 +298,7 @@ public class EditorShell : Control {
     }
 
     // ---- 外壳绘制（公式栏带 / 名称框 / fx / 标签带）----
+    // 菜单条/工具条/状态栏由各自壳层件自绘；文档面（网格）恒浅色（W3 口径）。
 
     public override void OnPaint(App app) {
         Canvas c = app.canvas;
@@ -232,66 +306,24 @@ public class EditorShell : Control {
         int x0 = bx;
         int y0 = by;
         int w = bw;
+        int chromeTop = this.menuH + this.toolH;
         // 公式栏带。
-        c.FillRect(x0, y0, w, this.barH, t.bgSecondary);
+        c.FillRect(x0, y0 + chromeTop, w, this.barH, t.bgSecondary);
         // 名称框。
         string name = this.NameBoxText();
-        c.FillRect(x0 + 4, y0 + 4, this.nameW, this.barH - 8, t.bgPrimary);
-        c.DrawRect(x0 + 4, y0 + 4, this.nameW, this.barH - 8, t.borderSecondary, 1);
-        c.DrawTextCentered(x0 + 4, y0 + 4, this.nameW, this.barH - 8, name,
+        c.FillRect(x0 + 4, y0 + chromeTop + 4, this.nameW, this.barH - 8, t.bgPrimary);
+        c.DrawRect(x0 + 4, y0 + chromeTop + 4, this.nameW, this.barH - 8,
+            t.borderSecondary, 1);
+        c.DrawTextCentered(x0 + 4, y0 + chromeTop + 4, this.nameW, this.barH - 8, name,
             t.textPrimary, 12);
         // fx 记号。
-        c.DrawText(x0 + this.nameW + 10, y0 + (this.barH - 14) / 2, "fx",
+        c.DrawText(x0 + this.nameW + 10, y0 + chromeTop + (this.barH - 14) / 2, "fx",
             t.textSecondary, 12);
         // 标签带（状态栏之上）。
         int ty = y0 + this.bh - this.statusH - this.tabH;
         c.FillRect(x0, ty, w, this.tabH, t.bgSecondary);
         c.DrawLine(x0, ty, x0 + w, ty, t.divider, 1);
         this.PaintTabs(app, c, x0, ty, w, this.tabH);
-        // 状态栏（W6b：左 = 活动格地址 + 就绪/输入中 + 最近反馈；右 = 选区统计）。
-        this.PaintStatusBar(app, c, x0, y0 + this.bh - this.statusH, w, this.statusH);
-    }
-
-    // 状态栏：窗口底部一条。左侧活动格地址（A1 式）+ 就绪/输入中提示 + 最近
-    // 反馈（保存/复制等）；右侧选区统计（Office 口径：均值/计数/数值计数/
-    // 最小/最大/求和；空选区隐藏统计）。
-    void PaintStatusBar(App app, Canvas c, int x0, int y0, int w, int h) {
-        Theme t = app.theme;
-        int font = app.Scale(12);
-        if (font < 9) { font = 9; }
-        string addr = A1.CellName(this.model.activeRow, this.model.activeCol);
-        string mode = this.model.editing ? "输入中" : "就绪";
-        string left = addr + "  " + mode;
-        if (this.statusText != null && this.statusText != "") {
-            left = left + "  |  " + this.statusText;
-        }
-        c.DrawText(x0 + 10, Canvas.CenterTextY(y0, h, font), left,
-            t.textSecondary, font);
-        string stats = this.StatsText();
-        if (stats != "") {
-            int tw = Canvas.MeasureText(stats, font);
-            c.DrawText(x0 + w - tw - 10, Canvas.CenterTextY(y0, h, font), stats,
-                t.textSecondary, font);
-        }
-    }
-
-    // 选区统计文本（缓存：撤销栈深度/表/选区任一变化才重算——每帧重算在
-    // 大选区下代价过高）。单元格内容只会经命令层变化（撤销栈深度随之变化），
-    // 该键覆盖全部 UI 编辑路径。
-    string StatsText() {
-        RangeRef sel = this.model.Selection();
-        long key = this.doc.history.UndoDepth;
-        key = key * 131 + this.doc.history.RedoDepth;
-        key = key * 131 + this.model.sheetId;
-        key = key * 1048577 + sel.minRow;
-        key = key * 16385 + sel.minCol;
-        key = key * 1048577 + sel.maxRow;
-        key = key * 16385 + sel.maxCol;
-        if (this.statsText != null && key == this.statsKey) { return this.statsText; }
-        SelectionStats st = SelectionStats.Compute(this.model.Sheet(), sel);
-        this.statsText = st.Summary();
-        this.statsKey = key;
-        return this.statsText;
     }
 
     void PaintTabs(App app, Canvas c, int x0, int y0, int w, int h) {
@@ -346,8 +378,8 @@ public class EditorShell : Control {
             "冻列", onCol ? t.primary : t.textSecondary, font);
     }
 
-    // 标签带命中：返回 (tab 下标 | -1=无 | -2=加号)。度量与 PaintTabs 同源
-    // （同 Scale 基准与字号），保证非 100% DPI 下命中不漂移。
+    // 标签带命中：返回 (tab 下标 | -1=无 | -2=加号 | -3=冻行 | -4=冻列)。
+    // 度量与 PaintTabs 同源（同 Scale 基准与字号），保证非 100% DPI 下命中不漂移。
     int TabAt(int xInStrip) {
         App app = this.App;
         int font = app != null ? app.Scale(12) : 12;
@@ -379,8 +411,16 @@ public class EditorShell : Control {
         if (app == null || e.handled) { return; }
         int ly = e.y - by;
         int lx = e.x - bx;
+        int chromeTop = this.menuH + this.toolH;
+        // 菜单打开时点空白处 = 关菜单（浮层语义；菜单条自身命中已在 HitTest
+        // 阶段路由给 menuBar）。
+        if (this.menuBar.model.IsOpen()) {
+            this.menuBar.model.CloseAll();
+            app.RequestRedraw();
+            return;
+        }
         int stripY = this.bh - this.statusH - this.tabH;
-        if (ly >= stripY && !this.renameVisible) {
+        if (ly >= stripY && ly < this.bh - this.statusH && !this.renameVisible) {
             e.Handle();
             int at = this.TabAt(lx);
             if (at >= 0) {
@@ -393,9 +433,9 @@ public class EditorShell : Control {
             } else if (at == 0 - 2) {
                 this.AddSheetAction();
             } else if (at == 0 - 3) {
-                this.ToggleFreezeRows();
+                this.RunCommand(ShellCmd.ViewFreezeRow);
             } else if (at == 0 - 4) {
-                this.ToggleFreezeCols();
+                this.RunCommand(ShellCmd.ViewFreezeCol);
             }
             app.RequestRedraw();
             return;
@@ -426,23 +466,9 @@ public class EditorShell : Control {
         if (app != null) { app.RequestRedraw(); }
     }
 
-    // 新增表：默认名 SheetN（顺延避让）。
+    // 新增表（标签带 "+"）：与菜单"插入工作表"同一命令。
     public void AddSheetAction() {
-        int n = this.doc.wb.SheetCount + 1;
-        string name = "Sheet" + n.ToString();
-        while (this.doc.wb.GetSheetByName(name) != null) {
-            n = n + 1;
-            name = "Sheet" + n.ToString();
-        }
-        int id = this.doc.AddSheet(name);
-        if (id < 0) { return; }
-        int idx = this.doc.wb.IndexOfSheet(id);
-        this.doc.SetActiveSheet(idx);
-        this.model.ResetView(id);
-        this.statusText = "已新增 " + name;
-        this.SyncFormulaBar();
-        App app = this.App;
-        if (app != null) { app.RequestRedraw(); }
+        this.RunCommand(ShellCmd.InsertSheet);
     }
 
     // 双击标签进入重命名。
@@ -468,11 +494,7 @@ public class EditorShell : Control {
         }
     }
 
-    void OnRenameSubmit() {
-        this.CommitRename();
-    }
-
-    // 重命名提交（Enter 或点击框外）。
+    // 重命名提交（Enter 或点击框外；Enter 经 Submit relay 转入）。
     public void CommitRename() {
         if (!this.renameVisible) { return; }
         string name = this.renameInput.GetText();
@@ -531,38 +553,88 @@ public class EditorShell : Control {
         return this.nameText;
     }
 
-    // 撤销/重做（公式栏 Ctrl+Z/Y 与网格共用）。
+    // 撤销/重做（公式栏 Ctrl+Z/Y 与网格共用；经命令中心分发）。
     public void Undo() {
-        if (this.doc.history.Undo(this.doc.wb)) {
-            this.doc.SyncAfterHistory();
-            this.SyncFormulaBar();
-            this.model.InvalidateExtent();
-        }
-        App app = this.App;
-        if (app != null) { app.RequestRedraw(); }
+        this.RunCommand(ShellCmd.EditUndo);
     }
 
     public void Redo() {
-        if (this.doc.history.Redo(this.doc.wb)) {
-            this.doc.SyncAfterHistory();
-            this.SyncFormulaBar();
+        this.RunCommand(ShellCmd.EditRedo);
+    }
+
+    // Ctrl+S / 菜单"保存"：经命令中心分发（无路径落 untitled.xlsx）。
+    public void SaveDocument() {
+        this.RunCommand(ShellCmd.FileSave);
+    }
+
+    // ---- W7：命令分发（壳层 Gui 胶水，语义全在 ShellCommandCenter）----
+
+    // 菜单/工具栏/右键/快捷键统一入口：headless 分发 + 胶水位转交。
+    public void RunCommand(string id) {
+        string paste = "";
+        if (id == ShellCmd.EditPaste) {
+            paste = Clipboard.GetText();
+        }
+        CmdResult r = this.commands.Run(id, paste);
+        if (!r.handled) { return; }
+        if (r.clipboardOut != null && r.clipboardOut != "") {
+            Clipboard.SetText(r.clipboardOut);
+        }
+        if (r.status != null && r.status != "") {
+            this.statusText = r.status;
+        }
+        if (r.overlay == 1) { this.ShowFind(false); }
+        else if (r.overlay == 2) { this.ShowFind(true); }
+        else if (r.overlay == 3) { this.ToggleFormatDialog(); }
+        if (r.changed) {
             this.model.InvalidateExtent();
+            this.SyncFormulaBar();
+        }
+        if (r.rebindNew) { this.RebindDocument(this.commands.doc); }
+        if (r.exit) {
+            App appExit = this.App;
+            if (appExit != null) { appExit.RequestClose(); }
         }
         App app = this.App;
         if (app != null) { app.RequestRedraw(); }
     }
 
-    // Ctrl+S：保存到当前路径；无路径落 untitled.xlsx。
-    public void SaveDocument() {
-        string path = this.doc.filePath;
-        if (path == null || path == "") { path = "untitled.xlsx"; }
-        if (this.doc.SaveTo(path)) {
-            this.statusText = "已保存 " + path;
-        } else {
-            this.statusText = "保存失败：" + this.doc.lastError;
-        }
+    // 新建/换档：把命令中心的新文档重新挂进全部宿主件（网格/状态栏）。
+    public void RebindDocument(EditorDoc newDoc) {
+        this.doc = newDoc;
+        this.model = this.commands.model;
+        this.grid.model = this.model;
+        this.statusBar.doc = newDoc;
+        this.statusBar.model = this.model;
+        this.SyncFormulaBar();
+    }
+
+    // 状态栏点击回落焦点（ShellStatusBar 经 weak host 调用）。
+    public void FocusGrid() {
         App app = this.App;
-        if (app != null) { app.RequestRedraw(); }
+        if (app != null) {
+            this.grid.Focus(app);
+            app.RequestRedraw();
+        }
+    }
+
+    // ---- W7：菜单键盘路由（网格焦点时经 GridControl 转入）----
+
+    // 菜单是否要接键盘（菜单/右键打开 → 全部键；Alt 按下 → 助记激活位）。
+    public bool MenuWantsKeys(int keyCode, bool alt) {
+        if (this.menuBar.model.IsOpen()) { return true; }
+        return alt;
+    }
+
+    // 路由菜单键盘。返回是否消费。
+    public bool HandleMenuKeys(App app, int keyCode, bool alt) {
+        if (this.menuBar.model.IsOpen()) {
+            return this.menuBar.HandleMenuKey(app, keyCode);
+        }
+        if (alt) {
+            return this.menuBar.ActivateAlt(app, keyCode);
+        }
+        return false;
     }
 
     // ---- W5b：查找替换浮层 ----
@@ -682,29 +754,5 @@ public class EditorShell : Control {
             this.grid.Focus(app);
             app.RequestRedraw();
         }
-    }
-
-    // ---- W5b：冻结首行/首列切换（标签带按钮）----
-
-    // 结构位接通：直接写 Sheet.freezeRows/freezeCols + 视图同步。Core 无冻结
-    // 命令（冻结评审位），v1 不进撤销域——见交付报告未决项。
-    public void ToggleFreezeRows() {
-        Sheet s = this.model.Sheet();
-        s.freezeRows = s.freezeRows > 0 ? 0 : 1;
-        this.model.freezeRows = s.freezeRows;
-        this.model.ClampScroll();
-        this.statusText = s.freezeRows > 0 ? "已冻结首行" : "已取消冻结首行";
-        App app = this.App;
-        if (app != null) { app.RequestRedraw(); }
-    }
-
-    public void ToggleFreezeCols() {
-        Sheet s = this.model.Sheet();
-        s.freezeCols = s.freezeCols > 0 ? 0 : 1;
-        this.model.freezeCols = s.freezeCols;
-        this.model.ClampScroll();
-        this.statusText = s.freezeCols > 0 ? "已冻结首列" : "已取消冻结首列";
-        App app = this.App;
-        if (app != null) { app.RequestRedraw(); }
     }
 }

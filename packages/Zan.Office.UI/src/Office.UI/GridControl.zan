@@ -13,7 +13,8 @@ namespace Office.UI;
 // 坐标翻译成模型调用并请求重绘。文档面恒浅色（Office 惯例：不随皮肤变暗）。
 public class GridControl : Control {
     public GridModel model;
-    public EditorShell shell;
+    // 宿主外壳：weak 背向引用（外壳强持有网格；weak 断环——ARC 纪律，W7）。
+    public weak EditorShell shell;
 
     // 布局常量（像素，未走 Scale——文档面希望 DPI 下的行高与 Excel 接近）。
     public int headerW = 48;
@@ -601,10 +602,43 @@ public class GridControl : Control {
         App app = this.App;
         if (app == null || e.handled) { return; }
         e.Handle();
-        this.Focus(app);
-        app.RequestRedraw();
         int lx = e.x - bx;
         int ly = e.y - by;
+        // 右键：单元格上下文菜单（W7）。点在选区外先把活动格移过去（Office
+        // 口径：右键即选中），再在指针处开菜单。菜单命中/关闭由外壳菜单条接手。
+        if (app.window.EventButton() == 1) {
+            EditorShell shR = this.shell;
+            if (shR != null) {
+                int cR = this.ColAt(lx);
+                int rR = this.RowAt(ly);
+                if (cR >= 0 && rR >= 0) {
+                    RangeRef cur = model.Selection();
+                    bool inside = rR >= cur.minRow && rR <= cur.maxRow
+                        && cR >= cur.minCol && cR <= cur.maxCol;
+                    if (!inside) {
+                        if (model.editing) {
+                            if (!this.CommitEditing(0, 0)) { model.CancelEdit(); }
+                        }
+                        model.anchorRow = rR;
+                        model.anchorCol = cR;
+                        model.activeRow = rR;
+                        model.activeCol = cR;
+                        this.SyncShell();
+                    }
+                    shR.menuBar.OpenContextMenu(app, ShellMenus.BuildCellContext(),
+                        e.x, e.y);
+                }
+            }
+            app.RequestRedraw();
+            return;
+        }
+        // 左键点网格：先收起打开中的菜单（Office 口径——点外面即关），再走选中。
+        EditorShell shL = this.shell;
+        if (shL != null && shL.menuBar.model.IsOpen()) {
+            shL.menuBar.model.CloseAll();
+        }
+        this.Focus(app);
+        app.RequestRedraw();
         if (model.editing) {
             // 编辑中点到别的格：提交（Enter 语义不移动）后按新格处理。
             if (!this.CommitEditing(0, 0)) { model.CancelEdit(); }
@@ -746,14 +780,15 @@ public class GridControl : Control {
             if (app != null) { app.ReleasePointerCapture(); }
             RangeRef src = model.Selection();
             RangeRef target = this.fillPreview;
+            EditorShell sh = this.shell;
             if (!target.SameAs(src)) {
                 if (model.FillTo(target)) {
                     model.InvalidateExtent();
-                    if (this.shell != null) {
-                        this.shell.statusText = "已填充 " + A1.RangeName(target);
+                    if (sh != null) {
+                        sh.statusText = "已填充 " + A1.RangeName(target);
                     }
-                } else if (this.shell != null) {
-                    this.shell.statusText = "填充失败：" + model.doc.lastError;
+                } else if (sh != null) {
+                    sh.statusText = "填充失败：" + model.doc.lastError;
                 }
             }
             this.SyncShell();
@@ -924,6 +959,13 @@ public class GridControl : Control {
         int kc = e.keyCode;
         bool ctrl = Modifiers.HasCtrl(e.modifiers);
         bool shift = Modifiers.HasShift(e.modifiers);
+        bool alt = Modifiers.HasAlt(e.modifiers);
+        EditorShell sh = this.shell;
+        // W7 菜单键盘路由优先（下拉/右键菜单打开时方向/Esc/Enter 归菜单；
+        // Alt(+字母) 激活菜单条）。菜单消费的键不走网格键位。
+        if (sh != null && sh.MenuWantsKeys(kc, alt)) {
+            if (sh.HandleMenuKeys(app, kc, alt)) { e.Handle(); return; }
+        }
         bool used = false;
         if (model.editing) {
             used = this.OnKeyDownEditing(app, kc, ctrl, shift);
@@ -988,7 +1030,8 @@ public class GridControl : Control {
                 return true;
             }
             // 浮层打开时 Esc 先关浮层（查找/格式对话框），否则透传。
-            if (shell != null && shell.CloseOverlays()) { return true; }
+            EditorShell sh0 = this.shell;
+            if (sh0 != null && sh0.CloseOverlays()) { return true; }
             return false;
         }
         if (kc == 36) { model.MoveHome(ctrl); return true; }
@@ -1013,22 +1056,38 @@ public class GridControl : Control {
         }
         if (ctrl && kc == 83) {
             // Ctrl+S：交给外壳保存。
-            if (shell != null) { shell.SaveDocument(); }
+            EditorShell sh1 = this.shell;
+            if (sh1 != null) { sh1.SaveDocument(); }
             return true;
         }
         if (ctrl && kc == 67) { return this.CopySelection(); }       // Ctrl+C
         if (ctrl && kc == 88) { return this.CutSelection(); }        // Ctrl+X
         if (ctrl && kc == 86) { return this.PasteClipboard(); }      // Ctrl+V
         if (ctrl && kc == 70) {
-            if (shell != null) { shell.ShowFind(false); }            // Ctrl+F
+            EditorShell sh2 = this.shell;
+            if (sh2 != null) { sh2.ShowFind(false); }                // Ctrl+F
             return true;
         }
         if (ctrl && kc == 72) {
-            if (shell != null) { shell.ShowFind(true); }             // Ctrl+H
+            EditorShell sh3 = this.shell;
+            if (sh3 != null) { sh3.ShowFind(true); }                 // Ctrl+H
             return true;
         }
         if (ctrl && kc == 49) {
-            if (shell != null) { shell.ToggleFormatDialog(); }       // Ctrl+1
+            EditorShell sh4 = this.shell;
+            if (sh4 != null) { sh4.ToggleFormatDialog(); }           // Ctrl+1
+            return true;
+        }
+        if (ctrl && kc == 66) {
+            // Ctrl+B：加粗切换（W7 命令中心，PLAN §6 快捷键口径）。
+            EditorShell sh5 = this.shell;
+            if (sh5 != null) { sh5.RunCommand(ShellCmd.FormatBold); }
+            return true;
+        }
+        if (ctrl && kc == 73) {
+            // Ctrl+I：斜体切换（W7）。
+            EditorShell sh6 = this.shell;
+            if (sh6 != null) { sh6.RunCommand(ShellCmd.FormatItalic); }
             return true;
         }
         return false;
@@ -1037,16 +1096,17 @@ public class GridControl : Control {
     // Ctrl+C：选区 → 剪贴板（纯文本 TSV，公式格给缓存值）。null = 超上限。
     bool CopySelection() {
         string tsv = model.CopySelectionText();
+        EditorShell sh = this.shell;
         if (tsv == null) {
-            if (shell != null) {
-                shell.statusText = "选区过大，复制取消（上限 65536 格）";
+            if (sh != null) {
+                sh.statusText = "选区过大，复制取消（上限 65536 格）";
             }
             return true;
         }
         Clipboard.SetText(tsv);
-        if (shell != null) {
+        if (sh != null) {
             RangeRef sel = model.Selection();
-            shell.statusText = "已复制 " + sel.RowCount().ToString() + "×"
+            sh.statusText = "已复制 " + sel.RowCount().ToString() + "×"
                 + sel.ColCount().ToString();
         }
         return true;
@@ -1055,15 +1115,16 @@ public class GridControl : Control {
     // Ctrl+X：复制 + 清除（v1 边界：非 Office 引用移动语义，选区立即清空）。
     bool CutSelection() {
         string tsv = model.CopySelectionText();
+        EditorShell sh = this.shell;
         if (tsv == null) {
-            if (shell != null) {
-                shell.statusText = "选区过大，剪切取消（上限 65536 格）";
+            if (sh != null) {
+                sh.statusText = "选区过大，剪切取消（上限 65536 格）";
             }
             return true;
         }
         Clipboard.SetText(tsv);
         model.DeleteSelection();
-        if (shell != null) { shell.statusText = "已剪切（复制+清除，非引用移动）"; }
+        if (sh != null) { sh.statusText = "已剪切（复制+清除，非引用移动）"; }
         return true;
     }
 
@@ -1072,7 +1133,8 @@ public class GridControl : Control {
         string tsv = Clipboard.GetText();
         if (tsv == null || tsv == "") { return false; }
         if (!model.PasteText(tsv)) { return false; }
-        if (shell != null) { shell.statusText = "已粘贴"; }
+        EditorShell sh = this.shell;
+        if (sh != null) { sh.statusText = "已粘贴"; }
         return true;
     }
 
@@ -1138,7 +1200,8 @@ public class GridControl : Control {
     // W6b：内容范围缓存一并失效（滚动条 thumb 重量随编辑变化）。
     void SyncShell() {
         model.InvalidateExtent();
-        if (this.shell != null) { this.shell.OnGridChanged(); }
+        EditorShell sh = this.shell;
+        if (sh != null) { sh.OnGridChanged(); }
         App app = this.App;
         if (app != null) { app.RequestRedraw(); }
     }
