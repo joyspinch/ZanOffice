@@ -123,12 +123,15 @@ bool  ApplyFill(int sheetId, RangeRef source, RangeRef target)
        //   日步进 ±1（序列值直接加/减天数）；
        //   其余（文本/布尔/错误/空/混合，含任一格有公式）→ 原样循环复制
        //   （下/右 顶→底|左→右 循环；上/左 底→顶|右→左 循环）；
-       //   公式格 = 原文原样复制 + 重算，引用不平移（TODO(W6a)：FormulaShift
-       //   Shift(formula, sr, sc, r-sr, c-sc) 交付后在 EmitFillCopy 公式分支接线）。
+       //   公式格 = FormulaShift 引用平移 + 重算（W6a 接线，Office 口径）：逐
+       //   目标格按位移 (r-sr, c-sc) 调 Shift（同一列向下填充每行位移不同）；
+       //   相对/绝对/混合/区域/跨表/出界 #REF! 全语义；Shift null 出按"原样复制"
+       //   回落 + lastError。
        // 全部目标格一个 CompositeCommand("填充")；成功后按需 RebuildGraph +
        // 逐格 MarkDirty + RecalculateDirty（公式缓存写回经 writeValue 进撤销域，
-       // 与粘贴同口径）。越界目标钳到 MaxRows/MaxCols；面积超上限拒绝
-       // （false + lastError，不入撤销域）
+       // 与粘贴同口径；平移后公式引用公式格时，引擎拉取式求值会额外写回依赖
+       // 公式格——深度按依赖闭包计，撤销步数语义同粘贴）。越界目标钳到
+       // MaxRows/MaxCols；面积超上限拒绝（false + lastError，不入撤销域）
 
 // ClipboardOps（W5b）
 const long COPY_CELL_CAP = 65536               // 复制/粘贴格数上限
@@ -294,9 +297,10 @@ app.RunLoop(() => { shell.Frame(app); app.RenderChrome(title); });
   （StatusNumber），与网格 General 展示（NumText 精确展开）口径不同——显示层
   差异，不影响落盘；统计缓存键 = 撤销栈深度+表+选区，绕过命令层的 Sheet 直写
   不触发刷新（UI 编辑全走命令层，加载后 history.Clear() 亦安全）。
-- **填充柄 v1（W6b）**：公式 = 原文原样复制 + 重算，**引用不平移**（TODO(W6a)：
-  FormulaShift 接线点在 EditorDoc.EmitFillCopy 公式分支，W6a 交付后按
-  `(sr, sc)→(tr, tc)` 平移）；不复制样式（Office 会连格式填充，v2）；混合系列
+- **填充柄 v1（W6b，W6a 接线后）**：公式 = FormulaShift 引用平移 + 重算（相对/
+  绝对/混合/区域/跨表/出界 #REF! 全语义；Shift null 出按"原样复制"回落+lastError）；
+  平移后公式引用公式格时，引擎拉取式求值会额外写回依赖公式格（撤销深度按依赖
+  闭包计——既有引擎口径）；不复制样式（Office 会连格式填充，v2）；混合系列
   （数值+文本混排）整线走循环复制不走线性趋势（Office Fill Series 的趋势项
   v2）；单方向（对角扩展拒绝）；区域上限 65536 格；日期识别为启发式
   （IsDateNumberFormat：'y' 或 'd'+'m'，时间码不触发日步进）；拖拽中自动滚屏
