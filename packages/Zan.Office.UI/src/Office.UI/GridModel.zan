@@ -41,6 +41,18 @@ public class GridModel {
     public int freezeRows;
     public int freezeCols;
 
+    // ---- W6b：滚动条模型（滚动条只是视图；单一事实源在 firstRow/firstCol）----
+    // 内容范围缓存（已用区尺寸；编辑/切表/列宽行高变化后 InvalidateExtent）。
+    bool extentDirty;
+    int extRows;
+    int extCols;
+    int extRowsPx;
+    int extColsPx;
+    // 滚动位置缓存（像素，纯派生：firstRow/firstCol 变化后重算）。
+    bool posDirty;
+    int posV;
+    int posW;
+
     public GridModel(EditorDoc doc) {
         this.doc = doc;
         this.sheetId = doc.ActiveSheet().id;
@@ -61,6 +73,14 @@ public class GridModel {
         Sheet s0 = doc.ActiveSheet();
         this.freezeRows = s0 != null ? s0.freezeRows : 0;
         this.freezeCols = s0 != null ? s0.freezeCols : 0;
+        this.extentDirty = true;
+        this.posDirty = true;
+        this.extRows = 0;
+        this.extCols = 0;
+        this.extRowsPx = 0;
+        this.extColsPx = 0;
+        this.posV = 0;
+        this.posW = 0;
     }
 
     // 当前表（sheetId 失效回落活动表——撤销可能删表）。
@@ -84,6 +104,8 @@ public class GridModel {
         Sheet s = this.doc.wb.GetSheet(newSheetId);
         this.freezeRows = s != null ? s.freezeRows : 0;
         this.freezeCols = s != null ? s.freezeCols : 0;
+        this.extentDirty = true;
+        this.posDirty = true;
         this.CancelEdit();
     }
 
@@ -236,6 +258,7 @@ public class GridModel {
     }
 
     // 滚动钳制：冻结窗格以下/以右才是可滚区（v1 冻结为 0，等价全表可滚）。
+    // 位置缓存随钳制失效（firstRow/firstCol 是滚动条视图的唯一事实源）。
     public void ClampScroll() {
         if (this.firstRow < this.freezeRows) {
             this.firstRow = this.freezeRows;
@@ -247,6 +270,7 @@ public class GridModel {
         }
         if (this.firstRowOff < 0) { this.firstRowOff = 0; }
         if (this.firstColOff < 0) { this.firstColOff = 0; }
+        this.posDirty = true;
     }
 
     // 滚轮：按 px 滚动（dy>0 上滚露出更上面的行）。整行步进优先，
@@ -494,6 +518,158 @@ public class GridModel {
         this.activeCol = this.ClampCol(col);
         this.anchorRow = this.activeRow;
         this.anchorCol = this.activeCol;
+    }
+
+    // ---- W6b：滚动条模型（单一事实源在 firstRow/firstCol(+像素残量)）----
+    // 滚动条（Gui 层）只读这些换算取几何、只经 ScrollVPx/ScrollWPx 驱动；
+    // 滚轮（ScrollByPx）/键盘（EnsureVisibleIn）/冻结钳制（ClampScroll）改的
+    // 也是同一对字段——位置换算随时重读，天然同步。
+
+    // 内容范围失效：编辑改格、列宽行高变化后调用（已用区尺寸重算）。
+    public void InvalidateExtent() {
+        this.extentDirty = true;
+        this.posDirty = true;
+    }
+
+    // 已用区尺寸缓存（行/列数与像素总高/总宽）。GetUsedRange 是上界口径
+    // （Core 冻结口径），滚动条可能略偏大——无碍正确性。
+    void EnsureExtent(Sheet sheet) {
+        if (!this.extentDirty) { return; }
+        RangeRef used = sheet.GetUsedRange();
+        this.extRows = used.maxRow >= 0 ? used.maxRow + 1 : 0;
+        this.extCols = used.maxCol >= 0 ? used.maxCol + 1 : 0;
+        long h = 0;
+        for (int r = 0; r < this.extRows; r = r + 1) {
+            h = h + GridMetrics.RowHeightPx(sheet, r);
+        }
+        this.extRowsPx = (int)h;
+        long w = 0;
+        for (int c = 0; c < this.extCols; c = c + 1) {
+            w = w + GridMetrics.ColWidthPx(sheet, c);
+        }
+        this.extColsPx = (int)w;
+        this.extentDirty = false;
+        this.posDirty = true;
+    }
+
+    // 行向内容总高（px）= 最大滚动量 + 视口高。
+    public int VContentPx(int gridH) {
+        return this.VScrollMaxPx(gridH) + gridH;
+    }
+
+    // 列向内容总宽（px）= 最大滚动量 + 视口宽。
+    public int HContentPx(int gridW) {
+        return this.HScrollMaxPx(gridW) + gridW;
+    }
+
+    // 行向最大滚动量（px）= 内容总高 − 视口高。内容 = 已用区 + 尾部一屏余量
+    // （Office 滚动余量口径：数据末行可以滚到视口顶）。空表（无任何记录）或
+    // 内容不足一屏给 0。
+    public int VScrollMaxPx(int gridH) {
+        Sheet sheet = this.Sheet();
+        this.EnsureExtent(sheet);
+        if (this.extRows <= 0) { return 0; }
+        int vpRows = gridH <= 0 ? 0
+            : (gridH + GridMetrics.DEFAULT_ROW_PX - 1) / GridMetrics.DEFAULT_ROW_PX;
+        long h = this.extRowsPx;
+        for (int r = this.extRows; r < this.extRows + vpRows && r < Sheet.MaxRows;
+            r = r + 1) {
+            h = h + GridMetrics.RowHeightPx(sheet, r);
+        }
+        long max = h - gridH;
+        return max > 0 ? (int)max : 0;
+    }
+
+    // 列向最大滚动量（px）= 内容总宽 − 视口宽。
+    public int HScrollMaxPx(int gridW) {
+        Sheet sheet = this.Sheet();
+        this.EnsureExtent(sheet);
+        if (this.extCols <= 0) { return 0; }
+        int vpCols = gridW <= 0 ? 0
+            : (gridW + GridMetrics.DEFAULT_COL_PX - 1) / GridMetrics.DEFAULT_COL_PX;
+        long w = this.extColsPx;
+        for (int c = this.extCols; c < this.extCols + vpCols && c < Sheet.MaxCols;
+            c = c + 1) {
+            w = w + GridMetrics.ColWidthPx(sheet, c);
+        }
+        long max = w - gridW;
+        return max > 0 ? (int)max : 0;
+    }
+
+    // 行向当前滚动位置（px，相对冻结边界）。
+    public int VScrollPosPx() {
+        if (this.posDirty) { this.RecalcScrollPos(); }
+        return this.posV;
+    }
+
+    // 列向当前滚动位置（px，相对冻结边界）。
+    public int HScrollPosPx() {
+        if (this.posDirty) { this.RecalcScrollPos(); }
+        return this.posW;
+    }
+
+    // 位置换算：firstRow/firstCol(+残量) → 像素（冻结行/列之外的部分计入滚动量）。
+    void RecalcScrollPos() {
+        Sheet sheet = this.Sheet();
+        long h = 0;
+        int r0 = this.freezeRows < this.firstRow ? this.freezeRows : this.firstRow;
+        for (int r = r0; r < this.firstRow; r = r + 1) {
+            h = h + GridMetrics.RowHeightPx(sheet, r);
+        }
+        this.posV = (int)h + this.firstRowOff;
+        long w = 0;
+        int c0 = this.freezeCols < this.firstCol ? this.freezeCols : this.firstCol;
+        for (int c = c0; c < this.firstCol; c = c + 1) {
+            w = w + GridMetrics.ColWidthPx(sheet, c);
+        }
+        this.posW = (int)w + this.firstColOff;
+        this.posDirty = false;
+    }
+
+    // 绝对滚动（滚动条 thumb/翻页驱动）：pos = 目标滚动位置 px（相对冻结边界），
+    // 钳制在 [0, VScrollMaxPx]。状态落 firstRow/firstRowOff，与滚轮/键盘同源。
+    public void ScrollVPx(int pos, int gridH) {
+        Sheet sheet = this.Sheet();
+        this.EnsureExtent(sheet);
+        int max = this.VScrollMaxPx(gridH);
+        if (pos < 0) { pos = 0; }
+        if (pos > max) { pos = max; }
+        int r = this.freezeRows;
+        int remaining = pos;
+        while (r < Sheet.MaxRows - 1 && remaining >= GridMetrics.RowHeightPx(sheet, r)) {
+            remaining = remaining - GridMetrics.RowHeightPx(sheet, r);
+            r = r + 1;
+        }
+        this.firstRow = r;
+        this.firstRowOff = remaining;
+        this.ClampScroll();
+    }
+
+    // 绝对滚动（列向）：同 ScrollVPx，钳制在 [0, HScrollMaxPx]。
+    public void ScrollWPx(int pos, int gridW) {
+        Sheet sheet = this.Sheet();
+        this.EnsureExtent(sheet);
+        int max = this.HScrollMaxPx(gridW);
+        if (pos < 0) { pos = 0; }
+        if (pos > max) { pos = max; }
+        int c = this.freezeCols;
+        int remaining = pos;
+        while (c < Sheet.MaxCols - 1 && remaining >= GridMetrics.ColWidthPx(sheet, c)) {
+            remaining = remaining - GridMetrics.ColWidthPx(sheet, c);
+            c = c + 1;
+        }
+        this.firstCol = c;
+        this.firstColOff = remaining;
+        this.ClampScroll();
+    }
+
+    // ---- W6b：填充柄 ----
+
+    // 以当前选区为源、target（必须包含源）为目标的填充（填充柄释放提交，
+    // 语义见 EditorDoc.ApplyFill）。编辑态拒绝（与粘贴同纪律）。
+    public bool FillTo(RangeRef target) {
+        if (this.editing) { return false; }
+        return this.doc.ApplyFill(this.sheetId, this.Selection(), target);
     }
 
     // ---- UTF-8 码点步进（headless，不依赖 Gui.Text）----

@@ -35,12 +35,33 @@ public class GridControl : Control {
     public int colText = 0xFF1F1F1F;
     public int colEditBorder = 0xFF217346;
     public int colCaret = 0xFF111111;
+    // W6b 滚动条色板（文档面浅色惯例，不随主题变暗）。
+    public int colScrollTrack = 0xFFF0F0F0;
+    public int colScrollThumb = 0xFFC8C8C8;
+    public int colScrollThumbHot = 0xFFA6A6A6;
+    public int colScrollLine = 0xFFD4D4D4;
+    // W6b 填充预览底色（半透明主题绿，叠在选区底色上）。
+    public int colFillPreview = 0x2E217346;
+
+    // W6b 滚动条几何（像素，文档面不走 DPI Scale——与行列头同口径）。
+    public int scrollBarPx = 16;
+    public int scrollThumbMin = 24;
 
     // 拖拽选区进行中（PointerDown 起到 Up）。
     public bool dragging;
     // 拖拽起点在行/列头（头选拖拽扩展）。
     bool dragCols;
     bool dragRows;
+
+    // W6b 滚动条拖拽态：0 无 / 1 垂直 thumb / 2 水平 thumb；
+    // scrollGrab = 按下点相对 thumb 顶/左缘的抓取偏移。
+    int scrollDrag;
+    int scrollGrab;
+
+    // W6b 填充柄拖拽态：拖拽中 + 目标区域预览（含源）。
+    public bool fillDragging;
+    public bool fillActive;
+    public RangeRef fillPreview;
 
     public GridControl(GridModel m, EditorShell host) {
         this.InitControl("officegrid");
@@ -80,6 +101,53 @@ public class GridControl : Control {
     public int BodyH() {
         int h = this.bh - this.headerH;
         return h > 0 ? h : 0;
+    }
+
+    // ---- W6b：单元格可视区与滚动条几何 ----
+
+    // 单元格可视区（扣除常驻滚动条；EnsureVisibleIn/命中/绘制都以它为准）。
+    public int ViewW() {
+        int w = this.BodyW() - this.scrollBarPx;
+        return w > 0 ? w : 0;
+    }
+    public int ViewH() {
+        int h = this.BodyH() - this.scrollBarPx;
+        return h > 0 ? h : 0;
+    }
+
+    // 垂直 thumb 几何（入参轨道起点 y 与轨道长；出参画布坐标的 thumb 顶 y 与长）。
+    // thumb 长 = 轨道长 × 视口 / 内容（max==0 铺满轨道）；位置按 pos/max 比例。
+    void VThumbGeom(int trackY, int trackLen, out int thumbY, out int thumbH) {
+        int viewH = this.ViewH();
+        int max = model.VScrollMaxPx(viewH);
+        int len = max > 0 ? (int)((long)trackLen * viewH / (max + viewH)) : trackLen;
+        if (len < this.scrollThumbMin) { len = this.scrollThumbMin; }
+        if (len > trackLen) { len = trackLen; }
+        int y = 0;
+        if (max > 0 && len < trackLen) {
+            y = (int)((long)model.VScrollPosPx() * (trackLen - len) / max);
+            if (y > trackLen - len) { y = trackLen - len; }
+            if (y < 0) { y = 0; }
+        }
+        thumbY = trackY + y;
+        thumbH = len;
+    }
+
+    // 水平 thumb 几何（同 VThumbGeom，列向）。
+    void HThumbGeom(int trackX, int trackLen, out int thumbX, out int thumbW) {
+        int viewW = this.ViewW();
+        int max = model.HScrollMaxPx(viewW);
+        int len = max > 0 ? (int)((long)trackLen * viewW / (max + viewW)) : trackLen;
+        if (len < this.scrollThumbMin) { len = this.scrollThumbMin; }
+        if (len > trackLen) { len = trackLen; }
+        int x = 0;
+        if (max > 0 && len < trackLen) {
+            x = (int)((long)model.HScrollPosPx() * (trackLen - len) / max);
+            if (x > trackLen - len) { x = trackLen - len; }
+            if (x < 0) { x = 0; }
+        }
+        thumbX = trackX + x;
+        thumbW = len;
     }
 
     // 列左缘相对网格体左缘的 x（含冻结/滚动）。可负（滚出左缘）。
@@ -169,8 +237,8 @@ public class GridControl : Control {
         Sheet sheet = model.Sheet();
         int gx = bx + BodyX();
         int gy = by + BodyY();
-        int gw = BodyW();
-        int gh = BodyH();
+        int gw = ViewW();
+        int gh = ViewH();
         if (gw <= 0 || gh <= 0) { return; }
         RangeRef sel = model.Selection();
 
@@ -189,16 +257,70 @@ public class GridControl : Control {
 
         c.PopClip();
 
-        // 5) 行列头（不随网格体裁剪；自带绘制范围）。
-        this.PaintHeaders(app, c, sheet, sel, gx, gy, gw, gh);
+        // 5) 行列头（不随网格体裁剪；铺满网格体幅面，滚动条随后压边）。
+        this.PaintHeaders(app, c, sheet, sel, gx, gy, BodyW(), BodyH());
 
         // 6) 选区边框 + 活动格边框（压在头之上、编辑框之下）。
         this.PaintSelectionBorder(app, c, sheet, sel, gx, gy, gw, gh);
+
+        // 6.5) 填充目标预览（拖拽填充中）。
+        if (this.fillActive) {
+            this.PaintFillPreview(app, c, sheet, gx, gy, gw, gh);
+        }
 
         // 7) 编辑框。
         if (model.editing) {
             this.PaintEditBox(app, c, sheet, gx, gy, gw, gh);
         }
+
+        // 8) 滚动条（视图层：轨道 + thumb，状态单一事实源在 GridModel）。
+        this.PaintScrollbars(app, c, sheet);
+    }
+
+    // 滚动条：网格体右缘（垂直）/下缘（水平）themed 轨道 + thumb + 角块。
+    // thumb 几何从 GridModel 换算（VScrollPosPx/VScrollMaxPx），拖拽经
+    // ScrollVPx/ScrollWPx 驱动同一状态——滚轮/键盘/冻结钳制天然同步。
+    void PaintScrollbars(App app, Canvas c, Sheet sheet) {
+        int viewW = ViewW();
+        int viewH = ViewH();
+        int vx = bx + headerW + viewW;
+        int vy = by + headerH;
+        int hx = bx + headerW;
+        int hy = by + headerH + viewH;
+        // 轨道。
+        c.FillRect(vx, vy, scrollBarPx, viewH, colScrollTrack);
+        c.FillRect(hx, hy, viewW, scrollBarPx, colScrollTrack);
+        // 角块（行列头同色）。
+        c.FillRect(vx, hy, scrollBarPx, scrollBarPx, colHeaderBg);
+        c.DrawLine(vx, vy, vx, vy + viewH, colScrollLine, 1);
+        c.DrawLine(hx, hy, hx + viewW, hy, colScrollLine, 1);
+        // thumb（拖拽中加亮）。
+        int ty;
+        int th;
+        this.VThumbGeom(vy, viewH, out ty, out th);
+        c.FillRect(vx + 3, ty, scrollBarPx - 6, th,
+            this.scrollDrag == 1 ? colScrollThumbHot : colScrollThumb);
+        int tx;
+        int tw;
+        this.HThumbGeom(hx, viewW, out tx, out tw);
+        c.FillRect(tx, hy + 3, tw, scrollBarPx - 6,
+            this.scrollDrag == 2 ? colScrollThumbHot : colScrollThumb);
+    }
+
+    // 填充目标预览：目标区（含源）半透明底色 + 边框，钳到可视区。
+    void PaintFillPreview(App app, Canvas c, Sheet sheet, int gx, int gy, int gw, int gh) {
+        RangeRef t = this.fillPreview;
+        int x0 = gx + ColLeftX(sheet, t.minCol);
+        int y0 = gy + RowTopY(sheet, t.minRow);
+        int x1 = ColLeftX(sheet, t.maxCol) + GridMetrics.ColWidthPx(sheet, t.maxCol);
+        int y1 = RowTopY(sheet, t.maxRow) + GridMetrics.RowHeightPx(sheet, t.maxRow);
+        int l = x0 > gx ? x0 : gx;
+        int tp = y0 > gy ? y0 : gy;
+        int r = x1 < gx + gw ? x1 : gx + gw;
+        int btm = y1 < gy + gh ? y1 : gy + gh;
+        if (r <= l || btm <= tp) { return; }
+        c.FillRect(l, tp, r - l, btm - tp, colFillPreview);
+        c.DrawRect(l, tp, r - l, btm - tp, colSelBorder, 2);
     }
 
     // 选区与视口的交集矩形（相对网格体）。不可见给 w/h<=0。
@@ -487,6 +609,16 @@ public class GridControl : Control {
             // 编辑中点到别的格：提交（Enter 语义不移动）后按新格处理。
             if (!this.CommitEditing(0, 0)) { model.CancelEdit(); }
         }
+        // W6b 填充柄：活动格右下角小方块，按下进入拖拽填充（预览=源选区）。
+        if (this.FillHandleHit(lx, ly)) {
+            this.fillDragging = true;
+            this.fillActive = true;
+            this.fillPreview = model.Selection();
+            app.CapturePointer(this);
+            return;
+        }
+        // W6b 滚动条：右缘/下缘轨道与 thumb（先于表头/网格体命中）。
+        if (this.ScrollHit(lx, ly)) { return; }
         if (lx < headerW && ly < headerH) { return; }   // 全选角：v1 不处理
         if (ly < headerH && lx >= headerW) {
             int col = this.ColAt(lx);
@@ -537,11 +669,38 @@ public class GridControl : Control {
     }
 
     public override void OnPointerMove(RoutedEventArgs e) {
-        if (!dragging) { return; }
         App app = this.App;
         if (app == null) { return; }
         int lx = e.x - bx;
         int ly = e.y - by;
+        // W6b 滚动条 thumb 拖拽：按 thumb 位移线性映射到滚动位置。
+        if (this.scrollDrag != 0) {
+            this.DragThumb(lx, ly);
+            return;
+        }
+        // W6b 拖拽填充：指针钳到可视区算目标格（拖出边缘自动滚屏）。
+        if (this.fillDragging) {
+            int viewW = ViewW();
+            int viewH = ViewH();
+            if (ly > headerH + viewH) { model.ScrollByPx(40, 0); }
+            else if (ly < headerH) { model.ScrollByPx(0 - 40, 0); }
+            if (lx > headerW + viewW) { model.ScrollByPx(0, 40); }
+            else if (lx < headerW) { model.ScrollByPx(0, 0 - 40); }
+            int px = lx;
+            int py = ly;
+            if (px > headerW + viewW - 1) { px = headerW + viewW - 1; }
+            if (px < headerW) { px = headerW; }
+            if (py > headerH + viewH - 1) { py = headerH + viewH - 1; }
+            if (py < headerH) { py = headerH; }
+            int fc = this.ColAt(px);
+            int fr = this.RowAt(py);
+            if (fc >= 0 && fr >= 0) {
+                this.UpdateFillPreview(fr, fc);
+                app.RequestRedraw();
+            }
+            return;
+        }
+        if (!dragging) { return; }
         if (dragCols) {
             int col = this.ColAt(lx);
             if (col >= 0) {
@@ -570,11 +729,40 @@ public class GridControl : Control {
     }
 
     public override void OnPointerUp(RoutedEventArgs e) {
+        App app = this.App;
+        // W6b 滚动条拖拽结束。
+        if (this.scrollDrag != 0) {
+            this.scrollDrag = 0;
+            if (app != null) {
+                app.ReleasePointerCapture();
+                app.RequestRedraw();
+            }
+            return;
+        }
+        // W6b 填充柄释放：提交填充（目标=预览区；与源相同=无事可做）。
+        if (this.fillDragging) {
+            this.fillDragging = false;
+            this.fillActive = false;
+            if (app != null) { app.ReleasePointerCapture(); }
+            RangeRef src = model.Selection();
+            RangeRef target = this.fillPreview;
+            if (!target.SameAs(src)) {
+                if (model.FillTo(target)) {
+                    model.InvalidateExtent();
+                    if (this.shell != null) {
+                        this.shell.statusText = "已填充 " + A1.RangeName(target);
+                    }
+                } else if (this.shell != null) {
+                    this.shell.statusText = "填充失败：" + model.doc.lastError;
+                }
+            }
+            this.SyncShell();
+            return;
+        }
         if (!dragging) { return; }
         dragging = false;
         dragCols = false;
         dragRows = false;
-        App app = this.App;
         if (app != null) { app.ReleasePointerCapture(); }
         this.SyncShell();
     }
@@ -586,6 +774,146 @@ public class GridControl : Control {
         // 正 delta = 上滚（ScrollState 惯例：scrollY - step）。
         model.ScrollByPx(0 - e.delta, 0);
         app.RequestRedraw();
+    }
+
+    // ---- W6b：填充柄与滚动条命中/驱动 ----
+
+    // 活动格右下角小方块命中（5×5 视觉位外扩 1px 容差；活动格须在可视区内）。
+    bool FillHandleHit(int lx, int ly) {
+        if (model.editing) { return false; }
+        Sheet sheet = model.Sheet();
+        int ax = headerW + ColLeftX(sheet, model.activeCol);
+        int ay = headerH + RowTopY(sheet, model.activeRow);
+        int aw = GridMetrics.ColWidthPx(sheet, model.activeCol);
+        int ah = GridMetrics.RowHeightPx(sheet, model.activeRow);
+        if (ax + aw <= headerW || ay + ah <= headerH) { return false; }
+        if (ax >= headerW + ViewW() || ay >= headerH + ViewH()) { return false; }
+        return lx >= ax + aw - 6 && lx <= ax + aw + 2
+            && ly >= ay + ah - 6 && ly <= ay + ah + 2;
+    }
+
+    // 拖拽填充目标预览：以当前选区为源，按指针格单轴扩展（位移大者定轴，
+    // 平局纵向优先——Office 拖拽手感）。
+    void UpdateFillPreview(int r2, int c2) {
+        RangeRef src = model.Selection();
+        int dDown = r2 - src.maxRow;
+        int dUp = src.minRow - r2;
+        int dRight = c2 - src.maxCol;
+        int dLeft = src.minCol - c2;
+        RangeRef preview = src;
+        if (dDown > 0 || dUp > 0 || dRight > 0 || dLeft > 0) {
+            int v = dDown > dUp ? dDown : dUp;
+            int h = dRight > dLeft ? dRight : dLeft;
+            if (v >= h) {
+                if (dDown >= dUp) {
+                    preview = RangeRef.Rect(src.minRow, src.minCol,
+                        src.maxRow + dDown, src.maxCol);
+                } else {
+                    preview = RangeRef.Rect(src.minRow - dUp, src.minCol,
+                        src.maxRow, src.maxCol);
+                }
+            } else {
+                if (dRight >= dLeft) {
+                    preview = RangeRef.Rect(src.minRow, src.minCol,
+                        src.maxRow, src.maxCol + dRight);
+                } else {
+                    preview = RangeRef.Rect(src.minRow, src.minCol - dLeft,
+                        src.maxRow, src.maxCol);
+                }
+            }
+        }
+        this.fillPreview = preview;
+    }
+
+    // 滚动条命中：右缘/下缘轨道 + thumb + 角块。返回是否消费。
+    bool ScrollHit(int lx, int ly) {
+        App app = this.App;
+        if (app == null) { return false; }
+        int viewW = ViewW();
+        int viewH = ViewH();
+        int vx = headerW + viewW;
+        int vy = headerH;
+        int hx = headerW;
+        int hy = headerH + viewH;
+        // 角块：吞掉点击。
+        if (lx >= vx && ly >= hy && lx < bw && ly < bh) { return true; }
+        // 垂直条。
+        if (lx >= vx && ly >= vy && ly < hy && lx < bw) {
+            int max = model.VScrollMaxPx(viewH);
+            if (max <= 0) { return true; }   // 内容不足一屏：无可滚，吞掉
+            int ty;
+            int th;
+            this.VThumbGeom(vy, viewH, out ty, out th);
+            if (ly >= ty && ly < ty + th) {
+                // thumb 抓取：记录抓取偏移（捕获指针），拖拽换算在 DragThumb。
+                this.scrollDrag = 1;
+                this.scrollGrab = ly - ty;
+                app.CapturePointer(this);
+            } else if (ly < ty) {
+                model.ScrollVPx(model.VScrollPosPx() - viewH, viewH);   // 翻页上
+            } else {
+                model.ScrollVPx(model.VScrollPosPx() + viewH, viewH);   // 翻页下
+            }
+            this.SyncShell();
+            return true;
+        }
+        // 水平条。
+        if (ly >= hy && lx >= hx && lx < vx && ly < bh) {
+            int max = model.HScrollMaxPx(viewW);
+            if (max <= 0) { return true; }
+            int tx;
+            int tw;
+            this.HThumbGeom(hx, viewW, out tx, out tw);
+            if (lx >= tx && lx < tx + tw) {
+                this.scrollDrag = 2;
+                this.scrollGrab = lx - tx;
+                app.CapturePointer(this);
+            } else if (lx < tx) {
+                model.ScrollWPx(model.HScrollPosPx() - viewW, viewW);   // 翻页左
+            } else {
+                model.ScrollWPx(model.HScrollPosPx() + viewW, viewW);   // 翻页右
+            }
+            this.SyncShell();
+            return true;
+        }
+        return false;
+    }
+
+    // thumb 拖拽换算：thumb 位置 → 滚动位置（ScrollVPx/ScrollWPx 内钳制）。
+    void DragThumb(int lx, int ly) {
+        App app = this.App;
+        if (app == null) { return; }
+        if (this.scrollDrag == 1) {
+            int viewH = ViewH();
+            int max = model.VScrollMaxPx(viewH);
+            if (max > 0) {
+                int ty;
+                int th;
+                this.VThumbGeom(headerH, viewH, out ty, out th);
+                int span = viewH - th;
+                if (span > 0) {
+                    int y = (ly - this.scrollGrab) - headerH;
+                    model.ScrollVPx((int)((long)y * max / span), viewH);
+                    app.RequestRedraw();
+                }
+            }
+            return;
+        }
+        if (this.scrollDrag == 2) {
+            int viewW = ViewW();
+            int max = model.HScrollMaxPx(viewW);
+            if (max > 0) {
+                int tx;
+                int tw;
+                this.HThumbGeom(headerW, viewW, out tx, out tw);
+                int span = viewW - tw;
+                if (span > 0) {
+                    int x = (lx - this.scrollGrab) - headerW;
+                    model.ScrollWPx((int)((long)x * max / span), viewW);
+                    app.RequestRedraw();
+                }
+            }
+        }
     }
 
     // ---- 键盘 ----
@@ -604,6 +932,8 @@ public class GridControl : Control {
         }
         if (used) {
             e.Handle();
+            // W6b：键盘导航后把活动格滚入视口（与滚轮/滚动条同源同一滚动状态）。
+            model.EnsureVisibleIn(model.activeRow, model.activeCol, ViewW(), ViewH());
             app.RequestRedraw();
             this.SyncShell();
         }
@@ -651,6 +981,12 @@ public class GridControl : Control {
         }
         if (kc == 113) { model.BeginEdit(true, ""); return true; }   // F2
         if (kc == 27) {
+            // W6b：拖拽填充中 Esc 取消预览（不提交）。
+            if (this.fillDragging) {
+                this.fillDragging = false;
+                this.fillActive = false;
+                return true;
+            }
             // 浮层打开时 Esc 先关浮层（查找/格式对话框），否则透传。
             if (shell != null && shell.CloseOverlays()) { return true; }
             return false;
@@ -793,12 +1129,15 @@ public class GridControl : Control {
         double chars = GridMetrics.ColChars(maxW);
         SetColumnWidthCommand cmd = new SetColumnWidthCommand(model.sheetId, col, 1, chars);
         if (model.doc.history.Execute(model.doc.wb, cmd)) {
+            model.InvalidateExtent();
             app.RequestRedraw();
         }
     }
 
     // 选区/编辑状态变化后通知外壳（公式栏/名称框同步）。
+    // W6b：内容范围缓存一并失效（滚动条 thumb 重量随编辑变化）。
     void SyncShell() {
+        model.InvalidateExtent();
         if (this.shell != null) { this.shell.OnGridChanged(); }
         App app = this.App;
         if (app != null) { app.RequestRedraw(); }

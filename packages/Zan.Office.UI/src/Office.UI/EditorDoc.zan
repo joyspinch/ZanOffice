@@ -386,6 +386,243 @@ public class EditorDoc {
         if (!this.history.Execute(this.wb, apply)) { return false; }
         return true;
     }
+
+    // ---- W6b：填充柄（一个撤销单元）----
+
+    // 填充目标区格数上限（与 STYLE_AREA_CAP 同量级；防御从 1 格拖到整表）。
+    public const long FILL_AREA_CAP = 65536;
+
+    // 把 source（当前选区）的内容填充到 target（必须包含 source）。方向由 target
+    // 相对 source 的单侧扩展决定（上/下/左/右；对角扩展拒绝）：
+    //   - 源系列全数值且 ≥2 格 → 等差序列（步进 = 前两格差）；
+    //   - 单数值格 → 复制该数；但日期格式（IsDateNumberFormat）单数值格默认
+    //     日步进 ±1（Office 口径）；
+    //   - 其余（文本/布尔/错误/空/混合，含系列任一格有公式）→ 原样循环复制
+    //     （下/右向按源 顶→底|左→右 循环；上/左向按 底→顶|右→左 循环）；
+    //   - 公式格复制 = 原文原样复制 + 重算（引用不平移）。
+    //     TODO(W6a)：FormulaShift 引用平移接线点——W6a 交付
+    //     Shift(formulaText, originRow, originCol, dRow, dCol) -> string 后，在
+    //     EmitFillCopy 的公式分支按 (sr, sc)→(r, c) 平移；接线前保持原样复制
+    //     （本波次探针口径：原样复制 + 重算）。
+    // 全部目标格打包一个 CompositeCommand("填充")；成功后按需 RebuildGraph +
+    // 逐格 MarkDirty（目标区内、源区外）+ RecalculateDirty（公式缓存写回经
+    // writeValue 进撤销域，与粘贴同口径）。target==source 或全空填充：无事可做，
+    // 返回 true 且不产生命令。失败 false + lastError（不入撤销域）。
+    public bool ApplyFill(int sheetId, RangeRef sourceIn, RangeRef targetIn) {
+        Sheet sheet = this.wb.GetSheet(sheetId);
+        if (sheet == null) {
+            this.lastError = "fill: 表不存在";
+            return false;
+        }
+        RangeRef source = sourceIn.Normalized();
+        RangeRef target = targetIn.Normalized();
+        // 越界钳制（GUI 预览恒在界内；headless 直调防御）。
+        if (source.maxRow >= Sheet.MaxRows) {
+            source = RangeRef.Rect(source.minRow, source.minCol,
+                Sheet.MaxRows - 1, source.maxCol);
+        }
+        if (source.maxCol >= Sheet.MaxCols) {
+            source = RangeRef.Rect(source.minRow, source.minCol,
+                source.maxRow, Sheet.MaxCols - 1);
+        }
+        if (target.maxRow >= Sheet.MaxRows) {
+            target = RangeRef.Rect(target.minRow, target.minCol,
+                Sheet.MaxRows - 1, target.maxCol);
+        }
+        if (target.maxCol >= Sheet.MaxCols) {
+            target = RangeRef.Rect(target.minRow, target.minCol,
+                target.maxRow, Sheet.MaxCols - 1);
+        }
+        if (source.maxRow < source.minRow || source.maxCol < source.minCol) {
+            this.lastError = "fill: 源选区为空";
+            return false;
+        }
+        if (!target.ContainsRect(source)) {
+            this.lastError = "fill: 目标区域必须包含源";
+            return false;
+        }
+        int down = target.maxRow - source.maxRow;
+        int up = source.minRow - target.minRow;
+        int right = target.maxCol - source.maxCol;
+        int left = source.minCol - target.minCol;
+        int axes = 0;
+        if (down > 0) { axes = axes + 1; }
+        if (up > 0) { axes = axes + 1; }
+        if (right > 0) { axes = axes + 1; }
+        if (left > 0) { axes = axes + 1; }
+        if (axes == 0) { return true; }
+        if (axes > 1) {
+            this.lastError = "fill: 仅支持单向填充（上/下/左/右）";
+            return false;
+        }
+        if (target.Area() > EditorDoc.FILL_AREA_CAP) {
+            this.lastError = "fill: 填充区域过大（上限 65536 格）";
+            return false;
+        }
+        CompositeCommand fill = new CompositeCommand("填充");
+        bool touchesFormula = false;
+        int emitted = 0;
+        int e = 0;
+        int srcRows = source.maxRow - source.minRow + 1;
+        int srcCols = source.maxCol - source.minCol + 1;
+        if (down > 0) {
+            for (int c = source.minCol; c <= source.maxCol; c = c + 1) {
+                if (this.FillLine(fill, sheet, sheetId, true, c, true, down,
+                    source.minRow, srcRows, out e)) { touchesFormula = true; }
+                emitted = emitted + e;
+            }
+        }
+        if (up > 0) {
+            for (int c = source.minCol; c <= source.maxCol; c = c + 1) {
+                if (this.FillLine(fill, sheet, sheetId, true, c, false, up,
+                    source.minRow, srcRows, out e)) { touchesFormula = true; }
+                emitted = emitted + e;
+            }
+        }
+        if (right > 0) {
+            for (int r = source.minRow; r <= source.maxRow; r = r + 1) {
+                if (this.FillLine(fill, sheet, sheetId, false, r, true, right,
+                    source.minCol, srcCols, out e)) { touchesFormula = true; }
+                emitted = emitted + e;
+            }
+        }
+        if (left > 0) {
+            for (int r = source.minRow; r <= source.maxRow; r = r + 1) {
+                if (this.FillLine(fill, sheet, sheetId, false, r, false, left,
+                    source.minCol, srcCols, out e)) { touchesFormula = true; }
+                emitted = emitted + e;
+            }
+        }
+        if (emitted == 0) { return true; }   // 全空填充（源空白目标也空白）
+        if (!this.history.Execute(this.wb, fill)) { return false; }
+        // 公式增删后依赖图失效，先重建再增量重算（与 ApplyCellInput/ApplyTsv 同纪律）。
+        if (touchesFormula) { this.engine.RebuildGraph(); }
+        for (int r = target.minRow; r <= target.maxRow; r = r + 1) {
+            for (int c = target.minCol; c <= target.maxCol; c = c + 1) {
+                if (r >= source.minRow && r <= source.maxRow
+                    && c >= source.minCol && c <= source.maxCol) { continue; }
+                this.engine.MarkDirty(sheetId, r, c);
+            }
+        }
+        this.engine.RecalculateDirty();
+        return true;
+    }
+
+    // 填充一条线（源系列 → 目标序列）。vertical=true 沿行向填（系列是同一列的
+    // 源行段，cross=列号）；false 沿列向填（系列是同一行的源列段，cross=行号）。
+    // forward=true 下/右（步进延伸），false 上/左（步进回推）。返回是否涉及公式
+    // （新增/清除）；emitted = 实际添加的命令数（0 = 本线无事可做）。
+    bool FillLine(CompositeCommand fill, Sheet sheet, int sheetId,
+        bool vertical, int cross, bool forward, int count,
+        int srcMin, int srcLen, out int emitted) {
+        emitted = 0;
+        bool touched = false;
+        // 系列预检：全部源格都是数值且无公式 → 等差/日期序列；否则循环复制。
+        bool allNumeric = true;
+        double v0 = 0.0;
+        double step = 0.0;
+        bool dateStep = false;
+        for (int i = 0; i < srcLen; i = i + 1) {
+            int s = srcMin + i;
+            Cell cell = vertical ? sheet.GetCell(s, cross) : sheet.GetCell(cross, s);
+            if (cell == null || cell.HasFormula || cell.kind != CellValueKind.Number) {
+                allNumeric = false;
+            } else if (i == 0) {
+                v0 = cell.number;
+            } else if (i == 1) {
+                step = cell.number - v0;
+            }
+        }
+        if (allNumeric && srcLen == 1) {
+            Cell cell0 = vertical ? sheet.GetCell(srcMin, cross) : sheet.GetCell(cross, srcMin);
+            if (cell0 != null) {
+                dateStep = GridMetrics.IsDateNumberFormat(
+                    GridMetrics.NumberFormatOf(this.wb, cell0.styleId));
+            }
+        }
+        for (int k = 1; k <= count; k = k + 1) {
+            int tr;
+            int tc;
+            if (vertical) {
+                tr = forward ? srcMin + srcLen + k - 1 : srcMin - k;
+                tc = cross;
+            } else {
+                tr = cross;
+                tc = forward ? srcMin + srcLen + k - 1 : srcMin - k;
+            }
+            Cell dst = sheet.GetCell(tr, tc);
+            bool dstHadFormula = dst != null && dst.HasFormula;
+            if (allNumeric && srcLen >= 2) {
+                // 等差序列：下/右按源末延伸，上/左按源首回推。
+                double v = forward ? v0 + step * (srcLen + k - 1) : v0 - step * k;
+                if (dstHadFormula) {
+                    fill.Add(new SetCellFormulaCommand(sheetId, tr, tc, null));
+                    touched = true;
+                }
+                fill.Add(new SetCellValueCommand(sheetId, tr, tc, CellValue.Number(v)));
+                emitted = emitted + (dstHadFormula ? 2 : 1);
+            } else if (allNumeric && srcLen == 1 && dateStep) {
+                // 日期序列：单格默认日步进 ±1（序列值直接加/减天数）。
+                double v = forward ? v0 + k : v0 - k;
+                if (dstHadFormula) {
+                    fill.Add(new SetCellFormulaCommand(sheetId, tr, tc, null));
+                    touched = true;
+                }
+                fill.Add(new SetCellValueCommand(sheetId, tr, tc, CellValue.Number(v)));
+                emitted = emitted + (dstHadFormula ? 2 : 1);
+            } else {
+                // 循环复制：下/右取源 [k-1 mod L]，上/左取源 [L-1-(k-1 mod L)]。
+                int idx = forward ? (k - 1) % srcLen : (srcLen - 1 - ((k - 1) % srcLen));
+                int s = srcMin + idx;
+                int sr = vertical ? s : cross;
+                int sc = vertical ? cross : s;
+                Cell src = sheet.GetCell(sr, sc);
+                if (src != null && src.HasFormula) {
+                    // TODO(W6a): 公式引用平移接线点——接入 FormulaShift.Shift(
+                    // src.formula, sr, sc, tr - sr, tc - sc) 替换原样复制
+                    // （W6a 交付后由编排会话指令接线）。
+                    fill.Add(new SetCellFormulaCommand(sheetId, tr, tc, src.formula));
+                    touched = true;
+                    emitted = emitted + 1;
+                } else if (src == null || src.kind == CellValueKind.Blank) {
+                    // 源空：只在目标确有内容时下发清空（源空目标空白 = 无事可做）。
+                    bool dstHasContent = dst != null && dst.kind != CellValueKind.Blank;
+                    if (dstHadFormula) {
+                        fill.Add(new SetCellFormulaCommand(sheetId, tr, tc, null));
+                        touched = true;
+                    }
+                    if (dstHadFormula || dstHasContent) {
+                        fill.Add(new SetCellValueCommand(sheetId, tr, tc, CellValue.Blank()));
+                        emitted = emitted + (dstHadFormula ? 2 : 1);
+                    }
+                } else {
+                    if (dstHadFormula) {
+                        fill.Add(new SetCellFormulaCommand(sheetId, tr, tc, null));
+                        touched = true;
+                    }
+                    fill.Add(new SetCellValueCommand(sheetId, tr, tc,
+                        EditorDoc.SourceValue(sheet, sr, sc)));
+                    emitted = emitted + (dstHadFormula ? 2 : 1);
+                }
+            }
+        }
+        return touched;
+    }
+
+    // 源格原样值（公式格不走此路径——公式走 SetCellFormulaCommand）。
+    static CellValue SourceValue(Sheet sheet, int r, int c) {
+        Cell src = sheet.GetCell(r, c);
+        if (src == null) { return CellValue.Blank(); }
+        if (src.kind == CellValueKind.Number) { return CellValue.Number(src.number); }
+        if (src.kind == CellValueKind.Bool) { return CellValue.Bool(src.flag); }
+        if (src.kind == CellValueKind.Error) {
+            return CellValue.Error(src.err, sheet.GetErrorInfo(r, c));
+        }
+        if (src.kind == CellValueKind.Text) {
+            return CellValue.Text(sheet.strings.Get(src.textId));
+        }
+        return CellValue.Blank();
+    }
 }
 
 // Ctrl+1 对话框的应用规格（headless 可测）：四字段全量落格；填充由 setFill

@@ -63,13 +63,15 @@ public class EditorShell : Control {
     public FindPanel findPanel;
     public FormatPanel formatPanel;
 
-    // 外壳布局基数（Frame 时按 DPI 缩放成 barH/tabH/nameW 生效）。
+    // 外壳布局基数（Frame 时按 DPI 缩放成 barH/tabH/statusH/nameW 生效）。
     public int barBase;
     public int tabBase;
     public int nameBase;
+    public int statusBase;
     public int barH;
     public int tabH;
     public int nameW;
+    public int statusH;
 
     // 重命名态。
     public bool renameVisible;
@@ -80,10 +82,13 @@ public class EditorShell : Control {
     int renameH;
 
     bool firstFrame;
-    // 状态条文案（保存结果等反馈；v1 仅文本）。
+    // 状态条文案（保存结果等反馈；v1 仅文本，画在状态栏左侧）。
     public string statusText;
     // 名称框当前文本（SyncFormulaBar 维护）。
     string nameText;
+    // W6b 选区统计文本缓存（选区/表/撤销栈任一变化才重算——每帧重算代价大）。
+    string statsText;
+    long statsKey;
 
     public EditorShell(EditorDoc d) {
         this.InitControl("officeshell");
@@ -99,9 +104,11 @@ public class EditorShell : Control {
         this.barBase = 32;
         this.tabBase = 28;
         this.nameBase = 88;
+        this.statusBase = 24;
         this.barH = 32;
         this.tabH = 28;
         this.nameW = 88;
+        this.statusH = 24;
         this.renameVisible = false;
         this.renameSheetId = 0 - 1;
         this.renameX = 0;
@@ -128,15 +135,16 @@ public class EditorShell : Control {
         this.barH = app.Scale(this.barBase);
         this.tabH = app.Scale(this.tabBase);
         this.nameW = app.Scale(this.nameBase);
+        this.statusH = app.Scale(this.statusBase);
         this.bx = 0;
         this.by = top;
         this.bw = W;
         this.bh = h;
         this.MeasureTree(app);
         this.RenderTree(app);
-        // 网格（公式栏之下、标签带之上）。
+        // 网格（公式栏之下、标签带 + 状态栏之上）。
         int gridY = top + this.barH;
-        int gridH = h - this.barH - this.tabH;
+        int gridH = h - this.barH - this.tabH - this.statusH;
         if (gridH < 0) { gridH = 0; }
         this.grid.Render(app, 0, gridY, W, gridH);
         // 公式栏输入框。
@@ -235,17 +243,55 @@ public class EditorShell : Control {
         // fx 记号。
         c.DrawText(x0 + this.nameW + 10, y0 + (this.barH - 14) / 2, "fx",
             t.textSecondary, 12);
-        // 标签带。
-        int ty = y0 + this.bh - this.tabH;
+        // 标签带（状态栏之上）。
+        int ty = y0 + this.bh - this.statusH - this.tabH;
         c.FillRect(x0, ty, w, this.tabH, t.bgSecondary);
         c.DrawLine(x0, ty, x0 + w, ty, t.divider, 1);
         this.PaintTabs(app, c, x0, ty, w, this.tabH);
-        // 状态文案（标签带右端）。
-        if (this.statusText != "") {
-            int tw = Canvas.MeasureText(this.statusText, 12);
-            c.DrawText(x0 + w - tw - 10, ty + (this.tabH - 14) / 2, this.statusText,
-                t.textSecondary, 12);
+        // 状态栏（W6b：左 = 活动格地址 + 就绪/输入中 + 最近反馈；右 = 选区统计）。
+        this.PaintStatusBar(app, c, x0, y0 + this.bh - this.statusH, w, this.statusH);
+    }
+
+    // 状态栏：窗口底部一条。左侧活动格地址（A1 式）+ 就绪/输入中提示 + 最近
+    // 反馈（保存/复制等）；右侧选区统计（Office 口径：均值/计数/数值计数/
+    // 最小/最大/求和；空选区隐藏统计）。
+    void PaintStatusBar(App app, Canvas c, int x0, int y0, int w, int h) {
+        Theme t = app.theme;
+        int font = app.Scale(12);
+        if (font < 9) { font = 9; }
+        string addr = A1.CellName(this.model.activeRow, this.model.activeCol);
+        string mode = this.model.editing ? "输入中" : "就绪";
+        string left = addr + "  " + mode;
+        if (this.statusText != null && this.statusText != "") {
+            left = left + "  |  " + this.statusText;
         }
+        c.DrawText(x0 + 10, Canvas.CenterTextY(y0, h, font), left,
+            t.textSecondary, font);
+        string stats = this.StatsText();
+        if (stats != "") {
+            int tw = Canvas.MeasureText(stats, font);
+            c.DrawText(x0 + w - tw - 10, Canvas.CenterTextY(y0, h, font), stats,
+                t.textSecondary, font);
+        }
+    }
+
+    // 选区统计文本（缓存：撤销栈深度/表/选区任一变化才重算——每帧重算在
+    // 大选区下代价过高）。单元格内容只会经命令层变化（撤销栈深度随之变化），
+    // 该键覆盖全部 UI 编辑路径。
+    string StatsText() {
+        RangeRef sel = this.model.Selection();
+        long key = this.doc.history.UndoDepth;
+        key = key * 131 + this.doc.history.RedoDepth;
+        key = key * 131 + this.model.sheetId;
+        key = key * 1048577 + sel.minRow;
+        key = key * 16385 + sel.minCol;
+        key = key * 1048577 + sel.maxRow;
+        key = key * 16385 + sel.maxCol;
+        if (this.statsText != null && key == this.statsKey) { return this.statsText; }
+        SelectionStats st = SelectionStats.Compute(this.model.Sheet(), sel);
+        this.statsText = st.Summary();
+        this.statsKey = key;
+        return this.statsText;
     }
 
     void PaintTabs(App app, Canvas c, int x0, int y0, int w, int h) {
@@ -333,7 +379,7 @@ public class EditorShell : Control {
         if (app == null || e.handled) { return; }
         int ly = e.y - by;
         int lx = e.x - bx;
-        int stripY = this.bh - this.tabH;
+        int stripY = this.bh - this.statusH - this.tabH;
         if (ly >= stripY && !this.renameVisible) {
             e.Handle();
             int at = this.TabAt(lx);
@@ -490,6 +536,7 @@ public class EditorShell : Control {
         if (this.doc.history.Undo(this.doc.wb)) {
             this.doc.SyncAfterHistory();
             this.SyncFormulaBar();
+            this.model.InvalidateExtent();
         }
         App app = this.App;
         if (app != null) { app.RequestRedraw(); }
@@ -499,6 +546,7 @@ public class EditorShell : Control {
         if (this.doc.history.Redo(this.doc.wb)) {
             this.doc.SyncAfterHistory();
             this.SyncFormulaBar();
+            this.model.InvalidateExtent();
         }
         App app = this.App;
         if (app != null) { app.RequestRedraw(); }
@@ -575,7 +623,7 @@ public class EditorShell : Control {
             this.model.activeRow, this.model.activeCol, out fr, out fc);
         if (found) {
             this.model.JumpTo(fr, fc);
-            this.model.EnsureVisibleIn(fr, fc, this.grid.BodyW(), this.grid.BodyH());
+            this.model.EnsureVisibleIn(fr, fc, this.grid.ViewW(), this.grid.ViewH());
             this.SyncFormulaBar();
         } else {
             this.statusText = "未找到 \"" + q.text + "\"";
@@ -601,6 +649,7 @@ public class EditorShell : Control {
             this.statusText = "无命中";
         } else {
             this.statusText = "已替换 " + n.ToString() + " 格（一次撤销）";
+            this.model.InvalidateExtent();
             this.SyncFormulaBar();
         }
         App app = this.App;
@@ -623,6 +672,7 @@ public class EditorShell : Control {
         StyleApplySpec spec = this.formatPanel.BuildSpec();
         if (this.doc.ApplyStyle(this.model.sheetId, this.model.Selection(), spec)) {
             this.statusText = "已应用格式（一次撤销）";
+            this.model.InvalidateExtent();
         } else {
             this.statusText = "应用失败：" + this.doc.lastError;
         }

@@ -142,4 +142,98 @@ public static class GridMetrics {
         if (up == "FALSE") { return CellValue.Bool(false); }
         return CellValue.Text(text);
     }
+
+    // ---- W6b：状态栏数字显示 + 日期格式识别 ----
+
+    // 状态栏数字显示口径（W6b）：Excel 显示按 15 位有效数字收敛，再取最短
+    // 往返形态（0.1+0.2 → 0.3、2.675 → 2.675 而非 17 位精确展开）。
+    // 实现：值量化到 15 位有效数字（factor 单次乘/除，避免逐次 ×/÷ 的累计
+    // ULP 漂移）→ 由整数尾数直接构造十进制串（不走 ToString 的 17 位形态）→
+    // 逐位去尾并以 NumText.TryParse 回验裁到最短往返。
+    // NaN / 极端量级（|v| ≥ 1e15 或 < 1e-15）与整数走既有口径。
+    public static string StatusNumber(double v) {
+        if (v != v) { return "#NUM!"; }
+        if (v == (long)v && v > -1.0e15 && v < 1.0e15) {
+            return ((long)v).ToString();
+        }
+        double a = v < 0.0 ? 0 - v : v;
+        if (a == 0.0 || a >= 1.0e15 || a < 1.0e-15) { return GeneralNumber(v); }
+        int e = 0;
+        double c = a;
+        while (c >= 10.0) { c = c / 10.0; e = e + 1; }
+        while (c < 1.0) { c = c * 10.0; e = e - 1; }
+        int scale = 14 - e;
+        double factor = 1.0;
+        if (scale > 0) {
+            for (int i = 0; i < scale; i = i + 1) { factor = factor * 10.0; }
+        } else if (scale < 0) {
+            for (int i = 0; i < 0 - scale; i = i + 1) { factor = factor * 10.0; }
+        }
+        double scaled = scale > 0 ? a * factor : a / factor;
+        long m = (long)(scaled + 0.5);
+        if (m <= 0) { return "0"; }
+        double quant = scale > 0 ? (double)m / factor : (double)m * factor;
+        string digits = m.ToString();
+        string s = StatusDigits(digits, digits.Length + e - 14);
+        // 最短往返裁剪：逐位去尾，解析回量化值才裁（Office 显示口径）。
+        while (s.Contains(".")) {
+            string shorter = s.Substring(0, s.Length - 1);
+            if (shorter.EndsWith(".")) {
+                shorter = shorter.Substring(0, shorter.Length - 1);
+            }
+            double back = 0.0;
+            if (!NumText.TryParse(shorter, out back) || back != quant) { break; }
+            s = shorter;
+        }
+        return v < 0.0 ? "-" + s : s;
+    }
+
+    // 尾数数字串 + 小数点位置（1 基；0 = 点在最前，≥len = 整数补零）→
+    // 十进制显示串（不裁尾；裁剪在 StatusNumber 的回验循环做）。
+    static string StatusDigits(string digits, int pointPos) {
+        int n = digits.Length;
+        StringBuilder sb = new StringBuilder();
+        if (pointPos >= n) {
+            sb.Append(digits);
+            for (int i = 0; i < pointPos - n; i = i + 1) { sb.Append("0"); }
+            return sb.ToString();
+        }
+        if (pointPos <= 0) {
+            sb.Append("0.");
+            for (int i = 0; i < 0 - pointPos; i = i + 1) { sb.Append("0"); }
+            sb.Append(digits);
+            return sb.ToString();
+        }
+        sb.Append(digits.Substring(0, pointPos));
+        sb.Append(".");
+        sb.Append(digits.Substring(pointPos));
+        return sb.ToString();
+    }
+
+    // 数字格式是否日期类（W6b 填充柄日期序列判定）：启发式——非字面量位置出现
+    // 年码 'y'，或日码 'd' 与月码 'm' 并存（覆盖 m/d、d-m、dd/mm、yyyy-mm-dd），
+    // 即按日期格对待。引号字面量（"…"）与反斜杠转义（\X）内的字母不计。
+    // 时间码（h:mm:ss）v1 不触发日期步进（单格复制口径）；大小写均可（Excel
+    // 格式码大小写不敏感惯例）。
+    public static bool IsDateNumberFormat(string code) {
+        if (code == null || code.Length == 0) { return false; }
+        bool hasY = false;
+        bool hasM = false;
+        bool hasD = false;
+        bool inQuote = false;
+        for (int i = 0; i < code.Length; i = i + 1) {
+            int ch = code[i];
+            if (inQuote) {
+                if (ch == 34) { inQuote = false; }   // '"'
+                continue;
+            }
+            if (ch == 34) { inQuote = true; continue; }
+            if (ch == 92) { i = i + 1; continue; }   // '\\'：下一字符是字面量
+            if (ch == 121 || ch == 89) { hasY = true; }          // 'y' 'Y'
+            else if (ch == 109 || ch == 77) { hasM = true; }     // 'm' 'M'
+            else if (ch == 100 || ch == 68) { hasD = true; }     // 'd' 'D'
+        }
+        if (hasY) { return true; }
+        return hasD && hasM;
+    }
 }

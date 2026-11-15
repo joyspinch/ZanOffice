@@ -1,16 +1,17 @@
-# Zan.Office.UI — 公开 API 清单（W5b）
+# Zan.Office.UI — 公开 API 清单（W6b）
 
-- 版本：W5b（2026-11-15，M1 日常编辑能力接线）
+- 版本：W6b（2026-11-15，滚动条 / 状态栏统计 / 填充柄 v1）
 - 状态：草案——随里程碑迭代演进；Core/Xlsx/Format 对接口径以各自 docs/API.md 为准。
 - 命名空间：`Office.UI`（唯一）。
 - 依赖方向：`Zan.Gui` + `Zan.Office.Core` + `Zan.Xlsx`（NumText）+ `Zan.Office.Format`
   （FormatCode，W5b 展示接线；单向，无反向）。
 - **headless 分层**：`GridMetrics` / `EditorDoc` / `GridModel` / `ClipboardOps` /
-  `FindReplace`（+ EditorDoc.zan 内的 `StyleApplySpec`）**零 Gui 依赖**，
-  可独立编译进 CLI/服务端/AI 自动化；`GridControl` / `EditorShell` /
+  `FindReplace` / `SelectionStats`（+ EditorDoc.zan 内的 `StyleApplySpec`）**零 Gui
+  依赖**，可独立编译进 CLI/服务端/AI 自动化；`GridControl` / `EditorShell` /
   `Dialogs`（FindPanel/FormatPanel）是 Gui 层皮。headless conformance
   （`_scratch/w3-ui/conformance.zan`，109 PASS / 零泄漏）只枚举 W3 三件；
-  W5b 探针（`_scratch/w5b-ui/w5b.zan`，131 PASS / 零泄漏）枚举 headless 五件。
+  W5b 探针（`_scratch/w5b-ui/w5b.zan`，131 PASS / 零泄漏）枚举 headless 五件；
+  W6b 探针（`_scratch/w6b-ui/w6b.zan`，162 PASS / 零泄漏）枚举 headless 六件。
 - 坐标/单位口径：全部沿用 Core 冻结口径（0 基行列；列宽=字符单位；行高=磅）。
 
 ## 选型备忘（W3 落点）
@@ -35,16 +36,26 @@
    皮肤变暗），公式栏/标签带走 app 主题色。
 7. **ARC 纪律**：闭包不捕获宿主 this（WireEngine 捕获 wb/history 字段快照，
    无环，`--check-leaks` 零报告）；状态全部实例级，无包级 static。
+8. **滚动单一事实源（W6b）**：滚动状态只有 firstRow/firstCol(+像素残量) 一份
+   （GridModel）；滚动条（Gui）只读 VScrollPosPx/VScrollMaxPx 换算 thumb 几何、
+   只经 ScrollVPx/ScrollWPx 驱动——滚轮/键盘/冻结钳制改同一对字段，视图随时
+   重读，无第二状态可失步。内容范围（已用区）与滚动位置都带脏标缓存（编辑/
+   切表失效），避免每帧 O(已用区) 重算。
+9. **填充 = 一条线一个语义决定（W6b）**：ApplyFill 按列/行拆"线"，每条线预检
+   （全数值？日期格式？任一公式？）定语义（等差/日步进/循环复制），逐目标格
+   发命令进一个 CompositeCommand——与粘贴同构（合成命令 + 公式缓存写回各自
+   进撤销域）。
 
 ## namespace Office.UI — headless 五件（W3 三件 + W5b 两件 + StyleApplySpec）
 
 | 类型 | 形态 | 职责 |
 |---|---|---|
-| `GridMetrics` | static class | 像素↔模型单位换算；单元格展示文本（W5b：numberFormat 非空走 FormatCode，空走 General；布尔/错误/文本原样）；输入解析（NumText 严格数字 → TRUE/FALSE → 文本） |
-| `EditorDoc` | class（实例级） | Workbook + CommandHistory + FormulaEngine 三件套装配；打开/保存；编辑提交出口；粘贴/样式应用（W5b）；撤销后缓存同步 |
-| `GridModel` | class（实例级） | 选区/活动格/滚动/编辑态状态机；键位语义落地（方向/Ctrl+方向/F2/Enter/Tab/Esc/Delete/Home/End/Page）；码点级编辑缓冲；复制/粘贴/跳转（W5b）；冻结结构位（W5b 接通） |
+| `GridMetrics` | static class | 像素↔模型单位换算；单元格展示文本（W5b：numberFormat 非空走 FormatCode，空走 General；布尔/错误/文本原样）；输入解析（NumText 严格数字 → TRUE/FALSE → 文本）；状态栏数字显示 + 日期格式识别（W6b） |
+| `EditorDoc` | class（实例级） | Workbook + CommandHistory + FormulaEngine 三件套装配；打开/保存；编辑提交出口；粘贴/样式应用（W5b）；填充（W6b）；撤销后缓存同步 |
+| `GridModel` | class（实例级） | 选区/活动格/滚动/编辑态状态机；键位语义落地（方向/Ctrl+方向/F2/Enter/Tab/Esc/Delete/Home/End/Page）；码点级编辑缓冲；复制/粘贴/跳转（W5b）；冻结结构位（W5b 接通）；滚动条单一事实源 + 填充入口（W6b） |
 | `ClipboardOps` | static class（W5b） | 选区 → 纯文本 TSV（Office 口径）；TSV → 矩阵解析 |
 | `FindReplace` | static class（W5b） | 单表查找/替换引擎（值/公式双口径、大小写开关、回绕、全部替换一个撤销单元） |
+| `SelectionStats` | class（W6b） | 选区统计（Office 口径：均值/计数/数值计数/最小/最大/求和；只走既有记录稀疏迭代，空选区隐藏） |
 | `StyleApplySpec` | class（W5b，EditorDoc.zan 内） | Ctrl+1 应用规格：numberFormat/align/bold/italic/setFill+fill |
 
 ### 关键签名
@@ -65,10 +76,18 @@ static string ValueDisplay(Workbook, Sheet, kind, number, flag, err, textId, sty
               // W5b：数字 numberFormat 非空 → FormatCode.Format（日期/分数/百分比/
               // 货币/科学计数全通，display-only 不影响落盘）；空/"General" →
               // GeneralNumber 不回退；文本/布尔/错误原样（@ 节 v2）
-static string GeneralNumber(double v)          // 整数纯形 / NumText 最短编码
+static string GeneralNumber(double v)          // 整数纯形 / NumText 精确十进制展开
 static string NumberFormatOf(Workbook, int styleId) / StyleOf(Workbook, int styleId)
 static bool   IsFormulaText(string text)       // '=' 开头（长度 ≥ 2）
 static CellValue ParseInput(string text)       // 非公式输入 → Number/Bool/Text/Blank
+// W6b 状态栏显示口径：
+static string StatusNumber(double v)           // 15 位有效数字收敛 + 最短往返形态
+                                               // （0.1+0.2 → "0.3"、2.675 → "2.675"，
+                                               // 非 NumText 的 17 位精确展开）；整数/
+                                               // 极端量级走既有口径
+static bool   IsDateNumberFormat(string code)  // 日期类格式启发式：非字面量位有 'y'
+                                               // 或 'd'+'m' 并存（引号/转义内不计；
+                                               // 时间码 h:mm 不触发）
 
 // EditorDoc
 EditorDoc()                                    // 空簿（自带 Sheet1）+ 历史引擎
@@ -93,6 +112,23 @@ bool  ApplyStyle(int sheetId, RangeRef sel, StyleApplySpec spec)
 int   AddSheet(string name)                    // AddSheet 命令；成功返回 id，失败 -1
 bool  RenameSheet(int sheetId, string newName)
 // 字段：wb, history, engine, filePath, lastError, warnings
+
+// W6b 填充（填充柄提交出口；headless 全语义可测）：
+const long FILL_AREA_CAP = 65536               // 填充目标区格数上限
+bool  ApplyFill(int sheetId, RangeRef source, RangeRef target)
+       // target 必须包含 source 且只单向扩展（上/下/左/右，对角拒绝）；
+       // target==source 或全空填充 = true 且零命令。系列语义（按列/行一条线）：
+       //   源全数值 ≥2 格 → 等差（步进=前两格差；下/右延伸、上/左回推）；
+       //   单数值格 → 复制；但日期格式（IsDateNumberFormat）单数值格默认
+       //   日步进 ±1（序列值直接加/减天数）；
+       //   其余（文本/布尔/错误/空/混合，含任一格有公式）→ 原样循环复制
+       //   （下/右 顶→底|左→右 循环；上/左 底→顶|右→左 循环）；
+       //   公式格 = 原文原样复制 + 重算，引用不平移（TODO(W6a)：FormulaShift
+       //   Shift(formula, sr, sc, r-sr, c-sc) 交付后在 EmitFillCopy 公式分支接线）。
+       // 全部目标格一个 CompositeCommand("填充")；成功后按需 RebuildGraph +
+       // 逐格 MarkDirty + RecalculateDirty（公式缓存写回经 writeValue 进撤销域，
+       // 与粘贴同口径）。越界目标钳到 MaxRows/MaxCols；面积超上限拒绝
+       // （false + lastError，不入撤销域）
 
 // ClipboardOps（W5b）
 const long COPY_CELL_CAP = 65536               // 复制/粘贴格数上限
@@ -122,6 +158,24 @@ void   JumpTo(int row, int col)                // 查找落点：收起单格选
 // freezeRows/freezeCols：W5b 接通——构造/ResetView 从 Sheet.freezeRows/freezeCols
 // 同步；ClampScroll 以冻结边界为滚动下限
 
+// W6b 填充柄：以当前选区为源、target（含源）为目标提交填充；编辑态拒绝。
+bool   FillTo(RangeRef target)
+
+// W6b 滚动条模型（单一事实源在 firstRow/firstCol(+像素残量)；滚动条只是视图，
+// 滚轮 ScrollByPx / 键盘 EnsureVisibleIn / 冻结 ClampScroll 改同一对字段——
+// 位置换算随时重读，天然同步）：
+void   InvalidateExtent()                      // 编辑改格/列宽行高变化后调用
+int    VScrollMaxPx(int gridH) / HScrollMaxPx(int gridW)
+                                               // 最大滚动量 = 内容 − 视口（内容 =
+                                               // 已用区 + 尾部一屏余量；空表 0）
+int    VContentPx(int gridH) / HContentPx(int gridW)
+                                               // 内容总高/宽（thumb 比例用）
+int    VScrollPosPx() / HScrollPosPx()         // 当前滚动位置 px（相对冻结边界；
+                                               // posDirty 缓存，随 firstRow 变化复算）
+void   ScrollVPx(int pos, int gridH) / ScrollWPx(int pos, int gridW)
+                                               // 绝对滚动（thumb 拖拽/翻页驱动），
+                                               // 钳制 [0, max]，状态落 firstRow(+残量)
+
 // GridModel
 GridModel(EditorDoc doc)                       // 绑定活动表；选区 A1；滚动归零
 Sheet Sheet()                                  // sheetId 失效回落活动表
@@ -150,8 +204,8 @@ void  ClampScroll()
 
 | 类型 | 形态 | 职责 |
 |---|---|---|
-| `GridControl : Control` | 保留控件 | Canvas 画网格线/行列头/单元格文本/选区/编辑框；指针（选中/拖拽/双击编辑/列界自适应/滚轮）与键盘全部键位；IME 光标定位 |
-| `EditorShell : Control` | 借根外壳 | 公式栏（名称框 + fx + FormulaInput）+ 网格 + sheet 标签带（切换/"+"新增/双击重命名/冻行冻列按钮）；查找/格式浮层宿主路由；Ctrl+S 保存；借根路由覆写 |
+| `GridControl : Control` | 保留控件 | Canvas 画网格线/行列头/单元格文本/选区/编辑框/滚动条/填充预览；指针（选中/拖拽/双击编辑/列界自适应/滚轮/滚动条拖拽翻页/填充柄拖拽填充）与键盘全部键位；IME 光标定位 |
+| `EditorShell : Control` | 借根外壳 | 公式栏（名称框 + fx + FormulaInput）+ 网格 + sheet 标签带（切换/"+"新增/双击重命名/冻行冻列按钮）+ 状态栏（左地址/就绪-输入中/反馈，右选区统计）；查找/格式浮层宿主路由；Ctrl+S 保存；借根路由覆写 |
 | `FormulaInput : Input` | 输入框 | 公式栏；Enter 提交走 Submit；Ctrl+S/Z/Y 全局键代管 |
 | `RenameInput : Input` | 输入框 | 表重命名；Esc 取消 |
 | `FindPanel : Control`（W5b） | 浮层面板 | 查找替换（Ctrl+F/H 同面板）：查找/替换输入框 + 区分大小写/含公式原文复选框 + 查找下一个/全部替换/关闭；Enter=下一个、Esc=关闭 |
@@ -164,14 +218,21 @@ void  ClampScroll()
 // GridControl
 GridControl(GridModel model, EditorShell shell)
 void Render(App app, int x, int y, int w, int h)   // 立即宿主入口：设界+渲染
-// 可调字段：headerW=48, headerH=22, cellFont=13, headFont=12, 色板 col* 系列
-// 键位：方向/Ctrl+方向/Shift 方向、Enter/Tab（提交并移动）、F2、Esc、
-//       Delete（格清空/编辑内删码点）、Home/End/PageUp/Down、Ctrl+Home/End、
-//       Ctrl+Z/Y（撤销重做+SyncAfterHistory）、Ctrl+S（转外壳）、
-//       Ctrl+C/X/V（剪贴板 TSV：复制/复制+清除/粘贴，W5b）、
-//       Ctrl+F/H（查找浮层）、Ctrl+1（格式对话框）、Esc（先关浮层）
+// 可调字段：headerW=48, headerH=22, cellFont=13, headFont=12, 色板 col* 系列；
+//   W6b：scrollBarPx=16, scrollThumbMin=24, colScroll* 色板, colFillPreview
+// 几何：BodyW/BodyH（控件内网格体）+ ViewW/ViewH（扣除常驻滚动条的可视区——
+//   EnsureVisibleIn/命中/单元格绘制都以 View* 为准；行列头铺满 Body 幅面，
+//   滚动条压在网格体右/下缘之上）
+// 键位：方向/Ctrl+方向/Shift 方向、Enter/Tab（提交并移动）、F2、Esc（取消填充
+//   拖拽 → 关浮层 → 取消编辑）、Delete（格清空/编辑内删码点）、Home/End/
+//   PageUp/Down、Ctrl+Home/End、Ctrl+Z/Y（撤销重做+SyncAfterHistory）、
+//   Ctrl+S（转外壳）、Ctrl+C/X/V（剪贴板 TSV）、Ctrl+F/H（查找浮层）、
+//   Ctrl+1（格式对话框）——全部键后 EnsureVisibleIn 同步滚动（W6b）
 // 指针：单击选中、拖拽选区、Shift+点扩展、双击进编辑、双击列头自适应宽、
-//       行/列头拖拽整行/列选、滚轮滚动
+//   行/列头拖拽整行/列选、滚轮滚动；
+//   W6b：滚动条（thumb 抓取拖拽平滑滚动、轨道点击翻页、角块吞点击）+
+//   填充柄（活动格右下角 5×5 视觉位按下 → 拖拽出单轴目标预览（高亮底色+
+//   边框，拖出边缘自动滚屏）→ 释放提交 FillTo；Esc 取消；一个撤销单元）
 
 // EditorShell
 EditorShell(EditorDoc doc)
@@ -193,7 +254,14 @@ void ApplyFormatAction()             // 应用 → doc.ApplyStyle（一次撤销
 void ToggleFreezeRows() / ToggleFreezeCols()   // 标签带"冻行/冻列"按钮
 void OnOverlayClosed()               // 浮层关闭统一收口（焦点回网格）
 // 字段：doc, model, grid, formulaInput, renameInput, findPanel, formatPanel,
-//       statusText, barH/tabH/nameW
+//       statusText, barH/tabH/nameW + W6b：statusH（状态栏高，布局 = 公式栏带 /
+//       网格 / 标签带 / 状态栏自上而下）、statsText/statsKey（选区统计缓存——
+//       撤销栈深度/表/选区任一变化才重算）
+
+// W6b 状态栏（窗口底部一条）：
+//   左 = 活动格地址（A1 式）+ 就绪/输入中 + 最近反馈（statusText）；
+//   右 = 选区统计（SelectionStats.Summary，空选区隐藏）。
+//   标签带命中/重命名几何随 statusH 上移；状态栏点击回落焦点到网格。
 
 // 典型装配（app 侧）
 EditorDoc doc = EditorDoc.OpenFile(path);       // 或 new EditorDoc() 空簿
@@ -214,10 +282,28 @@ app.RunLoop(() => { shell.Frame(app); app.RenderChrome(title); });
 - **多 sheet**：`doc.SetActiveSheet(idx)` + `model.ResetView(id)` 成对调用
   （EditorShell.ActivateSheet 已封装）；删除/重排表 v1 未接 UI，Core 命令位保留。
 
-## 已知边界（W3 v1 明确不做 / W5b 增补 / v2 建议）
+## 已知边界（W3 v1 明确不做 / W5b 增补 / W6b 增补 / v2 建议）
 
-- 滚动条（仅滚轮+键盘滚动）、状态栏统计（求和/均值/计数）、填充柄、列头拖拽
-  改宽（双击自适应已有）。冻结窗格 W5b 已接通（标签带按钮）。
+- **滚动条（W6b）**：双轴常驻（内容不足一屏时 thumb 铺满轨道且点击被吞，不隐藏
+  ——Office 是灰显常驻，同形）；内容范围以 `GetUsedRange()` 上界口径计（Core
+  maxRow/maxCol 只增不减，删格后滚动条可能略偏大——无碍正确性）；轨道点击翻页
+  单页无按住连翻；滚轮只有纵向（横向走滚动条）；thumb 拖拽为绝对映射（按下点
+  即 thumb 相对位）。
+- **状态栏统计（W6b）**：错误格只进"计数"不阻断数值统计（Office 遇错误整体不给
+  统计，v2 对齐）；隐藏行列不剔除；均值/求和显示走 15 位有效数字收敛 + 最短往返
+  （StatusNumber），与网格 General 展示（NumText 精确展开）口径不同——显示层
+  差异，不影响落盘；统计缓存键 = 撤销栈深度+表+选区，绕过命令层的 Sheet 直写
+  不触发刷新（UI 编辑全走命令层，加载后 history.Clear() 亦安全）。
+- **填充柄 v1（W6b）**：公式 = 原文原样复制 + 重算，**引用不平移**（TODO(W6a)：
+  FormulaShift 接线点在 EditorDoc.EmitFillCopy 公式分支，W6a 交付后按
+  `(sr, sc)→(tr, tc)` 平移）；不复制样式（Office 会连格式填充，v2）；混合系列
+  （数值+文本混排）整线走循环复制不走线性趋势（Office Fill Series 的趋势项
+  v2）；单方向（对角扩展拒绝）；区域上限 65536 格；日期识别为启发式
+  （IsDateNumberFormat：'y' 或 'd'+'m'，时间码不触发日步进）；拖拽中自动滚屏
+  步进固定 40px/事件（无加速/无边缘悬停连续滚）。
+- 滚动条（W3 v1 明确不做 → W6b 已交付）、状态栏统计（W6b 已交付）、填充柄
+  （W6b v1 已交付）。列头拖拽改宽仍未做（双击自适应已有）。冻结窗格 W5b 已
+  接通（标签带按钮）。
 - **剪贴板（W5b 纯文本 TSV）**：单元格内含 \t/\n 不转义（Office 引号包裹，v1
   原样透传，可能破坏列对齐）；粘贴不携带样式（HTML 格式缺口 = M0-10 平台扩展）；
   Ctrl+X = 复制+立即清除，非 Office 引用移动语义；编辑态（单元格输入中）粘贴
