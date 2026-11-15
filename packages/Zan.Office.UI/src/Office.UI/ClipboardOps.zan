@@ -1,0 +1,76 @@
+using System;
+using System.Collections.Generic;
+using Office;
+
+namespace Office.UI;
+
+// 剪贴板纯文本 TSV 编解码（W5b，headless）：Ctrl+C 复制选区 / Ctrl+V 粘贴的核心，
+// 无 Gui 依赖（系统剪贴板读写由 Gui 层的 Gui.Backend.Clipboard 承担，M0-6/7 实证
+// 纯文本字节级一致；HTML 富格式缺口 = M0-10，本波次只做纯文本）。
+//
+// 复制口径（Office 文本交换惯例）：
+//   - 矩形选区全量铺开，"补位"= 空单元格给空字段（不裁尾列）；
+//   - 列间 '\t'，行间 "\r\n"，行尾无终结符；
+//   - 公式格给缓存值展示文本（CellDisplay，Office 口径），不给公式原文；
+//   - 上限 COPY_CELL_CAP 格（防御整行/整列选区百万格展开），超限返回 null。
+//
+// 解析口径：兼容 "\r\n" / "\n" 行界与结尾终结符（尾终结符产生的空尾行吞掉，
+// 中间空行是合法的整行空字段）；字段内容不裁剪。
+//
+// v1 边界：单元格内含 '\t'/'\n' 不转义（Office 会引号包裹，v1 原样透传，
+// 可能破坏列对齐）；粘贴不携带样式（HTML 缺口）；Ctrl+X 为复制+清除，
+// 非 Office 引用移动语义。
+public static class ClipboardOps {
+    // 复制/粘贴单次格数上限（65536 = 256 列 × 256 行的量级；超大选区显式拒绝）。
+    public const long COPY_CELL_CAP = 65536;
+
+    // 选区 → TSV 文本。null = 选区超上限（调用方提示，不产生半截数据）。
+    public static string BuildSelectionTsv(Workbook wb, Sheet sheet, RangeRef sel) {
+        RangeRef r = sel.Normalized();
+        if (r.Area() > ClipboardOps.COPY_CELL_CAP) { return null; }
+        StringBuilder sb = new StringBuilder();
+        for (int row = r.minRow; row <= r.maxRow; row = row + 1) {
+            if (row > r.minRow) { sb.Append("\r\n"); }
+            for (int col = r.minCol; col <= r.maxCol; col = col + 1) {
+                if (col > r.minCol) { sb.Append("\t"); }
+                sb.Append(GridMetrics.CellDisplay(wb, sheet, row, col));
+            }
+        }
+        return sb.ToString();
+    }
+
+    // TSV → 矩阵（行 → 字段）。null 输入 → null；空串 → 0 行矩阵。
+    public static List<List<string>> ParseMatrix(string tsv) {
+        if (tsv == null) { return null; }
+        List<List<string>> matrix = new List<List<string>>();
+        int n = tsv.Length;
+        int i = 0;
+        while (i < n) {
+            int nl = tsv.IndexOf("\n", i);
+            bool lastRow = nl < 0;
+            string line = lastRow ? tsv.Substring(i) : tsv.Substring(i, nl - i);
+            i = lastRow ? n : nl + 1;
+            if (line.Length > 0 && line[line.Length - 1] == 13) {
+                line = line.Substring(0, line.Length - 1);   // 兼容 "\r\n"
+            }
+            if (lastRow && line == "") { break; }            // 尾终结符空行吞掉
+            matrix.Add(ClipboardOps.ParseRow(line));
+        }
+        return matrix;
+    }
+
+    // 单行按 '\t' 切字段（空行 = 一个空字段）。
+    public static List<string> ParseRow(string line) {
+        List<string> fields = new List<string>();
+        if (line == null || line == "") { fields.Add(""); return fields; }
+        int start = 0;
+        for (int i = 0; i < line.Length; i = i + 1) {
+            if (line[i] == 9) {
+                fields.Add(line.Substring(start, i - start));
+                start = i + 1;
+            }
+        }
+        fields.Add(line.Substring(start));
+        return fields;
+    }
+}

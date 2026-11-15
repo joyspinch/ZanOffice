@@ -1,0 +1,224 @@
+using System;
+using System.Collections.Generic;
+using Office;
+using Office.Commands;
+
+namespace Office.UI;
+
+// 查找/替换选项（headless 口径，W5b）：
+//   text         查找串（空串 = 不查找，所有方法直接失败/返回 0）
+//   matchCase    true = 大小写敏感；false = 两侧 ToUpper 后匹配
+//                （ToUpper 变长字节串时回落大小写敏感，见 ContainsMatch 边界）
+//   matchFormula 公式格是否额外匹配公式原文（"=公式文本"——公式栏同形）。
+//                缓存值/展示文本口径恒开；两个口径都命中时公式口径优先（替换落
+//                公式更新而非值覆盖，Office "Look in: Formulas" 同向）。
+// 范围：单表（v1；跨 sheet 查找 v2）。扫描序：行主序（行升序、列升序）。
+public class FindQuery {
+    public string text;
+    public bool matchCase;
+    public bool matchFormula;
+
+    public FindQuery() {
+        this.text = "";
+        this.matchCase = false;
+        this.matchFormula = true;
+    }
+}
+
+// 查找替换引擎（headless）：FindNext 逐个跳转、ReplaceAll 一个撤销单元。
+// 匹配 haystack：值口径 = CellDisplay 展示文本（数字按 numberFormat 渲染后的
+// 文本，Office "Look in: Values" 口径）；公式口径 = "=" + 公式原文。
+// 替换落格：值口径命中 → 替换展示文本后按 ParseInput 落值（覆盖公式时清公式）；
+// 公式口径命中 → 替换 "=原文" 后仍以 '=' 开头则更新公式文本（重算刷新缓存），
+// 否则整个内容变成普通输入（Office 替换可把公式改写为字面值）。
+public class FindReplace {
+    // 行主序收集 sheet 全部既有格（自包装 PackRC 键，升序）。keys 先 Clear。
+    public static void CollectCells(Sheet sheet, List<long> keys) {
+        keys.Clear();
+        List<int> rowKeys = sheet.rows.Keys;
+        List<int> sortedRows = new List<int>();
+        for (int i = 0; i < rowKeys.Count; i = i + 1) { sortedRows.Add(rowKeys[i]); }
+        FindReplace.SortInts(sortedRows);
+        List<int> sortedCols = new List<int>();
+        for (int i = 0; i < sortedRows.Count; i = i + 1) {
+            Row row = sheet.GetRow(sortedRows[i]);
+            if (row == null) { continue; }
+            List<int> colKeys = row.cells.Keys;
+            sortedCols.Clear();
+            for (int j = 0; j < colKeys.Count; j = j + 1) { sortedCols.Add(colKeys[j]); }
+            FindReplace.SortInts(sortedCols);
+            for (int j = 0; j < sortedCols.Count; j = j + 1) {
+                keys.Add(FindReplace.KeyOf(sortedRows[i], sortedCols[j]));
+            }
+        }
+    }
+
+    // 自包装键（与 Core StructuralOps 无关，仅本类扫描序使用）：row*16384+col。
+    public static long KeyOf(int row, int col) {
+        return (long)row * 16384L + (long)col;
+    }
+
+    // 该格是否命中（wb 供值口径渲染 numberFormat）。
+    public static bool Matches(Workbook wb, Sheet sheet, int row, int col, FindQuery q) {
+        if (q == null || q.text == null || q.text == "") { return false; }
+        Cell cell = sheet.GetCell(row, col);
+        if (cell == null) { return false; }
+        if (cell.HasFormula && q.matchFormula) {
+            if (FindReplace.ContainsMatch("=" + cell.formula, q.text, q.matchCase)) {
+                return true;
+            }
+        }
+        return FindReplace.ContainsMatch(GridMetrics.CellDisplay(wb, sheet, row, col),
+            q.text, q.matchCase);
+    }
+
+    // 从 (fromRow, fromCol) 之后行主序找下一个命中，找不到回绕（含起点本身）。
+    // 找到 true + outRow/outCol；全表无命中 false（out -1）。
+    public static bool FindNext(Workbook wb, Sheet sheet, FindQuery q,
+        int fromRow, int fromCol, out int outRow, out int outCol) {
+        outRow = -1;
+        outCol = -1;
+        if (sheet == null || q == null || q.text == null || q.text == "") { return false; }
+        List<long> keys = new List<long>();
+        FindReplace.CollectCells(sheet, keys);
+        if (keys.Count == 0) { return false; }
+        long start = FindReplace.KeyOf(fromRow, fromCol);
+        // 二分：第一个严格大于起点的下标。
+        int lo = 0;
+        int hi = keys.Count;
+        while (lo < hi) {
+            int mid = (lo + hi) / 2;
+            if (keys[mid] > start) { hi = mid; } else { lo = mid + 1; }
+        }
+        for (int pass = 0; pass < 2; pass = pass + 1) {
+            int begin = pass == 0 ? lo : 0;
+            int end = pass == 0 ? keys.Count : lo;
+            for (int i = begin; i < end; i = i + 1) {
+                int r = (int)(keys[i] / 16384L);
+                int c = (int)(keys[i] % 16384L);
+                if (FindReplace.Matches(wb, sheet, r, c, q)) {
+                    outRow = r;
+                    outCol = c;
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    // 全部替换（当前 sheet）：所有命中格一个 CompositeCommand（一次撤销）。
+    // 返回替换格数；查找串为空/表不存在/命令失败 → -1；无命中 → 0（不产生命令）。
+    // 成功后按需 RebuildGraph + 逐格 MarkDirty + RecalculateDirty（公式缓存经
+    // writeValue 进撤销域，与单格输入同口径）。
+    public static int ReplaceAll(EditorDoc doc, int sheetId, FindQuery q, string replacement) {
+        if (doc == null || q == null || q.text == null || q.text == "") { return -1; }
+        Sheet sheet = doc.wb.GetSheet(sheetId);
+        if (sheet == null) { return -1; }
+        List<long> keys = new List<long>();
+        FindReplace.CollectCells(sheet, keys);
+        CompositeCommand comp = new CompositeCommand("全部替换");
+        List<long> replacedKeys = new List<long>();
+        bool touchesFormula = false;
+        for (int i = 0; i < keys.Count; i = i + 1) {
+            int r = (int)(keys[i] / 16384L);
+            int c = (int)(keys[i] % 16384L);
+            Cell cell = sheet.GetCell(r, c);
+            if (cell == null) { continue; }
+            // 公式口径优先：命中 "=原文" → 替换整条 "=" 前缀文本。
+            if (cell.HasFormula && q.matchFormula) {
+                string bar = "=" + cell.formula;
+                if (FindReplace.ContainsMatch(bar, q.text, q.matchCase)) {
+                    string replaced = FindReplace.ReplaceIn(bar, q, replacement);
+                    if (replaced == bar) { continue; }
+                    if (replaced.Length > 0 && replaced[0] == 61) {
+                        comp.Add(new SetCellFormulaCommand(sheetId, r, c, replaced.Substring(1)));
+                    } else {
+                        // "=..." 整体被换成非公式文本 → 落值清公式（Office 同向）。
+                        comp.Add(new SetCellFormulaCommand(sheetId, r, c, null));
+                        comp.Add(new SetCellValueCommand(sheetId, r, c,
+                            GridMetrics.ParseInput(replaced)));
+                    }
+                    touchesFormula = true;
+                    replacedKeys.Add(keys[i]);
+                    continue;
+                }
+            }
+            // 值口径：展示文本替换 → 新内容按输入口径落格。
+            string disp = GridMetrics.CellDisplay(doc.wb, sheet, r, c);
+            string replacedV = FindReplace.ReplaceIn(disp, q, replacement);
+            if (replacedV == disp) { continue; }
+            if (cell.HasFormula) {
+                comp.Add(new SetCellFormulaCommand(sheetId, r, c, null));
+                touchesFormula = true;
+            }
+            if (replacedV == "") {
+                comp.Add(new SetCellValueCommand(sheetId, r, c, CellValue.Blank()));
+            } else {
+                comp.Add(new SetCellValueCommand(sheetId, r, c,
+                    GridMetrics.ParseInput(replacedV)));
+            }
+            replacedKeys.Add(keys[i]);
+        }
+        if (replacedKeys.Count == 0) { return 0; }
+        if (!doc.history.Execute(doc.wb, comp)) { return -1; }
+        if (touchesFormula) { doc.engine.RebuildGraph(); }
+        for (int i = 0; i < replacedKeys.Count; i = i + 1) {
+            doc.engine.MarkDirty(sheetId,
+                (int)(replacedKeys[i] / 16384L), (int)(replacedKeys[i] % 16384L));
+        }
+        doc.engine.RecalculateDirty();
+        return replacedKeys.Count;
+    }
+
+    // 大小写敏感/不敏感的包含判定。边界：ToUpper 改变字节长度（个别 Unicode
+    // 大写形）时位置对不上——v1 回落大小写敏感并保持正确性（不误命中）。
+    public static bool ContainsMatch(string haystack, string needle, bool matchCase) {
+        if (haystack == null || needle == null || needle == "") { return false; }
+        if (matchCase) { return haystack.IndexOf(needle) >= 0; }
+        string upH = haystack.ToUpper();
+        string upN = needle.ToUpper();
+        if (upH.Length != haystack.Length || upN.Length != needle.Length) {
+            return haystack.IndexOf(needle) >= 0;
+        }
+        return upH.IndexOf(upN) >= 0;
+    }
+
+    // 全部出现替换（大小写语义同 ContainsMatch；返回原串当 needle 空）。
+    public static string ReplaceIn(string haystack, FindQuery q, string replacement) {
+        if (haystack == null) { return null; }
+        string rep = replacement == null ? "" : replacement;
+        if (q.text == null || q.text == "") { return haystack; }
+        bool useUpper = false;
+        string upH = "";
+        string upN = "";
+        if (!q.matchCase) {
+            upH = haystack.ToUpper();
+            upN = q.text.ToUpper();
+            useUpper = upH.Length == haystack.Length && upN.Length == q.text.Length;
+        }
+        StringBuilder sb = new StringBuilder();
+        int i = 0;
+        while (true) {
+            int at = useUpper ? upH.IndexOf(upN, i) : haystack.IndexOf(q.text, i);
+            if (at < 0) { sb.Append(haystack.Substring(i)); break; }
+            sb.Append(haystack.Substring(i, at - i));
+            sb.Append(rep);
+            i = at + q.text.Length;
+        }
+        return sb.ToString();
+    }
+
+    // 插入排序（List<T> 无 Sort；行/列键量级小，与 XlsxWriter.SortInts 同形——
+    // 本类自持一份避免 UI 层反向依赖 writer 工具件）。
+    static void SortInts(List<int> a) {
+        for (int i = 1; i < a.Count; i = i + 1) {
+            int v = a[i];
+            int j = i - 1;
+            while (j >= 0 && a[j] > v) {
+                a[j + 1] = a[j];
+                j = j - 1;
+            }
+            a[j + 1] = v;
+        }
+    }
+}

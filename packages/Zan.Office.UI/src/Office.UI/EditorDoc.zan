@@ -265,4 +265,148 @@ public class EditorDoc {
     public bool RenameSheet(int sheetId, string newName) {
         return this.history.Execute(this.wb, new RenameSheetCommand(sheetId, newName));
     }
+
+    // ---- W5b：粘贴（TSV 矩阵）——一个撤销单元 ----
+
+    // 把 TSV 矩阵粘贴到 (row, col) 起点：文本按 Office 输入口径分流（"" 清空、
+    // "=" 开头走公式、其余 ParseInput 解析；覆盖公式格时复合"值+清公式"）。
+    // 全部格打包一个 CompositeCommand；成功后按需 RebuildGraph（有公式增删时）
+    // + 逐格 MarkDirty + RecalculateDirty（公式结果经 writeValue 进撤销域，与
+    // 单格输入同口径）。越界（MaxRows/MaxCols 之外）的格子跳过。
+    public bool ApplyTsv(int sheetId, int row, int col, List<List<string>> matrix) {
+        Sheet sheet = this.wb.GetSheet(sheetId);
+        if (sheet == null || matrix == null || matrix.Count == 0) { return false; }
+        CompositeCommand paste = new CompositeCommand("粘贴");
+        bool touchesFormula = false;
+        int count = 0;
+        for (int i = 0; i < matrix.Count; i = i + 1) {
+            List<string> fields = matrix[i];
+            if (fields == null) { continue; }
+            for (int j = 0; j < fields.Count; j = j + 1) {
+                int r = row + i;
+                int c = col + j;
+                if (r < 0 || r >= Sheet.MaxRows || c < 0 || c >= Sheet.MaxCols) { continue; }
+                string t = fields[j] == null ? "" : fields[j];
+                Cell cell = sheet.GetCell(r, c);
+                bool hadFormula = cell != null && cell.HasFormula;
+                if (t == "") {
+                    if (hadFormula) {
+                        paste.Add(new SetCellFormulaCommand(sheetId, r, c, null));
+                        touchesFormula = true;
+                    }
+                    paste.Add(new SetCellValueCommand(sheetId, r, c, CellValue.Blank()));
+                } else if (GridMetrics.IsFormulaText(t)) {
+                    paste.Add(new SetCellFormulaCommand(sheetId, r, c, t.Substring(1)));
+                    touchesFormula = true;
+                } else {
+                    if (hadFormula) {
+                        paste.Add(new SetCellFormulaCommand(sheetId, r, c, null));
+                        touchesFormula = true;
+                    }
+                    paste.Add(new SetCellValueCommand(sheetId, r, c, GridMetrics.ParseInput(t)));
+                }
+                count = count + 1;
+            }
+        }
+        if (count == 0) { return false; }
+        if (!this.history.Execute(this.wb, paste)) { return false; }
+        // 公式增删后依赖图失效，先重建再增量重算（与 ApplyCellInput 同纪律）。
+        if (touchesFormula) { this.engine.RebuildGraph(); }
+        for (int i = 0; i < matrix.Count; i = i + 1) {
+            List<string> fields = matrix[i];
+            if (fields == null) { continue; }
+            for (int j = 0; j < fields.Count; j = j + 1) {
+                int r = row + i;
+                int c = col + j;
+                if (r < 0 || r >= Sheet.MaxRows || c < 0 || c >= Sheet.MaxCols) { continue; }
+                this.engine.MarkDirty(sheetId, r, c);
+            }
+        }
+        this.engine.RecalculateDirty();
+        return true;
+    }
+
+    // ---- W5b：样式应用（Ctrl+1 对话框落格）——一个撤销单元 ----
+
+    // 选区面积上限（防御整行/整列选区百万格展开；SetCellStyleCommand 按矩形
+    // 全量遍历，超限显式拒绝）。整列选区（1048576 格）会被拒绝并提示。
+    public const long STYLE_AREA_CAP = 65536;
+
+    // 应用样式规格到矩形选区：逐格 Clone 既有样式（无记录格取默认样式）→
+    // 覆盖规格五字段 → StyleTable.Intern 去重 → 同行连续同目标 id 的格子
+    // 合并为一个 SetCellStyleCommand，全部打包一个 CompositeCommand（一次撤销）。
+    // 超面积上限失败返回 false + lastError（不入撤销域）。
+    public bool ApplyStyle(int sheetId, RangeRef sel, StyleApplySpec spec) {
+        Sheet sheet = this.wb.GetSheet(sheetId);
+        if (sheet == null || spec == null) { return false; }
+        RangeRef r = sel.Normalized();
+        if (r.Area() > EditorDoc.STYLE_AREA_CAP) {
+            this.lastError = "style: 选区过大（上限 65536 格），请缩小选区";
+            return false;
+        }
+        // numberFormat 规范化：""/"General" 与 null 同义（清数字格式）。
+        string code = spec.numberFormat;
+        if (code != null && (code == "" || code == "General")) { code = null; }
+        CompositeCommand apply = new CompositeCommand("设置单元格格式");
+        int runStartCol = -1;
+        int runEndCol = -1;
+        int runStyleId = -1;
+        for (int row = r.minRow; row <= r.maxRow; row = row + 1) {
+            for (int col = r.minCol; col <= r.maxCol; col = col + 1) {
+                Cell cell = sheet.GetCell(row, col);
+                int sid = cell != null ? cell.styleId : 0;
+                CellStyle mod = this.wb.styles.Get(sid).Clone();
+                mod.numberFormat = code;
+                mod.horizontal = spec.align;
+                mod.bold = spec.bold;
+                mod.italic = spec.italic;
+                if (spec.setFill) { mod.fillColor = spec.fill; }
+                int id = this.wb.styles.Intern(mod);
+                // 同行连续同 id → 延长当前 run；否则收口旧 run 开新 run。
+                if (runStyleId >= 0 && id == runStyleId && col == runEndCol + 1) {
+                    runEndCol = col;
+                    continue;
+                }
+                if (runStyleId >= 0) {
+                    apply.Add(new SetCellStyleCommand(sheetId,
+                        RangeRef.Rect(row, runStartCol, row, runEndCol), runStyleId));
+                }
+                runStartCol = col;
+                runEndCol = col;
+                runStyleId = id;
+            }
+            if (runStyleId >= 0) {
+                apply.Add(new SetCellStyleCommand(sheetId,
+                    RangeRef.Rect(row, runStartCol, row, runEndCol), runStyleId));
+                runStartCol = -1;
+                runEndCol = -1;
+                runStyleId = -1;
+            }
+        }
+        if (!this.history.Execute(this.wb, apply)) { return false; }
+        return true;
+    }
 }
+
+// Ctrl+1 对话框的应用规格（headless 可测）：四字段全量落格；填充由 setFill
+// 控制（板外色保留路径 = false 时不动既有填充）。未列入的字段（字体名/字号/
+// 颜色/边框/换行…）按格保留既有值——Clone 现样式再覆盖，Office Ctrl+1 口径。
+// numberFormat null/""/"General" = 清数字格式；fill None = 无填充。
+public class StyleApplySpec {
+    public string numberFormat;
+    public HAlign align;
+    public bool bold;
+    public bool italic;
+    public bool setFill;
+    public Argb fill;
+
+    public StyleApplySpec() {
+        this.numberFormat = null;
+        this.align = HAlign.General;
+        this.bold = false;
+        this.italic = false;
+        this.setFill = true;
+        this.fill = Argb.None();
+    }
+}
+
