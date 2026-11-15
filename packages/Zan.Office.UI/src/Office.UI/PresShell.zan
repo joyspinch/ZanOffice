@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using Office;
 using Office.Commands;
 using Office.Pptx;
@@ -37,6 +38,26 @@ public class PresShellSink {
     }
 }
 
+// 文件选择器 relay（W8）：面板确认/取消 → weak 宿主转发（三壳共用
+// FilePickerPanel；relay→宿主 weak 不成环）。
+public class PresPickerRelay {
+    weak PresShell owner;
+
+    public PresPickerRelay(PresShell s) {
+        this.owner = s;
+    }
+
+    public void Confirmed(string path) {
+        PresShell sh = this.owner;
+        if (sh != null) { sh.OnFilePicked(path); }
+    }
+
+    public void Cancelled(string path) {
+        PresShell sh = this.owner;
+        if (sh != null) { sh.OnFilePickerClosed(); }
+    }
+}
+
 // 演示窗体文档状态（headless，探针可直构）：PptxReader 产物 + 活动页。
 public class PresDocState {
     public Presentation pres;      // 失败时 = 空 16:9 演示（一页占位）
@@ -56,8 +77,9 @@ public class PresDocState {
 }
 
 // 演示窗体命令中心（headless，零 Gui 依赖——对齐 ShellCommandCenter 口径）。
-// 已接：file.new/file.save/file.saveas/file.exit；占位（编辑/放映模型
-// W8 后置）：其余全部灰显项 → NotImplemented 反馈。
+// 已接：file.new/file.open（W8 FilePicker 请求）/file.save/file.saveas
+// （W8 FilePicker 请求）/file.exit；占位（编辑/放映模型后置）：其余全部
+// 灰显项 → NotImplemented 反馈。
 public class PresCommander {
     public MenuBarModel menus;     // 占位反馈取项标签用（可空）
 
@@ -68,9 +90,9 @@ public class PresCommander {
     public CmdResult Run(PresDocState state, string id) {
         if (id == null) { return CmdResult.Of(false, ""); }
         if (id == ShellCmd.FileNew) { return this.NewDocument(state); }
-        if (id == ShellCmd.FileOpen) { return this.NotImplemented(id); }
-        if (id == ShellCmd.FileSave) { return this.Save(state, false); }
-        if (id == ShellCmd.FileSaveAs) { return this.Save(state, true); }
+        if (id == ShellCmd.FileOpen) { return this.OpenDocument(); }
+        if (id == ShellCmd.FileSave) { return this.Save(state); }
+        if (id == ShellCmd.FileSaveAs) { return this.SaveAs(); }
         if (id == ShellCmd.FileExit) {
             CmdResult ex = CmdResult.Of(true, "");
             ex.exit = true;
@@ -112,20 +134,38 @@ public class PresCommander {
         return r;
     }
 
-    // 保存：当前路径（无路径落 untitled.pptx）；另存为派生"<原名>-副本.pptx"。
-    // v1 无文件选择器（M0-10 同族缺口），路径写死派生——见能力映射表。
-    public CmdResult Save(PresDocState state, bool saveAs) {
+    // 保存：当前路径（无路径落 untitled.pptx）。
+    public CmdResult Save(PresDocState state) {
         string path = state.filePath;
         if (path == null || path == "") { path = "untitled.pptx"; }
-        if (saveAs) {
-            string derived = DocPipeline.DerivePath(path);
-            if (derived != "") { path = derived; }
-        }
+        return this.SaveToPath(state, path);
+    }
+
+    // W8：FilePicker 确认路径落盘（壳层 OnFilePicked 胶水；成功切 filePath
+    // ——"另存为"即换当前文件，Office 口径）。
+    public CmdResult SaveToPath(PresDocState state, string path) {
         PptxWriter w = new PptxWriter();
         if (w.SaveFile(state.pres, path)) {
+            state.filePath = path;
             return CmdResult.Of(true, "已保存 " + path);
         }
         return CmdResult.Of(false, "保存失败：" + w.error);
+    }
+
+    // 打开：W8 起接 FilePicker 浮层（overlay=4，pptx 过滤；确认路径经
+    // PresShell.LoadFile 重载渲染——胶水在 PresShell.OnFilePicked）。
+    public CmdResult OpenDocument() {
+        CmdResult r = CmdResult.Of(true, "");
+        r.overlay = 4;
+        return r;
+    }
+
+    // 另存为：W8 起接 FilePicker 保存模式（overlay=5；W7 的"<原名>-副本"
+    // 派生策略退役）。
+    public CmdResult SaveAs() {
+        CmdResult r = CmdResult.Of(true, "");
+        r.overlay = 5;
+        return r;
     }
 
     // 占位反馈（与表格 NotImplemented 同文案口径）。
@@ -270,6 +310,8 @@ public class PresShell : Control {
     public PresCommander commands;
     public ShellMenuBar menuBar;
     public ShellToolBar toolBar;
+    // W8 文件选择器浮层（打开/另存为共用；确认/取消经 PresPickerRelay）。
+    public FilePickerPanel filePanel;
     // 最近反馈文案（状态栏）。
     public string statusText;
     // file.exit → 宿主退出（headless 探针断言位；实窗直接 RequestClose）。
@@ -343,6 +385,11 @@ public class PresShell : Control {
         this.commands.menus = this.menuBar.model;
         this.toolBar = new ShellToolBar(PresMenus.BuildToolbar(),
             new ShellCmdSink(new ShellCmdAction(sink.Run)));
+        // W8 文件选择器（确认/取消经 weak relay 背向接线——ARC 无环）。
+        this.filePanel = new FilePickerPanel();
+        PresPickerRelay pickRelay = new PresPickerRelay(this);
+        this.filePanel.Confirmed = pickRelay.Confirmed;
+        this.filePanel.Cancelled = pickRelay.Cancelled;
         if (path != null && path != "") { this.LoadFile(path); }
     }
 
@@ -474,9 +521,14 @@ public class PresShell : Control {
             this.slideX, this.slideY, this.slideW, this.slideH);
         this.MeasureTree(app);
         this.RenderTree(app);
-        // 渲染次序：三栏/状态栏（OnPaint 已画）→ 工具条 → 菜单条最后画
-        // （下拉浮层压在全部内容之上）。
+        // 渲染次序：三栏/状态栏（OnPaint 已画）→ 工具条 → W8 文件选择器
+        // （居中浮层）→ 菜单条最后画（下拉浮层压在全部内容之上）。
         this.toolBar.Render(app, 0, top + this.menuH, W, this.toolH);
+        if (this.filePanel.visible) {
+            int fpx = (W - this.filePanel.pw) / 2;
+            if (fpx < 0) { fpx = 0; }
+            this.filePanel.Render(app, fpx, top + this.menuH + this.toolH + 24);
+        }
         this.menuBar.Render(app, 0, top, W, this.menuH);
         if (this.firstFrame) { this.firstFrame = false; }
     }
@@ -497,15 +549,26 @@ public class PresShell : Control {
         if (!this.ContainsPoint(x, y, pointerType)) { return null; }
         // 菜单条（含下拉浮层/右键菜单）优先——浮层语义在最上层。
         if (this.menuBar.HitAny(x, y) != 0) { return this.menuBar; }
+        // W8 文件选择器（浮层压在工具条/画布之上）。
+        if (this.filePanel.visible && this.filePanel.ContainsPoint(x, y, pointerType)) {
+            return this.filePanel;
+        }
         if (this.toolBar.ContainsPoint(x, y, pointerType)) { return this.toolBar; }
         return this;
     }
 
     public override Control FindInputFocus(App app) {
-        return null;    // v1 无输入控件
+        if (app == null) { return null; }
+        // W8：文件名输入框（选择器打开且持焦时接键盘）。
+        if (this.filePanel.visible && this.filePanel.nameInput.IsFocused(app)) {
+            return this.filePanel.nameInput;
+        }
+        return null;
     }
 
     public override bool ContainsInputControl(Control control) {
+        if (this.filePanel.visible && (control == this.filePanel
+            || control == this.filePanel.nameInput)) { return true; }
         return control == this;
     }
 
@@ -685,7 +748,8 @@ public class PresShell : Control {
 
     // ---- 命令分发（壳层 Gui 胶水，语义全在 PresCommander）----
 
-    // 菜单/工具栏统一入口：headless 分发 + 状态栏反馈 + 换档/退出胶水。
+    // 菜单/工具栏统一入口：headless 分发 + 状态栏反馈 + 换档/退出胶水
+    // + W8 文件选择器浮层（overlay=4 打开 / 5 另存为）。
     public void RunCommand(string id) {
         CmdResult r = this.commands.Run(this.state, id);
         if (!r.handled) { return; }
@@ -696,6 +760,55 @@ public class PresShell : Control {
             App appExit = this.App;
             if (appExit != null) { appExit.RequestClose(); }
         }
+        if (r.overlay == 4) { this.ShowFilePicker(false); }
+        else if (r.overlay == 5) { this.ShowFilePicker(true); }
+        App app = this.App;
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+    // ---- W8：文件选择器（打开/另存为统一浮层）----
+
+    // 打开浮层：pptx 过滤；默认目录 = 当前文档所在目录（新建/无路径 = 工作
+    // 目录）；保存模式种子名 = 当前文件名或 untitled.pptx。
+    public void ShowFilePicker(bool saveMode) {
+        string seedDir = FilePickerModel.DefaultDirFor(this.state.filePath);
+        string seedName = "";
+        if (saveMode) {
+            seedName = this.state.filePath == null || this.state.filePath == ""
+                ? "untitled.pptx" : Path.GetFileName(this.state.filePath);
+        }
+        this.filePanel.OpenFor(saveMode ? 1 : 0, "pptx", seedDir, seedName,
+            saveMode ? "另存为" : "打开");
+        App app = this.App;
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+    // 选择器确认（relay）：打开 = LoadFile 重载渲染（失败留开 + 错误行）；
+    // 保存 = SaveToPath 用户选路径（成功切 filePath）。
+    public void OnFilePicked(string path) {
+        FilePickerModel m = this.filePanel.model;
+        if (m.mode == 1) {
+            CmdResult r = this.commands.SaveToPath(this.state, path);
+            if (r.ok) {
+                this.filePanel.visible = false;
+            } else {
+                m.lastError = r.status;
+            }
+            this.statusText = r.status;
+        } else {
+            this.LoadFile(path);
+            if (this.state.loadOk) {
+                this.filePanel.visible = false;
+            } else {
+                m.lastError = this.statusText;
+            }
+        }
+        App app = this.App;
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+    // 选择器取消/关闭（relay）。
+    public void OnFilePickerClosed() {
         App app = this.App;
         if (app != null) { app.RequestRedraw(); }
     }

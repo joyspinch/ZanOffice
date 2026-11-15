@@ -1,4 +1,5 @@
 using System;
+using System.IO;
 using Office;
 using Office.Commands;
 using Gui;
@@ -75,6 +76,27 @@ public class ShellEventRelay {
     }
 }
 
+// 文件选择器 relay（W8）：面板确认/取消 → weak 外壳转发（FilePickerPanel
+// 三壳共用，ShellDialog.shell 只认 EditorShell——经本 relay 背向接线，
+// 壳→面板→委托→relay→(weak)壳 无强环）。
+public class FilePickerRelay {
+    weak EditorShell owner;
+
+    public FilePickerRelay(EditorShell s) {
+        this.owner = s;
+    }
+
+    public void Confirmed(string path) {
+        EditorShell sh = this.owner;
+        if (sh != null) { sh.OnFilePicked(path); }
+    }
+
+    public void Cancelled(string path) {
+        EditorShell sh = this.owner;
+        if (sh != null) { sh.OnFilePickerClosed(); }
+    }
+}
+
 // 编辑器外壳（app.rootControl 借根，W7 消费 OfficeShell 统一壳层）：
 // 菜单条（ShellMenuBar + MenuBarModel，完整 Excel 惯例菜单树）
 // + 工具条（ShellToolBar）
@@ -97,6 +119,8 @@ public class EditorShell : Control {
     // W5b 浮层（借根宿主最上层；visible 由各面板自持）。
     public FindPanel findPanel;
     public FormatPanel formatPanel;
+    // W8 文件选择器浮层（打开/另存为共用；确认/取消经 FilePickerRelay）。
+    public FilePickerPanel filePanel;
     // W7 统一壳层件。
     public ShellMenuBar menuBar;
     public ShellToolBar toolBar;
@@ -142,6 +166,11 @@ public class EditorShell : Control {
         this.findPanel.shell = this;
         this.formatPanel = new FormatPanel();
         this.formatPanel.shell = this;
+        // W8 文件选择器（确认/取消经 weak relay 背向接线——ARC 无环）。
+        this.filePanel = new FilePickerPanel();
+        FilePickerRelay pickRelay = new FilePickerRelay(this);
+        this.filePanel.Confirmed = pickRelay.Confirmed;
+        this.filePanel.Cancelled = pickRelay.Cancelled;
         // W7 壳层件与命令中心（sink/relay 全 weak 背向，无 ARC 环）。
         this.commands = new ShellCommandCenter(this.doc, this.model);
         ShellCmdSink sink = new ShellCmdSink(this);
@@ -230,6 +259,12 @@ public class EditorShell : Control {
             if (fx2 < 0) { fx2 = 0; }
             this.formatPanel.Render(app, fx2, top + chromeTop + this.barH + 20);
         }
+        // W8 文件选择器（居中浮层，先于菜单条画——下拉浮层压其上）。
+        if (this.filePanel.visible) {
+            int fpx = (W - this.filePanel.pw) / 2;
+            if (fpx < 0) { fpx = 0; }
+            this.filePanel.Render(app, fpx, top + chromeTop + this.barH + 16);
+        }
         // 状态栏（底部；状态/统计由 ShellStatusBar 自绘）。
         this.statusBar.Render(app, 0, top + h - this.statusH, W, this.statusH);
         // 菜单条最后画（下拉浮层/右键菜单压在全部内容之上）。
@@ -257,6 +292,10 @@ public class EditorShell : Control {
         if (this.formatPanel.visible && this.formatPanel.ContainsPoint(x, y, pointerType)) {
             return this.formatPanel;
         }
+        // W8 文件选择器（浮层语义压在网格之上）。
+        if (this.filePanel.visible && this.filePanel.ContainsPoint(x, y, pointerType)) {
+            return this.filePanel;
+        }
         if (this.renameVisible && this.renameInput.ContainsPoint(x, y, pointerType)) {
             return this.renameInput;
         }
@@ -275,6 +314,9 @@ public class EditorShell : Control {
         if (this.formatPanel.visible && this.formatPanel.codeInput.IsFocused(app)) {
             return this.formatPanel.codeInput;
         }
+        if (this.filePanel.visible && this.filePanel.nameInput.IsFocused(app)) {
+            return this.filePanel.nameInput;
+        }
         if (this.renameVisible && this.renameInput.IsFocused(app)) { return this.renameInput; }
         if (this.formulaInput.IsFocused(app)) { return this.formulaInput; }
         if (this.grid.IsFocused(app)) { return this.grid; }
@@ -289,6 +331,8 @@ public class EditorShell : Control {
             || control == this.findPanel.replaceInput)) { return true; }
         if (this.formatPanel.visible && (control == this.formatPanel
             || control == this.formatPanel.codeInput)) { return true; }
+        if (this.filePanel.visible && (control == this.filePanel
+            || control == this.filePanel.nameInput)) { return true; }
         return control == this.grid || control == this.formulaInput
             || control == this.renameInput;
     }
@@ -586,6 +630,8 @@ public class EditorShell : Control {
         if (r.overlay == 1) { this.ShowFind(false); }
         else if (r.overlay == 2) { this.ShowFind(true); }
         else if (r.overlay == 3) { this.ToggleFormatDialog(); }
+        else if (r.overlay == 4) { this.ShowFilePicker(false); }
+        else if (r.overlay == 5) { this.ShowFilePicker(true); }
         if (r.changed) {
             this.model.InvalidateExtent();
             this.SyncFormulaBar();
@@ -667,9 +713,11 @@ public class EditorShell : Control {
 
     // Esc（网格焦点时）：关全部浮层。返回是否有浮层被关。
     public bool CloseOverlays() {
-        bool any = this.findPanel.visible || this.formatPanel.visible;
+        bool any = this.findPanel.visible || this.formatPanel.visible
+            || this.filePanel.visible;
         this.findPanel.visible = false;
         this.formatPanel.visible = false;
+        this.filePanel.visible = false;
         if (any) {
             App app = this.App;
             if (app != null) {
@@ -678,6 +726,63 @@ public class EditorShell : Control {
             }
         }
         return any;
+    }
+
+    // ---- W8：文件选择器（打开/另存为统一浮层）----
+
+    // 打开浮层（命令中心 overlay=4/5 胶水）：xlsx 过滤；默认目录 = 当前文档
+    // 所在目录（新建/无路径 = 工作目录）；保存模式种子名 = 当前文件名或
+    // untitled.xlsx。确认/取消经 FilePickerRelay 回 OnFilePicked/
+    // OnFilePickerClosed。
+    public void ShowFilePicker(bool saveMode) {
+        this.findPanel.visible = false;
+        this.formatPanel.visible = false;
+        string seedDir = FilePickerModel.DefaultDirFor(this.doc.filePath);
+        string seedName = "";
+        if (saveMode) {
+            seedName = this.doc.filePath == null || this.doc.filePath == ""
+                ? "untitled.xlsx" : Path.GetFileName(this.doc.filePath);
+        }
+        this.filePanel.OpenFor(saveMode ? 1 : 0, "xlsx", seedDir, seedName,
+            saveMode ? "另存为" : "打开");
+        App app = this.App;
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+    // 选择器确认（relay）：打开 = OpenFile + 换档重挂（失败留开 + 错误行）；
+    // 保存 = SaveTo 用户选路径（SaveTo 已切 filePath）。
+    public void OnFilePicked(string path) {
+        FilePickerModel m = this.filePanel.model;
+        if (m.mode == 1) {
+            if (this.doc.SaveTo(path)) {
+                this.filePanel.visible = false;
+                this.statusText = "已另存为 " + path;
+                this.FocusGrid();
+            } else {
+                m.lastError = "保存失败：" + this.doc.lastError;
+            }
+        } else {
+            EditorDoc nd = EditorDoc.OpenFile(path);
+            if (nd.lastError == "") {
+                this.filePanel.visible = false;
+                this.commands.doc = nd;
+                this.commands.model = new GridModel(nd);
+                this.RebindDocument(nd);
+                this.statusText = "已打开 " + path;
+                this.FocusGrid();
+            } else {
+                m.lastError = "打开失败：" + path + "（" + nd.lastError + "）";
+            }
+        }
+        App app = this.App;
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+    // 选择器取消/关闭（relay）：焦点回网格。
+    public void OnFilePickerClosed() {
+        this.FocusGrid();
+        App app = this.App;
+        if (app != null) { app.RequestRedraw(); }
     }
 
     // 查找下一个（Enter/按钮）：从活动格之后行主序扫描，命中跳格并滚入视口。

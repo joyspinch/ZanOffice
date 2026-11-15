@@ -513,3 +513,353 @@ public class FormatPanel : ShellDialog {
         }
     }
 }
+
+// ---- W8 文件选择器（ShellDialog 消费者；headless 模型在 FilePicker.zan）----
+//
+// 三窗体（表格/文字/演示）共用的打开/另存为浮层：目录列表（目录/文件图标
+// 区分 + 名字截断 + 滚动）+ [上级] + 文件名输入（Input 复用）+ 页脚
+// [打开|保存][取消]。列表区滚轮/键盘上下选、单击选中（文件回填文件名）、
+// 双击目录进入 / 双击文件确认。宿主经 weak relay 订阅确认/取消（三壳共用
+// 面板类；ShellDialog.shell 只认 EditorShell——relay 三族分置各壳文件，
+// relay→宿主 weak 不成环，ShellEventRelay 同族）。
+public class PickerInput : Input {
+    public weak FilePickerPanel panel;
+
+    public PickerInput(FilePickerPanel p) : base("") {
+        this.panel = p;
+        this.SetHint("文件名");
+    }
+
+    public override void OnKeyDown(RoutedEventArgs e) {
+        if (!e.handled) {
+            FilePickerPanel p = this.panel;
+            if (p != null) {
+                if (e.keyCode == 27) { e.Handle(); p.OnCancel(); return; }
+                if (e.keyCode == 13) { e.Handle(); p.OnConfirm(); return; }
+                if (e.keyCode == 38) { e.Handle(); p.ModelMove(0 - 1); return; }
+                if (e.keyCode == 40) { e.Handle(); p.ModelMove(1); return; }
+            }
+        }
+        base.OnKeyDown(e);
+    }
+}
+
+// 文件选择器浮层。模型状态机（FilePickerModel）与几何（本类）分离：
+// 确认路径 = model.resultPath（headless 探针直读）。
+public class FilePickerPanel : ShellDialog {
+    public FilePickerModel model;
+    public PickerInput nameInput;
+    // 确认/取消回调（宿主经 weak relay 订阅；null = 无宿主，确认直接关）。
+    public PickerDone Confirmed;
+    public PickerDone Cancelled;
+
+    // 列表几何（控件相对；PaintContent/OnContentDown 同源常量）。
+    int listY;
+    int listRowH;
+    int listRows;
+    int listFirst;      // 滚动首行
+    int dirBtnX;
+    int dirBtnW;
+    int dirBtnY;
+    int dirBtnH;
+    int nameY;
+    int nameInputX;
+    int nameInputW;
+    int errY;
+    int scrollW;
+    int rowIconX;
+    int rowTextX;
+
+    // 壳层对话框走主题色；错误行用固定警示红（文档面浅色惯例不适用）。
+    public int colError = 0xFFD13438;
+
+    public FilePickerPanel() : base("打开", 470, 380) {
+        this.pad = 12;
+        this.model = new FilePickerModel(0, "", "", "");
+        this.nameInput = new PickerInput(this);
+        this.listY = 54;
+        this.listRowH = 18;
+        this.listRows = 12;
+        this.dirBtnW = 52;
+        this.dirBtnH = 20;
+        this.dirBtnY = 26;
+        this.dirBtnX = this.pw - this.pad - this.dirBtnW;
+        this.nameY = 280;
+        this.nameInputX = this.pad + 56;
+        this.nameInputW = this.pw - this.pad - this.nameInputX;
+        this.errY = 314;
+        this.scrollW = 10;
+        this.rowIconX = 8;
+        this.rowTextX = 24;
+        this.confirmLabel = "打开";
+        this.cancelLabel = "取消";
+    }
+
+    public override string Kind() { return "FilePickerPanel"; }
+
+    // 打开（换模式/换目录/换种子名）：关闭其余浮层由宿主负责。
+    public void OpenFor(int mode, string filterExt, string seedDir,
+        string seedName, string title) {
+        this.title = title;
+        this.confirmLabel = mode == 1 ? "保存" : "打开";
+        this.model = new FilePickerModel(mode, filterExt, seedDir, seedName);
+        this.listFirst = 0;
+        this.visible = true;
+        this.nameInput.SetText(this.model.fileName);
+        this.nameInput.Focus();
+    }
+
+    // 过滤类型展示文本。
+    string FilterLabel() {
+        if (this.model.filterExt == null || this.model.filterExt == "") {
+            return "所有文件";
+        }
+        return this.model.filterExt.ToUpper() + " 文件";
+    }
+
+    // ---- 模型驱动（键盘/指针共用入口；headless 探针可直呼）----
+
+    // 列表上下移动（键盘；文件回填文件名缓冲随模型 SelectIndex）。
+    public void ModelMove(int delta) {
+        if (this.model.MoveSelect(delta)) {
+            this.EnsureVisible(this.model.selectedIndex);
+            App app = this.App;
+            if (app != null) {
+                this.nameInput.SetText(this.model.fileName);
+                app.RequestRedraw();
+            }
+        }
+    }
+
+    // 滚动钳制（listFirst ∈ [0, 条目数 − 可视行]）。
+    void ClampScroll() {
+        int max = this.model.EntryCount() - this.listRows;
+        if (max < 0) { max = 0; }
+        if (this.listFirst > max) { this.listFirst = max; }
+        if (this.listFirst < 0) { this.listFirst = 0; }
+    }
+
+    void EnsureVisible(int i) {
+        if (i < this.listFirst) { this.listFirst = i; }
+        if (i >= this.listFirst + this.listRows) {
+            this.listFirst = i - this.listRows + 1;
+        }
+        this.ClampScroll();
+    }
+
+    void ScrollRows(int rows) {
+        this.listFirst = this.listFirst + rows;
+        this.ClampScroll();
+    }
+
+    // 确认（页脚 [打开|保存] / 文件名框 Enter / 双击文件）：解析成功交宿主
+    // （宿主失败可留开——错误行反馈）；无宿主直接关。
+    public void OnConfirm() {
+        if (!this.model.Confirm()) { return; }
+        PickerDone done = this.Confirmed;
+        if (done != null) {
+            done(this.model.resultPath);
+        } else {
+            this.Close();
+        }
+    }
+
+    // 取消（页脚/Esc/关闭块统一收口：模型取消位 + 宿主回调）。
+    public override void OnCancel() {
+        this.Close();
+    }
+
+    // 关闭覆写：基类收口 + 模型取消位 + 宿主回调（× 关闭块同路径）。
+    public override void Close() {
+        bool was = this.visible;
+        base.Close();
+        if (was) {
+            this.model.Cancel();
+            PickerDone gone = this.Cancelled;
+            if (gone != null) { gone(""); }
+        }
+    }
+
+    // ---- 绘制 ----
+
+    // 立即宿主入口：基类画框架/页脚 + 本类摆文件名输入框。
+    public void Render(App app, int x, int y) {
+        base.Render(app, x, y);
+        this.nameInput.Render(app, x + this.nameInputX, y + this.nameY,
+            this.nameInputW, 26);
+    }
+
+    public override void PaintContent(App app) {
+        Canvas c = app.canvas;
+        Theme t = app.theme;
+        int x0 = this.bx;
+        int y0 = this.by;
+        int font = 12;
+        // 目录行：当前目录（左截断）+ 过滤类型（右）+ [上级] 按钮。
+        int dirTextW = this.dirBtnX - 8 - this.pad - 60;
+        c.DrawText(x0 + this.pad, y0 + 30,
+            this.FitLeft(this.model.currentDir, dirTextW, font),
+            t.textSecondary, font);
+        string fl = this.FilterLabel();
+        int flw = Canvas.MeasureText(fl, font);
+        c.DrawText(x0 + this.dirBtnX - 8 - flw, y0 + 30, fl, t.textDisabled, font);
+        c.FillRect(x0 + this.dirBtnX, y0 + this.dirBtnY, this.dirBtnW,
+            this.dirBtnH, t.bgPrimary);
+        c.DrawRect(x0 + this.dirBtnX, y0 + this.dirBtnY, this.dirBtnW,
+            this.dirBtnH, t.borderSecondary, 1);
+        c.DrawTextCentered(x0 + this.dirBtnX, y0 + this.dirBtnY, this.dirBtnW,
+            this.dirBtnH, "上级", t.textPrimary, font);
+        // 列表区（底 + 边框 + 裁剪行 + 滚动指示）。
+        int listH = this.listRows * this.listRowH;
+        c.FillRect(x0 + this.pad, y0 + this.listY, this.pw - this.pad * 2,
+            listH, t.bgPrimary);
+        c.DrawRect(x0 + this.pad, y0 + this.listY, this.pw - this.pad * 2,
+            listH, t.borderSecondary, 1);
+        int rowsX = x0 + this.pad;
+        int rowsW = this.pw - this.pad * 2 - this.scrollW;
+        c.PushClip(rowsX, y0 + this.listY, rowsW, listH);
+        int n = this.model.EntryCount();
+        for (int k = 0; k < this.listRows; k = k + 1) {
+            int i = this.listFirst + k;
+            if (i >= n) { break; }
+            FileEntry e = this.model.EntryAt(i);
+            if (e == null) { continue; }
+            int ry = y0 + this.listY + k * this.listRowH;
+            if (i == this.model.selectedIndex) {
+                c.FillRect(rowsX + 1, ry, rowsW - 2, this.listRowH, t.bgActive);
+            }
+            int fx = rowsX + this.rowIconX;
+            int iy = ry + (this.listRowH - 10) / 2;
+            if (e.isDir) {
+                // 目录：方框 + 提手（folder 线框）。
+                c.DrawRect(fx, iy + 2, 10, 8, t.textSecondary, 1);
+                c.DrawLine(fx, iy + 2, fx + 3, iy + 2, t.textSecondary, 1);
+            } else {
+                // 文件：竖长页面矩形 + 折角线。
+                c.DrawRect(fx + 1, iy, 8, 10, t.textSecondary, 1);
+                c.DrawLine(fx + 6, iy, fx + 6, iy + 3, t.textSecondary, 1);
+                c.DrawLine(fx + 6, iy + 3, fx + 9, iy + 3, t.textSecondary, 1);
+            }
+            int ty = Canvas.CenterTextY(ry, this.listRowH, font);
+            c.DrawText(rowsX + this.rowTextX, ty,
+                this.FitRight(e.name, rowsW - this.rowTextX - 4, font),
+                t.textPrimary, font);
+        }
+        c.PopClip();
+        // 滚动指示（只读视觉：thumb 随 listFirst 比例；v1 不抓拖——
+        // 键盘/滚轮/点击已覆盖，Office 拖 thumb v2）。
+        int trackX = x0 + this.pw - this.pad - this.scrollW;
+        c.FillRect(trackX, y0 + this.listY, this.scrollW, listH, t.bgSecondary);
+        if (n > this.listRows) {
+            int thumbH = listH * this.listRows / n;
+            if (thumbH < 12) { thumbH = 12; }
+            int maxFirst = n - this.listRows;
+            int thumbY = y0 + this.listY
+                + (listH - thumbH) * this.listFirst / maxFirst;
+            c.FillRect(trackX + 2, thumbY, this.scrollW - 4, thumbH,
+                t.borderPrimary);
+        }
+        // 文件名行。
+        c.DrawText(x0 + this.pad, y0 + this.nameY + 6, "文件名:",
+            t.textSecondary, font);
+        // 错误行（最近导航/解析反馈）。
+        if (this.model.lastError != null && this.model.lastError != "") {
+            c.DrawText(x0 + this.pad, y0 + this.errY,
+                this.FitRight(this.model.lastError, this.pw - this.pad * 2, font),
+                this.colError, font);
+        }
+    }
+
+    // 名字右截断（超宽按字节砍到码点边界 + "…"；码点级中文不劈半）。
+    string FitRight(string s, int maxPx, int font) {
+        if (s == null) { return ""; }
+        if (Canvas.MeasureText(s, font) <= maxPx) { return s; }
+        string ell = "…";
+        int budget = maxPx - Canvas.MeasureText(ell, font);
+        int i = 0;
+        int[] cp = new int[1];
+        while (i < s.Length) {
+            int used = Encoding.DecodeCodePoint(s, i, cp);
+            if (used <= 0) { break; }
+            int next = i + used;
+            if (Canvas.MeasureText(s.Substring(0, next), font) > budget) { break; }
+            i = next;
+        }
+        return s.Substring(0, i) + ell;
+    }
+
+    // 目录左截断（保尾部：路径看尾巴）。
+    string FitLeft(string s, int maxPx, int font) {
+        if (s == null) { return ""; }
+        if (Canvas.MeasureText(s, font) <= maxPx) { return s; }
+        string ell = "…";
+        int budget = maxPx - Canvas.MeasureText(ell, font);
+        int start = s.Length;
+        while (start > 0) {
+            start = start - 1;
+            while (start > 0 && ((s[start] & 255) >= 0x80
+                && (s[start] & 255) <= 0xBF)) {
+                start = start - 1;
+            }
+            if (Canvas.MeasureText(s.Substring(start), font) <= budget || start == 0) {
+                break;
+            }
+        }
+        return ell + s.Substring(start);
+    }
+
+    // ---- 指针 ----
+
+    // 列表行命中（控件相对；返回条目下标或 -1）。
+    public int ListRowAt(int lx, int ly) {
+        int rowsW = this.pw - this.pad * 2 - this.scrollW;
+        if (ly < this.listY || ly >= this.listY + this.listRows * this.listRowH) {
+            return 0 - 1;
+        }
+        if (lx < this.pad || lx >= this.pad + rowsW) { return 0 - 1; }
+        int i = this.listFirst + (ly - this.listY) / this.listRowH;
+        if (i >= this.model.EntryCount()) { return 0 - 1; }
+        return i;
+    }
+
+    // 上级按钮命中（控件相对）。
+    bool UpBtnAt(int lx, int ly) {
+        return lx >= this.dirBtnX && lx < this.dirBtnX + this.dirBtnW
+            && ly >= this.dirBtnY && ly < this.dirBtnY + this.dirBtnH;
+    }
+
+    public override void OnContentDown(int lx, int ly) {
+        if (this.UpBtnAt(lx, ly)) {
+            this.model.GoUp();
+            this.ClampScroll();
+            return;
+        }
+        int i = this.ListRowAt(lx, ly);
+        if (i >= 0) {
+            this.model.SelectIndex(i);
+            this.nameInput.SetText(this.model.fileName);
+        }
+    }
+
+    // 双击：目录进入 / 文件确认（Office 口径）。
+    public override void OnContentDouble(int lx, int ly) {
+        int i = this.ListRowAt(lx, ly);
+        if (i < 0) { return; }
+        FileEntry e = this.model.EntryAt(i);
+        if (e != null && e.isDir) {
+            this.model.EnterEntry(i);
+            this.ClampScroll();
+        } else {
+            this.OnConfirm();
+        }
+    }
+
+    public override void OnWheel(RoutedEventArgs e) {
+        App app = this.App;
+        if (app == null || e.handled) { return; }
+        e.Handle();
+        this.ScrollRows(e.delta > 0 ? 0 - 2 : 2);   // 正 delta = 上滚
+        app.RequestRedraw();
+    }
+}
+

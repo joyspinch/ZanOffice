@@ -64,6 +64,19 @@ public class GridControl : Control {
     public bool fillActive;
     public RangeRef fillPreview;
 
+    // W8 列宽/行高拖拽态：0 无 / 1 列宽（列头右缘）/ 2 行高（行头下缘）。
+    // sizeDragIdx = 目标列/行；sizeDragBase = 目标列左缘/行顶缘（控件相对）；
+    // sizeDragPx = 预览尺寸（拖拽中画预览线，释放一次提交进撤销域）。
+    public int sizeDrag;
+    public int sizeDragIdx;
+    int sizeDragBase;
+    public int sizeDragPx;
+    public const int EdgeHotPx = 3;      // 边界热区半宽
+    public const int MinColPx = 24;
+    public const int MaxColPx = 800;
+    public const int MinRowPx = 12;
+    public const int MaxRowPx = 400;
+
     public GridControl(GridModel m, EditorShell host) {
         this.InitControl("officegrid");
         this.model = m;
@@ -231,6 +244,89 @@ public class GridControl : Control {
         return -1;
     }
 
+    // ---- W8：列宽/行高拖拽（列头右缘/行头下缘 ±3px 热区）----
+
+    // 距边界热区判定（|lx − edgeX| ≤ EdgeHotPx）。
+    static bool EdgeNear(int v, int edgeX) {
+        int d = v - edgeX;
+        if (d < 0) { d = 0 - d; }
+        return d <= EdgeHotPx;
+    }
+
+    // 列头右缘边界命中：lx 距某列右缘 ±3px 内 → 返回该列（边界左侧列），
+    // 否则 -1。冻结列优先（与 ColLeftX 同源几何；被冻结块遮住的滚动区边界
+    // 不可命中）。double-click 落热区 = 自适应该列（Office 口径）。
+    public int ColEdgeAt(int lx) {
+        if (lx < headerW) { return 0 - 1; }
+        Sheet sheet = model.Sheet();
+        int fc = model.freezeCols;
+        int x = headerW;
+        for (int i = 0; i < fc; i = i + 1) {
+            x = x + GridMetrics.ColWidthPx(sheet, i);
+            if (EdgeNear(lx, x)) { return i; }
+        }
+        int frozen = x - headerW;
+        int x2 = headerW + frozen - model.firstColOff;
+        int col = model.firstCol;
+        int limit = headerW + BodyW() + EdgeHotPx;
+        while (col < Sheet.MaxCols && x2 <= limit) {
+            x2 = x2 + GridMetrics.ColWidthPx(sheet, col);
+            if (x2 >= headerW + frozen && EdgeNear(lx, x2)) { return col; }
+            col = col + 1;
+        }
+        return 0 - 1;
+    }
+
+    // 行头下缘边界命中：ly 距某行下缘 ±3px 内 → 返回该行，否则 -1。
+    public int RowEdgeAt(int ly) {
+        if (ly < headerH) { return 0 - 1; }
+        Sheet sheet = model.Sheet();
+        int fr = model.freezeRows;
+        int y = headerH;
+        for (int i = 0; i < fr; i = i + 1) {
+            y = y + GridMetrics.RowHeightPx(sheet, i);
+            if (EdgeNear(ly, y)) { return i; }
+        }
+        int frozen = y - headerH;
+        int y2 = headerH + frozen - model.firstRowOff;
+        int row = model.firstRow;
+        int limit = headerH + BodyH() + EdgeHotPx;
+        while (row < Sheet.MaxRows && y2 <= limit) {
+            y2 = y2 + GridMetrics.RowHeightPx(sheet, row);
+            if (y2 >= headerH + frozen && EdgeNear(ly, y2)) { return row; }
+            row = row + 1;
+        }
+        return 0 - 1;
+    }
+
+    // 拖拽提交（释放）：像素 → 字符/磅换算走命令层（一个撤销单元）。
+    // 与双击自适应同族——写 Sheet 列宽/行高，撤销还原。
+    public void CommitColWidth(int col, int px) {
+        if (px < MinColPx) { px = MinColPx; }
+        if (px > MaxColPx) { px = MaxColPx; }
+        double chars = GridMetrics.ColChars(px);
+        SetColumnWidthCommand cmd = new SetColumnWidthCommand(model.sheetId, col, 1, chars);
+        if (model.doc.history.Execute(model.doc.wb, cmd)) {
+            EditorShell sh = this.shell;
+            if (sh != null) { sh.statusText = "列 " + A1.ColumnName(col) + " 宽已调整为 "
+                + chars.ToString(); }
+            this.SyncShell();
+        }
+    }
+
+    public void CommitRowHeight(int row, int px) {
+        if (px < MinRowPx) { px = MinRowPx; }
+        if (px > MaxRowPx) { px = MaxRowPx; }
+        double points = GridMetrics.RowPoints(px);
+        SetRowHeightCommand cmd = new SetRowHeightCommand(model.sheetId, row, 1, points);
+        if (model.doc.history.Execute(model.doc.wb, cmd)) {
+            EditorShell sh = this.shell;
+            if (sh != null) { sh.statusText = "行 " + (row + 1).ToString() + " 高已调整为 "
+                + points.ToString() + " 磅"; }
+            this.SyncShell();
+        }
+    }
+
     // ---- 绘制 ----
 
     public override void OnPaint(App app) {
@@ -276,6 +372,15 @@ public class GridControl : Control {
 
         // 8) 滚动条（视图层：轨道 + thumb，状态单一事实源在 GridModel）。
         this.PaintScrollbars(app, c, sheet);
+
+        // 9) W8 列宽/行高拖拽预览线（压在滚动条之上，横贯头带 + 网格体）。
+        if (this.sizeDrag == 1) {
+            int px2 = bx + this.sizeDragBase + this.sizeDragPx;
+            c.DrawLine(px2, by, px2, by + bh, colSelBorder, 2);
+        } else if (this.sizeDrag == 2) {
+            int py2 = by + this.sizeDragBase + this.sizeDragPx;
+            c.DrawLine(bx, py2, bx + bw, py2, colSelBorder, 2);
+        }
     }
 
     // 滚动条：网格体右缘（垂直）/下缘（水平）themed 轨道 + thumb + 角块。
@@ -655,9 +760,25 @@ public class GridControl : Control {
         if (this.ScrollHit(lx, ly)) { return; }
         if (lx < headerW && ly < headerH) { return; }   // 全选角：v1 不处理
         if (ly < headerH && lx >= headerW) {
+            // W8：右缘热区 → 列宽拖拽；双击热区 = 自适应（保持既有口径，
+            // 且修正为"热区左列"——Office 双击列界自适应左列）。
+            int edgeCol = this.ColEdgeAt(lx);
+            if (e.isDoubleClick) {
+                this.AutoFitCol(edgeCol >= 0 ? edgeCol : this.ColAt(lx));
+                return;
+            }
+            if (edgeCol >= 0) {
+                Sheet sheetD = model.Sheet();
+                this.sizeDrag = 1;
+                this.sizeDragIdx = edgeCol;
+                this.sizeDragBase = headerW + this.ColLeftX(sheetD, edgeCol);
+                this.sizeDragPx = GridMetrics.ColWidthPx(sheetD, edgeCol);
+                app.CapturePointer(this);
+                app.RequestRedraw();
+                return;
+            }
             int col = this.ColAt(lx);
             if (col < 0) { return; }
-            if (e.isDoubleClick) { this.AutoFitCol(col); return; }
             dragCols = true;
             dragRows = false;
             dragging = true;
@@ -670,6 +791,18 @@ public class GridControl : Control {
             return;
         }
         if (lx < headerW && ly >= headerH) {
+            // W8：下缘热区 → 行高拖拽（行头无双击自适应，v1）。
+            int edgeRow = this.RowEdgeAt(ly);
+            if (edgeRow >= 0) {
+                Sheet sheetD = model.Sheet();
+                this.sizeDrag = 2;
+                this.sizeDragIdx = edgeRow;
+                this.sizeDragBase = headerH + this.RowTopY(sheetD, edgeRow);
+                this.sizeDragPx = GridMetrics.RowHeightPx(sheetD, edgeRow);
+                app.CapturePointer(this);
+                app.RequestRedraw();
+                return;
+            }
             int row = this.RowAt(ly);
             if (row < 0) { return; }
             dragRows = true;
@@ -707,6 +840,21 @@ public class GridControl : Control {
         if (app == null) { return; }
         int lx = e.x - bx;
         int ly = e.y - by;
+        // W8 列宽/行高拖拽：预览尺寸随指针（钳到上下限，实时预览线）。
+        if (this.sizeDrag == 1) {
+            this.sizeDragPx = lx - this.sizeDragBase;
+            if (this.sizeDragPx < MinColPx) { this.sizeDragPx = MinColPx; }
+            if (this.sizeDragPx > MaxColPx) { this.sizeDragPx = MaxColPx; }
+            app.RequestRedraw();
+            return;
+        }
+        if (this.sizeDrag == 2) {
+            this.sizeDragPx = ly - this.sizeDragBase;
+            if (this.sizeDragPx < MinRowPx) { this.sizeDragPx = MinRowPx; }
+            if (this.sizeDragPx > MaxRowPx) { this.sizeDragPx = MaxRowPx; }
+            app.RequestRedraw();
+            return;
+        }
         // W6b 滚动条 thumb 拖拽：按 thumb 位移线性映射到滚动位置。
         if (this.scrollDrag != 0) {
             this.DragThumb(lx, ly);
@@ -764,6 +912,17 @@ public class GridControl : Control {
 
     public override void OnPointerUp(RoutedEventArgs e) {
         App app = this.App;
+        // W8 列宽/行高拖拽结束：预览尺寸一次提交（命令进撤销域）。
+        if (this.sizeDrag != 0) {
+            int kind = this.sizeDrag;
+            int idx = this.sizeDragIdx;
+            int px = this.sizeDragPx;
+            this.sizeDrag = 0;
+            if (app != null) { app.ReleasePointerCapture(); }
+            if (kind == 1) { this.CommitColWidth(idx, px); }
+            else { this.CommitRowHeight(idx, px); }
+            return;
+        }
         // W6b 滚动条拖拽结束。
         if (this.scrollDrag != 0) {
             this.scrollDrag = 0;

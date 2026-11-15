@@ -1,0 +1,313 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+
+namespace Office.UI;
+
+// ---- W8 文件选择器：headless 模型（零 Gui 依赖）----
+//
+// 打开/另存为统一浮层的目录状态机：驱动器根列表 → 目录导航/上级 → 按
+// 扩展名过滤的文件列表 + 文件名输入缓冲 → 选中路径解析（相对/绝对）→
+// 确认/取消结果位。纯 headless（System.IO 直呼），w8 探针可独立驱动；
+// Gui 皮（FilePickerPanel : ShellDialog）在 Dialogs.zan，只消费本模型。
+//
+// 文件系统口径（stdlib 实证 2026-11-15）：
+//   Directory.GetFileNames/GetDirectories 返回**裸名**（不递归、含隐藏）；
+//   目录不存在时两者返回空表不抛——GoTo/Refresh 以 Directory.Exists 先判；
+//   Directory.GetRootsUtf8 = 盘符根列表（"C:/" 形态，POSIX 为 "/"）；
+//   Path.GetDirectoryName("C:/x") 给 "C:"（少分隔符的怪癖）——ParentOf
+//   归一成 "C:/"，根自身回 ""（驱动器层）。
+//
+// ARC 纪律：状态全部实例级（无包级 static）；model 无背向引用（面板强持
+// 模型，模型不回头），无环。
+
+// 目录条目：裸名 + 目录/文件分型（列表绘制与命中同源消费）。
+public class FileEntry {
+    public string name;
+    public bool isDir;
+
+    public FileEntry() {
+        this.name = "";
+        this.isDir = false;
+    }
+}
+
+// 选择器确认/取消回调（Gui 皮 → 宿主壳；宿主经 weak relay 订阅，
+// relay→宿主 weak 不成环——ShellEventRelay 同族）。
+public delegate void PickerDone(string path);
+
+// 文件选择器 headless 模型（打开/另存为两态共用）。
+// mode：0 = 打开（确认要求文件已存在）；1 = 保存（无扩展名按过滤器补全，
+// 已存在文件 v1 静默覆盖——Office 的覆盖确认 v2）。
+public class FilePickerModel {
+    public int mode;               // 0 打开 1 保存
+    public string filterExt;       // 过滤扩展名（"xlsx"/"docx"/"pptx"，无点；"" = 不过滤）
+    public string currentDir;      // 当前目录；"" = 驱动器层（条目 = 盘符根列表）
+    public List<FileEntry> entries;
+    public int selectedIndex;      // 列表高亮（-1 = 无）
+    public string fileName;        // 文件名输入缓冲（不含目录）
+    public string lastError;       // 最近错误（导航/路径解析；"" = 无）
+    public string resultPath;      // Confirm 成功后的路径
+    public bool confirmed;         // 结果位（headless 断言）
+    public bool cancelled;
+
+    public FilePickerModel(int mode, string filterExt, string seedDir,
+        string seedName) {
+        this.mode = mode;
+        this.filterExt = filterExt == null ? "" : filterExt;
+        this.entries = new List<FileEntry>();
+        this.selectedIndex = 0 - 1;
+        this.fileName = seedName == null ? "" : seedName;
+        this.lastError = "";
+        this.resultPath = "";
+        this.confirmed = false;
+        this.cancelled = false;
+        if (seedDir == null || seedDir == "") {
+            this.currentDir = Directory.GetCurrentDirectory();
+        } else {
+            this.currentDir = seedDir;
+        }
+        this.Refresh();
+    }
+
+    // 默认目录：文档路径非空 = 源文件所在目录（打开/另存为）；空 = 工作目录
+    // （新建）。路径解析失败回落工作目录。
+    public static string DefaultDirFor(string docPath) {
+        if (docPath != null && docPath != "") {
+            try {
+                string full = Path.GetFullPath(docPath);
+                string dir = FilePickerModel.ParentOf(full);
+                if (dir != "") { return dir; }
+            } catch (Exception) {
+                // GetFullPath 空路径/系统查询失败 → 回落工作目录
+            }
+        }
+        return Directory.GetCurrentDirectory();
+    }
+
+    // ---- 导航 ----
+
+    public bool IsDriveLevel() { return this.currentDir == ""; }
+
+    public int EntryCount() { return this.entries.Count; }
+
+    public FileEntry EntryAt(int i) {
+        if (i < 0 || i >= this.entries.Count) { return null; }
+        return this.entries[i];
+    }
+
+    // 重扫当前目录（目录不存在 → lastError + 空表，保持 currentDir）。
+    public bool Refresh() {
+        this.lastError = "";
+        this.entries = new List<FileEntry>();
+        if (this.currentDir == "") {
+            List<string> roots = Directory.GetRootsUtf8();
+            List<string> sorted = FilePickerModel.SortNames(roots);
+            for (int i = 0; i < sorted.Count; i = i + 1) {
+                FileEntry e = new FileEntry();
+                e.name = sorted[i];
+                e.isDir = true;
+                this.entries.Add(e);
+            }
+            return true;
+        }
+        if (!Directory.Exists(this.currentDir)) {
+            this.lastError = "目录不存在: " + this.currentDir;
+            return false;
+        }
+        List<string> dirs = FilePickerModel.SortNames(
+            Directory.GetDirectories(this.currentDir));
+        for (int i = 0; i < dirs.Count; i = i + 1) {
+            FileEntry d = new FileEntry();
+            d.name = dirs[i];
+            d.isDir = true;
+            this.entries.Add(d);
+        }
+        List<string> files = FilePickerModel.SortNames(
+            Directory.GetFileNames(this.currentDir));
+        for (int i = 0; i < files.Count; i = i + 1) {
+            if (!FilePickerModel.ExtMatches(files[i], this.filterExt)) { continue; }
+            FileEntry f = new FileEntry();
+            f.name = files[i];
+            f.isDir = false;
+            this.entries.Add(f);
+        }
+        return true;
+    }
+
+    // 进入目录（绝对或相对当前；"" = 驱动器层）。选中清零，文件名缓冲保留
+    // （Office 口径：导航不改已输入的名字）。
+    public bool GoTo(string dir) {
+        this.selectedIndex = 0 - 1;
+        this.currentDir = dir == null ? "" : dir;
+        return this.Refresh();
+    }
+
+    // 上级：驱动器层不动；盘符根 → 驱动器层。
+    public bool GoUp() {
+        if (this.currentDir == "") { return false; }
+        this.selectedIndex = 0 - 1;
+        this.currentDir = FilePickerModel.ParentOf(this.currentDir);
+        return this.Refresh();
+    }
+
+    // ---- 选择 ----
+
+    // 单击选中：文件回填文件名缓冲（Office 口径），目录只高亮。
+    public void SelectIndex(int i) {
+        if (i < 0 || i >= this.entries.Count) {
+            this.selectedIndex = 0 - 1;
+            return;
+        }
+        this.selectedIndex = i;
+        FileEntry e = this.entries[i];
+        if (e != null && !e.isDir) { this.fileName = e.name; }
+    }
+
+    // 键盘上下/滚轮步进（钳到端点）。返回是否移动。
+    public bool MoveSelect(int delta) {
+        int n = this.entries.Count;
+        if (n == 0) { return false; }
+        int i = this.selectedIndex + delta;
+        if (i < 0) { i = 0; }
+        if (i >= n) { i = n - 1; }
+        if (i == this.selectedIndex) { return false; }
+        this.SelectIndex(i);
+        return true;
+    }
+
+    // 双击：目录 → 进入；文件 → 选中（回填文件名）。目录进入失败给 lastError。
+    public bool EnterEntry(int i) {
+        if (i < 0 || i >= this.entries.Count) { return false; }
+        FileEntry e = this.entries[i];
+        if (e == null) { return false; }
+        if (e.isDir) {
+            return this.GoTo(FilePickerModel.ChildPath(this.currentDir, e.name));
+        }
+        this.selectedIndex = i;
+        this.fileName = e.name;
+        return true;
+    }
+
+    public void SetFileName(string s) {
+        this.fileName = s == null ? "" : s;
+    }
+
+    // ---- 路径解析与结果 ----
+
+    // 文件名缓冲 → 目标路径（相对当前目录解析；带分隔符的名字允许子路径）。
+    // 失败给 lastError 并返回 ""：空名 / 驱动器层未选目录 / 打开模式文件
+    // 不存在。保存模式：无扩展名按过滤器补全；已有扩展名原样保留。
+    public string ResolveTarget() {
+        string name = this.fileName == null ? "" : this.fileName.Trim();
+        if (name == "") {
+            this.lastError = "请输入文件名";
+            return "";
+        }
+        if (this.IsDriveLevel()) {
+            this.lastError = "请先选择目录";
+            return "";
+        }
+        string path = FilePickerModel.ChildPath(this.currentDir, name);
+        if (this.mode == 0) {
+            if (!File.Exists(path)) {
+                this.lastError = "文件不存在: " + path;
+                return "";
+            }
+        } else {
+            if (this.filterExt != "" && Path.GetExtension(path) == "") {
+                path = path + "." + this.filterExt;
+            }
+        }
+        this.lastError = "";
+        return path;
+    }
+
+    // 确认（页脚 [打开]/[保存] 或文件名框 Enter / 双击文件）：解析成功置
+    // resultPath/confirmed。返回是否成功（失败读 lastError）。
+    public bool Confirm() {
+        string path = this.ResolveTarget();
+        if (path == "") { return false; }
+        this.resultPath = path;
+        this.confirmed = true;
+        return true;
+    }
+
+    public void Cancel() {
+        this.cancelled = true;
+    }
+
+    // ---- 内部：路径/排序/过滤纯函数 ----
+
+    // 目录下子项路径（驱动器层直接返回裸名）。
+    public static string ChildPath(string dir, string name) {
+        if (dir == null || dir == "") { return name; }
+        return Path.Combine(dir, name);
+    }
+
+    // 父目录（stdlib GetDirectoryName 对 "C:/x" 给 "C:" 的怪癖在此归一；
+    // 盘符根/顶层 → "" = 驱动器层）。
+    public static string ParentOf(string dir) {
+        if (dir == null || dir == "") { return ""; }
+        if (FilePickerModel.IsDriveRoot(dir)) { return ""; }
+        string p = Path.GetDirectoryName(dir);
+        if (p == null || p == "" || p == dir) { return ""; }
+        if (p.EndsWith(":")) { return p + "/"; }
+        return p;
+    }
+
+    // 盘符根形态："/"、"C:/"、"C:"（两字盘符也当根，避免 GoUp 自环）。
+    public static bool IsDriveRoot(string dir) {
+        if (dir == "/") { return true; }
+        int n = dir.Length;
+        if (n == 2 && (dir[1] & 255) == 58) { return true; }
+        if (n == 3 && (dir[1] & 255) == 58 && FilePickerModel.IsSep(dir[2] & 255)) {
+            return true;
+        }
+        return false;
+    }
+
+    static bool IsSep(int c) { return c == 47 || c == 92; }
+
+    // 扩展名过滤："" 放行全部；否则名字以 "." + ext 结尾（大小写不敏感）。
+    public static bool ExtMatches(string name, string ext) {
+        if (ext == null || ext == "") { return true; }
+        if (name == null) { return false; }
+        string want = ext.ToLower();
+        if (name.Length <= want.Length + 1) { return false; }
+        if ((name[name.Length - want.Length - 1] & 255) != 46) { return false; }  // '.'
+        string tail = name.Substring(name.Length - want.Length).ToLower();
+        return tail == want;
+    }
+
+    // 名字排序（ASCII 大小写折叠，UTF-8 多字节按字节序 = 码点序）。
+    // List<T> 无 Sort（语言边界）——插入排序返回新表，不改入参。
+    public static List<string> SortNames(List<string> names) {
+        List<string> r = new List<string>();
+        for (int i = 0; i < names.Count; i = i + 1) {
+            string s = names[i];
+            int j = r.Count;
+            while (j > 0 && FilePickerModel.NameCompare(r[j - 1], s) > 0) {
+                j = j - 1;
+            }
+            r.Insert(j, s);
+        }
+        return r;
+    }
+
+    static int NameCompare(string a, string b) {
+        int la = a == null ? 0 : a.Length;
+        int lb = b == null ? 0 : b.Length;
+        int i = 0;
+        while (i < la && i < lb) {
+            int ca = a[i] & 255;
+            int cb = b[i] & 255;
+            if (ca >= 65 && ca <= 90) { ca = ca + 32; }
+            if (cb >= 65 && cb <= 90) { cb = cb + 32; }
+            if (ca != cb) { return ca < cb ? 0 - 1 : 1; }
+            i = i + 1;
+        }
+        if (la == lb) { return 0; }
+        return la < lb ? 0 - 1 : 1;
+    }
+}
