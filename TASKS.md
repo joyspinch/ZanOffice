@@ -36,16 +36,37 @@
   闸门：fp --roundtrip 全量 **38/38 PASS**（事实级）；COM 重开矩阵报 37/37 且无
   修复提示，但执行证据目录已被工作区清理，**当前不可复跑**，需在有 Excel 的机器上
   重跑补记
-- [ ] 未建模部件 pass-through（docx/pptx 未开工）：docx/pptx 写侧仍从模型重建整包，
-  打开带图片/页眉页脚/批注/母版/图表的真实文件再保存即丢失（W10b）：读侧保留
-  未建模 ZIP 部件 + 写侧透传 + [Content_Types]/rels 修补；每格式加 2~3 份语料，
-  闸门加"部件存在性+字节保真"事实类
+- [x] 未建模部件 pass-through（docx 已结单 2026-11-19，提交 7f328be；pptx 已结单
+  2026-11-19，提交见本波次）：读侧产 `DocxPackage`/`PptxPackage` 透传上下文（原包
+  字节 + 部件路径表 + 关系 id 映射 + 根命名空间属性），写侧置 package 走
+  "透传+剪贴"——建模部件在**原路径**重生成（关系 id 沿用原号）、未建模部件字节
+  原样回写、[Content_Types]/rels 增补合并（保原 id、丢悬空）；pptx 另有原文留存
+  通道（bodyPr/autofit/spLocks/几何调整/项目符号/域/段落尾格式等按 ECMA-376
+  schema 位插回）与根级未建模子元素分段（PptRawBuckets）。语料：docx
+  `tests/baseline/docx/com_synth_v1`、pptx `tests/baseline/pptx/ppt_synth_v1`
+  （`tools/mkcorpus` 合成，无外部程序）。闸门：`tests/gates/{docx,pptx}_gate.zan`
+  ——**判据不依赖 Office**（部件字节保真/内容不丢/关系闭合/内容类型覆盖/逐局部名
+  元素计数不减/模型往返/编辑流删页加页）。PPT 侧另修两处真缺陷：删页后原关系成
+  孤儿（建模型关系按模型引用表清理）、重建部件丢 bodyPr autofit 与 cNvSpPr
+  （补原文留存通道）
 - [ ] xlsx 语义降级项（reader 已知限制，随 W10 一并处理）：共享公式从属格偏移不翻译
   （编辑后重算对 shared-formula 文件语义不完整，缓存值读入正确）；theme 色降级为
   None（主题色文件颜色失真）；图案/渐变填充不支持（读取告警）
 
 ## 验证基线欠账
 
+- [ ] **闸门判据不得依赖 Office**（2026-11-19 决定）：跨平台/无 Office 机器必须能
+  复跑判据，故判据只断言**包级事实**（部件字节/关系闭合/内容类型/元素计数/模型
+  往返），语料用 Office-free 合成生成器（`tools/mkcorpus`）造并入库；COM/Office
+  只作**可选加分证据**，不进门禁。已落地 `tests/gates/README.md` 硬规矩三条。
+  `tools/gen_corpus_docx.ps1`（Word COM 语料生成）因挂模态对话框、留僵尸 WINWORD
+  进程而删除，语料已入库不再需要它
+- [ ] **构建环境阻塞（SDK 在途破损）**：`--auto-stdlib` 会把 SDK 的 `Zan.Industrial`
+  包一起拉进来，该包当前编译破损 → 本仓任何构建都被连累。可行口径：`--no-packages`
+  + 显式枚举 `.zan-packages/`（Zan.IO/Zan.Xml/Zan.Gui/Zan.Pdf）与 SDK 包
+  （Json/Net/Barcode/Security/Drawing/Globalization/Formats/Text/Diagnostics）；
+  源文件多时用 `@responsefile` 绕开 Windows 命令行长度限制（例：`build/*.rsp`）。
+  SDK 修好后可回归自动发现
 - [ ] 回归探针基线丢失（2026-11-16 00:00 事故）：`_scratch/` 与 `build/` 被整体
   清空（两者均不入库、不可恢复；agent 会话记录只存最终结论不含探针源码）。历史闸门
   探针（W3 109 / W5b 131 / W6b 228 / W7 154 / Dialog 46 / w7docs 288+65 / W2a 117+62 /
