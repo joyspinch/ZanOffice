@@ -454,23 +454,27 @@ void   RunCommand(string id)       // 菜单/工具栏统一入口 → DocComman
 - 多页：排版事实覆盖全部页，但**渲染与光标只画第一页**（v1 渲染边界，见下）。
 - 纯文本剪贴板（富文本缺口同表格窗体 M0-10）。
 
-## namespace Office.UI — 演示窗体（PresShell，W7b 骨架 / W12b 编辑接线）
+## namespace Office.UI — 演示窗体（PresShell，W7b 骨架 / W12b 编辑接线 / W13b 缩放·放映·真缩略图）
 
 消费 W7a 壳层（ShellMenuBar/ShellToolBar + PresMenus/PresCmd 菜单模型）+
 Zan.Pptx（PptxReader/PptInherit/Units）。W7b 为只读三栏渲染骨架；W12b 起
 接入 `PresEditModel`（headless）——画布选中/拖拽、双击文字键入、光标绘制、
-加页与形状增删、形状级剪贴与撤销。Gui 依赖收敛在 PresShell.zan 单文件，
-编辑语义全部在 headless 模型/命令中心（探针可直构）。
+加页与形状增删、形状级剪贴与撤销；W13b 起接入 `PresViewModel`（headless）——
+缩放档位/滚动钳制、放映状态机、放映方式设置，并落真缩略图（每页形状清单）。
+Gui 依赖收敛在 PresShell.zan 单文件，编辑/视图语义全部在 headless 模型/命令
+中心（探针可直构）。
 
 | 类型 | 形态 | 职责 |
 |---|---|---|
 | `PresDocState` | class（headless，探针可直构） | 演示状态：pres（失败回落空 16:9 一页）+ loadOk/loadError/filePath；活动页/选中/文本编辑态归 `PresEditModel` |
 | `PresEditModel` | class（headless，PresEdit.zan） | 编辑模型：活动页/选中形状/文本光标（段序+码点）+ 加删页/插文本框与形状/移动/删除/形状剪贴/撤销重做（快照式，连续键入合并一个撤销单位）；`dirty` 标记未保存 |
-| `PresCommander` | class（headless） | 演示窗体命令中心：`Run(state, id)` 中央分发；`menus` 字段供占位反馈取标签；`edit` 字段指向当前编辑模型（撤销/剪贴/加页/插形状） |
+| `PresViewModel` | class（headless，PresView.zan） | 视图模型：缩放档位（适应窗口 / 10..400% 档位表）+ 滚动偏移与钳制 + 放映状态机（放映中/结束画面/起始页/末页）+ 放映方式（范围/循环/单击换片/定时换片间隔）；`PresCommander.view` 与 `PresShell.view` 共用同一实例 |
+| `PresCommander` | class（headless） | 演示窗体命令中心：`Run(state, id)` 中央分发；`menus` 字段供占位反馈取标签；`edit` 字段指向当前编辑模型；`view` 字段指向视图模型（缩放/放映语义落 `PresViewModel`） |
 | `PresShapeView` | class（headless） | 形状渲染事实：shapeIdx（slide.shapes 下标，命中/选中回指）+ kind（0 矩形/1 椭圆/2 线/3 其它→矩形近似）+ x/y/w/h（画布相对 px）+ texts（txBody 每段一行）+ fontPx（sz 缺省 18pt）+ anchor |
-| `PresLayout` | static class（headless） | 几何纯函数：`FitCanvas`（幻灯片 EMU → 区域内等比居中矩形，零/负页面回落 16:9）/ `ShapeViews`（`PptInherit.EffectiveXfrm/EffectiveTextBody` 唯一入口 → EMU 等比映射 px；不可定位形状跳过；`Units.RoundHalfUp` 取整）/ `KindOf`（prstGeom → 分型） |
+| `PresLayout` | static class（headless） | 几何纯函数：`FitCanvas`（幻灯片 EMU → 区域内等比居中矩形，零/负页面回落 16:9）/ `ShapeViews`（`PptInherit.EffectiveXfrm/EffectiveTextBody` 唯一入口 → EMU 等比映射 px；不可定位形状跳过；`Units.RoundHalfUp` 取整；字号下限可调——缩略图用小下限）/ `KindOf`（prstGeom → 分型） |
+| `PresShowSetupPanel` | class（Gui，ShellDialog 子类） | 设置放映方式浮层：放映范围（全部/从当前幻灯片）+ 换片方式（手动/定时，间隔 1..600s 可调）+ 循环放映 + 单击换片；工作副本，确认时写回 `PresViewModel` |
 | `PresShellSink` | relay（weak） | 控件 → 宿主 weak 转发 |
-| `PresShell : Control` | 借根外壳 | 菜单条/工具条/左缩略图栏/中央幻灯片画布/右属性栏/状态栏；`Frame(app)`；`RunCommand(id)`；`LoadFile(path)`/`ActiveSlide()`/`SelectSlide(index)`；W12b 画布指针与键盘路由（见下） |
+| `PresShell : Control` | 借根外壳 | 菜单条/工具条/左缩略图栏/中央幻灯片画布/右属性栏/状态栏；`Frame(app)`；`RunCommand(id)`；`LoadFile(path)`/`ActiveSlide()`/`SelectSlide(index)`；W12b 画布指针与键盘路由；W13b 缩放/滚轮/放映态/真缩略图（见下） |
 
 ```
 // PresShell 关键签名（W12b 增补）
@@ -499,9 +503,44 @@ string imeError                    // Ime.SetCaret 失败诊断（不影响编�
 //   光标绘制用 Canvas.MeasureText 前缀宽度；驱动缺失（返回 -1）时按
 //   ASCII 0.55 字宽/其余 1.0 字宽估算，光标不失效。
 //   选中框 = 蓝框 + 8 控制点；右属性栏显示选中类型/位置/尺寸/文本光标（非占位）。
-//   缩略图 = "第 N 页"占位块列表（块宽高比随页面设置；点击切页）。
+//   缩略图 = 真缩略图（W13b：每页形状清单缩放绘制；文字按行画灰条示意——
+//             缩略图尺度文字不可读；缓存随文档变更失效重算）。
 //   文档面恒浅色（W3 口径）；右侧属性栏/状态栏走 app 主题。
+
+// W13b 缩放 / 放映 / 浮层：
+PresViewModel view                    // 视图模型（与 commands.view 同一实例）
+void   SetCanvas(int x,int y,int w,int h)  // 画布区几何注入（缩放几何的基准）
+void   UpdateZoomGeometry()           // 按当前缩放口径重算画布内幻灯片矩形
+List<List<PresShapeView>> ThumbCache() // 每页缩略图形状清单（缓存，文档变更失效）
+void   InvalidateThumbs()             // 缩略图缓存失效（编辑动作后调用）
+bool   AdvanceShow()                  // 放映换页（下一张；末页无循环 → 结束画面）
+void   ShowShowSetup()                // 打开设置放映方式浮层
+void   ApplyShowSetup(bool rangeAll, bool timed, int intervalSec,
+                       bool loop, bool clickAdvance)  // 浮层确认写回视图模型
+Slide  ViewSlide()                    // 当前渲染页（放映态=放映页，否则活动页）
 ```
+
+### W13b 缩放 / 放映 / 真缩略图口径
+
+- **缩放**：`zoomFit=true` = 适应窗口（等比铺满画布区，默认口径）；否则按
+  `zoomPct`（档位 10/25/50/75/100/125/150/200/300/400，Ctrl+滚轮、菜单
+  放大/缩小、Ctrl+= / Ctrl+- / Ctrl+0 走档）。**100% = 96dpi 下 1px = 9525 EMU**
+  （16:9 演示 12192000 EMU = 1280px 宽）。幻灯片大于视口时普通滚轮滚动
+  （Shift+滚轮横向），偏移相对居中位置，钳制在 ±(幻灯片−视口)/2；形状与字号
+  随幻灯片像素宽同比例变（`PresLayout.ShapeViews` 以 cw 派生字号）。
+- **放映**：菜单「放映 → 从头开始/从当前开始」或 F5 / Shift+F5 起放映（放映范围
+  设为"从当前幻灯片"时 F5 也从当前页起）；放映态整窗黑底 + 等比白页，隐藏菜单/
+  工具条/缩略图/属性栏/状态栏。键位：Esc 退出、←/↑/PageUp 上一页、→/↓/PageDown/
+  空格下一页、Home/End 首末页；单击换片（可关）；末页无循环 → 结束画面（单击或
+  Esc 退出）。「视图 → 普通视图」退出放映。
+- **定时换片**：设置放映方式里选"定时"并给间隔（1..600 秒）。Zan.Gui 无 Timer
+  类——用动画帧当定时器（`App.RequestAnimationFrame` 到期触发一帧，帧内比对
+  `Window.GetTickMs()` 单调钟），到点自动换页。
+- **设置放映方式**：`PresShowSetupPanel`（ShellDialog 子类）——放映范围（全部/
+  从当前幻灯片）、换片方式（手动/定时+间隔 −/+）、循环放映、单击换片；面板改
+  工作副本，确认才写回 `PresViewModel`（取消不生效）。
+- **真缩略图**：左栏每页一份形状清单（`ThumbCache`），按缩略图尺寸等比缩放
+  绘制（形状描边 + 文字行灰条）；缓存按"文档变更 / 缩略图尺寸变化"失效重算。
 
 ### PresShell 能力映射表（PPT 惯例七菜单；W12b 后）
 
@@ -518,13 +557,13 @@ string imeError                    // Ime.SetCaret 失败诊断（不影响编�
 | 插入(I) | 图片/表格/图表 | pres.insert.picture/table/chart | **占位** | 图片引用/表格/图表模型未建（TODO） |
 | 设计(D) | 主题/页面设置 | pres.design.theme/pagesetup | **占位** | 主题/页面设置模型未建（TODO） |
 | 切换(T) | 切换效果/声音 | pres.trans.effect/sound | **占位** | 切换动画未建（TODO） |
-| 放映(S) | 从头开始/从当前开始/设置放映方式 | pres.show.begin/current/setup | **占位** | 放映引擎未建（TODO；状态栏恒显"放映: 未实现（占位）"） |
-| 视图(V) | 普通视图 | pres.view.normal | **占位** | v1 只有普通视图（TODO：排序视图/母版视图） |
-| 视图(V) | 缩放 | view.zoom | **占位** | 缩放模型未建 |
+| 放映(S) | 从头开始（F5）/从当前开始（Shift+F5）/设置放映方式 | pres.show.begin/current/setup | 已接（W13b） | `PresCommander.StartShow` → `PresViewModel.StartShow`（范围=从当前时 F5 也从当前页起）；设置放映方式 = `PresShowSetupPanel` 浮层（overlay=6） |
+| 视图(V) | 普通视图 | pres.view.normal | 已接（W13b） | 退出放映（`PresViewModel.EndShow`）；排序视图/母版视图仍待建 |
+| 视图(V) | 放大/缩小/适应窗口 | pres.view.zoomin/zoomout/zoomfit | 已接（W13b） | `PresViewModel` 缩放档位（10..400% / 适应窗口）+ 画布几何重算 |
 | 工具栏 | 新建/打开/保存 | file.new/open/save | 已接 | 同菜单 |
 | 工具栏 | 撤销/重做 | edit.undo/redo | 已接（W12b） | 同开始菜单 |
 | 工具栏 | 新建幻灯片/文本框/形状 | pres.start.* | 已接（W12b） | 同开始菜单（文本框插入后焦点交画布） |
-| 工具栏 | 放映 | pres.show.begin | **占位** | 同放映菜单 |
+| 工具栏 | 放映 | pres.show.begin | 已接（W13b） | 同放映菜单（从头开始） |
 
 ### W7b 壳层消费增补（ShellMenu.zan / ShellWidgets.zan 最小增量）
 
@@ -624,12 +663,18 @@ string imeError                    // Ime.SetCaret 失败诊断（不影响编�
     已设 sz 的 run 且整形状同字号（逐 run 混排 v1 不做）；anchor 只做
     t/ctr/b 粗定位（无 m/锚点计算）；图片形状（PptPicture）v1 只画矩形框
     （不解码媒体字节）。
-  - 缩略图 v1 无滚动（页数超出可视高度截断）、无拖拽重排；切页点击为唯一
-    交互。
+  - 缩略图无滚动（页数超出可视高度截断）、无拖拽重排；切页点击为唯一
+    交互。缩略图内容 = 形状描边 + 文字行灰条（W13b 真缩略图：按缩略图尺寸
+    等比缩放；文字在缩略图尺度不可读，改画灰条示意；图片形状仍只画框）。
   - 演示窗体撤销域/形状剪贴/加页/插文本框与形状已接（W12b，PresEditModel；
-  连续键入合并一个撤销单位）。遗留：图片/表格/图表插入、主题/页面设置、
-  切换/放映、缩放、查找替换、对话框（菜单仍灰显 + "未实现"反馈）；系统
-  剪贴板仍为纯文本，形状剪贴为模型内快照（M0-10 口径）。
+    连续键入合并一个撤销单位）。遗留：图片/表格/图表插入、主题/页面设置、
+    切换效果/声音、查找替换、母版编辑、文本框自动排版（菜单仍灰显 + "未实现"
+    反馈）；系统剪贴板仍为纯文本，形状剪贴为模型内快照（M0-10 口径）。
+  - 缩放/放映已接（W13b，PresViewModel）：缩放档位 10..400% + 适应窗口，
+    100% = 96dpi 下 1px = 9525 EMU；放映态整窗黑底 + 等比白页，F5/Shift+F5
+    起放映，Esc/方向/空格/Home/End 换页，单击换片可关，定时换片用动画帧当
+    定时器（Zan.Gui 无 Timer 类）。遗留：换页动画/切换效果、放映时演讲者
+    备注视图、放映时不隐藏系统任务栏（窗口内整窗覆盖口径）。
 - 演示窗体已接键盘路由（W12b：WM_CHAR/OnTextInput 键入、方向/Home/End/
   退格/Delete/回车/Esc、Ctrl+Z/Y/C/X/V/S；新建文本框后焦点交画布）。文字
   窗体键盘路由见 W12。

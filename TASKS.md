@@ -81,6 +81,15 @@
   （Json/Net/Barcode/Security/Drawing/Globalization/Formats/Text/Diagnostics）；
   源文件多时用 `@responsefile` 绕开 Windows 命令行长度限制（例：`build/*.rsp`）。
   SDK 修好后可回归自动发现
+- [ ] **已装 Gui 包与新编译器 ABI 不一致（2026-11-19 实证）**：zanc 于 2026-11-19
+  03:05 重建后，内嵌资源 ABI 由 `zan_embed_list`（返回 string）改为
+  `zan_embed_list_alloc`（返回 nint）；而 `.zan-packages/Zan.Gui`（11-14 安装版）
+  仍自带旧 extern → **凡链接 Gui 的可执行文件都报 undefined symbol
+  `zan_embed_list`**（纯库目标 `--emit-lib` 不受影响，故 UI 编译检查看不出）。
+  临时处置：按上游 11-18 版把已装包两处改为 `File.zan_embed_list(...)`
+  （`Gui/Media/IconSvgData.zan`、`Gui/Styling/Skin.zan`——已装目录不入库）。
+  正式处置：`zan pkg_install` 刷新到含新 ABI 的 Gui 版本；上游包树当前在途
+  （缺 SelectBox/Upload/EventKind 等文件），不能直接整树覆盖
 - [ ] 回归探针基线丢失（2026-11-16 00:00 事故）：`_scratch/` 与 `build/` 被整体
   清空（两者均不入库、不可恢复；agent 会话记录只存最终结论不含探针源码）。历史闸门
   探针（W3 109 / W5b 131 / W6b 228 / W7 154 / Dialog 46 / w7docs 288+65 / W2a 117+62 /
@@ -169,8 +178,18 @@ autoMinus 关闭按负节语义（`[>0]"pos";0.00` + -1234.5 → "1234.50"），
   布局码点两套空间经 `LayoutCpOf`/`ModelCpOf` 精确换算（段内软换行占位不丢）。
   探针：headless 模型 71/71 + Gui 接线 65/65；W8 两闸门 89/89、57/57 不回退
 - [ ] 演示窗体剩余项：图片/表格/图表插入、主题/页面设置、切换效果/声音、
-  放映（含设置放映方式）、缩放、查找替换、母版编辑、真缩略图（现为第 N 页
-  占位块）、文本框自动排版
+  查找替换、母版编辑、文本框自动排版（**放映（含设置放映方式）/缩放/真缩略图
+  已结单 2026-11-19，见下**）
+- [x] 演示窗体放映/缩放/真缩略图（结单 2026-11-19，W13b）：headless
+  `PresViewModel`（缩放档位 10..400%/适应窗口、滚动钳制、放映状态机、放映
+  方式）+ `PresCommander` 接线（pres.show.begin/current/setup、pres.view.normal/
+  zoomin/zoomout/zoomfit）+ `PresShell` 渲染（放映态整窗黑底+等比白页、Esc/方向/
+  空格/Home/End 换页、单击换片可关、末页结束画面、F5/Shift+F5、定时换片用
+  动画帧当定时器——Zan.Gui 无 Timer）+ `PresShowSetupPanel` 浮层（范围/循环/
+  单击换片/定时间隔）+ 真缩略图（每页形状清单缩放绘制，文档变更失效重算）。
+  探针 `_scratch/w13b/pres_view.zan` 72/72 + `pres_view_gui.zan` 69/69；
+  W12b 演示 118/79、W12 文字 71/65、W8 89/57 全不回退；泄漏零报告；UI 包
+  1082 文件编译通过；`OfficeSmoke` 应用可编可跑（实窗放映/缩放手感待用户验收）
 - [ ] 表格功能补齐（W12c）：行高/列宽菜单接线（拖拽已由 W8 结单）、排序、缩放
 - [ ] 文字窗体剩余编辑项：图片/表格/页码插入、样式应用、查找替换、页面设置、
   引用（目录/脚注）、拼写检查、多页渲染与翻页（v1 只渲染第一页）

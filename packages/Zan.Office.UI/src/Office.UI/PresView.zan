@@ -1,0 +1,220 @@
+using System;
+using System.Collections.Generic;
+
+namespace Office.UI;
+
+// 演示窗体视图状态（W13b，headless 纯模型——缩放 / 放映 / 放映方式）。
+//
+// 与 Gui 解耦：状态迁移全是纯函数/纯字段，探针可直构断言（不进窗口），
+// PresShell 只负责把状态画出来。命令语义落在 PresCommander（同样 headless）。
+//
+// 缩放口径：
+//   - zoomFit=true：适应窗口（幻灯片等比铺满画布区，默认口径——与旧行为同）；
+//   - zoomFit=false：按 zoomPct 画，100% = 96dpi 下 1px = 9525 EMU
+//     （16:9 演示 12192000 EMU = 1280px）；幻灯片大于视口时可滚动（scrollX/Y，
+//     相对居中位置的偏移，钳制在 ±(幻灯片-视口)/2）。
+//
+// 放映口径（PPT 惯例）：
+//   - 从头开始（F5）/ 从当前开始（Shift+F5）；Esc 退出；←/→/空格/PageUp/PageDown
+//     换页；Home/End 首末页；单击换片（可关）；到末页后按"循环放映"决定回到
+//     开头还是显示结束画面。
+public class PresViewModel {
+    // ---- 缩放 ----
+    public bool zoomFit;          // true = 适应窗口；false = 按 zoomPct
+    public int zoomPct;           // 10..400（zoomFit=false 时生效）
+    public int scrollX;           // 视图偏移 px（相对居中位置）
+    public int scrollY;
+    // ---- 放映 ----
+    public bool showMode;         // 放映中
+    public bool showEnd;          // 放映结束画面
+    public int showIndex;         // 当前放映页下标
+    public int showStart;         // 放映起始页下标
+    public int showLast;          // 放映末页下标
+    // ---- 放映方式（设置放映方式浮层）----
+    public bool showRangeAll;     // true = 从头开始；false = 从当前页开始
+    public bool showLoop;         // 循环放映
+    public bool showClickAdvance; // 鼠标单击换片
+    public bool showTimed;        // true = 定时换片（false = 手动换片）
+    public int showIntervalMs;    // 定时换片间隔（毫秒；默认 5000）
+
+    // 缩放档位（PPT 口径：fit ↔ 100% 相邻——从 fit 放大到 100%，缩小到 75%）。
+    private static int[] Steps = PresViewModel.MakeSteps();
+
+    private static int[] MakeSteps() {
+        int[] a = new int[10];
+        a[0] = 10; a[1] = 25; a[2] = 50; a[3] = 75; a[4] = 100;
+        a[5] = 125; a[6] = 150; a[7] = 200; a[8] = 300; a[9] = 400;
+        return a;
+    }
+
+    public PresViewModel() {
+        this.zoomFit = true;
+        this.zoomPct = 100;
+        this.scrollX = 0;
+        this.scrollY = 0;
+        this.showMode = false;
+        this.showEnd = false;
+        this.showIndex = 0;
+        this.showStart = 0;
+        this.showLast = 0;
+        this.showRangeAll = true;
+        this.showLoop = false;
+        this.showClickAdvance = true;
+        this.showTimed = false;
+        this.showIntervalMs = 5000;
+    }
+
+    // ---- 缩放 ----
+
+    // 设定百分比（10..400 钳制；离开适应窗口态）。
+    public void SetZoom(int pct) {
+        if (pct < 10) { pct = 10; }
+        if (pct > 400) { pct = 400; }
+        this.zoomPct = pct;
+        this.zoomFit = false;
+    }
+
+    // 放大一档（适应窗口 → 100%）。
+    public void ZoomIn() {
+        if (this.zoomFit) { this.SetZoom(100); return; }
+        for (int i = 0; i < PresViewModel.Steps.Length; i = i + 1) {
+            if (PresViewModel.Steps[i] > this.zoomPct) {
+                this.SetZoom(PresViewModel.Steps[i]);
+                return;
+            }
+        }
+        this.SetZoom(400);
+    }
+
+    // 缩小一档（适应窗口 → 75%）。
+    public void ZoomOut() {
+        if (this.zoomFit) { this.SetZoom(75); return; }
+        for (int i = PresViewModel.Steps.Length - 1; i >= 0; i = i - 1) {
+            if (PresViewModel.Steps[i] < this.zoomPct) {
+                this.SetZoom(PresViewModel.Steps[i]);
+                return;
+            }
+        }
+        this.SetZoom(10);
+    }
+
+    // 适应窗口（回默认口径，滚动归零）。
+    public void ZoomFit() {
+        this.zoomFit = true;
+        this.scrollX = 0;
+        this.scrollY = 0;
+    }
+
+    // 缩放标签（状态栏显示）。
+    public string ZoomLabel() {
+        if (this.zoomFit) { return "适应窗口"; }
+        return this.zoomPct.ToString() + "%";
+    }
+
+    // 滚动钳制：幻灯片小于视口 → 归零（居中）；否则偏移限 ±(差值/2)。
+    public void ClampScroll(int slideW, int slideH, int viewW, int viewH) {
+        int maxX = 0;
+        int maxY = 0;
+        if (slideW > viewW) { maxX = (slideW - viewW) / 2; }
+        if (slideH > viewH) { maxY = (slideH - viewH) / 2; }
+        if (this.scrollX > maxX) { this.scrollX = maxX; }
+        if (this.scrollX < 0 - maxX) { this.scrollX = 0 - maxX; }
+        if (this.scrollY > maxY) { this.scrollY = maxY; }
+        if (this.scrollY < 0 - maxY) { this.scrollY = 0 - maxY; }
+    }
+
+    // ---- 放映 ----
+
+    // 开始放映。fromCurrent=true 从当前页开始，否则从第一页。
+    // 返回 false = 没有可放映的页（空演示）。
+    public bool StartShow(int currentIndex, int slideCount, bool fromCurrent) {
+        if (slideCount <= 0) { return false; }
+        int start = 0;
+        if (fromCurrent && currentIndex >= 0 && currentIndex < slideCount) {
+            start = currentIndex;
+        }
+        this.showMode = true;
+        this.showEnd = false;
+        this.showStart = start;
+        this.showLast = slideCount - 1;
+        this.showIndex = start;
+        return true;
+    }
+
+    // 下一页。返回 false = 到末页且未开循环（此时进结束画面）。
+    public bool ShowNext() {
+        if (!this.showMode) { return false; }
+        if (this.showEnd) {
+            if (this.showLoop) {
+                this.showEnd = false;
+                this.showIndex = this.showStart;
+                return true;
+            }
+            return false;
+        }
+        if (this.showIndex < this.showLast) {
+            this.showIndex = this.showIndex + 1;
+            return true;
+        }
+        if (this.showLoop) {
+            this.showIndex = this.showStart;
+            return true;
+        }
+        this.showEnd = true;
+        return false;
+    }
+
+    // 上一页。返回 false = 已在首页且未开循环。
+    public bool ShowPrev() {
+        if (!this.showMode) { return false; }
+        if (this.showEnd) { this.showEnd = false; return true; }
+        if (this.showIndex > this.showStart) {
+            this.showIndex = this.showIndex - 1;
+            return true;
+        }
+        if (this.showLoop) {
+            this.showIndex = this.showLast;
+            return true;
+        }
+        return false;
+    }
+
+    // 首页 / 末页。
+    public void ShowFirst() {
+        if (!this.showMode) { return; }
+        this.showEnd = false;
+        this.showIndex = this.showStart;
+    }
+
+    public void ShowLast() {
+        if (!this.showMode) { return; }
+        this.showEnd = false;
+        this.showIndex = this.showLast;
+    }
+
+    // 退出放映（回编辑视图）。
+    public void EndShow() {
+        this.showMode = false;
+        this.showEnd = false;
+    }
+
+    // 定时换片间隔（毫秒；1s..10min 钳制）。
+    public void SetIntervalMs(int ms) {
+        if (ms < 1000) { ms = 1000; }
+        if (ms > 600000) { ms = 600000; }
+        this.showIntervalMs = ms;
+    }
+
+    // 定时换片间隔（秒；浮点→整数秒，UI 展示用）。
+    public int IntervalSeconds() {
+        return (this.showIntervalMs + 500) / 1000;
+    }
+
+    // 放映状态标签（状态栏显示）。
+    public string ShowLabel() {
+        if (!this.showMode) { return "未放映"; }
+        if (this.showEnd) { return "放映结束"; }
+        return "放映中 " + (this.showIndex + 1).ToString() + "/"
+            + (this.showLast + 1).ToString();
+    }
+}
