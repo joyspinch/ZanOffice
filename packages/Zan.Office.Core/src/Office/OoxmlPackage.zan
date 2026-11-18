@@ -1,0 +1,342 @@
+using System;
+using System.IO.Compression;
+using System.Text;
+using System.Xml;
+
+namespace Office;
+
+// OOXML 包关系条目（rels 解析产物；xlsx/docx/pptx 三格式通用）。
+// target 已去前导 "/"（包根绝对形归一）；tail 是类型 URI 末段
+// （…/relationships/worksheet → worksheet）。
+public class OoxmlRelEntry {
+    public string id;
+    public string type;
+    public string target;
+    public string mode;      // TargetMode；内部关系为 ""
+    public string tail;
+
+    public OoxmlRelEntry(string id, string type, string target, string mode) {
+        this.id = id;
+        this.type = type;
+        this.target = target;
+        this.mode = mode;
+        this.tail = OoxmlPackage.TypeTail(type);
+    }
+}
+
+// OOXML 包上下文：原归档字节 + 条目表 + 通用部件/关系/内容类型工具。
+//
+// 用途：保真 pass-through 的公共底座——读侧把原 zip 字节与条目表挂进包上下文，
+// 写侧据此把"未建模部件"字节原样写回，并对 [Content_Types].xml 与 rels 做增补合并。
+// 格式专属的部件路径（workbook / document / presentation）与模型绑定由各格式包自己补
+// （见 XlsxPackage / DocxPackage / PptxPackage）。
+//
+// 边界：只读原字节、不改模型；不持有模型对象（无环，ARC 安全）。
+public class OoxmlPackage {
+    // 原归档字节（与读侧共享引用，不拷贝）。
+    public byte[] zipData;
+    // Zip.Read 的条目表（数据未加载）。
+    public List<ZipEntry> zipEntries;
+    // 内容类型表与根关系表路径（OOXML 规范固定名）。
+    public string contentTypesPath;
+    public string rootRelsPath;
+
+    public OoxmlPackage() {
+        this.zipData = null;
+        this.zipEntries = null;
+        this.contentTypesPath = "[Content_Types].xml";
+        this.rootRelsPath = "_rels/.rels";
+    }
+
+    // ---- 原字节读取 ----
+
+    public bool HasPart(string name) {
+        if (this.zipEntries == null || name == null || name.Length == 0) { return false; }
+        for (int i = 0; i < this.zipEntries.Count; i = i + 1) {
+            ZipEntry e = this.zipEntries[i];
+            if (!e.isDirectory && e.name == name) { return true; }
+        }
+        return false;
+    }
+
+    // 解压一个部件；缺/损坏给 null（不抛）。
+    public byte[] PartBytes(string name) {
+        if (this.zipData == null || this.zipEntries == null || name == null || name.Length == 0) { return null; }
+        for (int i = 0; i < this.zipEntries.Count; i = i + 1) {
+            ZipEntry e = this.zipEntries[i];
+            if (!e.isDirectory && e.name == name) { return Zip.Extract(this.zipData, e); }
+        }
+        return null;
+    }
+
+    // ---- 路径工具 ----
+
+    // 取目录段（含结尾斜杠；无目录给 ""）。
+    public static string DirName(string path) {
+        int slash = path.LastIndexOf("/");
+        if (slash < 0) { return ""; }
+        return path.Substring(0, slash + 1);
+    }
+
+    // 取文件名段。
+    public static string BaseName(string path) {
+        int slash = path.LastIndexOf("/");
+        if (slash < 0) { return path; }
+        return path.Substring(slash + 1);
+    }
+
+    // 部件名 → 其 _rels 部件名（"word/document.xml" →
+    // "word/_rels/document.xml.rels"）。
+    public static string RelsPathFor(string partPath) {
+        return OoxmlPackage.DirName(partPath) + "_rels/" + OoxmlPackage.BaseName(partPath) + ".rels";
+    }
+
+    // 关系目标 → 包内路径（相对关系按 basePartPath 所在目录解析；".." 归一）。
+    public static string ResolveTarget(string basePartPath, string target) {
+        if (target == null) { return ""; }
+        if (target.StartsWith("/")) { return OoxmlPackage.NormalizeSegments(target.Substring(1)); }
+        return OoxmlPackage.NormalizeSegments(OoxmlPackage.DirName(basePartPath) + target);
+    }
+
+    // 路径段归一（"." 丢弃、".." 回退一级；前导斜杠已在调用前剥掉）。
+    public static string NormalizeSegments(string path) {
+        List<string> segs = new List<string>();
+        int i = 0;
+        while (i < path.Length) {
+            int slash = path.IndexOf("/", i);
+            string seg = "";
+            if (slash < 0) { seg = path.Substring(i); } else { seg = path.Substring(i, slash - i); }
+            if (seg == "..") {
+                if (segs.Count > 0) { segs.RemoveAt(segs.Count - 1); }
+            } else if (seg.Length > 0 && seg != ".") {
+                segs.Add(seg);
+            }
+            if (slash < 0) { break; }
+            i = slash + 1;
+        }
+        StringBuilder sb = new StringBuilder();
+        for (int k = 0; k < segs.Count; k = k + 1) {
+            if (k > 0) { sb.Append("/"); }
+            sb.Append(segs[k]);
+        }
+        return sb.ToString();
+    }
+
+    // 类型 URI 末段。
+    public static string TypeTail(string type) {
+        if (type == null) { return ""; }
+        int slash = type.LastIndexOf("/");
+        if (slash >= 0) { return type.Substring(slash + 1); }
+        return type;
+    }
+
+    // 扩展名（不带点；无扩展名给 ""）。
+    public static string ExtensionOf(string name) {
+        int slash = name.LastIndexOf("/");
+        int dot = name.LastIndexOf(".");
+        if (dot <= slash) { return ""; }
+        return name.Substring(dot + 1);
+    }
+
+    private static string lowerAlphabet = "abcdefghijklmnopqrstuvwxyz";
+
+    // 折叠键（ASCII 小写；用于扩展名比较）。
+    public static string FoldedKey(string s) {
+        if (s == null) { return ""; }
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < s.Length; i = i + 1) {
+            int c = s[i];
+            if (c >= 65 && c <= 90) {
+                sb.Append(OoxmlPackage.lowerAlphabet.Substring(c - 65, 1));
+            } else {
+                sb.Append(s.Substring(i, 1));
+            }
+        }
+        return sb.ToString();
+    }
+
+    // ---- 关系表 ----
+
+    // 解析一份 rels 部件；缺/坏给 null。Target 前导 "/" 去掉（包根绝对形归一）。
+    public static List<OoxmlRelEntry> ParseRels(byte[] bytes) {
+        if (bytes == null) { return null; }
+        XmlDocument doc = null;
+        try {
+            doc = XmlDocument.Parse(Encoding.GetString(bytes));
+        } catch (XmlException e) {
+            return null;
+        }
+        XmlNode root = doc.RootElement();
+        if (root == null) { return null; }
+        List<OoxmlRelEntry> list = new List<OoxmlRelEntry>();
+        List<XmlNode> items = root.Elements("Relationship");
+        for (int i = 0; i < items.Count; i = i + 1) {
+            XmlNode n = items[i];
+            string id = n.AttrOr("Id", "");
+            string type = n.AttrOr("Type", "");
+            string target = n.AttrOr("Target", "");
+            if (id.Length == 0 || target.Length == 0) { continue; }
+            list.Add(new OoxmlRelEntry(id, type, target, n.AttrOr("TargetMode", "")));
+        }
+        return list;
+    }
+
+    // rels 里 "rIdN" 形的最大 N（0 = 没有）。用于给模型关系分配不撞原 id 的号段。
+    public static int MaxRelNumber(List<OoxmlRelEntry> rels) {
+        if (rels == null) { return 0; }
+        int max = 0;
+        for (int i = 0; i < rels.Count; i = i + 1) {
+            int v = OoxmlPackage.RelNumber(rels[i].id);
+            if (v > max) { max = v; }
+        }
+        return max;
+    }
+
+    // "rIdN" 的 N（非法形给 -1）。
+    public static int RelNumber(string id) {
+        if (id == null || !id.StartsWith("rId")) { return -1; }
+        string s = id.Substring(3);
+        if (s.Length == 0) { return -1; }
+        int v = 0;
+        for (int i = 0; i < s.Length; i = i + 1) {
+            int c = s[i];
+            if (c < 48 || c > 57) { return -1; }
+            v = v * 10 + (c - 48);
+            if (v > 1000000) { return -1; }
+        }
+        return v;
+    }
+
+    // ---- 透传部件清单 ----
+
+    // 未被模型消费的部件名列表（按原归档顺序）。excluded = 重生成/丢弃的名字集合。
+    public List<string> PassthroughParts(Dictionary<string, bool> excluded) {
+        List<string> list = new List<string>();
+        if (this.zipEntries == null) { return list; }
+        for (int i = 0; i < this.zipEntries.Count; i = i + 1) {
+            ZipEntry e = this.zipEntries[i];
+            if (e.isDirectory) { continue; }
+            if (excluded.ContainsKey(e.name)) { continue; }
+            list.Add(e.name);
+        }
+        return list;
+    }
+
+    // ---- [Content_Types].xml 合并 ----
+
+    // 把原文件里透传部件的 Default/Override 条目录进重生成的 CT 文本（去重）。
+    // 返回合并后的 XML；任何解析失败原样返回（不阻断保存）。
+    public string MergeContentTypes(string xml, List<string> passthrough, List<string> warnings) {
+        if (passthrough.Count == 0) { return xml; }
+        XmlDocument outDoc = null;
+        try {
+            outDoc = XmlDocument.Parse(xml);
+        } catch (XmlException e) {
+            return xml;
+        }
+        XmlNode root = outDoc.RootElement();
+        if (root == null) { return xml; }
+        // 重生成侧已有条目索引。
+        Dictionary<string, bool> haveOverride = new Dictionary<string, bool>();
+        Dictionary<string, bool> haveDefault = new Dictionary<string, bool>();
+        List<XmlNode> cur = root.ElementChildren();
+        for (int i = 0; i < cur.Count; i = i + 1) {
+            XmlNode n = cur[i];
+            if (n.name == "Override") {
+                string pn = n.AttrOr("PartName", "");
+                if (pn.Length > 0 && !haveOverride.ContainsKey(pn)) { haveOverride.Add(pn, true); }
+            } else if (n.name == "Default") {
+                string ext = n.AttrOr("Extension", "");
+                string key = OoxmlPackage.FoldedKey(ext);
+                if (key.Length > 0 && !haveDefault.ContainsKey(key)) { haveDefault.Add(key, true); }
+            }
+        }
+        // 原 CT 的条目（Override 按 PartName；Default 按折叠扩展名）。
+        Dictionary<string, string> origOverride = new Dictionary<string, string>();
+        Dictionary<string, string> origDefault = new Dictionary<string, string>();
+        byte[] origBytes = this.PartBytes(this.contentTypesPath);
+        if (origBytes != null) {
+            XmlDocument origDoc = null;
+            try {
+                origDoc = XmlDocument.Parse(Encoding.GetString(origBytes));
+            } catch (XmlException e) {
+                origDoc = null;
+            }
+            if (origDoc != null) {
+                XmlNode origRoot = origDoc.RootElement();
+                if (origRoot != null) {
+                    List<XmlNode> items = origRoot.ElementChildren();
+                    for (int i = 0; i < items.Count; i = i + 1) {
+                        XmlNode n = items[i];
+                        if (n.name == "Override") {
+                            string pn = n.AttrOr("PartName", "");
+                            string ct = n.AttrOr("ContentType", "");
+                            if (pn.Length > 0 && ct.Length > 0 && !origOverride.ContainsKey(pn)) {
+                                origOverride.Add(pn, ct);
+                            }
+                        } else if (n.name == "Default") {
+                            string ext = n.AttrOr("Extension", "");
+                            string ct = n.AttrOr("ContentType", "");
+                            string key = OoxmlPackage.FoldedKey(ext);
+                            if (key.Length > 0 && ct.Length > 0 && !origDefault.ContainsKey(key)) {
+                                origDefault.Add(key, ct);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // 一轮补 Default（扩展名兜底），一轮补 Override（部件名精确），顺序稳定。
+        for (int i = 0; i < passthrough.Count; i = i + 1) {
+            string partName = "/" + passthrough[i];
+            if (haveOverride.ContainsKey(partName)) { continue; }
+            string ct = "";
+            if (origOverride.TryGetValue(partName, out ct)) { continue; }   // 走 Override 轮
+            string ext = OoxmlPackage.ExtensionOf(passthrough[i]);
+            string key = OoxmlPackage.FoldedKey(ext);
+            if (key.Length > 0 && origDefault.TryGetValue(key, out ct) && !haveDefault.ContainsKey(key)) {
+                XmlNode df = XmlNode.NewElement("Default");
+                df.SetAttr("Extension", ext);
+                df.SetAttr("ContentType", ct);
+                OoxmlPackage.InsertAfterLastDefault(root, df);
+                haveDefault.Add(key, true);
+            }
+        }
+        for (int i = 0; i < passthrough.Count; i = i + 1) {
+            string partName = "/" + passthrough[i];
+            if (haveOverride.ContainsKey(partName)) { continue; }
+            string ct = "";
+            if (origOverride.TryGetValue(partName, out ct)) {
+                XmlNode ov = XmlNode.NewElement("Override");
+                ov.SetAttr("PartName", partName);
+                ov.SetAttr("ContentType", ct);
+                if (root.children == null) { root.AddChild(ov); } else { root.children.Add(ov); }
+                haveOverride.Add(partName, true);
+                continue;
+            }
+            string ext = OoxmlPackage.ExtensionOf(passthrough[i]);
+            string key = OoxmlPackage.FoldedKey(ext);
+            bool covered = key.Length > 0 && (origDefault.ContainsKey(key) || haveDefault.ContainsKey(key));
+            if (!covered) {
+                warnings.Add("passthrough: 部件 " + passthrough[i] +
+                    " 在原 [Content_Types].xml 里无内容类型，已跳过（写入口径）");
+            }
+        }
+        return outDoc.ToXml();
+    }
+
+    // 在最后一个 Default 之后插入；无 Default 时插到最前。
+    private static void InsertAfterLastDefault(XmlNode root, XmlNode child) {
+        if (root.children == null) { root.AddChild(child); return; }
+        int at = 0;
+        bool any = false;
+        for (int i = 0; i < root.children.Count; i = i + 1) {
+            XmlNode n = root.children[i];
+            if (n.kind != 0 || n.name != "Default") { continue; }
+            at = i + 1;
+            any = true;
+        }
+        if (!any) { root.children.Insert(0, child); return; }
+        root.children.Insert(at, child);
+    }
+}
