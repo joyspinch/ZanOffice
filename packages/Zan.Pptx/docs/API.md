@@ -1,6 +1,6 @@
 # Zan.Pptx — 公开 API 冻结草案（W2d）
 
-- 版本：W2d 草案（2026-11-14，随波次 2d 交付）
+- 版本：W2d 草案（2026-11-14，随波次 2d 交付）；W10b 增补保真透传（2026-11-19）
 - 状态：**草案**——波次 3（排版接入 + Designer/UI）对接时可按反馈微调；接入后升级冻结。
 - 命名空间：`Office.Pptx`（源码在 `src/Office/Pptx/`，一文件一类型）。
 - 依赖：Zan 标准库 + `.zan-packages/` 的 Zan.IO（Zip）与 Zan.Xml（XML DOM）+
@@ -37,10 +37,67 @@
 | `PptInherit` | static class | **占位符两级回退**的正式实现（EffectiveXfrm/EffectiveTextBody） |
 | `PptxReader` | class（实例级） | zip/部件/关系链 → Presentation |
 | `PptxWriter` | class（实例级） | Presentation → 合法 pptx 部件集 |
+| `PptxPackage` | class : OoxmlPackage | **透传上下文**（W10b）：原包字节 + 部件路径表 + 关系 id 映射 + 根属性 |
+| `PptRawShape` | class : PptShape | 不透明形状（grpSp/graphicFrame/cxnSp/contentPart）原文 |
+| `PptRawBuckets` | class | 根级未建模子元素**按 schema 位分段**留存（parts[i] = 第 i 个建模元素之前） |
+| `PptRelNeed` | class | 写侧"必须存在"的关系（类型/目标/原 id/最终 id/唯一型标记） |
 | `PptRel` | class | 关系记录（rels 解析的产物：type 末段 + target） |
 | `PptxXml` | static class | 严格整数解析/文本净化/三态解析/媒体扩展名映射（读侧小件） |
 
 枚举（top-level，一文件一枚举）：`PptTriState`（Inherit=0/On/Off）。
+
+## 保真透传（W10b）：打开原档再保存不丢未建模内容
+
+**问题**：本包只建模页面/母版/布局/形状/文本；真实 pptx 里的主题、备注页、
+备注母版、媒体、表格框、背景、转场、母版样式等若不处理，打开再保存即整包重建
+→ 内容丢失（PowerPoint 打开还会提示"需要修复"）。
+
+**解法**：读侧产出**透传上下文**，写侧按"透传 + 剪贴"装配：
+
+```zan
+PptxReader reader = new PptxReader();
+Presentation pres = reader.Load(bytes);   // 失败返回 null（读 error）
+PptxPackage pkg = reader.package;         // 成功时非 null
+
+PptxWriter w = new PptxWriter();
+w.package = pkg;                          // 不置 = 纯模型重建（既有行为）
+byte[] out = w.Save(pres);
+```
+
+装配口径（pptx 是多部件图：presentation → slides → layouts → masters）：
+
+| 部件 | 透传路径下的处理 |
+|---|---|
+| `ppt/presentation.xml` | **模型重生成**（sldMasterIdLst/sldIdLst/sldSz/notesSz 按模型）+ 未建模根级子元素原文内嵌（notesMasterIdLst/handoutMasterIdLst/defaultTextStyle…）+ 根命名空间声明沿用原文 |
+| `ppt/slides/slideN.xml` | **模型重生成**（形状树）+ 未建模内容原文内嵌（p:bg/p:transition/p:timing/p:style/项目符号/autofit/几何调整/域/段落尾格式…） |
+| `ppt/slideLayouts/*`、`ppt/slideMasters/*` | 同上（形状树 + clrMap/clrMapOvr + txStyles 等未建模根级子元素） |
+| 各部件的 `_rels/*.rels` | **原关系尽量保留原 id**（slide 里的 r:embed、presentation 里的 r:id 依赖编号不变）；指向缺失部件的关系丢弃并记 warning；模型已删除的页/布局/母版，其关系与部件一并丢弃 |
+| `[Content_Types].xml` | 重生成 + 合入原文件里透传部件的条目（去重） |
+| `_rels/.rels` | 主部件关系 + 原根关系（docProps/thumbnail）合并 |
+| 其余部件（theme/notesSlides/notesMasters/media/presProps/viewProps/tableStyles/docProps/…） | **字节原样写回** |
+
+未建模内容的原文留存通道（模型侧）：
+
+| 位置 | 字段 | 承载 |
+|---|---|---|
+| 形状 | `PptShape.styleXml` / `rawXml` / `spPrExtra` | p:style、p:extLst、spPr 里的填充/线条/效果/3D |
+| 形状 | `cNvPrAttrs` / `cNvSpPrAttrs` / `cNvSpPrXml` | cNvPr 的 descr/title/hidden、cNvSpPr 的 a:spLocks |
+| 形状 | `nvPrRaw` / `phAttrs` / `geomXml` | nvPr 的 a:extLst、p:ph 的 orient/sz、a:avLst 几何调整 |
+| 变换 | `PptXfrm.attrs` / `extraXml` | xfrm 的 rot/flipH/flipV、a:chOff/a:chExt |
+| 图片 | `PptPicture.cNvPicPrAttrs/cNvPicPrXml`、`blipAttrs`、`blipInnerXml`、`blipFillRestXml` | picLocks、blip 的 cstate/r:link、blip 子元素、srcRect/stretch/tile |
+| 文本体 | `PptTextBody.bodyPrAttrs` / `bodyPrXml` / `lstStyleXml` | bodyPr 属性、autofit/prstTxWarp/scene3d、lstStyle |
+| 段落 | `PptParagraph.pPrAttrs` / `rawXml` / `endParaRPrXml` | pPr 属性、项目符号/tabLst/defRPr、段落尾格式 |
+| run | `PptRun.rPrAttrs/rPrLnXml/rPrMidXml/rPrAfterXml`、`isFld`/`fldXml` | rPr 未建模属性/轮廓/效果/超链接、a:fld 域原文 |
+| 根级 | `PptRawBuckets`（`Slide.sldRaw/cSldRaw`、`PptSlideMaster.raw/cSldRaw`、`PptSlideLayout.raw/cSldRaw`、`PptxPackage.presRaw`） | 未建模根级子元素**按 schema 位分段**（parts[i] = 第 i 个建模元素之前的原文） |
+
+**边界**（当前版本）：
+
+- 透传路径**只保真、不编辑**：原文留存通道不可就地编辑（可见、存得回）。
+- 纯模型重建路径（`w.package == null`）不输出任何原文留存内容——原文片段里的
+  关系引用会悬空，故只在透传路径回写。
+- 空 `<p:cNvSpPr/>`（无属性无子元素）写侧省略——它不承载信息。
+- 母版/布局里的图片形状仍不支持写出（图片关系只挂 slide rels；警告丢弃）。
+- 透传路径不修复原文件自身的问题（原文档就缺部件/关系悬空，只丢悬空关系并记 warning）。
 
 ## "未设置"哨兵口径（占位符继承的地基）
 
@@ -173,6 +230,7 @@ PptxReader()
 Presentation Load(byte[] data)      // 失败 null → 读 error；降级项看 warnings
 Presentation LoadFile(string path)  // 文件不存在抛 IO 异常
 string error;  List<string> warnings
+PptxPackage package;                // 透传上下文（成功时非 null；W10b）
 // 静态小件：ResolvePath/DirName/BaseName（含 "../" 上跳的包内路径归一）
 
 // PptxWriter（实例级）
@@ -180,10 +238,23 @@ PptxWriter()
 byte[] Save(Presentation pres)      // 失败 null → 读 error
 bool   SaveFile(Presentation pres, string path)
 string error;  List<string> warnings
+PptxPackage package;                // 置 = 透传路径（保真）；不置 = 纯模型重建（W10b）
 // 部件集：[Content_Types].xml、_rels/.rels、ppt/presentation.xml(+rels)、
 //         ppt/slideMasters/slideMaster1.xml(+rels)、ppt/slideLayouts/slideLayoutN.xml(+rels)、
 //         ppt/slides/slideN.xml(+rels 恒写——rId1 恒布局)、ppt/theme/theme1.xml、ppt/media/*
 // 公开序列化件（供 UI 层局部复用）：ParaXml/ParaFormatXml/RunFormatXml/ShapeXml
+
+// PptxPackage（透传上下文；: Office.OoxmlPackage）
+string presentationPath / presentationRelsPath
+List<string> slidePaths / layoutPaths / masterPaths   // 原包部件路径表（逐项与模型对齐）
+Dictionary<string,string> relIds        // "拥有者部件|目标部件" → rId
+Dictionary<string,string> rootAttrExtras // 部件路径 → 根元素附加命名空间属性串
+PptRawBuckets presRaw                   // presentation 根级未建模子元素分段
+void SetRelId(owner, target, rid);  string RelId(owner, target);  string RootAttrExtras(path)
+
+// PptRawBuckets：List<string> parts；string At(int i)；int Count()
+// PptRawShape：string xml（不透明形状原文）
+// PptRelNeed：type/target/id/assigned/external/singleton（写侧内部件）
 ```
 
 ## 设计决策
@@ -215,15 +286,19 @@ string error;  List<string> warnings
 
 ## 边界（v1 明确不做，波次 3 按需排）
 
-- **theme 不解析**（读侧警告丢弃；写侧固定最小主题）。
+> 下列"不建模"项在 **纯模型重建路径**成立；**透传路径**（`w.package` 已置）下它们
+> 以原文留存通道保留（见上文 W10b 一节），可存回但不可就地编辑。
+
+- **theme 不解析**（读侧警告；写侧纯模型路径固定最小主题，透传路径原字节保留）。
 - **组合形状（p:grpSp）、表格/图表框（p:graphicFrame）、连接线（p:cxnSp）、
-  contentPart 不建模**：读取警告跳过（同 spTree 其余形状继续解析）。
+  contentPart 不建模**：纯模型路径读取警告跳过；透传路径按 `PptRawShape` 原文保留。
 - **rPr 样式链合并不做**（占位符字号/颜色继承）：PptRunFormat 字段口径已备好。
 - **schemeClr 主题色、bullets（buNone/buChar/buAutoNum）、defRPr（a:pPr 默认 run
-  格式）、tabLst、lstStyle 不建模**：读取静默丢弃或警告（见源码注释）。
-- **xfrm 的 flipH/flipV/rot/chOff/chExt 不建模**（读取丢弃）；形状填充/线条/效果
-  （solidFill/ln/effectLst）不建模。
-- **a:fld 域文本丢弃**（警告）；endParaRPr（段落标记格式）忽略。
+  格式）、tabLst、lstStyle 不建模**：纯模型路径丢弃；透传路径原文留存。
+- **xfrm 的 flipH/flipV/rot/chOff/chExt 不建模**；形状填充/线条/效果
+  （solidFill/ln/effectLst）不建模——透传路径原文留存。
+- **a:fld 域文本**：纯模型路径丢弃（警告）；透传路径保留原文并把可见文本入模
+  （`PptRun.isFld`）。endParaRPr（段落标记格式）纯模型路径忽略、透传路径留存。
 - **显式 0 与未设置不分**（sz/spcBef/marL 等 0 哨兵字段）：样式里"显式 0 抵消上级"
   的写法回退时会被基底覆盖——需要时加显式集合标志位（字段尾部追加，不破坏消费方）。
 - **母版/布局里的图片形状不支持写出**（图片关系只挂 slide rels；警告丢弃）。
@@ -272,3 +347,18 @@ string error;  List<string> warnings
 - 语料生成（探针 B/gen）：tests/fixtures/pptx/ 8 份（5 好 + 3 坏）纯 Zan 构造落盘。
 - **未验证项**：本包产物未在真实 Office/WPS 打开验证（纪律禁止本机启动 GUI）——
   交保真度基准库工具链（M0-8）用黑盒渲染 diff 收口。
+
+## 验证记录（W10b 增补，2026-11-19）
+
+- **闸门** `tests/gates/pptx_gate.zan`（**不依赖任何外部程序**，无 Office 也可复跑），
+  语料 `tests/baseline/pptx/ppt_synth_v1/src.pptx`（`tools/mkcorpus pptx` 合成，21+ 部件）：
+  - `passthrough`：未建模部件字节保真（11 个）/ 模型内容不丢（平文本一致）/
+    关系闭合（目标存在 + rId 可解析）/ 内容类型覆盖完整 /
+    **未建模元素留存（逐局部名计数不减）**——5 条全 PASS；
+  - `roundtrip`：纯模型重建与透传两条写路径读→写→读指纹一致——2 条全 PASS；
+  - `edit`：打开→删页→加页→保存后页数/新页文本/关系闭合/内容类型/未建模部件留存
+    ——5 条全 PASS。
+- **负控**：临时关闭 `bodyPrXml` 回写后，闸门如期报 FAIL（`normAutofit` 源 1 → 产 0）——
+  判据有牙，非空过。
+- 重建部件与原件逐标签 diff：仅项目符号字符实体写法不同（`&#8226;` vs `•`，语义等价）
+  与空 `<p:cNvSpPr/>` 被省略（不承载信息）。
