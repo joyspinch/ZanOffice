@@ -1,0 +1,236 @@
+using System;
+using System.Collections.Generic;
+using Office;
+using Office.Xlsx;
+
+/*
+ * 语义指纹构建器（工作簿模型 → 规范化 facts 文本）。
+ *
+ * 抽出来的原因：facts 提取既服务 CLI（fp）又服务闸门（tests/gates/xlsx_gate.zan），
+ * 两边必须逐字一致——golden 是用它生成的，闸门也用它比对。放在 Program 的静态
+ * 方法里没法被第二个程序复用（一个编译单元只能有一个 Main）。
+ *
+ * 输出确定性：全部键排序后输出；文本值 JSON 式转义；数值按同一格式器归一。
+ * 行格式见 tools/baseline_fp/fp.zan 头注释。
+ */
+public class FactsBuilder {
+    private StringBuilder sb;
+    private int facts;
+
+    public FactsBuilder() {
+        this.sb = new StringBuilder();
+        this.facts = 0;
+    }
+
+    // 事实行数（不含 "# end facts=" 标记行）。
+    public int Count() {
+        return this.facts;
+    }
+
+    // 工作簿 → facts 全文（含末尾 "# end facts=N" 标记）。
+    public string Build(Workbook wb) {
+        this.sb = new StringBuilder();
+        this.facts = 0;
+        this.Emit("sheets " + wb.SheetCount);
+        Dict<int, bool> usedStyles = new Dict<int, bool>();
+        for (int i = 0; i < wb.SheetCount; i++) {
+            Sheet sh = wb.SheetAt(i);
+            this.EmitSheet(i, sh);
+            // 收集本表用到的样式 id（cell/row/col 三处）。
+            foreach (int rk in sh.rows.Keys) {
+                Row row = sh.rows[rk];
+                if (row.styleId != 0) { if (!usedStyles.ContainsKey(row.styleId)) { usedStyles.Add(row.styleId, true); } }
+                foreach (int ck in row.cells.Keys) {
+                    Cell cell = row.cells[ck];
+                    if (cell.styleId != 0) { if (!usedStyles.ContainsKey(cell.styleId)) { usedStyles.Add(cell.styleId, true); } }
+                }
+            }
+            foreach (int ck in sh.cols.Keys) {
+                Column col = sh.cols[ck];
+                if (col.styleId != 0) { if (!usedStyles.ContainsKey(col.styleId)) { usedStyles.Add(col.styleId, true); } }
+            }
+        }
+        this.EmitStyles(wb, usedStyles);
+        this.Emit("# end facts=" + this.facts);
+        return this.sb.ToString();
+    }
+
+    // 键列表排序副本（List<T> 无 Sort；插入排序，语料规模足够）。
+    private List<int> SortedInts(List<int> src) {
+        List<int> a = new List<int>();
+        for (int i = 0; i < src.Count; i++) { a.Add(src[i]); }
+        for (int i = 1; i < a.Count; i++) {
+            int v = a[i];
+            int j = i - 1;
+            while (j >= 0 && a[j] > v) { a[j + 1] = a[j]; j--; }
+            a[j + 1] = v;
+        }
+        return a;
+    }
+
+    // 合并区排序副本（按 minRow,minCol,maxRow,maxCol）。
+    private List<RangeRef> SortedRanges(List<RangeRef> src) {
+        List<RangeRef> a = new List<RangeRef>();
+        for (int i = 0; i < src.Count; i++) { a.Add(src[i]); }
+        for (int i = 1; i < a.Count; i++) {
+            RangeRef v = a[i];
+            int j = i - 1;
+            while (j >= 0 && RangeKey(a[j]) > RangeKey(v)) { a[j + 1] = a[j]; j--; }
+            a[j + 1] = v;
+        }
+        return a;
+    }
+
+    private static long RangeKey(RangeRef r) {
+        long a = r.minRow;
+        a = a * 20000 + r.minCol;
+        a = a * 20000 + r.maxRow;
+        a = a * 20000 + r.maxCol;
+        return a;
+    }
+
+    // 文本值转义：行内安全（换行/引号/反斜杠转义后单行不变）。null 按 "" 处理。
+    private static string Esc(string s) {
+        if (s == null) { return ""; }
+        string r = s.Replace("\\", "\\\\");
+        r = r.Replace("\"", "\\\"");
+        r = r.Replace("\n", "\\n");
+        r = r.Replace("\r", "\\r");
+        return r;
+    }
+
+    // 数值规范化：接近整数的值发整数形态，其余 ToString（两侧同一格式器，可复现）。
+    // 极端量级（|v| ≥ 1e15 或 ≤ 1e-15）量化到 15 位有效数字——D2：写侧极端值
+    // ULP 漂移在该量级无语义，量化后两侧事实稳定一致。
+    // 输出形如 1E+300 / 3E-20（科学计数，尾零裁掉；有效位固定 15 位上限）。
+    private static string NumExtreme(double v) {
+        bool neg = v < 0;
+        double a = neg ? 0 - v : v;
+        int e = 0;
+        double c = a;
+        while (c >= 10) { c = c / 10; e++; }
+        while (c < 1) { c = c * 10; e--; }
+        // 归一到 15 位有效数字：scaled = a / 10^(e-14) ∈ [1e14, 1e15)
+        double scaled = a;
+        for (int i = 0; i < e - 14; i++) { scaled = scaled / 10; }
+        for (int i = 0; i < 14 - e; i++) { scaled = scaled * 10; }
+        long m = (long)(scaled + 0.5);
+        if (m >= 1000000000000000L) { m = m / 10; e = e + 1; }
+        string digits = m.ToString();          // 15 位十进制数字
+        string mant = digits.Substring(0, 1);
+        string frac = digits.Substring(1);
+        while (frac.Length > 0 && frac[frac.Length - 1] == 48) {
+            frac = frac.Substring(0, frac.Length - 1);
+        }
+        if (frac.Length > 0) { mant = mant + "." + frac; }
+        int ae = e < 0 ? 0 - e : e;
+        return (neg ? "-" : "") + mant + "E" + (e < 0 ? "-" : "+") + ae.ToString();
+    }
+
+    private static string Num(double v) {
+        double a = v < 0 ? 0 - v : v;
+        // 先判量级再转 long：|v| ≥ 1e15 时 (long)v 越界（Zan 抛运行期错），
+        // 走量化分支；极小量级同理。
+        if (a >= 1e15 || (a <= 1e-15 && a > 0)) {
+            return NumExtreme(v);
+        }
+        long t = (long)v;
+        double back = (double)t;
+        if (v - back > -0.000000001 && v - back < 0.000000001) {
+            return t.ToString();
+        }
+        return v.ToString();
+    }
+
+    private void Emit(string line) {
+        this.sb.Append(line);
+        this.sb.Append("\n");
+        this.facts++;
+    }
+
+    private void EmitCell(int s, int r, int c, Cell cell, StringPool pool) {
+        string head = "cell s=" + s + " r=" + r + " c=" + c + " k=" + ((int)cell.kind) + " st=" + cell.styleId;
+        if (cell.kind == CellValueKind.Number) {
+            this.Emit(head + " v=" + Num(cell.number));
+        } else if (cell.kind == CellValueKind.Text) {
+            this.Emit(head + " v=\"" + Esc(pool.Get(cell.textId)) + "\"");
+        } else if (cell.kind == CellValueKind.Bool) {
+            this.Emit(head + " v=" + (cell.flag ? "1" : "0"));
+        } else if (cell.kind == CellValueKind.Error) {
+            this.Emit(head + " v=\"" + CellErrorText.Display(cell.err) + "\"");
+        } else {
+            this.Emit(head);
+        }
+        if (cell.HasFormula) {
+            this.Emit("f s=" + s + " r=" + r + " c=" + c + " f=\"" + Esc(cell.formula) + "\"");
+        }
+    }
+
+    private void EmitSheet(int i, Sheet sh) {
+        string head = "sheet i=" + i + " name=\"" + Esc(sh.name) + "\" id=" + sh.id
+                    + " maxRow=" + sh.maxRow + " maxCol=" + sh.maxCol;
+        this.Emit(head);
+
+        List<int> rkeys = new List<int>();
+        foreach (int k in sh.rows.Keys) { rkeys.Add(k); }
+        List<int> rows = this.SortedInts(rkeys);
+        for (int ri = 0; ri < rows.Count; ri++) {
+            int rIdx = rows[ri];
+            Row row = sh.rows[rIdx];
+            List<int> ckeys = new List<int>();
+            foreach (int k in row.cells.Keys) { ckeys.Add(k); }
+            List<int> cols = this.SortedInts(ckeys);
+            for (int ci = 0; ci < cols.Count; ci++) {
+                this.EmitCell(i, rIdx, cols[ci], row.cells[cols[ci]], sh.strings);
+            }
+        }
+
+        List<RangeRef> ms = this.SortedRanges(sh.merges);
+        for (int mi = 0; mi < ms.Count; mi++) {
+            RangeRef m = ms[mi];
+            this.Emit("merge s=" + i + " r0=" + m.minRow + " c0=" + m.minCol
+               + " r1=" + m.maxRow + " c1=" + m.maxCol);
+        }
+
+        List<int> ckeys2 = new List<int>();
+        foreach (int k in sh.cols.Keys) { ckeys2.Add(k); }
+        List<int> colKeys = this.SortedInts(ckeys2);
+        for (int ci = 0; ci < colKeys.Count; ci++) {
+            Column col = sh.cols[colKeys[ci]];
+            this.Emit("colw s=" + i + " c=" + col.index + " w=" + Num(col.width)
+               + " hid=" + (col.hidden ? "1" : "0") + " best=" + (col.bestFit ? "1" : "0")
+               + " st=" + col.styleId);
+        }
+
+        for (int ri = 0; ri < rows.Count; ri++) {
+            Row row = sh.rows[rows[ri]];
+            if (row.customHeight || row.hidden) {
+                this.Emit("rowh s=" + i + " r=" + row.index + " h=" + Num(row.height)
+                   + " hid=" + (row.hidden ? "1" : "0") + " st=" + row.styleId);
+            }
+        }
+    }
+
+    private void EmitStyles(Workbook wb, Dict<int, bool> used) {
+        List<int> ids = new List<int>();
+        foreach (int k in used.Keys) { ids.Add(k); }
+        List<int> sorted = this.SortedInts(ids);
+        for (int i = 0; i < sorted.Count; i++) {
+            int id = sorted[i];
+            CellStyle st = wb.styles.Get(id);
+            if (st == null) {
+                this.Emit("style id=" + id + " missing=1");
+                continue;
+            }
+            this.Emit("style id=" + id + " font=\"" + Esc(st.fontName) + "\" sz=" + Num(st.fontSize)
+               + " b=" + (st.bold ? "1" : "0") + " i=" + (st.italic ? "1" : "0")
+               + " so=" + (st.strikeout ? "1" : "0") + " u=" + ((int)st.underline)
+               + " fc=" + st.fontColor.ToString() + " fill=" + st.fillColor.ToString()
+               + " bl=" + ((int)st.borderLeft) + " br=" + ((int)st.borderRight)
+               + " bt=" + ((int)st.borderTop) + " bb=" + ((int)st.borderBottom)
+               + " h=" + ((int)st.horizontal) + " v=" + ((int)st.vertical)
+               + " wrap=" + (st.wrapText ? "1" : "0")
+               + " nf=\"" + Esc(st.numberFormat == null ? "" : st.numberFormat) + "\"");
+        }
+    }
+}

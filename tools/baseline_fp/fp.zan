@@ -22,183 +22,12 @@ using Office.Xlsx;
  *   style id=3 font=... sz=... b=1 ...
  *
  * 纪律（D1）：禁链式 StringBuilder.Append——单语句逐次 Append。
+ *
+ * 事实提取的实现体在 FactsBuilder（tools/baseline_fp/FactsBuilder.zan）——闸门
+ * tests/gates/xlsx_gate.zan 复用同一份实现，保证 golden 与闸门逐字一致。
  */
 
 public class Program {
-    static StringBuilder sb;
-    static int facts;
-
-    // 键列表排序副本（List<T> 无 Sort；插入排序，语料规模足够）。
-    static List<int> SortedInts(List<int> src) {
-        List<int> a = new List<int>();
-        for (int i = 0; i < src.Count; i++) { a.Add(src[i]); }
-        for (int i = 1; i < a.Count; i++) {
-            int v = a[i];
-            int j = i - 1;
-            while (j >= 0 && a[j] > v) { a[j + 1] = a[j]; j--; }
-            a[j + 1] = v;
-        }
-        return a;
-    }
-
-    // 合并区排序副本（按 minRow,minCol,maxRow,maxCol）。
-    static List<RangeRef> SortedRanges(List<RangeRef> src) {
-        List<RangeRef> a = new List<RangeRef>();
-        for (int i = 0; i < src.Count; i++) { a.Add(src[i]); }
-        for (int i = 1; i < a.Count; i++) {
-            RangeRef v = a[i];
-            int j = i - 1;
-            while (j >= 0 && RangeKey(a[j]) > RangeKey(v)) { a[j + 1] = a[j]; j--; }
-            a[j + 1] = v;
-        }
-        return a;
-    }
-
-    static long RangeKey(RangeRef r) {
-        long a = r.minRow;
-        a = a * 20000 + r.minCol;
-        a = a * 20000 + r.maxRow;
-        a = a * 20000 + r.maxCol;
-        return a;
-    }
-
-    // 文本值转义：行内安全（换行/引号/反斜杠转义后单行不变）。null 按 "" 处理。
-    static string Esc(string s) {
-        if (s == null) { return ""; }
-        string r = s.Replace("\\", "\\\\");
-        r = r.Replace("\"", "\\\"");
-        r = r.Replace("\n", "\\n");
-        r = r.Replace("\r", "\\r");
-        return r;
-    }
-
-    // 数值规范化：接近整数的值发整数形态，其余 ToString（两侧同一格式器，可复现）。
-    // 极端量级（|v| ≥ 1e15 或 ≤ 1e-15）量化到 15 位有效数字——D2：写侧极端值
-    // ULP 漂移在该量级无语义，量化后两侧事实稳定一致（同输入差 ≤2 ULP，15 位
-    // 取整结果一致；确定性优先）。
-    static string NumExtreme(double v) {
-        bool neg = v < 0;
-        double a = neg ? 0 - v : v;
-        int e = 0;
-        double c = a;
-        while (c >= 10) { c = c / 10; e++; }
-        while (c < 1) { c = c * 10; e--; }
-        double scaled = a;
-        for (int i = 0; i < e - 14; i++) { scaled = scaled / 10; }
-        for (int i = 0; i < 14 - e; i++) { scaled = scaled * 10; }
-        long m = (long)(scaled + 0.5);
-        double back = m;
-        for (int i = 0; i < e - 14; i++) { back = back * 10; }
-        for (int i = 0; i < 14 - e; i++) { back = back / 10; }
-        string s = back.ToString();
-        return neg ? "-" + s : s;
-    }
-
-    static string Num(double v) {
-        double a = v < 0 ? 0 - v : v;
-        long t = (long)v;
-        double back = (double)t;
-        if (a >= 1e15 || (a <= 1e-15 && a > 0)) {
-            return NumExtreme(v);
-        }
-        if (v - back > -0.000000001 && v - back < 0.000000001 && v > -1e15 && v < 1e15) {
-            return t.ToString();
-        }
-        return v.ToString();
-    }
-
-    static void Emit(string line) {
-        sb.Append(line);
-        sb.Append("\n");
-        facts++;
-    }
-
-    static void EmitCell(int s, int r, int c, Cell cell, StringPool pool) {
-        string head = "cell s=" + s + " r=" + r + " c=" + c + " k=" + ((int)cell.kind) + " st=" + cell.styleId;
-        if (cell.kind == CellValueKind.Number) {
-            Emit(head + " v=" + Num(cell.number));
-        } else if (cell.kind == CellValueKind.Text) {
-            Emit(head + " v=\"" + Esc(pool.Get(cell.textId)) + "\"");
-        } else if (cell.kind == CellValueKind.Bool) {
-            Emit(head + " v=" + (cell.flag ? "1" : "0"));
-        } else if (cell.kind == CellValueKind.Error) {
-            Emit(head + " v=\"" + CellErrorText.Display(cell.err) + "\"");
-        } else {
-            Emit(head);
-        }
-        if (cell.HasFormula) {
-            Emit("f s=" + s + " r=" + r + " c=" + c + " f=\"" + Esc(cell.formula) + "\"");
-        }
-    }
-
-    static void EmitSheet(int i, Sheet sh) {
-        string head = "sheet i=" + i + " name=\"" + Esc(sh.name) + "\" id=" + sh.id
-                    + " maxRow=" + sh.maxRow + " maxCol=" + sh.maxCol;
-        Emit(head);
-
-        List<int> rkeys = new List<int>();
-        foreach (int k in sh.rows.Keys) { rkeys.Add(k); }
-        List<int> rows = SortedInts(rkeys);
-        for (int ri = 0; ri < rows.Count; ri++) {
-            int rIdx = rows[ri];
-            Row row = sh.rows[rIdx];
-            List<int> ckeys = new List<int>();
-            foreach (int k in row.cells.Keys) { ckeys.Add(k); }
-            List<int> cols = SortedInts(ckeys);
-            for (int ci = 0; ci < cols.Count; ci++) {
-                EmitCell(i, rIdx, cols[ci], row.cells[cols[ci]], sh.strings);
-            }
-        }
-
-        List<RangeRef> ms = SortedRanges(sh.merges);
-        for (int mi = 0; mi < ms.Count; mi++) {
-            RangeRef m = ms[mi];
-            Emit("merge s=" + i + " r0=" + m.minRow + " c0=" + m.minCol
-               + " r1=" + m.maxRow + " c1=" + m.maxCol);
-        }
-
-        List<int> ckeys2 = new List<int>();
-        foreach (int k in sh.cols.Keys) { ckeys2.Add(k); }
-        List<int> colKeys = SortedInts(ckeys2);
-        for (int ci = 0; ci < colKeys.Count; ci++) {
-            Column col = sh.cols[colKeys[ci]];
-            Emit("colw s=" + i + " c=" + col.index + " w=" + Num(col.width)
-               + " hid=" + (col.hidden ? "1" : "0") + " best=" + (col.bestFit ? "1" : "0")
-               + " st=" + col.styleId);
-        }
-
-        for (int ri = 0; ri < rows.Count; ri++) {
-            Row row = sh.rows[rows[ri]];
-            if (row.customHeight || row.hidden) {
-                Emit("rowh s=" + i + " r=" + row.index + " h=" + Num(row.height)
-                   + " hid=" + (row.hidden ? "1" : "0") + " st=" + row.styleId);
-            }
-        }
-    }
-
-    static void EmitStyles(Workbook wb, Dict<int, bool> used) {
-        List<int> ids = new List<int>();
-        foreach (int k in used.Keys) { ids.Add(k); }
-        List<int> sorted = SortedInts(ids);
-        for (int i = 0; i < sorted.Count; i++) {
-            int id = sorted[i];
-            CellStyle st = wb.styles.Get(id);
-            if (st == null) {
-                Emit("style id=" + id + " missing=1");
-                continue;
-            }
-            Emit("style id=" + id + " font=\"" + Esc(st.fontName) + "\" sz=" + Num(st.fontSize)
-               + " b=" + (st.bold ? "1" : "0") + " i=" + (st.italic ? "1" : "0")
-               + " so=" + (st.strikeout ? "1" : "0") + " u=" + ((int)st.underline)
-               + " fc=" + st.fontColor.ToString() + " fill=" + st.fillColor.ToString()
-               + " bl=" + ((int)st.borderLeft) + " br=" + ((int)st.borderRight)
-               + " bt=" + ((int)st.borderTop) + " bb=" + ((int)st.borderBottom)
-               + " h=" + ((int)st.horizontal) + " v=" + ((int)st.vertical)
-               + " wrap=" + (st.wrapText ? "1" : "0")
-               + " nf=\"" + Esc(st.numberFormat == null ? "" : st.numberFormat) + "\"");
-        }
-    }
-
     static void Main() {
         int argc = Environment.ArgCount();
         if (argc < 1) {
@@ -240,31 +69,9 @@ public class Program {
             wb = wb2;
         }
 
-        sb = new StringBuilder();
-        facts = 0;
-        Emit("sheets " + wb.SheetCount);
-        Dict<int, bool> usedStyles = new Dict<int, bool>();
-        for (int i = 0; i < wb.SheetCount; i++) {
-            Sheet sh = wb.SheetAt(i);
-            EmitSheet(i, sh);
-            // 收集本表用到的样式 id（cell/row/col 三处）。
-            foreach (int rk in sh.rows.Keys) {
-                Row row = sh.rows[rk];
-                if (row.styleId != 0) { if (!usedStyles.ContainsKey(row.styleId)) { usedStyles.Add(row.styleId, true); } }
-                foreach (int ck in row.cells.Keys) {
-                    Cell cell = row.cells[ck];
-                    if (cell.styleId != 0) { if (!usedStyles.ContainsKey(cell.styleId)) { usedStyles.Add(cell.styleId, true); } }
-                }
-            }
-            foreach (int ck in sh.cols.Keys) {
-                Column col = sh.cols[ck];
-                if (col.styleId != 0) { if (!usedStyles.ContainsKey(col.styleId)) { usedStyles.Add(col.styleId, true); } }
-            }
-        }
-        EmitStyles(wb, usedStyles);
-        Emit("# end facts=" + facts);
-
-        File.WriteAllText(outPath, sb.ToString());
-        Console.WriteLine("facts written: " + outPath + " (" + facts + " lines)");
+        FactsBuilder fb = new FactsBuilder();
+        string text = fb.Build(wb);
+        File.WriteAllText(outPath, text);
+        Console.WriteLine("facts written: " + outPath + " (" + fb.Count() + " lines)");
     }
 }
