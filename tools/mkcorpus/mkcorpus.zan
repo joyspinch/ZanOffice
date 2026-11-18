@@ -9,6 +9,7 @@ using System.Text;
  *
  *   mkcorpus docx <out.docx> [provenance.md]
  *   mkcorpus pptx <out.pptx> [provenance.md]
+ *   mkcorpus xlsx <out.xlsx> [provenance.md]
  *
  * Why: the fidelity corpus must be regenerable on any machine (CI, Linux/macOS,
  * fresh clone) - a corpus that only a Windows box with Word can reproduce is
@@ -29,6 +30,11 @@ using System.Text;
  * inside the modeled parts (slide background, transition, master txStyles,
  * notesMasterIdLst, defaultTextStyle, a graphicFrame table shape, bullet
  * properties, a theme-colored run).
+ *
+ * The generated xlsx carries the three xlsx semantic-degradation features that
+ * the reader resolves: shared formulas (relative + mixed absolute master),
+ * theme-colored fonts (tint / dk1 / lt1) with a theme part, and the two fill
+ * shapes Core cannot model (pattern fill, gradient fill).
  */
 
 public class Program {
@@ -48,6 +54,7 @@ public class Program {
         if (args.Length < 2) {
             Console.WriteLine("usage: mkcorpus docx <out.docx> [provenance.md]");
             Console.WriteLine("       mkcorpus pptx <out.pptx> [provenance.md]");
+            Console.WriteLine("       mkcorpus xlsx <out.xlsx> [provenance.md]");
             return 1;
         }
         string kind = args[0];
@@ -57,8 +64,10 @@ public class Program {
             data = BuildDocx();
         } else if (kind == "pptx") {
             data = BuildPptx();
+        } else if (kind == "xlsx") {
+            data = BuildXlsx();
         } else {
-            Console.WriteLine("unsupported kind: " + kind + " (docx | pptx)");
+            Console.WriteLine("unsupported kind: " + kind + " (docx | pptx | xlsx)");
             return 1;
         }
         string dir = Path.GetDirectoryName(outPath);
@@ -89,7 +98,7 @@ public class Program {
             lines.Add("  word/settings.xml, word/fontTable.xml, docProps/core.xml,");
             lines.Add("  docProps/app.xml");
             lines.Add("- gate: tests/gates/docx_gate.zan (Office independent)");
-        } else {
+        } else if (kind == "pptx") {
             lines.Add("# ppt_synth_v1 provenance");
             lines.Add("");
             lines.Add("- generator: tools/mkcorpus/mkcorpus.zan (no Office required)");
@@ -107,6 +116,27 @@ public class Program {
             lines.Add("  a:spLocks, a:avLst adjustment, a:srcRect, a:endParaRPr, a:fld,");
             lines.Add("  p:ph orient, xfrm rot/flipH, cNvPr descr");
             lines.Add("- gate: tests/gates/pptx_gate.zan (Office independent)");
+        } else if (kind == "xlsx") {
+            lines.Add("# xlsx_semantic_v1 provenance");
+            lines.Add("");
+            lines.Add("- generator: tools/mkcorpus/mkcorpus.zan (no Office required)");
+            lines.Add("- parts written by hand - independent truth, not via this repo writer");
+            lines.Add("- features: shared formulas (si=0 relative master A1*2 with followers,");
+            lines.Add("  si=1 mixed master $A$1+B1 with followers) on sheet 1; sheet 2 has its");
+            lines.Add("  own si=0 group with a different master (A1+1) - si is worksheet-scoped");
+            lines.Add("  (ECMA-376 18.3.1.40); theme part with a custom clrScheme, theme-colored");
+            lines.Add("  fonts (tint -0.25 / 0.4, dk1, lt1), darkGrid pattern fill, linear");
+            lines.Add("  gradient fill");
+            lines.Add("- expected values (independently derived, see golden.facts):");
+            lines.Add("  accent1 4472C4 + tint -0.25 = #2F5597 (Excel 'Darker 25%')");
+            lines.Add("  accent1 4472C4 + tint  0.40 = #8FAADC (Excel 'Lighter 40%')");
+            lines.Add("  theme index 1 = dk1 #000000 / theme index 0 = lt1 #FFFFFF");
+            lines.Add("  darkGrid fill -> bgColor #FFCC99 (ISO/IEC 29500-1 18.8.20)");
+            lines.Add("  gradient #204060->#6080A0 -> stop mean #406080");
+            lines.Add("  shared follower formulas: A2*2 / A3*2 and $A$1+B2 / $A$1+B3");
+            lines.Add("  sheet 2 follower formula: A2+1 (its own si=0 group)");
+            lines.Add("- unmodeled parts: docProps/core.xml, docProps/app.xml");
+            lines.Add("- gate: tests/gates/xlsx_gate.zan (Office independent)");
         }
         File.WriteAllText(path, String.Join("\n", lines));
     }
@@ -702,6 +732,222 @@ public class Program {
         StringBuilder sb = new StringBuilder();
         sb.Append(HEAD);
         sb.Append("<a:tblStyleLst xmlns:a=\"" + ANS + "\" def=\"{5C22544A-7EE6-4342-B048-85BDC9FD1C3A}\"/>");
+        return sb.ToString();
+    }
+
+    // ---- xlsx 语义降级语料（共享公式 / theme 色 / 图案·渐变填充） ----
+
+    private const string XNS = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+
+    private static byte[] BuildXlsx() {
+        List<ZipEntry> entries = new List<ZipEntry>();
+        entries.Add(new ZipEntry("[Content_Types].xml", Encoding.GetBytes(XlsxContentTypes())));
+        entries.Add(new ZipEntry("_rels/.rels", Encoding.GetBytes(XlsxRootRels())));
+        entries.Add(new ZipEntry("docProps/core.xml", Encoding.GetBytes(CoreProps())));
+        entries.Add(new ZipEntry("docProps/app.xml", Encoding.GetBytes(AppProps())));
+        entries.Add(new ZipEntry("xl/workbook.xml", Encoding.GetBytes(XlsxWorkbookXml())));
+        entries.Add(new ZipEntry("xl/_rels/workbook.xml.rels", Encoding.GetBytes(XlsxWorkbookRels())));
+        entries.Add(new ZipEntry("xl/worksheets/sheet1.xml", Encoding.GetBytes(XlsxSheetXml())));
+        entries.Add(new ZipEntry("xl/worksheets/sheet2.xml", Encoding.GetBytes(XlsxSheet2Xml())));
+        entries.Add(new ZipEntry("xl/styles.xml", Encoding.GetBytes(XlsxStylesXml())));
+        entries.Add(new ZipEntry("xl/theme/theme1.xml", Encoding.GetBytes(XlsxThemeXml())));
+        entries.Add(new ZipEntry("xl/sharedStrings.xml", Encoding.GetBytes(XlsxSharedStringsXml())));
+        return Zip.Create(entries, 6);
+    }
+
+    private static string XlsxContentTypes() {
+        StringBuilder sb = new StringBuilder();
+        sb.Append(HEAD);
+        sb.Append("<Types xmlns=\"" + CT_NS + "\">");
+        sb.Append("<Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>");
+        sb.Append("<Default Extension=\"xml\" ContentType=\"application/xml\"/>");
+        sb.Append("<Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/>");
+        sb.Append("<Override PartName=\"/xl/worksheets/sheet1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/>");
+        sb.Append("<Override PartName=\"/xl/worksheets/sheet2.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/>");
+        sb.Append("<Override PartName=\"/xl/styles.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml\"/>");
+        sb.Append("<Override PartName=\"/xl/theme/theme1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.theme+xml\"/>");
+        sb.Append("<Override PartName=\"/xl/sharedStrings.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml\"/>");
+        sb.Append("<Override PartName=\"/docProps/core.xml\" ContentType=\"application/vnd.openxmlformats-package.core-properties+xml\"/>");
+        sb.Append("<Override PartName=\"/docProps/app.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.extended-properties+xml\"/>");
+        sb.Append("</Types>");
+        return sb.ToString();
+    }
+
+    private static string XlsxRootRels() {
+        StringBuilder sb = new StringBuilder();
+        sb.Append(HEAD);
+        sb.Append("<Relationships xmlns=\"" + PKG_REL + "\">");
+        sb.Append("<Relationship Id=\"rId1\" Type=\"" + RNS + "/officeDocument\" Target=\"xl/workbook.xml\"/>");
+        sb.Append("<Relationship Id=\"rId2\" Type=\"http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties\" Target=\"docProps/core.xml\"/>");
+        sb.Append("<Relationship Id=\"rId3\" Type=\"" + RNS + "/extended-properties\" Target=\"docProps/app.xml\"/>");
+        sb.Append("</Relationships>");
+        return sb.ToString();
+    }
+
+    private static string XlsxWorkbookXml() {
+        StringBuilder sb = new StringBuilder();
+        sb.Append(HEAD);
+        sb.Append("<workbook xmlns=\"" + XNS + "\" xmlns:r=\"" + RNS + "\">");
+        sb.Append("<sheets>");
+        sb.Append("<sheet name=\"语义表\" sheetId=\"1\" r:id=\"rId1\"/>");
+        sb.Append("<sheet name=\"第二表\" sheetId=\"2\" r:id=\"rId5\"/>");
+        sb.Append("</sheets>");
+        sb.Append("</workbook>");
+        return sb.ToString();
+    }
+
+    private static string XlsxWorkbookRels() {
+        StringBuilder sb = new StringBuilder();
+        sb.Append(HEAD);
+        sb.Append("<Relationships xmlns=\"" + PKG_REL + "\">");
+        sb.Append("<Relationship Id=\"rId1\" Type=\"" + RNS + "/worksheet\" Target=\"worksheets/sheet1.xml\"/>");
+        sb.Append("<Relationship Id=\"rId2\" Type=\"" + RNS + "/styles\" Target=\"styles.xml\"/>");
+        sb.Append("<Relationship Id=\"rId3\" Type=\"" + RNS + "/theme\" Target=\"theme/theme1.xml\"/>");
+        sb.Append("<Relationship Id=\"rId4\" Type=\"" + RNS + "/sharedStrings\" Target=\"sharedStrings.xml\"/>");
+        sb.Append("<Relationship Id=\"rId5\" Type=\"" + RNS + "/worksheet\" Target=\"worksheets/sheet2.xml\"/>");
+        sb.Append("</Relationships>");
+        return sb.ToString();
+    }
+
+    // 工作表（样式格各自独占一列，文档序 = xf 序，样式 id 可预期）：
+    //   A1:A3 = 2/3/5（共享公式的输入）
+    //   B1:B3 = 共享公式 si=0，主格 A1*2 → 从属格应平移成 A2*2 / A3*2
+    //   J1:J3 = 共享公式 si=1，主格 $A$1+B1 → 从属格应平移成 $A$1+B2 / $A$1+B3
+    //           （绝对引用不动——平移语义的另一半）
+    //   C1 = sharedStrings 文本格
+    //   D1..I1 = 六个样式格（主题色 tint 深/浅、dk1、lt1、图案填充、渐变填充）
+    private static string XlsxSheetXml() {
+        StringBuilder sb = new StringBuilder();
+        sb.Append(HEAD);
+        sb.Append("<worksheet xmlns=\"" + XNS + "\">");
+        sb.Append("<dimension ref=\"A1:J3\"/>");
+        sb.Append("<sheetData>");
+        sb.Append("<row r=\"1\">");
+        sb.Append("<c r=\"A1\"><v>2</v></c>");
+        sb.Append("<c r=\"B1\"><f t=\"shared\" ref=\"B1:B3\" si=\"0\">A1*2</f><v>4</v></c>");
+        sb.Append("<c r=\"C1\" t=\"s\"><v>0</v></c>");
+        sb.Append("<c r=\"D1\" s=\"1\"/>");
+        sb.Append("<c r=\"E1\" s=\"2\"/>");
+        sb.Append("<c r=\"F1\" s=\"3\"/>");
+        sb.Append("<c r=\"G1\" s=\"4\"/>");
+        sb.Append("<c r=\"H1\" s=\"5\"/>");
+        sb.Append("<c r=\"I1\" s=\"6\"/>");
+        sb.Append("<c r=\"J1\"><f t=\"shared\" ref=\"J1:J3\" si=\"1\">$A$1+B1</f><v>6</v></c>");
+        sb.Append("</row>");
+        sb.Append("<row r=\"2\">");
+        sb.Append("<c r=\"A2\"><v>3</v></c>");
+        sb.Append("<c r=\"B2\"><f t=\"shared\" si=\"0\"/><v>6</v></c>");
+        sb.Append("<c r=\"J2\"><f t=\"shared\" si=\"1\"/><v>8</v></c>");
+        sb.Append("</row>");
+        sb.Append("<row r=\"3\">");
+        sb.Append("<c r=\"A3\"><v>5</v></c>");
+        sb.Append("<c r=\"B3\"><f t=\"shared\" si=\"0\"/><v>10</v></c>");
+        sb.Append("<c r=\"J3\"><f t=\"shared\" si=\"1\"/><v>12</v></c>");
+        sb.Append("</row>");
+        sb.Append("</sheetData>");
+        sb.Append("</worksheet>");
+        return sb.ToString();
+    }
+
+    // 样式表：
+    //   font 1 = accent1 + tint -0.25（Excel 口径 #2F5597）
+    //   font 2 = accent1 + tint 0.4（Excel 口径 #8FAADC）
+    //   font 3 = theme 1 = dk1（文字1，黑）
+    //   font 4 = theme 0 = lt1（背景1，白）——与 font 3 对调即证明主题索引序
+    //   fill 3 = darkGrid（fg 黑 / bg 桃色）→ 图案降级取 bg
+    //   fill 4 = 线性渐变（#204060 → #6080A0）→ 降级取停靠点均色 #406080
+    // 第二张表：另起一组共享公式，**si 同样是 0**——si 按工作表作用域
+    // （ECMA-376 §18.3.1.40），若引擎把 si 表做成簿级，第二表会拿到第一表的
+    // 主格公式（平移结果错误）。本表主格 = A1+1，从属格应平移成 A2+1。
+    private static string XlsxSheet2Xml() {
+        StringBuilder sb = new StringBuilder();
+        sb.Append(HEAD);
+        sb.Append("<worksheet xmlns=\"" + XNS + "\">");
+        sb.Append("<dimension ref=\"A1:B2\"/>");
+        sb.Append("<sheetData>");
+        sb.Append("<row r=\"1\">");
+        sb.Append("<c r=\"A1\"><v>10</v></c>");
+        sb.Append("<c r=\"B1\"><f t=\"shared\" ref=\"B1:B2\" si=\"0\">A1+1</f><v>11</v></c>");
+        sb.Append("</row>");
+        sb.Append("<row r=\"2\">");
+        sb.Append("<c r=\"A2\"><v>20</v></c>");
+        sb.Append("<c r=\"B2\"><f t=\"shared\" si=\"0\"/><v>21</v></c>");
+        sb.Append("</row>");
+        sb.Append("</sheetData>");
+        sb.Append("</worksheet>");
+        return sb.ToString();
+    }
+
+    private static string XlsxStylesXml() {
+        StringBuilder sb = new StringBuilder();
+        sb.Append(HEAD);
+        sb.Append("<styleSheet xmlns=\"" + XNS + "\">");
+        sb.Append("<fonts count=\"5\">");
+        sb.Append("<font><sz val=\"11\"/><name val=\"等线\"/></font>");
+        sb.Append("<font><sz val=\"11\"/><name val=\"等线\"/><color theme=\"4\" tint=\"-0.25\"/></font>");
+        sb.Append("<font><sz val=\"11\"/><name val=\"等线\"/><color theme=\"4\" tint=\"0.4\"/></font>");
+        sb.Append("<font><sz val=\"11\"/><name val=\"等线\"/><color theme=\"1\"/></font>");
+        sb.Append("<font><sz val=\"11\"/><name val=\"等线\"/><color theme=\"0\"/></font>");
+        sb.Append("</fonts>");
+        sb.Append("<fills count=\"5\">");
+        sb.Append("<fill><patternFill patternType=\"none\"/></fill>");
+        sb.Append("<fill><patternFill patternType=\"gray125\"/></fill>");
+        sb.Append("<fill><patternFill patternType=\"solid\"><fgColor rgb=\"FF203864\"/></patternFill></fill>");
+        sb.Append("<fill><patternFill patternType=\"darkGrid\"><fgColor rgb=\"FF000000\"/><bgColor rgb=\"FFFFCC99\"/></patternFill></fill>");
+        sb.Append("<fill><gradientFill degree=\"90\"><stop position=\"0\"><color rgb=\"FF204060\"/></stop><stop position=\"1\"><color rgb=\"FF6080A0\"/></stop></gradientFill></fill>");
+        sb.Append("</fills>");
+        sb.Append("<borders count=\"1\"><border><left/><right/><top/><bottom/><diagonal/></border></borders>");
+        sb.Append("<cellStyleXfs count=\"1\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\"/></cellStyleXfs>");
+        sb.Append("<cellXfs count=\"7\">");
+        sb.Append("<xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\"/>");
+        sb.Append("<xf numFmtId=\"0\" fontId=\"1\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyFont=\"1\"/>");
+        sb.Append("<xf numFmtId=\"0\" fontId=\"2\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyFont=\"1\"/>");
+        sb.Append("<xf numFmtId=\"0\" fontId=\"3\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyFont=\"1\"/>");
+        sb.Append("<xf numFmtId=\"0\" fontId=\"4\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyFont=\"1\"/>");
+        sb.Append("<xf numFmtId=\"0\" fontId=\"0\" fillId=\"3\" borderId=\"0\" xfId=\"0\" applyFill=\"1\"/>");
+        sb.Append("<xf numFmtId=\"0\" fontId=\"0\" fillId=\"4\" borderId=\"0\" xfId=\"0\" applyFill=\"1\"/>");
+        sb.Append("</cellXfs>");
+        sb.Append("<cellStyles count=\"1\"><cellStyle name=\"常规\" xfId=\"0\" builtinId=\"0\"/></cellStyles>");
+        sb.Append("<dxfs count=\"0\"/>");
+        sb.Append("<tableStyles count=\"0\" defaultTableStyle=\"TableStyleMedium2\" defaultPivotStyle=\"PivotStyleLight16\"/>");
+        sb.Append("</styleSheet>");
+        return sb.ToString();
+    }
+
+    // 主题色板（DrawingML 序：dk1/lt1/dk2/lt2/accent1..6/hlink/folHlink）。
+    // styles.xml 的 theme 索引序与之不同：0=lt1 1=dk1 2=lt2 3=dk2 4..9=accent1..6。
+    private static string XlsxThemeXml() {
+        StringBuilder sb = new StringBuilder();
+        sb.Append(HEAD);
+        sb.Append("<a:theme xmlns:a=\"" + ANS + "\" name=\"SyntheticTheme\">");
+        sb.Append("<a:themeElements>");
+        sb.Append("<a:clrScheme name=\"Synthetic\">");
+        sb.Append("<a:dk1><a:sysClr val=\"windowText\" lastClr=\"000000\"/></a:dk1>");
+        sb.Append("<a:lt1><a:sysClr val=\"window\" lastClr=\"FFFFFF\"/></a:lt1>");
+        sb.Append("<a:dk2><a:srgbClr val=\"44546A\"/></a:dk2>");
+        sb.Append("<a:lt2><a:srgbClr val=\"E7E6E6\"/></a:lt2>");
+        sb.Append("<a:accent1><a:srgbClr val=\"4472C4\"/></a:accent1>");
+        sb.Append("<a:accent2><a:srgbClr val=\"ED7D31\"/></a:accent2>");
+        sb.Append("<a:accent3><a:srgbClr val=\"A5A5A5\"/></a:accent3>");
+        sb.Append("<a:accent4><a:srgbClr val=\"FFC000\"/></a:accent4>");
+        sb.Append("<a:accent5><a:srgbClr val=\"5B9BD5\"/></a:accent5>");
+        sb.Append("<a:accent6><a:srgbClr val=\"70AD47\"/></a:accent6>");
+        sb.Append("<a:hlink><a:srgbClr val=\"0563C1\"/></a:hlink>");
+        sb.Append("<a:folHlink><a:srgbClr val=\"954F72\"/></a:folHlink>");
+        sb.Append("</a:clrScheme>");
+        sb.Append("<a:fontScheme name=\"Synthetic\"><a:majorFont><a:latin typeface=\"Calibri\"/></a:majorFont><a:minorFont><a:latin typeface=\"Calibri\"/></a:minorFont></a:fontScheme>");
+        sb.Append("<a:fmtScheme name=\"Synthetic\"><a:fillStyleLst><a:solidFill><a:schemeClr val=\"phClr\"/></a:solidFill></a:fillStyleLst><a:lnStyleLst><a:ln w=\"6350\"><a:solidFill><a:schemeClr val=\"phClr\"/></a:solidFill></a:ln></a:lnStyleLst><a:effectStyleLst><a:effectStyle><a:effectLst/></a:effectStyle></a:effectStyleLst><a:bgFillStyleLst><a:solidFill><a:schemeClr val=\"phClr\"/></a:solidFill></a:bgFillStyleLst></a:fmtScheme>");
+        sb.Append("</a:themeElements>");
+        sb.Append("</a:theme>");
+        return sb.ToString();
+    }
+
+    private static string XlsxSharedStringsXml() {
+        StringBuilder sb = new StringBuilder();
+        sb.Append(HEAD);
+        sb.Append("<sst xmlns=\"" + XNS + "\" count=\"1\" uniqueCount=\"1\">");
+        sb.Append("<si><t>共享公式与主题色</t></si>");
+        sb.Append("</sst>");
         return sb.ToString();
     }
 }

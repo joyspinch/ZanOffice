@@ -44,9 +44,10 @@
 | `XlsxResult` | class | 统一结果通道（预留：过程型 API 用；Load/Save 走 null+error） |
 | `NumText` | static class | 严格数字文本解析/编码（xlsx `<v>`、公式字面量、CSV 共用） |
 | `NumFmt` | static class | 内建数字格式表 + 日期格式识别 + 最小格式化 + 1900 序列值换算 |
-| `XlsxStyles` | static class | 枚举↔xlsx 属性串、`<color>` 解析（rgb/indexed）、颜色序列化 |
+| `XlsxStyles` | static class | 枚举↔xlsx 属性串、`<color>` 解析（rgb/indexed/theme+tint）、颜色序列化 |
 | `XlsxStyleReader` | class | styles.xml 解构（字体/填充/边框/xf spec）→ `CellStyle.Resolve` |
-| `XlsxSpecs` | — | `XlsxFontSpec`/`XlsxFillSpec`/`XlsxBorderSpec`/`XlsxXfSpec`（读侧中间形态） |
+| `XlsxTheme` | class | 主题色板（`xl/theme/theme1.xml` 的 `a:clrScheme`）+ tint 亮度调整 |
+| `XlsxSpecs` | — | `XlsxFontSpec`/`XlsxFillSpec`/`XlsxBorderSpec`/`XlsxXfSpec`/`XlsxSharedFormula`（读侧中间形态） |
 
 ### 关键签名
 
@@ -89,17 +90,50 @@ static string BorderName(BorderStyle) / BorderOf(string)
 static string HAlignName(HAlign) / HAlignOf(string)
 static string VAlignName(VAlign) / VAlignOf(string)
 static string UnderlineName(UnderlineStyle) / UnderlineOf(string)
-static Argb ColorOf(XmlNode color, List<string> warnings)  // rgb/indexed；theme→None
+static Argb ColorOf(XmlNode color, List<string> warnings)                 // rgb/indexed；theme→None
+static Argb ColorOf(XmlNode color, List<string> warnings, XlsxTheme theme) // theme+tint 解析
 static string ColorText(Argb)               // "FFRRGGBB"；None → ""
+
+// XlsxTheme（主题色板 + tint）
+static XlsxTheme Parse(XmlDocument doc)     // xl/theme/theme1.xml → 12 槽色板
+static int  IndexOfColor(string name)        // lt1→0 dk1→1 lt2→2 dk2→3 accent1..6→4..9 hlink→10 folHlink→11
+static string ColorHex(XmlNode slot)         // a:srgbClr val / a:sysClr lastClr
+string ColorAt(int themeIndex)               // → "RRGGBB"；无色给 ""
+static Argb ArgbOf(string hex)              // "RRGGBB" → Argb
+static Argb ApplyTint(Argb c, double tint)  // HSL 亮度调整（色相/饱和度不变）
 ```
 
 **读取覆盖面**：sharedStrings（含富文本 run 拼接）+ inlineStr、styles.xml
 （字体/填充/边框/对齐/numberFormat → CellStyle，走 StyleTable.Intern；indexed
-64 色调色板按 ECMA-376 §18.8.27）、合并区（AddMerge 校验失败进 warning）、
+64 色调色板按 ECMA-376 §18.8.27；theme 色按 `xl/theme/theme1.xml` 的 `a:clrScheme`
+解析成 RGB，tint 按 HSL 亮度调整）、合并区（AddMerge 校验失败进 warning）、
 列宽/行高/隐藏/bestFit、sheetFormatPr 默认宽高、冻结窗格（state=frozen）、
-公式文本（SetFormulaCore）+ 缓存值、多 sheet（保序、文件 sheetId 尽量保留——
+公式文本（SetFormulaCore）+ 缓存值、**共享公式从属格按主格位移平移**
+（`FormulaShift`，保留 `$` 绝对标志）、多 sheet（保序、文件 sheetId 尽量保留——
 首表 sheetId==1 时由占位表顶用）、workbookView activeTab、日期格式识别（内建
 14..22/45..47 + 自定义代码扫描 → numberFormat）。
+
+**主题色索引序**（ECMA-376 §18.8.27 / MS-OI29500）：`<color theme="n"/>` 的 n 是
+**主题索引序**，与 `a:clrScheme` 的 XML 元素顺序不同——`0=lt1 1=dk1 2=lt2 3=dk2
+4..9=accent1..6 10=hlink 11=folHlink`（Excel 默认主题里正文黑字是 `theme="1"`
+= dk1，可作口径校验）。**tint 口径**：HSL 空间只调亮度（L），色相与饱和度保持
+原值；`tint<0` → `L'=L*(1+tint)`，`tint>0` → `L'=L*(1-tint)+tint`。对照 Excel 的
+公开色值：accent1 `4472C4` + tint `-0.25` = `#2F5597`（Darker 25%）、
++ tint `0.4` = `#8FAADC`（Lighter 40%）、+ tint `-0.5` = `#203864`（Darker 50%）。
+
+**填充降级口径**（Core `CellStyle.fillColor` 只有一个单色槽，图案几何无处安放）：
+- `solid` → `fgColor`（精确，ISO/IEC 29500-1 §18.8.20）；
+- `none` → 无填充；
+- 其余图案 → `bgColor`（同条：带图案的填充，单元格填充色由 bgColor 决定；
+  bgColor 缺失退回 fgColor），并记 warning；
+- 渐变（`gradientFill`）→ 全部停靠点的均色（线性渐变的面积均色近似），记 warning。
+
+**共享公式**：`<f t="shared" si="n">` 主格带公式文本与 `ref` 范围，从属格只有 `si`；
+读侧按 si 表把主格公式按位移平移给从属格（`FormulaShift.Shift`，词法跨距重写，
+`$` 绝对轴不动），主格先于从属格出现（Excel 的写法）；从属格先于主格出现时
+从属格公式留空并记 warning。**si 索引按工作表作用域**（ECMA-376 §18.3.1.40）——
+换表即换 si 表（语料 `xlsx_semantic_v1` 第二张表另起 si=0 组验证）。写回时按普通
+公式逐格展开（不重建 `t="shared"`）。
 
 **写回纪律（Core 对接建议的落点）**：加载用 Sheet 写原语批量建模，**加载完成后
 由调用方对 CommandHistory 调 `history.Clear()`**（加载不在撤销域内）。
@@ -334,25 +368,37 @@ public class XlsxWriter {
 
 - **结构级编辑**（插删行列）会使工作表 XML 的未知元素拼接点偏移，需重新对齐。
 - **`calcChain.xml`** 原样透传；引擎不重建计算链，由 Excel 重开时自行重算。
-- **主题色仍降级为 None**（reader 未建模主题色板），但 `xl/theme/theme1.xml` 原样透传，
-  Excel 重新打开时着色正确。
-- **共享公式从属格偏移不翻译**（编辑后重算语义不完整，缓存值读入正确）。
+- **主题色已解析成 RGB**（含 tint）；写回时以 `rgb` 落色，不再引用 theme 槽——
+  `xl/theme/theme1.xml` 仍原样透传，Excel 重开不受影响。
+- **图案/渐变填充降级为单色**（图案几何丢失，Core `CellStyle` 只有一个填充色槽；
+  精确图案渲染需 Core M2 扩展位 + UI 绘制，见台账待办）。
 - docx / pptx 的同类透传尚未实现（见 W10b 台账）。
 
 ### 验证
 
 - 语料：`tests/baseline/xlsx/com_passthrough_v1/`（Excel COM 生成，含 10 类未建模部件；
   清单与证据边界见其 `provenance.md`）。
-- 闸门：`fp --roundtrip` 全量 **38/38 PASS**（事实级：读入→透传回写→再读入全等）。
+- 语料：`tests/baseline/xlsx/xlsx_semantic_v1/`（`tools/mkcorpus xlsx` 合成，无 Office
+  依赖）：共享公式（相对主格 + 混合绝对主格）、theme 色（tint 深/浅、dk1、lt1）、
+  图案填充、渐变填充；期望值独立推导并记在 `provenance.md`。
+- 闸门：`tests/gates/xlsx_gate.zan` 全量 **39 用例 / 78 项 PASS**（事实级：读入与
+  读入→透传回写→再读入两轮，与 `golden.facts` 全等）。
+- 负控：改动语料里的 tint 或从属格 `si`，闸门必须 FAIL（已验；闸门对这两条路径
+  确实敏感，不是空跑）。
 - Excel COM 重开矩阵（组件计数/内容逐项相等、无修复提示）由 W10a 执行方报 37/37；
   其证据目录已被工作区清理，**当前不可复跑**，需在有 Excel 的机器上重跑补记。
 
 ## 已知边界（W2a 明确不做 / 未决问题）
 
-- **共享公式**（`<f t="shared" si="n">）从属格不翻译相对引用偏移——缓存值仍正确
-  读入，公式文本只有主格有。M2 扩展位：读侧按 si 表 + ref 偏移翻译。
-- **主题色**（`<color theme="n"/>`）与图案/渐变填充不解析（Core CellStyle 冻结
-  边界外）→ None + warning。等 Core M2 扩展位落地再接。
+- **共享公式**（`<f t="shared" si="n">）从属格偏移**已翻译**（W13a，按 si 表 + 主格
+  位移，`FormulaShift` 保留 `$` 绝对标志）；边界：主格必须先于从属格出现（Excel
+  的写法），否则从属格公式留空 + warning；写回按普通公式逐格展开，不重建
+  `t="shared"`（语义等价，文件体积略增）。
+- **主题色**（`<color theme="n"/>`）**已解析**（W13a：theme 部件 → RGB + tint 调整）；
+  边界：无 theme 部件时 → None + warning；`indexed="64"/"65"`（系统前/背景色）
+  按黑/白近似 + warning；越界 indexed → None + warning。
+- **图案/渐变填充**降级为单色近似 + warning（口径见上节）；精确图案渲染需 Core
+  M2 扩展位（`CellStyle` 增图案槽）+ UI 绘制，未做。
 - **未列入内建表的 numFmtId**（27..36 本地化日期变体等）按 General 处理——
   numberFormat 与日期判定保持同一口径，避免"格式串未知却按日期展示"的错位。
 - **公式求值是值语义**：INDEX/MATCH 返回值不是引用（不支持 `INDEX:A1` 二次

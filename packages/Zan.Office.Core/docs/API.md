@@ -269,6 +269,8 @@ static int IntMax(int a, int b)
 
 - 图案填充、主题色引用（theme color）、富文本（cell 内部分段样式）不在 CellStyle——
   M2 扩展位在字段尾部 + StyleTable 键同步，走冻结评审。
+  （包级处理：Zan.Xlsx 读侧把 theme 色解析成 RGB 并做 tint 调整后进 Core；图案/渐变
+  填充降级为单色 + warning。Core 侧仍只有单色 `fillColor` 槽。）
 - 列级样式（Column.styleId）有存储位但暂无命令；UI 列样式批量操作走加载器原语或
   后续评审补命令。
 - 大区域样式（整列百万格）性能未优化——调用方自行分批或走行/列记录。

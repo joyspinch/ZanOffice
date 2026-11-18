@@ -3,6 +3,7 @@ using System.IO.Compression;
 using System.Text;
 using System.Xml;
 using Office;
+using Office.Formula;
 
 namespace Office.Xlsx;
 
@@ -18,8 +19,8 @@ namespace Office.Xlsx;
 //
 // 失败口径：结构性失败（坏 zip / 缺部件 / 坏 XML）返回 null，error 给出"阶段: 细节"
 // 诊断；非致命问题（越界索引、未知属性值）进 warnings 继续加载。
-// 已知限制：共享公式（<f t="shared">）的从属格不翻译偏移（缓存值仍正确读入）；
-// theme 色降级为 None；图案/渐变填充不支持。
+// 已知限制：数组公式（<f t="array">）的从属格无公式元素、只留缓存值；
+// 图案/渐变填充降级为近似单色（Core CellStyle 只承载一个 Argb）。
 public class XlsxReader {
     // 最近一次失败诊断（成功为 ""）。Load 返回 null 时必读。
     public string error;
@@ -32,6 +33,8 @@ public class XlsxReader {
     private List<ZipEntry> zipEntries;
     private List<string> sharedStrings;
     private XlsxStyleReader styleReader;
+    // 共享公式主格表：si → 主格锚点 + 公式文本（从属格按位移翻译）。
+    private Dictionary<int, XlsxSharedFormula> sharedMasters;
 
     public XlsxReader() {
         this.error = "";
@@ -41,6 +44,7 @@ public class XlsxReader {
         this.zipEntries = null;
         this.sharedStrings = null;
         this.styleReader = null;
+        this.sharedMasters = new Dictionary<int, XlsxSharedFormula>();
     }
 
     // 读入。失败返回 null（判空后取 error）。成功后检查 warnings 看降级项。
@@ -49,6 +53,7 @@ public class XlsxReader {
         this.warnings = new List<string>();
         this.sharedStrings = null;
         this.styleReader = null;
+        this.sharedMasters = new Dictionary<int, XlsxSharedFormula>();
         if (data == null || data.Length == 0) {
             this.error = "input: 字节流为空";
             return null;
@@ -97,6 +102,15 @@ public class XlsxReader {
         Workbook doc = new Workbook();
         this.styleReader = new XlsxStyleReader();
         this.curStyles = doc.styles;
+        // 4a) 主题部件（可选）——styles.xml 的 theme 色按它解析成 RGB。
+        XlsxRel themeRel = this.FindRelByType(rels, "theme");
+        if (themeRel != null) {
+            string themePath = XlsxReader.JoinPath(workbookPath, themeRel.target);
+            XmlDocument themeDoc = this.TryLoadXml(themePath, false);
+            if (themeDoc != null) {
+                this.styleReader.theme = XlsxTheme.Parse(themeDoc);
+            }
+        }
         XlsxRel stylesRel = this.FindRelByType(rels, "styles");
         if (stylesRel != null) {
             string path = XlsxReader.JoinPath(workbookPath, stylesRel.target);
@@ -421,6 +435,8 @@ public class XlsxReader {
     private void ParseWorksheet(XmlDocument doc, Sheet sheet) {
         XmlNode root = doc.RootElement();
         if (root == null) { this.warnings.Add("worksheet: 无根元素"); return; }
+        // 共享公式的 si 索引按**工作表**作用域（ECMA-376 §18.3.1.40）——换表即换表。
+        this.sharedMasters = new Dictionary<int, XlsxSharedFormula>();
         this.ParseSheetViews(root.Element("sheetViews"), sheet);
         this.ParseFormatPr(root.Element("sheetFormatPr"), sheet);
         this.ParseCols(root.Element("cols"), sheet);
@@ -561,8 +577,9 @@ public class XlsxReader {
         XmlNode fEl = cellEl.Element("f");
         if (fEl != null) {
             string fText = fEl.InnerText();
-            if (fEl.AttrOr("t", "") == "shared" && fText.Length == 0) {
-                // 共享公式从属格：不翻译偏移（缓存值已单独读入）。M2 扩展。
+            string fType = fEl.AttrOr("t", "");
+            if (fType == "shared") {
+                this.ParseSharedFormula(fEl, fText, sheet, row, col);
             } else if (fText.Length > 0) {
                 if (fText[0] == 61) { fText = fText.Substring(1); }   // '='
                 sheet.SetFormulaCore(row, col, fText);
@@ -600,6 +617,43 @@ public class XlsxReader {
             }
         }
         if (value != null) { sheet.SetCellValue(row, col, value); }
+    }
+
+    // 共享公式（<f t="shared" si="n">）：主格带公式文本与 ref 范围，从属格只有
+    // si。读侧按 si 表把主格公式按位移平移给从属格（Excel 语义）——平移用
+    // FormulaShift（词法跨距重写，保留 $ 绝对标志）。
+    private void ParseSharedFormula(XmlNode fEl, string fText, Sheet sheet, int row, int col) {
+        int si = 0 - 1;
+        string siText = fEl.AttrOr("si", "");
+        if (siText.Length > 0) { NumText.TryParseInt(siText, out si); }
+        if (fText.Length > 0) {
+            // 主格：登记（si → 锚点 + 公式），公式本身入模。
+            string formula = fText;
+            if (formula[0] == 61) { formula = formula.Substring(1); }   // '='
+            if (si >= 0 && !this.sharedMasters.ContainsKey(si)) {
+                this.sharedMasters.Add(si, new XlsxSharedFormula(row, col, formula));
+            }
+            sheet.SetFormulaCore(row, col, formula);
+            return;
+        }
+        // 从属格：按主格位移平移。
+        if (si < 0) {
+            this.warnings.Add("cell: 共享公式从属格缺 si，无法翻译偏移");
+            return;
+        }
+        XlsxSharedFormula master = null;
+        if (!this.sharedMasters.TryGetValue(si, out master)) {
+            this.warnings.Add("cell: 共享公式从属格 si=" + si.ToString() + " 未见主格，公式留空");
+            return;
+        }
+        string shifted = FormulaShift.Shift(master.formula, master.row, master.col,
+            row - master.row, col - master.col);
+        if (shifted == null || shifted.Length == 0) {
+            this.warnings.Add("cell: 共享公式从属格 si=" + si.ToString() + " 平移失败，公式留空");
+            return;
+        }
+        if (shifted[0] == 61) { shifted = shifted.Substring(1); }
+        sheet.SetFormulaCore(row, col, shifted);
     }
 
     private void ParseMerges(XmlNode el, Sheet sheet) {

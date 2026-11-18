@@ -19,7 +19,7 @@
 |---|---|
 | `docx_gate.zan` | docx 保真透传（部件字节保真/内容不丢/关系闭合/内容类型覆盖/未建模元素留存）+ 模型往返一致性 |
 | `pptx_gate.zan` | pptx 保真透传（同上五条）+ 模型往返一致性 + **编辑流**（删页/加页后保存） |
-| `xlsx_gate.zan` | xlsx 基准语料读侧 + roundtrip 事实一致（对照 `tests/baseline/xlsx/*/golden.facts`） |
+| `xlsx_gate.zan` | xlsx 基准语料读侧 + roundtrip 事实一致（对照 `tests/baseline/xlsx/*/golden.facts`；含共享公式偏移、theme 色+tint、图案/渐变填充降级语义） |
 
 ## 编译与运行
 
@@ -59,6 +59,8 @@ build/pptx_gate.exe edit        tests/baseline/pptx/ppt_synth_v1/src.pptx build/
   build/mkcorpus.exe docx tests/baseline/docx/com_synth_v1/src.docx
   build/mkcorpus.exe pptx tests/baseline/pptx/ppt_synth_v1/src.pptx \
       tests/baseline/pptx/ppt_synth_v1/provenance.md
+  build/mkcorpus.exe xlsx tests/baseline/xlsx/xlsx_semantic_v1/src.xlsx \
+      tests/baseline/xlsx/xlsx_semantic_v1/provenance.md
   ```
 
   合成语料是**部件级真值**（照 OOXML 结构手写），因此它同时是"写侧实现写错

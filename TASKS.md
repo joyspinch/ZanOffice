@@ -49,9 +49,23 @@
   元素计数不减/模型往返/编辑流删页加页）。PPT 侧另修两处真缺陷：删页后原关系成
   孤儿（建模型关系按模型引用表清理）、重建部件丢 bodyPr autofit 与 cNvSpPr
   （补原文留存通道）
-- [ ] xlsx 语义降级项（reader 已知限制，随 W10 一并处理）：共享公式从属格偏移不翻译
-  （编辑后重算对 shared-formula 文件语义不完整，缓存值读入正确）；theme 色降级为
-  None（主题色文件颜色失真）；图案/渐变填充不支持（读取告警）
+- [x] xlsx 语义降级项（结单 2026-11-19）：共享公式从属格偏移**已翻译**（按 si 表 +
+  主格位移，`FormulaShift` 保留 `$` 绝对标志，主格须先出现，否则留空 + warning；
+  **si 按工作表作用域**，ECMA-376 §18.3.1.40——语料第二张表另起 si=0 组即为此设
+  的回归点）；theme 色**已解析成 RGB**（`xl/theme/theme1.xml` 的 `a:clrScheme`，
+  主题索引序 0=lt1/1=dk1/2=lt2/3=dk2/4..9=accent1..6/10=hlink/11=folHlink——与 XML
+  元素序不同；tint 按 HSL 只调亮度、色相/饱和度不变，对照 Excel 公开色值：accent1
+  4472C4 + (-0.25)=#2F5597 / +(0.4)=#8FAADC / +(-0.5)=#203864）；图案填充降级为
+  **bgColor**（ISO/IEC 29500-1 §18.8.20：带图案的填充，单元格填充色由 bgColor
+  决定，bg 缺失退 fg）、渐变填充降级为停靠点均色，均记 warning（按 xf 记一次，
+  不按单元格刷屏）。语料 `tests/baseline/xlsx/xlsx_semantic_v1`（`tools/mkcorpus
+  xlsx` 合成，无 Office 依赖，期望值独立推导记在 provenance）；闸门
+  `tests/gates/xlsx_gate.zan` **39 用例 / 78 项全 PASS**（含该语料读侧 + 透传写侧
+  两轮），负控已验（改语料 tint 或从属格 si → 闸门 FAIL）。写回时 theme 色以 rgb
+  落色、共享公式逐格展开
+- [ ] 精确图案/渐变填充渲染：Core `CellStyle` 只有一个单色 `fillColor` 槽，图案
+  几何无处安放——需 Core M2 扩展位（字段尾部 + `StyleTable.KeyOf` 同步，走冻结
+  评审）+ UI 绘制，未做
 
 ## 验证基线欠账
 
