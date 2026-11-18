@@ -454,64 +454,76 @@ void   RunCommand(string id)       // 菜单/工具栏统一入口 → DocComman
 - 多页：排版事实覆盖全部页，但**渲染与光标只画第一页**（v1 渲染边界，见下）。
 - 纯文本剪贴板（富文本缺口同表格窗体 M0-10）。
 
-## namespace Office.UI — 演示窗体骨架（PresShell，W7b）
+## namespace Office.UI — 演示窗体（PresShell，W7b 骨架 / W12b 编辑接线）
 
 消费 W7a 壳层（ShellMenuBar/ShellToolBar + PresMenus/PresCmd 菜单模型）+
-Zan.Pptx（PptxReader/PptInherit/Units）的**只读静态渲染骨架**。三栏布局 +
-形状描边渲染；Gui 依赖收敛在 PresShell.zan 单文件。
+Zan.Pptx（PptxReader/PptInherit/Units）。W7b 为只读三栏渲染骨架；W12b 起
+接入 `PresEditModel`（headless）——画布选中/拖拽、双击文字键入、光标绘制、
+加页与形状增删、形状级剪贴与撤销。Gui 依赖收敛在 PresShell.zan 单文件，
+编辑语义全部在 headless 模型/命令中心（探针可直构）。
 
 | 类型 | 形态 | 职责 |
 |---|---|---|
-| `PresDocState` | class（headless，探针可直构） | 演示状态：pres（失败回落空 16:9 一页）+ loadOk/loadError/filePath + slideIndex（活动页） |
-| `PresCommander` | class（headless） | 演示窗体命令中心：`Run(state, id)` 中央分发；`menus` 字段供占位反馈取标签 |
-| `PresShapeView` | class（headless） | 形状渲染事实：kind（0 矩形/1 椭圆/2 线/3 其它→矩形近似）+ x/y/w/h（画布相对 px）+ texts（txBody 每段一行）+ fontPx（sz 缺省 18pt）+ anchor |
+| `PresDocState` | class（headless，探针可直构） | 演示状态：pres（失败回落空 16:9 一页）+ loadOk/loadError/filePath；活动页/选中/文本编辑态归 `PresEditModel` |
+| `PresEditModel` | class（headless，PresEdit.zan） | 编辑模型：活动页/选中形状/文本光标（段序+码点）+ 加删页/插文本框与形状/移动/删除/形状剪贴/撤销重做（快照式，连续键入合并一个撤销单位）；`dirty` 标记未保存 |
+| `PresCommander` | class（headless） | 演示窗体命令中心：`Run(state, id)` 中央分发；`menus` 字段供占位反馈取标签；`edit` 字段指向当前编辑模型（撤销/剪贴/加页/插形状） |
+| `PresShapeView` | class（headless） | 形状渲染事实：shapeIdx（slide.shapes 下标，命中/选中回指）+ kind（0 矩形/1 椭圆/2 线/3 其它→矩形近似）+ x/y/w/h（画布相对 px）+ texts（txBody 每段一行）+ fontPx（sz 缺省 18pt）+ anchor |
 | `PresLayout` | static class（headless） | 几何纯函数：`FitCanvas`（幻灯片 EMU → 区域内等比居中矩形，零/负页面回落 16:9）/ `ShapeViews`（`PptInherit.EffectiveXfrm/EffectiveTextBody` 唯一入口 → EMU 等比映射 px；不可定位形状跳过；`Units.RoundHalfUp` 取整）/ `KindOf`（prstGeom → 分型） |
 | `PresShellSink` | relay（weak） | 控件 → 宿主 weak 转发 |
-| `PresShell : Control` | 借根外壳 | 菜单条/工具条/左缩略图栏/中央幻灯片画布/右属性占位栏/状态栏；`Frame(app)`；`RunCommand(id)`；`LoadFile(path)`/`ActiveSlide()`/`SelectSlide(index)`（缩略图点击切页） |
+| `PresShell : Control` | 借根外壳 | 菜单条/工具条/左缩略图栏/中央幻灯片画布/右属性栏/状态栏；`Frame(app)`；`RunCommand(id)`；`LoadFile(path)`/`ActiveSlide()`/`SelectSlide(index)`；W12b 画布指针与键盘路由（见下） |
 
 ```
-// PresShell 关键签名
+// PresShell 关键签名（W12b 增补）
 PresShell(string path)             // 构造即装载（path 空 = 空 16:9 一页）
-void   Frame(App app)              // 三栏几何（缩略图块/画布/幻灯片页）每帧
-                                   // 同源重算 → RenderTree → 工具条 → 菜单条
-string statusText { get; set; }
+void   Frame(App app)              // 三栏几何/视图清单 → RenderTree → 工具条 → 菜单条
+void   BindEditModel()             // 新建/打开/打开失败回落时重挂 PresEditModel
+                                   // （commands.edit 同步；拖拽态清零）
+void   SetViewport(int x, int y, int w, int h)  // 画布页几何落定 + 重建视图
+void   RefreshViews()              // 按当前几何重建活动页形状清单（编辑后即时命中）
+PresShapeView ViewOfShape(int idx) // 形状下标 → 当前帧视图（不可定位 = null）
+int    ShapeAt(int x, int y)       // 画布命中（绘制逆序；框选口径），-1 = 空白
+bool   PlaceTextCaretAt(int x,int y) // 文本态点选定位光标（y→段、x→码点）
+void   LoadFile(string path)       // 成功/失败都换绑编辑模型；失败 → 空白片 + 反馈
+Slide  ActiveSlide()               // 活动页（edit.slideIndex；越界回落第一页）
+void   SelectSlide(int index)      // 缩略图点击切页（退出选中/文本态）
+void   RunCommand(string id)       // 菜单/工具栏/键位统一入口 → PresCommander.Run
+string statusText { get; set; }    // 状态栏反馈
 bool   pendingExit                 // file.exit 断言位
-void   LoadFile(string path)       // 成功 → 首张形状清单；失败 → 空白片 +
-                                   // "打开失败：path（error）"反馈
-Slide  ActiveSlide()               // 活动页（越界回落第一页）
-void   SelectSlide(int index)      // 缩略图点击切页 + "已切换到幻灯片 N"反馈
-void   RunCommand(string id)       // 菜单/工具栏统一入口 → PresCommander.Run
+string imeError                    // Ime.SetCaret 失败诊断（不影响编辑）
 
-// 渲染口径（v1）：
-//   幻灯片画布 = slideW×slideH EMU 等比 fit（pxPerEmu = cw/slideW）；
-//   形状盒 = EffectiveXfrm EMU→px；描边 = rect/roundRect→DrawRect、
-//   ellipse→48 段 DrawPolyline 近似、line→对角 DrawLine（flipH/V/rot 未建模）；
-//   文本框 = txBody 段落 DrawText（PushClip 形状盒裁剪；anchor t/ctr/b 粗定位；
-//   字号 = 首个已设 sz 的 run，缺省 18pt，pxPerPt 等比）；
-//   缩略图 = "第 N 页"占位块列表（块宽高比随页面设置；点击切页）；
+// W12b 编辑口径：
+//   选中 = 单击画布形状（最上层命中）；拖拽超过 3px 才起拖，首次位移推撤销点，
+//   位移按总 px 折 EMU（残差随总位移重算，不漂移）；Delete 删对象（有撤销）。
+//   双击形状进文本编辑态（无本地文本体则建空体）；键入经 WM_CHAR/OnTextInput
+//   落模型；方向/Home/End 移动光标（跨段）；Esc 先退文本态再取消选中。
+//   光标绘制用 Canvas.MeasureText 前缀宽度；驱动缺失（返回 -1）时按
+//   ASCII 0.55 字宽/其余 1.0 字宽估算，光标不失效。
+//   选中框 = 蓝框 + 8 控制点；右属性栏显示选中类型/位置/尺寸/文本光标（非占位）。
+//   缩略图 = "第 N 页"占位块列表（块宽高比随页面设置；点击切页）。
 //   文档面恒浅色（W3 口径）；右侧属性栏/状态栏走 app 主题。
 ```
 
-### PresShell 能力映射表（PPT 惯例七菜单；探针 _scratch/w7-docs 逐项验证）
+### PresShell 能力映射表（PPT 惯例七菜单；W12b 后）
 
 | 菜单 | 项（加速键） | 命令 id | 状态 | 落点 |
 |---|---|---|---|---|
-| 文件(F) | 新建（Ctrl+N） | file.new | 已接 | `NewDocument`：换空 16:9 演示（占位空页）+ rebindNew |
-| 文件(F) | 打开（Ctrl+O） | file.open | **占位** | 无文件选择器（M0-10 同族缺口，W8 接） |
-| 文件(F) | 保存（Ctrl+S） | file.save | 已接 | `PptxWriter.SaveFile`（路径写死：原路径或 untitled.pptx） |
-| 文件(F) | 另存为 | file.saveas | 已接 | 派生"<原名>-副本.pptx"（选择器 W8） |
+| 文件(F) | 新建（Ctrl+N） | file.new | 已接 | `NewDocument`：换空 16:9 演示 + rebindNew → `BindEditModel` |
+| 文件(F) | 打开（Ctrl+O） | file.open | 已接（W8） | FilePicker 浮层（pptx 过滤）→ `LoadFile` 换绑编辑模型 |
+| 文件(F) | 保存（Ctrl+S） | file.save | 已接 | `PptxWriter.SaveFile`（原路径；无路径落 untitled.pptx）；成功后清 dirty |
+| 文件(F) | 另存为 | file.saveas | 已接（W8） | FilePicker 保存模式；确认后 `SaveToPath` + 清 dirty |
 | 文件(F) | 退出 | file.exit | 已接 | `pendingExit` + `app.RequestClose()` |
-| 开始(H) | 粘贴/剪切/复制（Ctrl+V/X/C） | edit.paste/cut/copy | **占位** | 形状编辑模型 W8 后置 |
-| 开始(H) | 新建幻灯片/文本框/形状 | pres.start.newslide/textbox/shape | **占位** | 形状插入命令层未建（TODO） |
-| 插入(I) | 图片/表格/图表 | pres.insert.picture/table/chart | **占位** | 同上 |
+| 开始(H) | 撤销/重做（Ctrl+Z/Y） | edit.undo/redo | 已接（W12b） | `PresEditModel.Undo/Redo`（快照）；无操作给状态栏反馈 |
+| 开始(H) | 粘贴/剪切/复制（Ctrl+V/X/C） | edit.paste/cut/copy | 已接（W12b） | 形状级剪贴（模型内快照；系统剪贴板富文本仍留 M0-10） |
+| 开始(H) | 新建幻灯片/文本框/形状 | pres.start.newslide/textbox/shape | 已接（W12b） | `AddSlide`（当前页后插页并切过去）/ `AddTextBox`（默认框位，插入即文本态）/ `AddShape`（默认矩形） |
+| 插入(I) | 图片/表格/图表 | pres.insert.picture/table/chart | **占位** | 图片引用/表格/图表模型未建（TODO） |
 | 设计(D) | 主题/页面设置 | pres.design.theme/pagesetup | **占位** | 主题/页面设置模型未建（TODO） |
 | 切换(T) | 切换效果/声音 | pres.trans.effect/sound | **占位** | 切换动画未建（TODO） |
 | 放映(S) | 从头开始/从当前开始/设置放映方式 | pres.show.begin/current/setup | **占位** | 放映引擎未建（TODO；状态栏恒显"放映: 未实现（占位）"） |
 | 视图(V) | 普通视图 | pres.view.normal | **占位** | v1 只有普通视图（TODO：排序视图/母版视图） |
 | 视图(V) | 缩放 | view.zoom | **占位** | 缩放模型未建 |
-| 工具栏 | 新建/打开/保存 | file.new/open/save | 已接/占位/已接 | 同菜单 |
-| 工具栏 | 撤销/重做 | edit.undo/redo | **占位** | 形状撤销域未建 |
-| 工具栏 | 新建幻灯片/文本框/形状 | pres.start.* | **占位** | 同开始菜单 |
+| 工具栏 | 新建/打开/保存 | file.new/open/save | 已接 | 同菜单 |
+| 工具栏 | 撤销/重做 | edit.undo/redo | 已接（W12b） | 同开始菜单 |
+| 工具栏 | 新建幻灯片/文本框/形状 | pres.start.* | 已接（W12b） | 同开始菜单（文本框插入后焦点交画布） |
 | 工具栏 | 放映 | pres.show.begin | **占位** | 同放映菜单 |
 
 ### W7b 壳层消费增补（ShellMenu.zan / ShellWidgets.zan 最小增量）
@@ -614,11 +626,13 @@ void   RunCommand(string id)       // 菜单/工具栏统一入口 → PresComma
     （不解码媒体字节）。
   - 缩略图 v1 无滚动（页数超出可视高度截断）、无拖拽重排；切页点击为唯一
     交互。
-  - 演示窗体撤销域/剪贴板/查找替换/对话框未建（菜单占位灰显 + "未实现"
-    反馈，与表格口径一致）；保存路径写死派生（选择器 W8 接 FilePicker 后
-    统一替换）。文字窗体的撤销域与剪贴板已建（W12）。
-  - 文字窗体已接键盘路由（W12：字符输入 WM_CHAR + 键位 + Ctrl 族快捷键）；
-    演示窗体仍无键盘路由（无输入控件；Ctrl 系快捷键随演示编辑模型接线）。
+  - 演示窗体撤销域/形状剪贴/加页/插文本框与形状已接（W12b，PresEditModel；
+  连续键入合并一个撤销单位）。遗留：图片/表格/图表插入、主题/页面设置、
+  切换/放映、缩放、查找替换、对话框（菜单仍灰显 + "未实现"反馈）；系统
+  剪贴板仍为纯文本，形状剪贴为模型内快照（M0-10 口径）。
+- 演示窗体已接键盘路由（W12b：WM_CHAR/OnTextInput 键入、方向/Home/End/
+  退格/Delete/回车/Esc、Ctrl+Z/Y/C/X/V/S；新建文本框后焦点交画布）。文字
+  窗体键盘路由见 W12。
 - 结构命令（插入/删除行列）后公式引用不随移（Core 未做引用翻译，UI 撤销后
   全量重算保证缓存一致；引用翻译属 Core M2 扩展位）。
 - 公式栏编辑期间无单元格实时预览；公式栏有未提交内容时切换选区将静默丢弃

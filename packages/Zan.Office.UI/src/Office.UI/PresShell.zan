@@ -58,13 +58,13 @@ public class PresPickerRelay {
     }
 }
 
-// 演示窗体文档状态（headless，探针可直构）：PptxReader 产物 + 活动页。
+// 演示窗体文档状态（headless，探针可直构）：PptxReader 产物。
+// 活动页/选中/文本编辑态归 PresEditModel（W12b）——本状态只管文档本身。
 public class PresDocState {
     public Presentation pres;      // 失败时 = 空 16:9 演示（一页占位）
     public bool loadOk;
     public string loadError;       // "阶段: 细节"；"" = 成功
     public string filePath;
-    public int slideIndex;         // 活动页（0 起）
 
     public PresDocState() {
         this.pres = new Presentation();
@@ -72,19 +72,21 @@ public class PresDocState {
         this.loadOk = false;
         this.loadError = "";
         this.filePath = null;
-        this.slideIndex = 0;
     }
 }
 
 // 演示窗体命令中心（headless，零 Gui 依赖——对齐 ShellCommandCenter 口径）。
 // 已接：file.new/file.open（W8 FilePicker 请求）/file.save/file.saveas
-// （W8 FilePicker 请求）/file.exit；占位（编辑/放映模型后置）：其余全部
-// 灰显项 → NotImplemented 反馈。
+// （W8 FilePicker 请求）/file.exit；W12b 编辑族：undo/redo/cut/copy/paste
+// （形状级）+ 新建幻灯片/文本框/形状；占位：设计/切换/放映/图片/表格/图表。
 public class PresCommander {
     public MenuBarModel menus;     // 占位反馈取项标签用（可空）
+    // W12b 编辑模型（headless）：撤销/剪贴/加页/插形状的命令语义落这里。
+    public PresEditModel edit;
 
     public PresCommander() {
         this.menus = null;
+        this.edit = null;
     }
 
     public CmdResult Run(PresDocState state, string id) {
@@ -102,11 +104,17 @@ public class PresCommander {
             return CmdResult.Of(true,
                 "Zan Office 演示 — Pptx 引擎（W2d）+ OfficeShell 壳层（W7）");
         }
-        if (id == ShellCmd.EditUndo || id == ShellCmd.EditRedo
-            || id == ShellCmd.EditCut || id == ShellCmd.EditCopy
-            || id == ShellCmd.EditPaste || id == ShellCmd.ViewZoom
-            || id == PresCmd.NewSlide || id == PresCmd.TextBox
-            || id == PresCmd.Shape || id == PresCmd.InsertPicture
+        // W12b：编辑族命令（落 PresEditModel——headless 可断言）。
+        if (id == ShellCmd.EditUndo) { return this.Undo(); }
+        if (id == ShellCmd.EditRedo) { return this.Redo(); }
+        if (id == ShellCmd.EditCut) { return this.Cut(); }
+        if (id == ShellCmd.EditCopy) { return this.Copy(); }
+        if (id == ShellCmd.EditPaste) { return this.Paste(); }
+        if (id == PresCmd.NewSlide) { return this.NewSlide(state); }
+        if (id == PresCmd.TextBox) { return this.InsertTextBox(state); }
+        if (id == PresCmd.Shape) { return this.InsertShape(state); }
+        if (id == ShellCmd.ViewZoom
+            || id == PresCmd.InsertPicture
             || id == PresCmd.InsertTable || id == PresCmd.InsertChart
             || id == PresCmd.DesignTheme || id == PresCmd.DesignPageSetup
             || id == PresCmd.TransEffect || id == PresCmd.TransSound
@@ -119,6 +127,99 @@ public class PresCommander {
         return unknown;
     }
 
+    // ---- W12b 编辑族（落 PresEditModel；无编辑模型 → 明确反馈）----
+
+    CmdResult NoEdit() {
+        return CmdResult.Of(false, "没有可编辑的演示文稿");
+    }
+
+    public CmdResult Undo() {
+        if (this.edit == null) { return this.NoEdit(); }
+        if (!this.edit.Undo()) { return CmdResult.Of(true, "没有可撤销的操作"); }
+        CmdResult r = CmdResult.Of(true, "已撤销");
+        r.changed = true;
+        return r;
+    }
+
+    public CmdResult Redo() {
+        if (this.edit == null) { return this.NoEdit(); }
+        if (!this.edit.Redo()) { return CmdResult.Of(true, "没有可重做的操作"); }
+        CmdResult r = CmdResult.Of(true, "已重做");
+        r.changed = true;
+        return r;
+    }
+
+    // 复制/剪切/粘贴 = 形状级（Office 口径：选中的对象进剪贴板）。
+    public CmdResult Copy() {
+        if (this.edit == null) { return this.NoEdit(); }
+        if (!this.edit.CopySelected()) { return CmdResult.Of(false, "没有选中的对象"); }
+        return CmdResult.Of(true, "已复制对象");
+    }
+
+    public CmdResult Cut() {
+        if (this.edit == null) { return this.NoEdit(); }
+        if (!this.edit.CutSelected()) { return CmdResult.Of(false, "没有选中的对象"); }
+        CmdResult r = CmdResult.Of(true, "已剪切对象");
+        r.changed = true;
+        return r;
+    }
+
+    public CmdResult Paste() {
+        if (this.edit == null) { return this.NoEdit(); }
+        if (!this.edit.PasteShape()) { return CmdResult.Of(false, "剪贴板为空"); }
+        CmdResult r = CmdResult.Of(true, "已粘贴对象");
+        r.changed = true;
+        return r;
+    }
+
+    // 新建幻灯片：活动页之后插一页空页，活动页移到新页。
+    public CmdResult NewSlide(PresDocState state) {
+        if (this.edit == null) { return this.NoEdit(); }
+        int at = this.edit.AddSlide();
+        CmdResult r = CmdResult.Of(true,
+            "已新建幻灯片 " + (at + 1).ToString() + "（共 "
+            + this.edit.SlideCount().ToString() + " 页）");
+        r.changed = true;
+        return r;
+    }
+
+    // 插入文本框：默认框位（页宽 40% × 页高 12%，水平居中、页高 30% 处），
+    // 插入后直接进文本编辑态（Office 口径：新文本框立刻可打字）。
+    public CmdResult InsertTextBox(PresDocState state) {
+        if (this.edit == null) { return this.NoEdit(); }
+        Presentation p = state.pres;
+        int sw = p.slideW;
+        int sh = p.slideH;
+        int cx = sw * 40 / 100;
+        int cy = sh * 12 / 100;
+        if (cy < 300000) { cy = 300000; }
+        int x = (sw - cx) / 2;
+        int y = sh * 30 / 100;
+        int at = this.edit.AddTextBox(x, y, cx, cy, "");
+        if (at < 0) { return CmdResult.Of(false, "当前没有幻灯片"); }
+        this.edit.EnterTextMode(at, 0, 0);
+        CmdResult r = CmdResult.Of(true, "已插入文本框（直接键入）");
+        r.changed = true;
+        return r;
+    }
+
+    // 插入形状：默认矩形（页宽 20% × 页高 18%，水平居中、页高 35% 处）。
+    public CmdResult InsertShape(PresDocState state) {
+        if (this.edit == null) { return this.NoEdit(); }
+        Presentation p = state.pres;
+        int sw = p.slideW;
+        int sh = p.slideH;
+        int cx = sw * 20 / 100;
+        int cy = sh * 18 / 100;
+        int x = (sw - cx) / 2;
+        int y = sh * 35 / 100;
+        int at = this.edit.AddShape("rect", x, y, cx, cy);
+        if (at < 0) { return CmdResult.Of(false, "当前没有幻灯片"); }
+        CmdResult r = CmdResult.Of(true, "已插入形状（选中可拖动/删改）");
+        r.changed = true;
+        return r;
+    }
+
     // 新建：换空演示（16:9 默认页面 + 一张占位空页），壳层重挂。
     public CmdResult NewDocument(PresDocState state) {
         Presentation p = new Presentation();
@@ -127,7 +228,6 @@ public class PresCommander {
         state.filePath = null;
         state.loadOk = true;
         state.loadError = "";
-        state.slideIndex = 0;
         CmdResult r = CmdResult.Of(true, "已新建（未命名演示文稿）");
         r.rebindNew = true;
         r.changed = true;
@@ -182,9 +282,11 @@ public class PresCommander {
 }
 
 // 幻灯片形状渲染事实（headless 纯几何，探针可断言）：EMU → 画布 px 等比
-// 映射后的形状盒 + 文本段落 + 字号。
+// 映射后的形状盒 + 文本段落 + 字号。shapeIdx = 该形状在 slide.shapes 的
+// 下标（命中/选中回指用，W12b）。
 public class PresShapeView {
     public int kind;               // 0=矩形 1=椭圆 2=线 3=其它几何→矩形近似
+    public int shapeIdx;           // slide.shapes 下标
     public int x;                  // 画布相对 px
     public int y;
     public int w;
@@ -195,6 +297,7 @@ public class PresShapeView {
 
     public PresShapeView() {
         this.kind = 0;
+        this.shapeIdx = 0 - 1;
         this.x = 0;
         this.y = 0;
         this.w = 0;
@@ -251,6 +354,7 @@ public static class PresLayout {
             PptXfrm xf = PptInherit.EffectiveXfrm(pres, slide, sp);
             if (xf == null) { continue; }       // 不可定位 → 跳过
             PresShapeView v = new PresShapeView();
+            v.shapeIdx = i;
             v.x = cx + Units.RoundHalfUp(xf.x * pxPerEmu);
             v.y = cy + Units.RoundHalfUp(xf.y * pxPerEmu);
             v.w = Units.RoundHalfUp(xf.cx * pxPerEmu);
@@ -312,10 +416,24 @@ public class PresShell : Control {
     public ShellToolBar toolBar;
     // W8 文件选择器浮层（打开/另存为共用；确认/取消经 PresPickerRelay）。
     public FilePickerPanel filePanel;
+    // W12b 编辑模型（headless 语义）：加页/插形状/选中/移动/文本编辑/撤销。
+    public PresEditModel edit;
     // 最近反馈文案（状态栏）。
     public string statusText;
+    // IME 定位失败时的诊断（不影响编辑）。
+    public string imeError;
     // file.exit → 宿主退出（headless 探针断言位；实窗直接 RequestClose）。
     public bool pendingExit;
+
+    // 拖拽移动（W12b）：按下选中但未动 = 只是选中；首次位移才推撤销点。
+    int dragArmed;                     // -1 = 未按；>=0 = 候选形状下标
+    bool dragMoving;                   // 已在拖动（撤销点已推）
+    int dragPx;                        // 上一次指针 x（画布坐标）
+    int dragPy;                        // 上一次指针 y
+    int dragStartPx;                   // 起手指针 x（拖拽总位移基准）
+    int dragStartPy;
+    int dragAppliedX;                  // 已应用的 EMU 总位移（防累计舍入漂移）
+    int dragAppliedY;
 
     // 布局基数（Frame 时按 DPI 缩放）。
     public int menuBase;
@@ -338,6 +456,9 @@ public class PresShell : Control {
     public int colShapeLine = 0xFF2E75B6;  // 形状描边（Office 蓝灰）
     public int colInk = 0xFF333333;        // 文本框墨色
     public int colHint = 0xFF8F939A;       // 空页提示
+    public int colSel = 0xFF2E75B6;        // 选中框（Office 蓝）
+    public int colHandle = 0xFFFFFFFF;     // 选中控制点（白底蓝边）
+    public int colCaret = 0xFF1A1A1A;      // 文本光标
 
     // 画布/缩略图几何（Frame 写入，OnPaint/命中同源）。
     int bodyY;
@@ -362,8 +483,11 @@ public class PresShell : Control {
         this.InitControl("presshell");
         this.state = new PresDocState();
         this.commands = new PresCommander();
+        // W12b：编辑模型挂在当前演示上（命令中心共用同一实例）。
+        this.BindEditModel();
         this.statusText = "";
         this.pendingExit = false;
+        this.imeError = "";
         this.menuBase = 24;
         this.toolBase = 28;
         this.statusBase = 24;
@@ -404,7 +528,6 @@ public class PresShell : Control {
         st.filePath = path;
         st.loadOk = false;
         st.loadError = "";
-        st.slideIndex = 0;
         byte[] data = null;
         try {
             data = File.ReadAllBytes(path);
@@ -429,32 +552,45 @@ public class PresShell : Control {
             Presentation empty = new Presentation();
             empty.AddSlide();
             st.pres = empty;               // 失败 → 一张空白片
-            st.slideIndex = 0;
         }
+        // 文档对象已更换（成功/失败都换了）——编辑模型与命令中心一起重挂，
+        // 否则撤销/保存会落在旧演示上。
+        this.BindEditModel();
         this.statusText = st.loadOk ? "已打开 " + path
             : "打开失败：" + path + "（" + st.loadError + "）";
     }
 
+    // 编辑模型重挂（构造 / 新建 / 打开 / 打开失败回落共用）。
+    public void BindEditModel() {
+        this.edit = new PresEditModel(this.state.pres);
+        this.commands.edit = this.edit;
+        this.dragArmed = 0 - 1;
+        this.dragMoving = false;
+        this.dragPx = 0;
+        this.dragPy = 0;
+        this.dragStartPx = 0;
+        this.dragStartPy = 0;
+        this.dragAppliedX = 0;
+        this.dragAppliedY = 0;
+    }
+
     // 新建/换档：按当前 state 重挂（命令中心已换 state.pres）。
     public void RebindDocument() {
-        this.state.slideIndex = 0;
+        this.BindEditModel();
     }
 
     // 活动页（越界回落第一页；空演示有占位页）。
     public Slide ActiveSlide() {
-        Presentation p = this.state.pres;
-        if (p == null || p.SlideCount() == 0) { return null; }
-        int idx = this.state.slideIndex;
-        if (idx < 0 || idx >= p.SlideCount()) { idx = 0; }
-        return p.slides[idx];
+        if (this.edit == null) { return null; }
+        return this.edit.ActiveSlide();
     }
 
     // 切页（缩略图点击）：更新活动页 + 反馈。
     public void SelectSlide(int index) {
-        Presentation p = this.state.pres;
-        if (p == null || index < 0 || index >= p.SlideCount()) { return; }
-        this.state.slideIndex = index;
+        if (this.edit == null) { return; }
+        if (!this.edit.SelectSlide(index)) { return; }
         this.statusText = "已切换到幻灯片 " + (index + 1).ToString();
+        this.RefreshViews();
         App app = this.App;
         if (app != null) { app.RequestRedraw(); }
     }
@@ -487,7 +623,7 @@ public class PresShell : Control {
         this.thumbW = this.leftW - app.Scale(24);
         if (this.thumbW < 40) { this.thumbW = 40; }
         int stripInnerH = this.bodyH - pad * 2;
-        int n = this.state.pres == null ? 0 : this.state.pres.SlideCount();
+        int n = this.edit == null ? 0 : this.edit.SlideCount();
         if (n <= 0) { n = 1; }
         // 缩略图块高按 16:9 估计（实际比例按页面设置在 OnPaint 修正）；
         // 间距与块高在此统一算好（命中与绘制同源）。
@@ -516,9 +652,7 @@ public class PresShell : Control {
         this.slideW = capW;
         this.slideH = capH;
         // 活动页形状清单（几何变化/切页后重建；绘制与命中同源）。
-        Slide slide = this.ActiveSlide();
-        this.views = PresLayout.ShapeViews(this.state.pres, slide,
-            this.slideX, this.slideY, this.slideW, this.slideH);
+        this.RefreshViews();
         this.MeasureTree(app);
         this.RenderTree(app);
         // 渲染次序：三栏/状态栏（OnPaint 已画）→ 工具条 → W8 文件选择器
@@ -530,7 +664,32 @@ public class PresShell : Control {
             this.filePanel.Render(app, fpx, top + this.menuH + this.toolH + 24);
         }
         this.menuBar.Render(app, 0, top, W, this.menuH);
-        if (this.firstFrame) { this.firstFrame = false; }
+        if (this.firstFrame) {
+            this.firstFrame = false;
+            // 首帧把键盘焦点给画布（键盘直接可编辑——PPT 口径）。
+            this.Focus(app);
+        }
+    }
+
+    // 画布几何落定后重建活动页形状清单（Frame 与探针共用；绘制/命中同源）。
+    public void SetViewport(int x, int y, int w, int h) {
+        this.slideX = x;
+        this.slideY = y;
+        this.slideW = w;
+        this.slideH = h;
+        this.RefreshViews();
+    }
+
+    // 按当前几何重建形状清单（编辑动作后立即刷新，命中小测不依赖下一帧）。
+    public void RefreshViews() {
+        Presentation p = this.state.pres;
+        Slide slide = this.ActiveSlide();
+        if (this.slideW <= 0 || this.slideH <= 0) {
+            this.views = new List<PresShapeView>();
+            return;
+        }
+        this.views = PresLayout.ShapeViews(p, slide,
+            this.slideX, this.slideY, this.slideW, this.slideH);
     }
 
     // 缩略图块宽高比（随演示页面设置；缺省 16:9）。
@@ -555,15 +714,6 @@ public class PresShell : Control {
         }
         if (this.toolBar.ContainsPoint(x, y, pointerType)) { return this.toolBar; }
         return this;
-    }
-
-    public override Control FindInputFocus(App app) {
-        if (app == null) { return null; }
-        // W8：文件名输入框（选择器打开且持焦时接键盘）。
-        if (this.filePanel.visible && this.filePanel.nameInput.IsFocused(app)) {
-            return this.filePanel.nameInput;
-        }
-        return null;
     }
 
     public override bool ContainsInputControl(Control control) {
@@ -618,17 +768,20 @@ public class PresShell : Control {
             c.DrawTextCentered(this.slideX, this.slideY, this.slideW,
                 this.slideH, "（空幻灯片）", this.colHint, sfont);
         }
+        // W12b：选中框 + 控制点、文本光标（画在形状/文字之上）。
+        this.PaintSelection(c, unit);
+        this.PaintTextCaret(c, unit);
         // 左栏：缩略图占位块列表（"第 N 页"；点击切页）。
         c.FillRect(x0, this.bodyY, this.leftW, this.bodyH, this.colStrip);
         c.DrawLine(x0 + this.leftW, this.bodyY, x0 + this.leftW,
             this.bodyY + this.bodyH, this.colPageBorder, 1);
         Presentation pres = this.state.pres;
-        int count = pres == null ? 0 : pres.SlideCount();
+        int count = this.edit == null ? 0 : this.edit.SlideCount();
         int ty = this.thumbY;
         for (int i = 0; i < count; i = i + 1) {
             if (ty + this.thumbH > this.bodyY + this.bodyH) { break; }   // 溢出截断（v1 无滚动）
             int tx = this.thumbX;
-            bool active = i == this.state.slideIndex;
+            bool active = this.edit != null && i == this.edit.slideIndex;
             c.FillRect(tx + 2, ty + 2, this.thumbW, this.thumbH,
                 this.colShadow);
             c.FillRect(tx, ty, this.thumbW, this.thumbH, this.colPageBg);
@@ -643,25 +796,19 @@ public class PresShell : Control {
                 active ? t.primary : t.textSecondary, sfont);
             ty = ty + this.thumbH + this.thumbGap;
         }
-        // 右栏：属性占位面板（壳层主题色）。
+        // 右栏：选中对象属性（W12b 起显示真实几何/文本光标，不再占位）。
         int rx = x0 + w - this.rightW;
         c.FillRect(rx, this.bodyY, this.rightW, this.bodyH, t.bgSecondary);
         c.DrawLine(rx, this.bodyY, rx, this.bodyY + this.bodyH, t.divider, 1);
         c.DrawText(rx + 12 * unit, this.bodyY + 10 * unit, "属性",
             t.textSecondary, sfont);
-        c.DrawText(rx + 12 * unit, this.bodyY + 28 * unit, "（占位）",
-            t.textDisabled, sfont);
-        int barY = this.bodyY + 52 * unit;
-        for (int i = 0; i < 5; i = i + 1) {
-            int bw2 = this.rightW - 24 * unit - (i % 2) * 20 * unit;
-            c.FillRect(rx + 12 * unit, barY, bw2, app.Scale(10), t.divider);
-            barY = barY + app.Scale(24);
-        }
+        this.PaintPropertyPanel(c, unit, sfont, rx);
         // 状态栏（底部：幻灯片序号 / 放映占位 / 反馈）。
         int sy = y0 + h - this.statusH;
         c.FillRect(x0, sy, w, this.statusH, t.bgSecondary);
         c.DrawLine(x0, sy, x0 + w, sy, t.divider, 1);
-        string left = "幻灯片 " + (this.state.slideIndex + 1).ToString() + "/"
+        int cur = this.edit == null ? 0 : this.edit.slideIndex;
+        string left = "幻灯片 " + (cur + 1).ToString() + "/"
             + (count > 0 ? count.ToString() : "1") + "  放映: 未实现（占位）";
         if (this.statusText != null && this.statusText != "") {
             left = left + "  |  " + this.statusText;
@@ -711,12 +858,207 @@ public class PresShell : Control {
         c.PopClip();
     }
 
-    // ---- 指针（缩略图切页；菜单外点击关闭）----
+    // ---- W12b 绘制/命中/光标（画布编辑语义）----
+
+    // 段文本行首 y（与 PaintShapeText 同源：anchor 回退 + 上边钳制）。
+    int TextTop(PresShapeView v, int unit) {
+        int pad = 4 * unit;
+        int lineH = v.fontPx + 4 * unit;
+        int total = v.texts.Count * lineH;
+        int ty = v.y + pad;
+        if (v.anchor == "ctr") { ty = v.y + (v.h - total) / 2; }
+        else if (v.anchor == "b") { ty = v.y + v.h - pad - total; }
+        if (ty < v.y) { ty = v.y; }
+        return ty;
+    }
+
+    // 形状下标 → 当前帧视图（不可定位/已删 = null）。
+    public PresShapeView ViewOfShape(int idx) {
+        for (int i = 0; i < this.views.Count; i = i + 1) {
+            if (this.views[i].shapeIdx == idx) { return this.views[i]; }
+        }
+        return null;
+    }
+
+    // 画布命中：最上层形状（绘制逆序；框选口径，线条亦按框）。
+    public int ShapeAt(int x, int y) {
+        int i = this.views.Count - 1;
+        while (i >= 0) {
+            PresShapeView v = this.views[i];
+            if (x >= v.x && x < v.x + v.w && y >= v.y && y < v.y + v.h) {
+                return v.shapeIdx;
+            }
+            i = i - 1;
+        }
+        return 0 - 1;
+    }
+
+    // 选中框 + 8 控制点（四角/四边中点；白底蓝边）。
+    void PaintSelection(Canvas c, int unit) {
+        if (this.edit == null || this.edit.selShape < 0) { return; }
+        PresShapeView v = this.ViewOfShape(this.edit.selShape);
+        if (v == null) { return; }
+        c.DrawRect(v.x, v.y, v.w, v.h, this.colSel, 2);
+        int hs = 6 * unit;
+        if (hs < 4) { hs = 4; }
+        for (int i = 0; i < 3; i = i + 1) {
+            for (int j = 0; j < 3; j = j + 1) {
+                if (i == 1 && j == 1) { continue; }
+                int hx = v.x + (v.w * j) / 2 - hs / 2;
+                int hy = v.y + (v.h * i) / 2 - hs / 2;
+                c.FillRect(hx, hy, hs, hs, this.colHandle);
+                c.DrawRect(hx, hy, hs, hs, this.colSel, 1);
+            }
+        }
+    }
+
+    // 文本光标（文本编辑态 + 持焦时画；IME 组合窗跟随）。
+    void PaintTextCaret(Canvas c, int unit) {
+        if (this.edit == null || !this.edit.textMode) { return; }
+        if (this.edit.selShape < 0) { return; }
+        App app = this.App;
+        if (app == null || !this.IsFocused(app)) { return; }
+        PresShapeView v = this.ViewOfShape(this.edit.selShape);
+        if (v == null) { return; }
+        int para = this.edit.textPara;
+        if (para < 0 || para >= this.edit.TextParaCount()) { return; }
+        int len = this.edit.TextParaLen(para);
+        int cp = this.edit.textCp;
+        if (cp > len) { cp = len; }
+        string s = this.edit.TextParaText(para);
+        string prefix = DocCp.CpSlice(s, 0, cp);
+        int adv = this.MeasurePrefix(prefix, v.fontPx);
+        int pad = 4 * unit;
+        int lineH = v.fontPx + 4 * unit;
+        int ty = this.TextTop(v, unit) + para * lineH;
+        int cx = v.x + pad + adv;
+        int ch = v.fontPx + 2 * unit;
+        if (ch < 4) { ch = 4; }
+        c.DrawLine(cx, ty, cx, ty + ch, this.colCaret, 1);
+        try {
+            Ime.SetCaret(cx, ty + ch);
+        } catch (Exception ex) {
+            this.imeError = ex.Message;
+        }
+    }
+
+    // 右栏属性（真实几何/文本态——W12b 起不再占位）。
+    void PaintPropertyPanel(Canvas c, int unit, int sfont, int rx) {
+        int tx = rx + 12 * unit;
+        int ty = this.bodyY + 30 * unit;
+        int lh = 20 * unit;
+        if (this.edit == null) {
+            c.DrawText(tx, ty, "（无文档）", this.colHint, sfont);
+            return;
+        }
+        int sel = this.edit.selShape;
+        if (sel < 0) {
+            c.DrawText(tx, ty, "未选中对象", this.colHint, sfont);
+            ty = ty + lh;
+            c.DrawText(tx, ty, "单击形状选中，双击编辑文字", this.colHint, sfont);
+            return;
+        }
+        PresShapeView v = this.ViewOfShape(sel);
+        string kind = "形状";
+        if (v != null) {
+            if (v.kind == 1) { kind = "椭圆"; }
+            else if (v.kind == 2) { kind = "线条"; }
+            else if (v.kind == 3) { kind = "图形"; }
+        }
+        c.DrawText(tx, ty, "已选中：" + kind + " #" + (sel + 1).ToString(),
+            this.colInk, sfont);
+        ty = ty + lh;
+        if (v != null) {
+            c.DrawText(tx, ty, "位置 " + v.x.ToString() + ", "
+                + v.y.ToString() + " px", this.colInk, sfont);
+            ty = ty + lh;
+            c.DrawText(tx, ty, "尺寸 " + v.w.ToString() + " × "
+                + v.h.ToString() + " px", this.colInk, sfont);
+            ty = ty + lh + 4 * unit;
+        }
+        if (this.edit.textMode) {
+            c.DrawText(tx, ty, "文本编辑中（第 "
+                + (this.edit.textPara + 1).ToString() + " 段，光标 "
+                + this.edit.textCp.ToString() + "）", this.colSel, sfont);
+        } else {
+            c.DrawText(tx, ty, "双击可编辑文字", this.colHint, sfont);
+        }
+    }
+
+    // 文本前缀宽度。Canvas.MeasureText 在无 Gui 驱动（无头探针/驱动缺失）时
+// 返回 -1——退回估算：ASCII 0.55 字宽、其余 1.0 字宽（光标定位不至于失效）。
+    int MeasurePrefix(string s, int fontPx) {
+        int w = Canvas.MeasureText(s, fontPx);
+        if (w >= 0) { return w; }
+        int n = 0;
+        int i = 0;
+        int[] cp = new int[1];
+        while (i < s.Length) {
+            int used = Encoding.DecodeCodePoint(s, i, cp);
+            if (used <= 0) { break; }
+            if (cp[0] < 128) { n = n + (fontPx * 55) / 100; }
+            else { n = n + fontPx; }
+            i = i + used;
+        }
+        return n;
+    }
+
+    // 点选定位文本光标：段序按 y（行高口径同绘制），码点按前缀像素宽度最近边界。
+    public bool PlaceTextCaretAt(int x, int y) {
+        if (this.edit == null || !this.edit.textMode) { return false; }
+        PresShapeView v = this.ViewOfShape(this.edit.selShape);
+        if (v == null) { return false; }
+        int n = this.edit.TextParaCount();
+        if (n <= 0) { return false; }
+        App app = this.App;
+        int unit = app == null ? 1 : app.Scale(1);
+        int pad = 4 * unit;
+        int lineH = v.fontPx + 4 * unit;
+        int top = this.TextTop(v, unit);
+        int para = 0;
+        if (lineH > 0) { para = (y - top) / lineH; }
+        if (para < 0) { para = 0; }
+        if (para >= n) { para = n - 1; }
+        string s = this.edit.TextParaText(para);
+        int len = this.edit.TextParaLen(para);
+        double target = x - (v.x + pad);
+        int best = 0;
+        double bestD = target;
+        if (bestD < 0) { bestD = 0 - bestD; }
+        for (int k = 1; k <= len; k = k + 1) {
+            int w = this.MeasurePrefix(DocCp.CpSlice(s, 0, k), v.fontPx);
+            double d = w - target;
+            if (d < 0) { d = 0 - d; }
+            if (d < bestD) { bestD = d; best = k; }
+        }
+        this.edit.SetTextCaret(para, best);
+        return true;
+    }
+
+    // 非文本态方向键微移（1 画布 px 等价 EMU；一次按键一个撤销单位）。
+    void NudgeSelected(int dirX, int dirY) {
+        if (this.edit == null || this.edit.selShape < 0) { return; }
+        Presentation p = this.state.pres;
+        if (p == null || this.slideW <= 0) { return; }
+        double emuPerPx = p.slideW / (double)this.slideW;
+        int step = (int)Math.Round(emuPerPx);
+        if (step < 1) { step = 1; }
+        this.edit.PushUndo();
+        this.edit.MoveSelected(dirX * step, dirY * step);
+        this.RefreshViews();
+    }
+
+    void Redraw() {
+        App app = this.App;
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+    // ---- 指针（缩略图切页/画布选中/拖拽/双击文本；菜单外点击关闭）----
 
     // 缩略图命中：页下标或 -1（几何与 Paint 同源：thumbY 起步 + gap 步进）。
     int ThumbAt(int x, int y) {
         if (x < this.thumbX || x >= this.thumbX + this.thumbW) { return 0 - 1; }
-        int count = this.state.pres == null ? 0 : this.state.pres.SlideCount();
+        int count = this.edit == null ? 0 : this.edit.SlideCount();
         int ty = this.thumbY;
         for (int i = 0; i < count; i = i + 1) {
             if (ty + this.thumbH > this.bodyY + this.bodyH) { break; }
@@ -727,23 +1069,265 @@ public class PresShell : Control {
     }
 
     public override void OnPointerDown(RoutedEventArgs e) {
+        if (e == null || e.handled) { return; }
         App app = this.App;
-        if (app == null || e.handled) { return; }
         // 菜单打开时点空白处 = 关菜单（浮层语义；菜单条自身命中已在
         // HitTest 阶段路由给 menuBar）。
         if (this.menuBar.model.IsOpen()) {
             this.menuBar.model.CloseAll();
-            app.RequestRedraw();
+            if (app != null) { app.RequestRedraw(); }
             return;
         }
-        // 缩略图命中 → 切页（占位块列表的轻交互）。
+        // 缩略图命中 → 切页。
         int at = this.ThumbAt(e.x, e.y);
         if (at >= 0) {
             e.Handle();
             this.SelectSlide(at);
             return;
         }
+        if (app != null) { this.Focus(app); }
+        if (this.edit == null) { e.Handle(); return; }
+        // 画布外（左栏空白/右栏/状态栏）：清选中。几何未布局（canvasW=0，
+// 探针直构）时不作外侧判定。
+        bool inCanvas = true;
+        if (this.canvasW > 0 && this.canvasH > 0) {
+            inCanvas = e.x >= this.canvasX && e.x < this.canvasX + this.canvasW
+                && e.y >= this.canvasY && e.y < this.canvasY + this.canvasH;
+        }
+        if (!inCanvas) {
+            this.edit.ClearSelection();
+            e.Handle();
+            this.Redraw();
+            return;
+        }
+        // 文本编辑态点同一形状 = 移光标；点别处先退出文本态再按命中处理。
+        if (this.edit.textMode && this.edit.selShape >= 0) {
+            PresShapeView sv = this.ViewOfShape(this.edit.selShape);
+            if (sv != null && e.x >= sv.x && e.x < sv.x + sv.w
+                && e.y >= sv.y && e.y < sv.y + sv.h) {
+                this.PlaceTextCaretAt(e.x, e.y);
+                e.Handle();
+                this.Redraw();
+                return;
+            }
+            this.edit.ExitTextMode();
+        }
+        int hit = this.ShapeAt(e.x, e.y);
+        if (hit >= 0) {
+            this.edit.SelectShape(hit);
+            if (e.isDoubleClick) {
+                // 双击 = 进入文本编辑（光标落点按点击位置）。
+                this.edit.EnterTextMode(hit, 0, 0);
+                this.PlaceTextCaretAt(e.x, e.y);
+            } else {
+                this.dragArmed = hit;
+                this.dragMoving = false;
+                this.dragStartPx = e.x;
+                this.dragStartPy = e.y;
+                this.dragAppliedX = 0;
+                this.dragAppliedY = 0;
+            }
+            this.statusText = "已选中形状 " + (hit + 1).ToString();
+        } else {
+            this.edit.ClearSelection();
+            this.statusText = "";
+        }
         e.Handle();
+        this.Redraw();
+    }
+
+    // 拖拽移动：超过 3px 阈值才起拖（首次位移推撤销点），之后按总位移
+    // 折 EMU 增量应用（残差随总位移重算，不积累舍入漂移）。
+    public override void OnPointerMove(RoutedEventArgs e) {
+        if (e == null || this.dragArmed < 0 || this.edit == null) { return; }
+        App app = this.App;
+        int unit = app == null ? 1 : app.Scale(1);
+        int threshold = 3 * unit;
+        int ddx = e.x - this.dragStartPx;
+        int ddy = e.y - this.dragStartPy;
+        if (!this.dragMoving) {
+            int adx = ddx < 0 ? 0 - ddx : ddx;
+            int ady = ddy < 0 ? 0 - ddy : ddy;
+            if (adx < threshold && ady < threshold) { return; }
+            this.edit.PushUndo();
+            this.dragMoving = true;
+            if (app != null) { app.CapturePointer(this); }
+        }
+        Presentation p = this.state.pres;
+        if (p == null || this.slideW <= 0) { return; }
+        double emuPerPx = p.slideW / (double)this.slideW;
+        int wantX = (int)Math.Round(ddx * emuPerPx);
+        int wantY = (int)Math.Round(ddy * emuPerPx);
+        int dx = wantX - this.dragAppliedX;
+        int dy = wantY - this.dragAppliedY;
+        if (dx != 0 || dy != 0) {
+            this.edit.MoveSelected(dx, dy);
+            this.dragAppliedX = wantX;
+            this.dragAppliedY = wantY;
+            this.dragPx = e.x;
+            this.dragPy = e.y;
+            this.RefreshViews();
+            this.Redraw();
+        }
+        e.Handle();
+    }
+
+    public override void OnPointerUp(RoutedEventArgs e) {
+        if (this.dragArmed < 0) { return; }
+        bool moved = this.dragMoving;
+        this.dragArmed = 0 - 1;
+        this.dragMoving = false;
+        App app = this.App;
+        if (app != null) { app.ReleasePointerCapture(); }
+        if (moved && this.edit != null) {
+            int[] box = new int[4];
+            if (this.edit.SelectedBox(box)) {
+                this.statusText = "已移动形状（x=" + box[0].ToString()
+                    + ", y=" + box[1].ToString() + " EMU）";
+            }
+            this.RefreshViews();
+        }
+        if (e != null) { e.Handle(); }
+        this.Redraw();
+    }
+
+    // ---- 键盘（W12b：文本键入/键位/Ctrl 族）----
+
+    public override int InputFocusCapabilities() { return 3; }
+
+    public override Control FindInputFocus(App app) {
+        if (app == null) { return null; }
+        if (this.filePanel.visible && this.filePanel.nameInput.IsFocused(app)) {
+            return this.filePanel.nameInput;
+        }
+        if (this.IsFocused(app)) { return this; }
+        return null;
+    }
+
+    public override void OnKeyDown(RoutedEventArgs e) {
+        if (e == null || e.handled) { return; }
+        App app = this.App;
+        int kc = e.keyCode;
+        bool ctrl = Modifiers.HasCtrl(e.modifiers);
+        bool alt = Modifiers.HasAlt(e.modifiers);
+        // 菜单键盘优先（下拉打开时方向/Esc/Enter 归菜单；Alt+字母激活菜单条）。
+        if (app != null && this.menuBar.model.IsOpen()) {
+            if (this.menuBar.HandleMenuKey(app, kc)) { e.Handle(); }
+            return;
+        }
+        if (alt) {
+            if (app != null && this.menuBar.ActivateAlt(app, kc)) { e.Handle(); }
+            return;
+        }
+        if (this.edit == null) { return; }
+        if (ctrl) {
+            if (kc == 90) { this.RunCommand(ShellCmd.EditUndo); e.Handle(); }
+            else if (kc == 89) { this.RunCommand(ShellCmd.EditRedo); e.Handle(); }
+            else if (kc == 67) { this.RunCommand(ShellCmd.EditCopy); e.Handle(); }
+            else if (kc == 88) { this.RunCommand(ShellCmd.EditCut); e.Handle(); }
+            else if (kc == 86) { this.RunCommand(ShellCmd.EditPaste); e.Handle(); }
+            else if (kc == 83) { this.RunCommand(ShellCmd.FileSave); e.Handle(); }
+            return;
+        }
+        if (kc == 46) {                     // Delete：文本态前删，否则删对象
+            if (this.edit.textMode) { this.edit.DeleteForward(); }
+            else { this.edit.DeleteSelected(); }
+            e.Handle();
+            this.RefreshViews();
+            this.Redraw();
+            return;
+        }
+        if (kc == 8) {                      // Backspace 只在文本态有意义
+            if (this.edit.textMode) {
+                this.edit.Backspace();
+                e.Handle();
+                this.Redraw();
+            }
+            return;
+        }
+        if (kc == 13) {                     // Enter：文本态分段
+            if (this.edit.textMode) {
+                this.edit.InsertParagraph();
+                e.Handle();
+                this.Redraw();
+            }
+            return;
+        }
+        if (kc == 27) {                     // Esc：先退文本态，再取消选中
+            if (this.edit.textMode) { this.edit.ExitTextMode(); }
+            else { this.edit.ClearSelection(); }
+            e.Handle();
+            this.RefreshViews();
+            this.Redraw();
+            return;
+        }
+        if (kc == 37) {                     // Left
+            if (this.edit.textMode) { this.edit.MoveCaret(0 - 1); }
+            else { this.NudgeSelected(0 - 1, 0); }
+            e.Handle();
+            this.Redraw();
+            return;
+        }
+        if (kc == 39) {                     // Right
+            if (this.edit.textMode) { this.edit.MoveCaret(1); }
+            else { this.NudgeSelected(1, 0); }
+            e.Handle();
+            this.Redraw();
+            return;
+        }
+        if (kc == 38) {                     // Up：文本态跨段
+            if (this.edit.textMode) {
+                this.edit.SetTextCaret(this.edit.textPara - 1, this.edit.textCp);
+                e.Handle();
+                this.Redraw();
+            } else if (this.edit.selShape >= 0) {
+                this.NudgeSelected(0, 0 - 1);
+                e.Handle();
+                this.Redraw();
+            }
+            return;
+        }
+        if (kc == 40) {                     // Down
+            if (this.edit.textMode) {
+                this.edit.SetTextCaret(this.edit.textPara + 1, this.edit.textCp);
+                e.Handle();
+                this.Redraw();
+            } else if (this.edit.selShape >= 0) {
+                this.NudgeSelected(0, 1);
+                e.Handle();
+                this.Redraw();
+            }
+            return;
+        }
+        if (kc == 36) {                     // Home
+            if (this.edit.textMode) {
+                this.edit.SetTextCaret(this.edit.textPara, 0);
+                e.Handle();
+                this.Redraw();
+            }
+            return;
+        }
+        if (kc == 35) {                     // End
+            if (this.edit.textMode) {
+                int p = this.edit.textPara;
+                this.edit.SetTextCaret(p, this.edit.TextParaLen(p));
+                e.Handle();
+                this.Redraw();
+            }
+            return;
+        }
+    }
+
+    // WM_CHAR / IME 提交文本：只落文本编辑态（否则 PPT 里键入无落点）。
+    public override void OnTextInput(RoutedEventArgs e) {
+        if (e == null || e.handled || this.edit == null) { return; }
+        if (!this.edit.textMode) { return; }
+        string s = Text.CharStr(e.keyCode);
+        if (s == null || s == "") { return; }
+        if (this.edit.InsertText(s)) {
+            e.Handle();
+            this.Redraw();
+        }
     }
 
     // ---- 命令分发（壳层 Gui 胶水，语义全在 PresCommander）----
@@ -755,6 +1339,16 @@ public class PresShell : Control {
         if (!r.handled) { return; }
         if (r.status != null && r.status != "") { this.statusText = r.status; }
         if (r.rebindNew) { this.RebindDocument(); }
+        if (r.changed && this.edit != null) { this.RefreshViews(); }
+        // 保存成功清脏标记（另存为待选择器确认后清）。
+        if (r.ok && id == ShellCmd.FileSave && this.edit != null) {
+            this.edit.dirty = false;
+        }
+        // W12b：新文本框插入后直接进文本编辑态——把键盘焦点交给画布。
+        if (id == PresCmd.TextBox && this.edit != null && this.edit.textMode) {
+            App appFocus = this.App;
+            if (appFocus != null) { this.Focus(appFocus); }
+        }
         if (r.exit) {
             this.pendingExit = true;
             App appExit = this.App;
@@ -791,6 +1385,7 @@ public class PresShell : Control {
             CmdResult r = this.commands.SaveToPath(this.state, path);
             if (r.ok) {
                 this.filePanel.visible = false;
+                if (this.edit != null) { this.edit.dirty = false; }
             } else {
                 m.lastError = r.status;
             }

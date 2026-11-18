@@ -1,0 +1,939 @@
+using System;
+using System.Collections.Generic;
+using Office;
+using Office.Pptx;
+
+namespace Office.UI;
+
+// 演示编辑模型（W12b 功能波）：加页 + 形状增删 + 选中 + 移动 + 形状文本编辑 + 撤销。
+//
+// 零 Gui 依赖（只依赖 Pptx 模型）——headless 可断言：探针直构本类，驱动
+// 加页/插文本框/插形状/选中/移动/删形状/改文本/撤销重做，并断言形状序列与
+// EMU 坐标。
+//
+// 口径：
+// - 位置尺寸一律 **EMU**（与 Pptx 模型同口径）；像素换算在 UI 层做
+//   （1 px @96dpi = 9525 EMU）。
+// - 撤销粒度 = 一个编辑动作一个快照（快照式：幻灯片序列 + 每页形状的可编辑
+//   状态：几何/位置/文本/图片引用）。母版/布局不在编辑域，不入快照；快照
+//   恢复重建 slides 列表（外层持有的 Slide 引用会失效——壳层每帧重取）。
+// - 选中 = 活动页形状下标（selShape；-1 = 无选中）。文本编辑态附加
+//   （textPara, textCp）= 形状文本体内的（段序、段内码点偏移）。
+// - 段内码点：run 文本按 UTF-8 码点计（DocCp 口径）；换行 run（a:br）记
+//   1 个码点（"\n"）——与 PptParagraph.PlainText 同口径。
+// - 活动页归本类（slideIndex）：选中/文本编辑都相对活动页，壳层只读不另存。
+
+// run 快照（文本 + 换行标记 + 直接格式）。
+public class PresRunState {
+    public string text;
+    public bool isBr;
+    public PptRunFormat fmt;
+
+    public PresRunState() {
+        this.text = "";
+        this.isBr = false;
+        this.fmt = new PptRunFormat();
+    }
+}
+
+// 段落快照（段落格式 + run 序列）。
+public class PresParaState {
+    public PptParaFormat fmt;
+    public List<PresRunState> runs;
+
+    public PresParaState() {
+        this.fmt = new PptParaFormat();
+        this.runs = new List<PresRunState>();
+    }
+}
+
+// 形状快照（可编辑状态：类型/几何/位置/文本/占位符/图片引用）。
+public class PresShapeState {
+    public bool isPic;
+    public string imagePath;
+    public int id;
+    public string name;
+    public bool isTextBox;
+    public bool hasPh;
+    public string phType;
+    public int phIdx;
+    public string prstGeom;
+    public bool hasXfrm;
+    public int x;
+    public int y;
+    public int cx;
+    public int cy;
+    public bool hasTextBody;
+    public string anchor;
+    public List<PresParaState> paras;
+
+    public PresShapeState() {
+        this.isPic = false;
+        this.imagePath = "";
+        this.id = 0;
+        this.name = "";
+        this.isTextBox = false;
+        this.hasPh = false;
+        this.phType = "";
+        this.phIdx = 0 - 1;
+        this.prstGeom = "";
+        this.hasXfrm = false;
+        this.x = 0;
+        this.y = 0;
+        this.cx = 0;
+        this.cy = 0;
+        this.hasTextBody = false;
+        this.anchor = "";
+        this.paras = new List<PresParaState>();
+    }
+}
+
+// 幻灯片快照（id/layoutId/名称 + 形状序列）。
+public class PresSlideState {
+    public int id;
+    public long layoutId;
+    public string name;
+    public List<PresShapeState> shapes;
+
+    public PresSlideState() {
+        this.id = 0;
+        this.layoutId = 0 - 1;
+        this.name = "";
+        this.shapes = new List<PresShapeState>();
+    }
+}
+
+// 演示快照（幻灯片序列 + 活动页 + 选中/文本编辑态）。
+public class PresSnapshot {
+    public List<PresSlideState> slides;
+    public int slideIndex;
+    public int selShape;
+    public bool textMode;
+    public int textPara;
+    public int textCp;
+
+    public PresSnapshot() {
+        this.slides = new List<PresSlideState>();
+        this.slideIndex = 0;
+        this.selShape = 0 - 1;
+        this.textMode = false;
+        this.textPara = 0;
+        this.textCp = 0;
+    }
+}
+
+// 演示编辑模型（headless）。
+public class PresEditModel {
+    public Presentation pres;
+    // 活动页（0 起）。
+    public int slideIndex;
+    // 活动页选中形状下标（-1 = 无选中）。
+    public int selShape;
+    // 形状文本编辑态（true = 键盘输入落到选中形状的文本体）。
+    public bool textMode;
+    // 文本编辑：段序 + 段内码点偏移。
+    public int textPara;
+    public int textCp;
+    // 演示已改（未保存）。
+    public bool dirty;
+
+    List<PresSnapshot> undoStack;
+    List<PresSnapshot> redoStack;
+    // 形状剪贴板（复制/剪切存快照；粘贴在活动页建新形状）。
+    PresShapeState clipShape;
+    // 连续键入合并撤销单位（与 DocEditModel 同口径）：true = 下一次 InsertText
+    // 不另推撤销点；任何非键入动作/光标移动都会断链。
+    bool typingMerge;
+
+    public PresEditModel(Presentation p) {
+        this.pres = p;
+        this.slideIndex = 0;
+        this.selShape = 0 - 1;
+        this.textMode = false;
+        this.textPara = 0;
+        this.textCp = 0;
+        this.dirty = false;
+        this.undoStack = new List<PresSnapshot>();
+        this.redoStack = new List<PresSnapshot>();
+        this.clipShape = null;
+        this.typingMerge = false;
+    }
+
+    // ---- 基本访问 ----
+
+    public int SlideCount() {
+        if (this.pres == null) { return 0; }
+        return this.pres.slides.Count;
+    }
+
+    // 第 i 页（越界返回 null）。
+    public Slide SlideAt(int i) {
+        if (this.pres == null || i < 0 || i >= this.pres.slides.Count) { return null; }
+        return this.pres.slides[i];
+    }
+
+    // 活动页（无页 = null；下标越界按 0 兜底）。
+    public Slide ActiveSlide() {
+        int n = this.SlideCount();
+        if (n == 0) { return null; }
+        int idx = this.slideIndex;
+        if (idx < 0) { idx = 0; }
+        if (idx >= n) { idx = n - 1; }
+        return this.pres.slides[idx];
+    }
+
+    // 第 slide 页形状数。
+    public int ShapeCount(int slide) {
+        Slide sl = this.SlideAt(slide);
+        if (sl == null) { return 0; }
+        return sl.shapes.Count;
+    }
+
+    // 第 slide 页第 idx 个形状（越界返回 null）。
+    public PptShape ShapeAt(int slide, int idx) {
+        Slide sl = this.SlideAt(slide);
+        if (sl == null || idx < 0 || idx >= sl.shapes.Count) { return null; }
+        return sl.shapes[idx];
+    }
+
+    // 活动页选中的形状（null = 无选中）。
+    public PptShape SelectedShape() {
+        return this.ShapeAt(this.slideIndex, this.selShape);
+    }
+
+    // ---- 幻灯片 ----
+
+    // 切页（选中/文本编辑态随页失效——形状下标是页内的）。
+    public bool SelectSlide(int idx) {
+        if (idx < 0 || idx >= this.SlideCount()) { return false; }
+        if (idx == this.slideIndex) { return true; }
+        this.slideIndex = idx;
+        this.selShape = 0 - 1;
+        this.textMode = false;
+        this.textPara = 0;
+        this.textCp = 0;
+        this.typingMerge = false;
+        return true;
+    }
+
+    // 在活动页之后插入一张空幻灯片（Office 口径：新页插在当前页后面），
+    // 活动页移到新页。返回新页下标。
+    public int AddSlide() {
+        this.PushUndo();
+        Slide s = new Slide();
+        int at = this.slideIndex + 1;
+        if (at > this.SlideCount()) { at = this.SlideCount(); }
+        this.pres.slides.Insert(at, s);
+        this.slideIndex = at;
+        this.selShape = 0 - 1;
+        this.textMode = false;
+        this.dirty = true;
+        return at;
+    }
+
+    // 删除第 idx 页（至少保留一页——演示不能零页，Office 口径）。
+    public bool DeleteSlide(int idx) {
+        if (this.SlideCount() <= 1) { return false; }
+        if (idx < 0 || idx >= this.SlideCount()) { return false; }
+        this.PushUndo();
+        this.pres.slides.RemoveAt(idx);
+        if (this.slideIndex >= this.SlideCount()) { this.slideIndex = this.SlideCount() - 1; }
+        this.selShape = 0 - 1;
+        this.textMode = false;
+        this.dirty = true;
+        return true;
+    }
+
+    // ---- 形状 ----
+
+    // 选中活动页第 idx 个形状（-1 = 取消选中）。
+    public bool SelectShape(int idx) {
+        if (idx < 0) {
+            this.ClearSelection();
+            return true;
+        }
+        if (idx >= this.ShapeCount(this.slideIndex)) { return false; }
+        if (idx != this.selShape) { this.textMode = false; }
+        this.selShape = idx;
+        return true;
+    }
+
+    public void ClearSelection() {
+        this.selShape = 0 - 1;
+        this.textMode = false;
+        this.textPara = 0;
+        this.textCp = 0;
+        this.typingMerge = false;
+    }
+
+    // 插文本框（追加到活动页尾 = 最上层）。返回形状下标（无页 = -1）。
+    // 文本按段拆分（"\n" 分段）；空文本 = 一段空段落（可直接打字）。
+    public int AddTextBox(int x, int y, int cx, int cy, string text) {
+        Slide sl = this.ActiveSlide();
+        if (sl == null) { return 0 - 1; }
+        this.PushUndo();
+        PptShape sp = new PptShape();
+        sp.isTextBox = true;
+        sp.xfrm = new PptXfrm(x, y, cx, cy);
+        sp.prstGeom = "rect";
+        PptTextBody tb = new PptTextBody();
+        PresEditModel.FillTextBody(tb, text);
+        sp.txBody = tb;
+        sl.shapes.Add(sp);
+        this.selShape = sl.shapes.Count - 1;
+        this.textMode = false;
+        this.dirty = true;
+        return sl.shapes.Count - 1;
+    }
+
+    // 插预设几何形状（rect/ellipse/line/…）。返回形状下标（无页 = -1）。
+    public int AddShape(string prst, int x, int y, int cx, int cy) {
+        Slide sl = this.ActiveSlide();
+        if (sl == null) { return 0 - 1; }
+        this.PushUndo();
+        sl.AddShape(prst, x, y, cx, cy);
+        this.selShape = sl.shapes.Count - 1;
+        this.textMode = false;
+        this.dirty = true;
+        return sl.shapes.Count - 1;
+    }
+
+    // 删除选中形状。
+    public bool DeleteSelected() {
+        Slide sl = this.ActiveSlide();
+        if (sl == null || this.selShape < 0 || this.selShape >= sl.shapes.Count) { return false; }
+        this.PushUndo();
+        sl.shapes.RemoveAt(this.selShape);
+        this.selShape = 0 - 1;
+        this.textMode = false;
+        this.dirty = true;
+        return true;
+    }
+
+    // 选中形状按 EMU 增量移动（拖拽/方向键微移）。
+    // 注意：本方法**不**推撤销点——拖拽起手由壳层 PushUndo 一次，
+    // 拖拽过程连续调用本方法（整段拖拽 = 一个撤销单位）。
+    // 形状无本地 xfrm（占位符继承）时先把有效 xfrm 落成本地再移动。
+    public bool MoveSelected(int dx, int dy) {
+        if (dx == 0 && dy == 0) { return false; }
+        PptShape sp = this.SelectedShape();
+        if (sp == null) { return false; }
+        PptXfrm xf = sp.xfrm;
+        if (xf == null) {
+            Slide sl = this.ActiveSlide();
+            PptXfrm eff = PptInherit.EffectiveXfrm(this.pres, sl, sp);
+            if (eff == null) { return false; }
+            xf = eff.Clone();
+            sp.xfrm = xf;
+        }
+        xf.x = xf.x + dx;
+        xf.y = xf.y + dy;
+        this.dirty = true;
+        return true;
+    }
+
+    // 选中形状的框（EMU）写入四个值（无选中/无几何 → false）。
+    public bool SelectedBox(int[] outBox) {
+        PptShape sp = this.SelectedShape();
+        if (sp == null || outBox == null) { return false; }
+        PptXfrm xf = sp.xfrm;
+        if (xf == null) {
+            Slide sl = this.ActiveSlide();
+            xf = PptInherit.EffectiveXfrm(this.pres, sl, sp);
+            if (xf == null) { return false; }
+        }
+        outBox[0] = xf.x;
+        outBox[1] = xf.y;
+        outBox[2] = xf.cx;
+        outBox[3] = xf.cy;
+        return true;
+    }
+
+    // ---- 形状剪贴板（复制/剪切/粘贴）----
+
+    // 复制选中形状到剪贴板快照。
+    public bool CopySelected() {
+        PptShape sp = this.SelectedShape();
+        if (sp == null) { return false; }
+        this.clipShape = this.SnapshotShape(sp);
+        return true;
+    }
+
+    // 剪切 = 复制 + 删除（一个撤销单元：DeleteSelected 内部推撤销点）。
+    public bool CutSelected() {
+        if (!this.CopySelected()) { return false; }
+        return this.DeleteSelected();
+    }
+
+    // 粘贴到活动页（原位；Office 同页粘贴口径 = 位置不变），选中新形状。
+    public bool PasteShape() {
+        Slide sl = this.ActiveSlide();
+        if (sl == null || this.clipShape == null) { return false; }
+        this.PushUndo();
+        PptShape sp = this.BuildShape(this.clipShape);
+        sl.shapes.Add(sp);
+        this.selShape = sl.shapes.Count - 1;
+        this.textMode = false;
+        this.dirty = true;
+        return true;
+    }
+
+    // 剪贴板是否有内容。
+    public bool CanPaste() { return this.clipShape != null; }
+
+    // ---- 形状文本编辑 ----
+
+    // 当前编辑形状（null = 未在文本编辑态）。
+    PptShape TextShape() {
+        if (!this.textMode) { return null; }
+        return this.SelectedShape();
+    }
+
+    // 进文本编辑态（双击形状/插入文本框后调用）。para/cp 会被钳到合法范围。
+    // 形状无本地文本体时：占位符继承文本落一份本地副本（继承内容为起点）；
+    // 其余形状给一个空段落（Office：形状可直接打字）。
+    public bool EnterTextMode(int shapeIdx, int para, int cp) {
+        Slide sl = this.ActiveSlide();
+        if (sl == null || shapeIdx < 0 || shapeIdx >= sl.shapes.Count) { return false; }
+        PptShape sp = sl.shapes[shapeIdx];
+        if (sp.txBody == null) {
+            PptTextBody eff = PptInherit.EffectiveTextBody(this.pres, sl, sp);
+            if (eff != null && eff.paras.Count > 0) {
+                sp.txBody = PresEditModel.CopyTextBody(eff);
+            } else {
+                sp.txBody = new PptTextBody();
+                sp.txBody.AddParagraph();
+            }
+        }
+        if (sp.txBody.paras.Count == 0) { sp.txBody.AddParagraph(); }
+        this.selShape = shapeIdx;
+        this.textMode = true;
+        if (para < 0) { para = 0; }
+        if (para >= sp.txBody.paras.Count) { para = sp.txBody.paras.Count - 1; }
+        this.textPara = para;
+        int len = DocCp.CpLen(sp.txBody.paras[para].PlainText());
+        if (cp < 0) { cp = 0; }
+        if (cp > len) { cp = len; }
+        this.textCp = cp;
+        this.typingMerge = false;
+        return true;
+    }
+
+    // 退出文本编辑态（形状保持选中——Office：点外面取消选中，Esc 回选中态）。
+    public void ExitTextMode() {
+        this.textMode = false;
+        this.typingMerge = false;
+    }
+
+    // 设文本光标（点选定位/Home/End）。para/cp 会钳到合法范围；断连续键入链。
+    public bool SetTextCaret(int para, int cp) {
+        if (!this.textMode) { return false; }
+        int n = this.TextParaCount();
+        if (n <= 0) { return false; }
+        if (para < 0) { para = 0; }
+        if (para >= n) { para = n - 1; }
+        int len = this.TextParaLen(para);
+        if (cp < 0) { cp = 0; }
+        if (cp > len) { cp = len; }
+        this.textPara = para;
+        this.textCp = cp;
+        this.typingMerge = false;
+        return true;
+    }
+
+    // 形状文本体的段数（非编辑态 = 0）。
+    public int TextParaCount() {
+        PptShape sp = this.TextShape();
+        if (sp == null || sp.txBody == null) { return 0; }
+        return sp.txBody.paras.Count;
+    }
+
+    // 段文本（run 拼接；换行 run 记 "\n"）。
+    public string TextParaText(int para) {
+        PptShape sp = this.TextShape();
+        if (sp == null || sp.txBody == null) { return ""; }
+        if (para < 0 || para >= sp.txBody.paras.Count) { return ""; }
+        return sp.txBody.paras[para].PlainText();
+    }
+
+    // 段码点数。
+    public int TextParaLen(int para) { return DocCp.CpLen(this.TextParaText(para)); }
+
+    // 键入文本（"\n" = 分段）。有文本编辑态才有效。
+    public bool InsertText(string s) {
+        if (s == null || s.Length == 0) { return false; }
+        PptShape sp = this.TextShape();
+        if (sp == null || sp.txBody == null) { return false; }
+        this.PushTypingUndo();
+        int i = 0;
+        int start = 0;
+        while (i <= s.Length) {
+            bool atEnd = i == s.Length;
+            bool isNl = false;
+            if (!atEnd) { isNl = s[i] == 10; }
+            if (isNl || atEnd) {
+                if (i > start) {
+                    string seg = s.Substring(start, i - start);
+                    PresEditModel.InsertCpAt(sp.txBody.paras[this.textPara],
+                        this.textCp, seg);
+                    this.textCp = this.textCp + DocCp.CpLen(seg);
+                }
+                if (isNl) {
+                    PresEditModel.SplitParaAt(sp.txBody, this.textPara, this.textCp);
+                    this.textPara = this.textPara + 1;
+                    this.textCp = 0;
+                    start = i + 1;
+                }
+            }
+            i = i + 1;
+        }
+        this.dirty = true;
+        return true;
+    }
+
+    // 回车分段（新段继承段落格式；光标落到新段首）。
+    public bool InsertParagraph() {
+        PptShape sp = this.TextShape();
+        if (sp == null || sp.txBody == null) { return false; }
+        this.PushUndo();
+        PresEditModel.SplitParaAt(sp.txBody, this.textPara, this.textCp);
+        this.textPara = this.textPara + 1;
+        this.textCp = 0;
+        this.dirty = true;
+        return true;
+    }
+
+    // 退格：删光标前一个码点；段首并入上一段（Word/PPT 同口径）。
+    public bool Backspace() {
+        PptShape sp = this.TextShape();
+        if (sp == null || sp.txBody == null) { return false; }
+        if (this.textPara < 0 || this.textPara >= sp.txBody.paras.Count) { return false; }
+        if (this.textCp > 0) {
+            this.PushUndo();
+            PptParagraph p = sp.txBody.paras[this.textPara];
+            PresEditModel.DeleteCpAt(p, this.textCp - 1);
+            this.textCp = this.textCp - 1;
+            this.dirty = true;
+            return true;
+        }
+        if (this.textPara > 0) {
+            this.PushUndo();
+            int prevLen = DocCp.CpLen(sp.txBody.paras[this.textPara - 1].PlainText());
+            PresEditModel.MergeParaAt(sp.txBody, this.textPara);
+            this.textPara = this.textPara - 1;
+            this.textCp = prevLen;
+            this.dirty = true;
+            return true;
+        }
+        return false;
+    }
+
+    // 前向删除：删光标处码点；段尾并入下一段。
+    public bool DeleteForward() {
+        PptShape sp = this.TextShape();
+        if (sp == null || sp.txBody == null) { return false; }
+        if (this.textPara < 0 || this.textPara >= sp.txBody.paras.Count) { return false; }
+        int len = DocCp.CpLen(sp.txBody.paras[this.textPara].PlainText());
+        if (this.textCp < len) {
+            this.PushUndo();
+            PptParagraph p = sp.txBody.paras[this.textPara];
+            PresEditModel.DeleteCpAt(p, this.textCp);
+            this.dirty = true;
+            return true;
+        }
+        if (this.textPara + 1 < sp.txBody.paras.Count) {
+            this.PushUndo();
+            PresEditModel.MergeParaAt(sp.txBody, this.textPara + 1);
+            this.dirty = true;
+            return true;
+        }
+        return false;
+    }
+
+    // 光标左右移动（dir: -1 左 / +1 右；段边界跨段）。
+    public bool MoveCaret(int dir) {
+        if (!this.textMode) { return false; }
+        this.typingMerge = false;     // 移动光标断连续键入链
+        if (dir < 0) {
+            if (this.textCp > 0) { this.textCp = this.textCp - 1; return true; }
+            if (this.textPara > 0) {
+                this.textPara = this.textPara - 1;
+                this.textCp = this.TextParaLen(this.textPara);
+                return true;
+            }
+            return false;
+        }
+        int len = this.TextParaLen(this.textPara);
+        if (this.textCp < len) { this.textCp = this.textCp + 1; return true; }
+        if (this.textPara + 1 < this.TextParaCount()) {
+            this.textPara = this.textPara + 1;
+            this.textCp = 0;
+            return true;
+        }
+        return false;
+    }
+
+    // ---- 撤销域（快照式；与 DocEditModel 同口径）----
+
+    public PresSnapshot Snapshot() {
+        PresSnapshot s = new PresSnapshot();
+        for (int i = 0; i < this.SlideCount(); i = i + 1) {
+            s.slides.Add(this.SnapshotSlide(this.pres.slides[i]));
+        }
+        s.slideIndex = this.slideIndex;
+        s.selShape = this.selShape;
+        s.textMode = this.textMode;
+        s.textPara = this.textPara;
+        s.textCp = this.textCp;
+        return s;
+    }
+
+    // 快照回写（撤销/重做）：重建 slides 列表。
+    public void Restore(PresSnapshot s) {
+        this.pres.slides.Clear();
+        for (int i = 0; i < s.slides.Count; i = i + 1) {
+            this.pres.slides.Add(this.BuildSlide(s.slides[i]));
+        }
+        this.slideIndex = s.slideIndex;
+        if (this.slideIndex >= this.SlideCount()) { this.slideIndex = this.SlideCount() - 1; }
+        if (this.slideIndex < 0) { this.slideIndex = 0; }
+        this.selShape = s.selShape;
+        this.textMode = s.textMode;
+        this.textPara = s.textPara;
+        this.textCp = s.textCp;
+        int sc = this.ShapeCount(this.slideIndex);
+        if (this.selShape < 0 || this.selShape >= sc) {
+            this.selShape = 0 - 1;
+            this.textMode = false;
+        }
+        this.dirty = true;
+        this.typingMerge = false;
+    }
+
+    public void PushUndo() {
+        this.undoStack.Add(this.Snapshot());
+        if (this.undoStack.Count > 100) { this.undoStack.RemoveAt(0); }
+        this.redoStack.Clear();
+        this.typingMerge = false;
+    }
+
+    // 键入专用：连续键入共用同一撤销点（一次撤销吃掉整段输入）。
+    // 非键入动作走 PushUndo 会断链。
+    void PushTypingUndo() {
+        if (!this.typingMerge) { this.PushUndo(); }
+        this.typingMerge = true;
+    }
+
+    public bool CanUndo() { return this.undoStack.Count > 0; }
+    public bool CanRedo() { return this.redoStack.Count > 0; }
+
+    public bool Undo() {
+        if (this.undoStack.Count == 0) { return false; }
+        PresSnapshot cur = this.Snapshot();
+        PresSnapshot s = this.undoStack[this.undoStack.Count - 1];
+        this.undoStack.RemoveAt(this.undoStack.Count - 1);
+        this.redoStack.Add(cur);
+        this.Restore(s);
+        return true;
+    }
+
+    public bool Redo() {
+        if (this.redoStack.Count == 0) { return false; }
+        PresSnapshot cur = this.Snapshot();
+        PresSnapshot s = this.redoStack[this.redoStack.Count - 1];
+        this.redoStack.RemoveAt(this.redoStack.Count - 1);
+        this.undoStack.Add(cur);
+        this.Restore(s);
+        return true;
+    }
+
+    // ---- 快照构件（内部）----
+
+    PresSlideState SnapshotSlide(Slide sl) {
+        PresSlideState st = new PresSlideState();
+        st.id = sl.id;
+        st.layoutId = sl.layoutId;
+        st.name = sl.name;
+        for (int i = 0; i < sl.shapes.Count; i = i + 1) {
+            st.shapes.Add(this.SnapshotShape(sl.shapes[i]));
+        }
+        return st;
+    }
+
+    PresShapeState SnapshotShape(PptShape sp) {
+        PresShapeState st = new PresShapeState();
+        PptPicture pic = sp as PptPicture;
+        if (pic != null) {
+            st.isPic = true;
+            st.imagePath = pic.imagePath;
+        }
+        st.id = sp.id;
+        st.name = sp.name;
+        st.isTextBox = sp.isTextBox;
+        PptPhRef ph = sp.ph;
+        if (ph != null) {
+            st.hasPh = true;
+            st.phType = ph.type;
+            st.phIdx = ph.idx;
+        }
+        st.prstGeom = sp.prstGeom;
+        PptXfrm xf = sp.xfrm;
+        if (xf != null) {
+            st.hasXfrm = true;
+            st.x = xf.x;
+            st.y = xf.y;
+            st.cx = xf.cx;
+            st.cy = xf.cy;
+        }
+        PptTextBody tb = sp.txBody;
+        if (tb != null) {
+            st.hasTextBody = true;
+            st.anchor = tb.anchor;
+            for (int i = 0; i < tb.paras.Count; i = i + 1) {
+                PptParagraph p = tb.paras[i];
+                PresParaState ps = new PresParaState();
+                ps.fmt = p.paraFormat.Clone();
+                for (int j = 0; j < p.runs.Count; j = j + 1) {
+                    PptRun r = p.runs[j];
+                    PresRunState rs = new PresRunState();
+                    rs.text = r.text;
+                    rs.isBr = r.isBr;
+                    rs.fmt = r.runFormat.Clone();
+                    ps.runs.Add(rs);
+                }
+                st.paras.Add(ps);
+            }
+        }
+        return st;
+    }
+
+    Slide BuildSlide(PresSlideState st) {
+        Slide sl = new Slide();
+        sl.id = st.id;
+        sl.layoutId = st.layoutId;
+        sl.name = st.name;
+        for (int i = 0; i < st.shapes.Count; i = i + 1) {
+            sl.shapes.Add(this.BuildShape(st.shapes[i]));
+        }
+        return sl;
+    }
+
+    PptShape BuildShape(PresShapeState st) {
+        PptShape sp;
+        if (st.isPic) {
+            PptPicture pic = new PptPicture();
+            pic.imagePath = st.imagePath;
+            sp = pic;
+        } else {
+            sp = new PptShape();
+        }
+        sp.id = st.id;
+        sp.name = st.name;
+        sp.isTextBox = st.isTextBox;
+        sp.prstGeom = st.prstGeom;
+        if (st.hasPh) {
+            PptPhRef ph = new PptPhRef();
+            ph.type = st.phType;
+            ph.idx = st.phIdx;
+            sp.ph = ph;
+        }
+        if (st.hasXfrm) { sp.xfrm = new PptXfrm(st.x, st.y, st.cx, st.cy); }
+        if (st.hasTextBody) {
+            PptTextBody tb = new PptTextBody();
+            tb.anchor = st.anchor;
+            for (int i = 0; i < st.paras.Count; i = i + 1) {
+                PresParaState ps = st.paras[i];
+                PptParagraph p = new PptParagraph();
+                p.paraFormat = ps.fmt.Clone();
+                for (int j = 0; j < ps.runs.Count; j = j + 1) {
+                    PresRunState rs = ps.runs[j];
+                    PptRun r = new PptRun();
+                    r.text = rs.text;
+                    r.isBr = rs.isBr;
+                    r.runFormat = rs.fmt.Clone();
+                    p.runs.Add(r);
+                }
+                tb.paras.Add(p);
+            }
+            sp.txBody = tb;
+        }
+        return sp;
+    }
+
+    // 文本体深拷贝（占位符继承文本落本地副本用）。
+    static PptTextBody CopyTextBody(PptTextBody src) {
+        PptTextBody dst = new PptTextBody();
+        if (src == null) { return dst; }
+        dst.anchor = src.anchor;
+        for (int i = 0; i < src.paras.Count; i = i + 1) {
+            PptParagraph p = src.paras[i];
+            PptParagraph np = new PptParagraph();
+            np.paraFormat = p.paraFormat.Clone();
+            for (int j = 0; j < p.runs.Count; j = j + 1) {
+                PptRun r = p.runs[j];
+                PptRun nr = new PptRun();
+                nr.text = r.text;
+                nr.isBr = r.isBr;
+                nr.runFormat = r.runFormat.Clone();
+                np.runs.Add(nr);
+            }
+            dst.paras.Add(np);
+        }
+        return dst;
+    }
+
+    // ---- 段/run 级编辑原语（静态，纯模型）----
+
+    // 文本体按 "\n" 分段填充（空文本 = 一段空段落；参数 text 的 "\n" 只作分隔）。
+    static void FillTextBody(PptTextBody tb, string text) {
+        if (text == null || text.Length == 0) {
+            tb.AddParagraph();
+            return;
+        }
+        int i = 0;
+        int start = 0;
+        while (i <= text.Length) {
+            bool atEnd = i == text.Length;
+            bool isNl = false;
+            if (!atEnd) { isNl = text[i] == 10; }
+            if (isNl || atEnd) {
+                tb.AddParagraphWith(text.Substring(start, i - start));
+                start = i + 1;
+            }
+            i = i + 1;
+        }
+    }
+
+    // run 的码点长度（换行 run 记 1 个码点）。
+    static int RunCpLen(PptRun r) {
+        if (r.isBr) { return 1; }
+        return DocCp.CpLen(r.text);
+    }
+
+    // 段内码点插入（必要时劈开 run；新 run 继承被劈 run 的格式）。
+    static void InsertCpAt(PptParagraph p, int cp, string s) {
+        int acc = 0;
+        for (int i = 0; i < p.runs.Count; i = i + 1) {
+            PptRun r = p.runs[i];
+            int len = PresEditModel.RunCpLen(r);
+            if (cp < acc + len) {
+                if (r.isBr) {
+                    // 落在换行 run 上：插到它前面。
+                    PptRun nr = new PptRun();
+                    nr.text = s;
+                    p.runs.Insert(i, nr);
+                    return;
+                }
+                int off = cp - acc;
+                if (off == 0) {
+                    PptRun nr = new PptRun();
+                    nr.text = s;
+                    nr.runFormat = r.runFormat.Clone();
+                    p.runs.Insert(i, nr);
+                    return;
+                }
+                int b0 = DocCp.CpToByte(r.text, off);
+                string left = r.text.Substring(0, b0);
+                string right = r.text.Substring(b0);
+                PptRun mid = new PptRun();
+                mid.text = s;
+                mid.runFormat = r.runFormat.Clone();
+                PptRun tail = new PptRun();
+                tail.text = right;
+                tail.runFormat = r.runFormat.Clone();
+                r.text = left;
+                p.runs.Insert(i + 1, mid);
+                p.runs.Insert(i + 2, tail);
+                return;
+            }
+            if (cp == acc + len) {
+                PptRun nr = new PptRun();
+                nr.text = s;
+                if (!r.isBr) { nr.runFormat = r.runFormat.Clone(); }
+                p.runs.Insert(i + 1, nr);
+                return;
+            }
+            acc = acc + len;
+        }
+        // 段尾追加。
+        PptRun nr = new PptRun();
+        nr.text = s;
+        p.runs.Add(nr);
+    }
+
+    // 删除段内码点 cp（换行 run 记 1 个码点）。返回是否删除。
+    static bool DeleteCpAt(PptParagraph p, int cp) {
+        int acc = 0;
+        for (int i = 0; i < p.runs.Count; i = i + 1) {
+            PptRun r = p.runs[i];
+            int len = PresEditModel.RunCpLen(r);
+            if (cp < acc + len) {
+                if (r.isBr) {
+                    p.runs.RemoveAt(i);
+                    return true;
+                }
+                int off = cp - acc;
+                int b0 = DocCp.CpToByte(r.text, off);
+                int b1 = DocCp.CpToByte(r.text, off + 1);
+                if (b1 <= b0) { return false; }
+                r.text = r.text.Substring(0, b0) + r.text.Substring(b1);
+                if (r.text.Length == 0 && p.runs.Count > 1) { p.runs.RemoveAt(i); }
+                return true;
+            }
+            acc = acc + len;
+        }
+        return false;
+    }
+
+    // 段 idx 并入段 idx-1（run 序列续接；段落格式取前段）。
+    static void MergeParaAt(PptTextBody tb, int idx) {
+        if (idx <= 0 || idx >= tb.paras.Count) { return; }
+        PptParagraph prev = tb.paras[idx - 1];
+        PptParagraph cur = tb.paras[idx];
+        for (int i = 0; i < cur.runs.Count; i = i + 1) {
+            prev.runs.Add(cur.runs[i]);
+        }
+        tb.paras.RemoveAt(idx);
+    }
+
+    // 段 idx 在码点 cp 处劈成两段（新段继承段落格式；cp 之后的内容随迁）。
+    static void SplitParaAt(PptTextBody tb, int idx, int cp) {
+        if (idx < 0 || idx >= tb.paras.Count) { return; }
+        PptParagraph p = tb.paras[idx];
+        PptParagraph np = new PptParagraph();
+        np.paraFormat = p.paraFormat.Clone();
+        int acc = 0;
+        int moveFrom = p.runs.Count;
+        for (int i = 0; i < p.runs.Count; i = i + 1) {
+            PptRun r = p.runs[i];
+            int len = PresEditModel.RunCpLen(r);
+            if (cp <= acc + len) {
+                if (!r.isBr && cp > acc && cp < acc + len) {
+                    // run 中间：劈开，右半段迁到新段。
+                    int off = cp - acc;
+                    int b0 = DocCp.CpToByte(r.text, off);
+                    string left = r.text.Substring(0, b0);
+                    string right = r.text.Substring(b0);
+                    r.text = left;
+                    PptRun tail = new PptRun();
+                    tail.text = right;
+                    tail.runFormat = r.runFormat.Clone();
+                    p.runs.Insert(i + 1, tail);
+                    moveFrom = i + 1;
+                } else if (cp == acc + len) {
+                    moveFrom = i + 1;
+                } else {
+                    // cp == acc（run 起点）：本 run 整个迁到新段。
+                    moveFrom = i;
+                }
+                break;
+            }
+            acc = acc + len;
+        }
+        while (p.runs.Count > moveFrom) {
+            np.runs.Add(p.runs[moveFrom]);
+            p.runs.RemoveAt(moveFrom);
+        }
+        tb.paras.Insert(idx + 1, np);
+    }
+}
