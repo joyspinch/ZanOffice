@@ -1,0 +1,160 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using Office;
+using Office.Xlsx;
+
+/*
+ * xlsx 基准语料闸门——**不依赖任何外部程序**。
+ *
+ *   xlsx_gate <corpusDir>        # 例：xlsx_gate tests/baseline/xlsx
+ *
+ * 判据（每个用例两轮）：
+ *   1) 读侧保真：源文件读出的语义事实集 == golden.facts 的事实集。
+ *   2) 写侧保真：源文件读→写（透传路径）→再读，事实集 == golden.facts。
+ *
+ * 事实集比对按行集合（忽略行序与 "# end facts=" 计数标记）；差集双向打印，
+ * 便于直接定位是"源变了"还是"写侧丢了"。
+ *
+ * 退出码：0 = 全部用例两轮全过；1 = 有失败项。
+ */
+
+public class Program {
+    private static int failed;
+    private static int passed;
+
+    public static int Main(string[] args) {
+        if (args.Length < 1) {
+            Console.WriteLine("usage: xlsx_gate <corpusDir>");
+            return 1;
+        }
+        string corpusDir = args[0];
+        List<string> cases = Directory.GetDirectoryPaths(corpusDir);
+        if (cases.Count == 0) {
+            Console.WriteLine("FAIL 语料目录为空或不存在：" + corpusDir);
+            return 1;
+        }
+        int caseCount = 0;
+        for (int i = 0; i < cases.Count; i++) {
+            string dir = cases[i];
+            string src = Path.Combine(dir, "src.xlsx");
+            string goldenPath = Path.Combine(dir, "golden.facts");
+            if (!File.Exists(src) || !File.Exists(goldenPath)) { continue; }
+            caseCount = caseCount + 1;
+            string name = Path.GetFileName(TrimEndSlashes(dir));
+            List<string> golden = LoadFacts(goldenPath);
+
+            // 判据 1：读侧保真。
+            XlsxReader rd = new XlsxReader();
+            Workbook wb = rd.Load(File.ReadAllBytes(src));
+            if (wb == null) {
+                Fail(name + " 读侧失败：" + rd.error);
+                continue;
+            }
+            FactsBuilder fb = new FactsBuilder();
+            List<string> readFacts = SplitFacts(fb.Build(wb));
+            if (Compare(golden, readFacts, name + " 读侧")) { Pass(name + " 读侧保真"); }
+
+            // 判据 2：写侧保真（透传路径）。
+            XlsxWriter wr = new XlsxWriter();
+            wr.package = rd.package;
+            byte[] rewritten = wr.Save(wb);
+            if (rewritten == null) {
+                Fail(name + " 写侧失败：" + wr.error);
+                continue;
+            }
+            XlsxReader rd2 = new XlsxReader();
+            Workbook wb2 = rd2.Load(rewritten);
+            if (wb2 == null) {
+                Fail(name + " 回读失败：" + rd2.error);
+                continue;
+            }
+            FactsBuilder fb2 = new FactsBuilder();
+            List<string> rtFacts = SplitFacts(fb2.Build(wb2));
+            if (Compare(golden, rtFacts, name + " 写侧")) { Pass(name + " 写侧保真"); }
+        }
+        Console.WriteLine("---- 闸门结果：PASS " + passed + " / FAIL " + failed + "（用例 " + caseCount + " 个）----");
+        if (failed > 0) { return 1; }
+        return 0;
+    }
+
+    // 读 golden.facts 的行（跳过空行与 "#" 注释/标记行）。
+    private static List<string> LoadFacts(string path) {
+        return SplitFacts(File.ReadAllText(path));
+    }
+
+    private static List<string> SplitFacts(string text) {
+        List<string> lines = new List<string>();
+        List<string> raw = text.Split("\n");
+        for (int i = 0; i < raw.Count; i++) {
+            string line = raw[i];
+            if (line.Length > 0 && line[line.Length - 1] == 13) {
+                line = line.Substring(0, line.Length - 1);
+            }
+            if (line.Length == 0) { continue; }
+            if (line.StartsWith("#")) { continue; }
+            lines.Add(line);
+        }
+        return lines;
+    }
+
+    // 去掉目录末尾的分隔符（Zan 的 string 无 TrimEnd，手写）。
+    private static string TrimEndSlashes(string path) {
+        string s = path;
+        while (s.Length > 1 && (s[s.Length - 1] == '/' || s[s.Length - 1] == '\\')) {
+            s = s.Substring(0, s.Length - 1);
+        }
+        return s;
+    }
+
+    // 行集合比对：返回 true = 一致。
+    private static bool Compare(List<string> golden, List<string> current, string label) {
+        Dictionary<string, int> g = new Dictionary<string, int>();
+        for (int i = 0; i < golden.Count; i++) {
+            int c = 0;
+            g.TryGetValue(golden[i], out c);
+            g[golden[i]] = c + 1;
+        }
+        Dictionary<string, int> cur = new Dictionary<string, int>();
+        for (int i = 0; i < current.Count; i++) {
+            int c = 0;
+            cur.TryGetValue(current[i], out c);
+            cur[current[i]] = c + 1;
+        }
+        List<string> missing = new List<string>();
+        List<string> extra = new List<string>();
+        foreach (string k in g.Keys) {
+            int c = 0;
+            cur.TryGetValue(k, out c);
+            if (c < g[k]) { missing.Add(k); }
+        }
+        foreach (string k in cur.Keys) {
+            int c = 0;
+            g.TryGetValue(k, out c);
+            if (c < cur[k]) { extra.Add(k); }
+        }
+        if (missing.Count == 0 && extra.Count == 0) { return true; }
+        Fail(label + " 事实不一致：缺 " + missing.Count + " 行 / 多 " + extra.Count + " 行");
+        int show = 0;
+        for (int i = 0; i < missing.Count && show < 5; i++) {
+            Console.WriteLine("    缺：" + missing[i]);
+            show = show + 1;
+        }
+        show = 0;
+        for (int i = 0; i < extra.Count && show < 5; i++) {
+            Console.WriteLine("    多：" + extra[i]);
+            show = show + 1;
+        }
+        return false;
+    }
+
+    private static void Pass(string msg) {
+        passed = passed + 1;
+        Console.WriteLine("PASS " + msg);
+    }
+
+    private static void Fail(string msg) {
+        failed = failed + 1;
+        Console.WriteLine("FAIL " + msg);
+    }
+}
