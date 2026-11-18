@@ -1,6 +1,6 @@
 # Zan.Docx — 公开 API 冻结草案（W2c）
 
-- 版本：W2c 草案（2026-11-14，随波次 2c 交付）
+- 版本：W2c 草案（2026-11-14，随波次 2c 交付）；W10b 增补保真透传（2026-11-19）
 - 状态：**草案**——波次 3（排版接入 + UI）对接时可按反馈微调；接入后升级冻结。
 - 命名空间：`Office.Docx`（源码在 `src/Office/Docx/`，一文件一类型）。
 - 依赖：Zan 标准库 + `.zan-packages/` 的 Zan.IO（Zip）与 Zan.Xml（XML DOM）+
@@ -31,16 +31,64 @@
 | `DocPageSetup` | class | sectPr 的 pgSz/pgMar（twip；构造默认 A4 + 常规边距） |
 | `DocStyles` | static class | **三级合并**的正式实现（EffectiveRun/EffectivePara） |
 | `DocText` | static class | 平文本抽取（ParaText/PlainText/TableText/CellText） |
-| `DocxReader` | class（实例级） | zip/部件/关系 → DocDocument |
-| `DocxWriter` | class（实例级） | DocDocument → 合法 docx 部件集 |
+| `DocxReader` | class（实例级） | zip/部件/关系 → DocDocument（成功后带 `package` 透传上下文） |
+| `DocxWriter` | class（实例级） | DocDocument → 合法 docx 部件集（置 `package` 走透传路径） |
+| `DocxPackage` | class : OoxmlPackage | 透传上下文：原归档字节 + docx 部件路径 + 原根元素属性 |
+| `DocRawBlock` | class : DocBlock | body 级不透明原文块（sdt/altChunk 等；写侧原样回写） |
 | `DocxStyleReader` | class | styles.xml 解构（DocxReader 内部件，可单独用） |
 | `DocxResult` | class | ok/message 结果通道（写文件便捷入口返回 bool 用） |
 | `DocxXml` | static class | 严格整数解析/文本净化/三态解析（读侧小件） |
 
 枚举（全部 top-level，一文件一枚举）：
 `DocTriState`（Inherit=0/On/Off）、`DocBreakKind`（None=0/Line/Page）、
-`DocBlockKind`（Paragraph=0/Table）、`DocStyleKind`（Paragraph=0/Character/Table/Numbering）、
+`DocBlockKind`（Paragraph=0/Table/Raw）、`DocStyleKind`（Paragraph=0/Character/Table/Numbering）、
 `DocVMerge`（None=0/Restart/Continue）。
+
+## 保真透传（W10b）：打开原档再保存不丢未建模内容
+
+**问题**：本包只建模正文/表格/样式/页面；真实 Word 文件里的图片、页眉页脚、
+批注、主题、编号定义、docProps 等部件若不处理，打开再保存即整包重建 → 内容丢失。
+
+**解法**：读侧产出**透传上下文**，写侧按"透传 + 剪贴"装配：
+
+```zan
+DocxReader reader = new DocxReader();
+DocDocument doc = reader.Load(bytes);      // 失败返回 null（读 error）
+DocxPackage pkg = reader.package;          // 成功时非 null
+
+DocxWriter w = new DocxWriter();
+w.package = pkg;                           // 不置 = 纯模型重建（既有行为）
+byte[] out = w.Save(doc);
+```
+
+装配口径：
+
+| 部件 | 透传路径下的处理 |
+|---|---|
+| `word/document.xml` | **模型重生成** + 未建模内容原文内嵌 + 根元素沿用原命名空间声明 |
+| `word/styles.xml` | 原文件有则**整份原样写回**（本版无样式编辑，重生成只会丢样式属性） |
+| `word/numbering.xml` | 同上（编号定义整份保留；原文件没有且模型用到 numPr 时才生成骨架） |
+| `[Content_Types].xml` | 重生成 + 合入原文件里透传部件的条目（去重） |
+| `_rels/.rels` | 主部件关系 + 原根关系（docProps/thumbnail）合并；根关系 id 不被引用，可安全重编号 |
+| `word/_rels/document.xml.rels` | **原关系全留**（document.xml 里的 r:id 依赖编号不变）；指向缺失部件的关系丢弃并记 warning |
+| 其余部件（media/header/footer/comments/theme/settings/fontTable/docProps/…） | **字节原样写回** |
+
+未建模内容的原文留存通道（模型侧）：
+
+| 位置 | 字段 | 承载 |
+|---|---|---|
+| run 内 | `DocRun.rawXml` | `<w:drawing>`/`<w:pict>`/域代码/脚注尾注与批注引用 |
+| 段落级 | `DocParagraph.rawHead` / `rawTail` | 书签与批注锚点（起/止）、域容器、修订标记 |
+| body 级 | `DocRawBlock.xml` | `<w:sdt>`/`<w:altChunk>` 等整块不透明内容 |
+| sectPr | `DocPageSetup.extraHead` / `extraTail` | 页眉页脚引用（pgSz 前）、cols/docGrid 等（pgMar 后） |
+
+**边界**（当前版本）：
+
+- 超链接仍**展平为普通 run**（链接目标不保留；关系条目随 rels 透传留存）。
+- 域代码容器（fldSimple/ins/del/smartTag）**原文留存但不进编辑模型**：可见、存得回，
+  不可就地编辑。
+- 样式/编号部件在透传路径下**只读不写**——样式编辑能力落地前，改样式不会生效。
+- 透传路径不修复原文件自身的问题（原文档就缺部件/关系悬空，只丢悬空关系并记 warning）。
 
 ## "未设置"哨兵口径（三级合并的地基）
 
@@ -181,11 +229,14 @@ string error;  List<string> warnings
 
 ## 边界（v1 明确不做，波次 3 按需排）
 
-- **numbering.xml 不解析**：numPr 只记 numId/ilvl 引用；写侧为被引用的 numId 生成
-  骨架定义（单层 decimal）。真实编号定义（多级/项目符号）波次 3 接入。
-- **图片只记引用**（imageRid）：不解析媒体部件；写侧不输出 drawing（引用随写丢弃）。
-- **hyperlink 展平**为普通 run（链接目标不保留）；域代码（fldChar/instrText）、
-  sym 丢弃（warning）；`w:noBreakHyphen` → U+2011 文本。
+- **numbering.xml 不解析**：numPr 只记 numId/ilvl 引用；纯模型重建路径下写侧为被引用的
+  numId 生成骨架定义（单层 decimal）。**透传路径**下原 numbering.xml 整份保留
+  （真实多级/项目符号定义不丢），但样式编辑能力落地前改不动它。
+- **图片只记引用**（imageRid）：不解析媒体部件；纯模型重建路径不输出 drawing。
+  **透传路径**下 drawing 原文内嵌（图片在 Word 里照常显示），媒体部件字节原样写回。
+- **hyperlink 展平**为普通 run（链接目标不保留；关系条目随 rels 留存）；域代码
+  （fldChar/instrText）与 sym 在**透传路径**下原文内嵌（纯模型重建路径丢弃 + warning）；
+  `w:noBreakHyphen` → U+2011 文本。
 - **表格级格式**（tblPr：边框/底纹/对齐/宽）与行属性（trPr）不建模；嵌套表格
   递归解析（深度帽 8）但样式不参与表格样式链。
 - **显式 0 与未设置不分**（before/after/ind）：样式里 `<w:spacing w:before="0"/>`

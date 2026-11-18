@@ -1,0 +1,319 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.IO.Compression;
+using System.Text;
+
+/*
+ * mkcorpus - synthesize OOXML fidelity corpora without any Office install.
+ *
+ *   mkcorpus docx <out.docx> [provenance.md]
+ *
+ * Why: the fidelity corpus must be regenerable on any machine (CI, Linux/macOS,
+ * fresh clone) - a corpus that only a Windows box with Word can reproduce is
+ * not a gate, it is a rumor. Real-Office files are committed as an extra tier;
+ * this tool provides the deterministic tier.
+ *
+ * Discipline: the parts are written by hand here - NOT through this repo's
+ * writer - so the fixture stays an independent truth (same rule as the xlsx
+ * corpus: "不经过本仓库 writer，保持独立真值").
+ *
+ * The generated docx carries unmodeled parts on purpose (the things the
+ * passthrough path must preserve): media/image, header, footer, comments,
+ * theme, settings, fontTable, docProps - plus a drawing, a comment anchor and
+ * header/footer references inside document.xml.
+ */
+
+public class Program {
+    private const string WNS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+    private const string RNS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+    private const string PKG_REL = "http://schemas.openxmlformats.org/package/2006/relationships";
+    private const string CT_NS = "http://schemas.openxmlformats.org/package/2006/content-types";
+    private const string HEAD = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>";
+
+    // 1x1 transparent PNG (base64) - tiny but valid.
+    private const string PNG_B64 =
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+
+    public static int Main(string[] args) {
+        if (args.Length < 2) {
+            Console.WriteLine("usage: mkcorpus docx <out.docx> [provenance.md]");
+            return 1;
+        }
+        string kind = args[0];
+        string outPath = args[1];
+        if (kind != "docx") {
+            Console.WriteLine("unsupported kind: " + kind + " (only docx for now)");
+            return 1;
+        }
+        byte[] data = BuildDocx();
+        string dir = Path.GetDirectoryName(outPath);
+        if (dir != null && dir.Length > 0 && !Directory.Exists(dir)) {
+            Directory.CreateDirectoryRecursive(dir);
+        }
+        File.WriteAllBytes(outPath, data);
+        Console.WriteLine("WROTE " + outPath + " (" + data.Length + " bytes)");
+
+        if (args.Length >= 3) {
+            WriteProvenance(args[2]);
+            Console.WriteLine("WROTE " + args[2]);
+        }
+        return 0;
+    }
+
+    private static void WriteProvenance(string path) {
+        List<string> lines = new List<string>();
+        lines.Add("# com_synth_v1 provenance");
+        lines.Add("");
+        lines.Add("- generator: tools/mkcorpus/mkcorpus.zan (no Office required)");
+        lines.Add("- parts written by hand - independent truth, not via this repo writer");
+        lines.Add("- features: plain paragraph, comment anchor + comments part, inline");
+        lines.Add("  drawing + media part, 2x2 table, header reference, footer reference");
+        lines.Add("- unmodeled parts: word/media/image1.png, word/header1.xml,");
+        lines.Add("  word/footer1.xml, word/comments.xml, word/theme/theme1.xml,");
+        lines.Add("  word/settings.xml, word/fontTable.xml, docProps/core.xml,");
+        lines.Add("  docProps/app.xml");
+        lines.Add("- gate: tests/gates/docx_passthrough_gate.zan (Office independent)");
+        File.WriteAllText(path, String.Join("\n", lines));
+    }
+
+    private static byte[] BuildDocx() {
+        List<ZipEntry> entries = new List<ZipEntry>();
+        entries.Add(new ZipEntry("[Content_Types].xml", Encoding.GetBytes(ContentTypes())));
+        entries.Add(new ZipEntry("_rels/.rels", Encoding.GetBytes(RootRels())));
+        entries.Add(new ZipEntry("docProps/core.xml", Encoding.GetBytes(CoreProps())));
+        entries.Add(new ZipEntry("docProps/app.xml", Encoding.GetBytes(AppProps())));
+        entries.Add(new ZipEntry("word/document.xml", Encoding.GetBytes(DocumentXml())));
+        entries.Add(new ZipEntry("word/_rels/document.xml.rels", Encoding.GetBytes(DocumentRels())));
+        entries.Add(new ZipEntry("word/styles.xml", Encoding.GetBytes(StylesXml())));
+        entries.Add(new ZipEntry("word/settings.xml", Encoding.GetBytes(SettingsXml())));
+        entries.Add(new ZipEntry("word/fontTable.xml", Encoding.GetBytes(FontTableXml())));
+        entries.Add(new ZipEntry("word/theme/theme1.xml", Encoding.GetBytes(ThemeXml())));
+        entries.Add(new ZipEntry("word/header1.xml", Encoding.GetBytes(HeaderXml())));
+        entries.Add(new ZipEntry("word/footer1.xml", Encoding.GetBytes(FooterXml())));
+        entries.Add(new ZipEntry("word/comments.xml", Encoding.GetBytes(CommentsXml())));
+        entries.Add(new ZipEntry("word/media/image1.png", Convert.FromBase64String(PNG_B64)));
+        return Zip.Create(entries, 6);
+    }
+
+    private static string ContentTypes() {
+        StringBuilder sb = new StringBuilder();
+        sb.Append(HEAD);
+        sb.Append("<Types xmlns=\"" + CT_NS + "\">");
+        sb.Append("<Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>");
+        sb.Append("<Default Extension=\"xml\" ContentType=\"application/xml\"/>");
+        sb.Append("<Default Extension=\"png\" ContentType=\"image/png\"/>");
+        sb.Append("<Override PartName=\"/word/document.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml\"/>");
+        sb.Append("<Override PartName=\"/word/styles.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml\"/>");
+        sb.Append("<Override PartName=\"/word/settings.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.settings+xml\"/>");
+        sb.Append("<Override PartName=\"/word/fontTable.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.fontTable+xml\"/>");
+        sb.Append("<Override PartName=\"/word/header1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml\"/>");
+        sb.Append("<Override PartName=\"/word/footer1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.footer+xml\"/>");
+        sb.Append("<Override PartName=\"/word/comments.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.comments+xml\"/>");
+        sb.Append("<Override PartName=\"/word/theme/theme1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.theme+xml\"/>");
+        sb.Append("<Override PartName=\"/docProps/core.xml\" ContentType=\"application/vnd.openxmlformats-package.core-properties+xml\"/>");
+        sb.Append("<Override PartName=\"/docProps/app.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.extended-properties+xml\"/>");
+        sb.Append("</Types>");
+        return sb.ToString();
+    }
+
+    private static string RootRels() {
+        StringBuilder sb = new StringBuilder();
+        sb.Append(HEAD);
+        sb.Append("<Relationships xmlns=\"" + PKG_REL + "\">");
+        sb.Append("<Relationship Id=\"rId1\" Type=\"" + RNS + "/officeDocument\" Target=\"word/document.xml\"/>");
+        sb.Append("<Relationship Id=\"rId2\" Type=\"http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties\" Target=\"docProps/core.xml\"/>");
+        sb.Append("<Relationship Id=\"rId3\" Type=\"" + RNS + "/extended-properties\" Target=\"docProps/app.xml\"/>");
+        sb.Append("</Relationships>");
+        return sb.ToString();
+    }
+
+    private static string DocumentRels() {
+        StringBuilder sb = new StringBuilder();
+        sb.Append(HEAD);
+        sb.Append("<Relationships xmlns=\"" + PKG_REL + "\">");
+        sb.Append("<Relationship Id=\"rId1\" Type=\"" + RNS + "/styles\" Target=\"styles.xml\"/>");
+        sb.Append("<Relationship Id=\"rId2\" Type=\"" + RNS + "/settings\" Target=\"settings.xml\"/>");
+        sb.Append("<Relationship Id=\"rId3\" Type=\"" + RNS + "/fontTable\" Target=\"fontTable.xml\"/>");
+        sb.Append("<Relationship Id=\"rId4\" Type=\"" + RNS + "/header\" Target=\"header1.xml\"/>");
+        sb.Append("<Relationship Id=\"rId5\" Type=\"" + RNS + "/image\" Target=\"media/image1.png\"/>");
+        sb.Append("<Relationship Id=\"rId6\" Type=\"" + RNS + "/footer\" Target=\"footer1.xml\"/>");
+        sb.Append("<Relationship Id=\"rId7\" Type=\"" + RNS + "/comments\" Target=\"comments.xml\"/>");
+        sb.Append("<Relationship Id=\"rId8\" Type=\"" + RNS + "/theme\" Target=\"theme/theme1.xml\"/>");
+        sb.Append("</Relationships>");
+        return sb.ToString();
+    }
+
+    private static string DocumentXml() {
+        StringBuilder sb = new StringBuilder();
+        sb.Append(HEAD);
+        sb.Append("<w:document xmlns:w=\"" + WNS + "\" xmlns:r=\"" + RNS + "\"");
+        sb.Append(" xmlns:wp=\"http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing\"");
+        sb.Append(" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\"");
+        sb.Append(" xmlns:pic=\"http://schemas.openxmlformats.org/drawingml/2006/picture\">");
+        sb.Append("<w:body>");
+        sb.Append("<w:p><w:r><w:t>Synthetic corpus paragraph one.</w:t></w:r></w:p>");
+        // 批注锚点（commentRangeStart/End + commentReference）。
+        sb.Append("<w:p>");
+        sb.Append("<w:commentRangeStart w:id=\"1\"/>");
+        sb.Append("<w:r><w:t>Synthetic corpus paragraph with a comment anchor.</w:t></w:r>");
+        sb.Append("<w:commentRangeEnd w:id=\"1\"/>");
+        sb.Append("<w:r><w:commentReference w:id=\"1\"/></w:r>");
+        sb.Append("</w:p>");
+        // 内嵌图片（drawing + a:blip r:embed）。
+        sb.Append("<w:p><w:r><w:drawing>");
+        sb.Append("<wp:inline distT=\"0\" distB=\"0\" distL=\"0\" distR=\"0\">");
+        sb.Append("<wp:extent cx=\"190500\" cy=\"190500\"/>");
+        sb.Append("<wp:docPr id=\"1\" name=\"Picture 1\"/>");
+        sb.Append("<a:graphic><a:graphicData uri=\"http://schemas.openxmlformats.org/drawingml/2006/picture\">");
+        sb.Append("<pic:pic>");
+        sb.Append("<pic:nvPicPr><pic:cNvPr id=\"1\" name=\"image1.png\"/><pic:cNvPicPr/></pic:nvPicPr>");
+        sb.Append("<pic:blipFill><a:blip r:embed=\"rId5\"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill>");
+        sb.Append("<pic:spPr><a:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"190500\" cy=\"190500\"/></a:xfrm>");
+        sb.Append("<a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom></pic:spPr>");
+        sb.Append("</pic:pic>");
+        sb.Append("</a:graphicData></a:graphic>");
+        sb.Append("</wp:inline>");
+        sb.Append("</w:drawing></w:r></w:p>");
+        // 表格。
+        sb.Append("<w:tbl><w:tblPr><w:tblW w:w=\"0\" w:type=\"auto\"/></w:tblPr>");
+        sb.Append("<w:tblGrid><w:gridCol w:w=\"4675\"/><w:gridCol w:w=\"4675\"/></w:tblGrid>");
+        sb.Append("<w:tr>");
+        sb.Append("<w:tc><w:tcPr><w:tcW w:w=\"4675\" w:type=\"dxa\"/></w:tcPr><w:p><w:r><w:t>Cell A1</w:t></w:r></w:p></w:tc>");
+        sb.Append("<w:tc><w:tcPr><w:tcW w:w=\"4675\" w:type=\"dxa\"/></w:tcPr><w:p><w:r><w:t>Cell B1</w:t></w:r></w:p></w:tc>");
+        sb.Append("</w:tr>");
+        sb.Append("<w:tr>");
+        sb.Append("<w:tc><w:tcPr><w:tcW w:w=\"4675\" w:type=\"dxa\"/></w:tcPr><w:p><w:r><w:t>Cell A2</w:t></w:r></w:p></w:tc>");
+        sb.Append("<w:tc><w:tcPr><w:tcW w:w=\"4675\" w:type=\"dxa\"/></w:tcPr><w:p><w:r><w:t>Cell B2</w:t></w:r></w:p></w:tc>");
+        sb.Append("</w:tr>");
+        sb.Append("</w:tbl>");
+        sb.Append("<w:p/>");
+        // sectPr：页眉页脚引用 + cols/docGrid（未建模的 sectPr 子元素）。
+        sb.Append("<w:sectPr>");
+        sb.Append("<w:headerReference w:type=\"default\" r:id=\"rId4\"/>");
+        sb.Append("<w:footerReference w:type=\"default\" r:id=\"rId6\"/>");
+        sb.Append("<w:pgSz w:w=\"11906\" w:h=\"16838\"/>");
+        sb.Append("<w:pgMar w:top=\"1440\" w:right=\"1800\" w:bottom=\"1440\" w:left=\"1800\" w:header=\"720\" w:footer=\"720\" w:gutter=\"0\"/>");
+        sb.Append("<w:cols w:space=\"425\"/>");
+        sb.Append("<w:docGrid w:linePitch=\"312\"/>");
+        sb.Append("</w:sectPr>");
+        sb.Append("</w:body></w:document>");
+        return sb.ToString();
+    }
+
+    private static string StylesXml() {
+        StringBuilder sb = new StringBuilder();
+        sb.Append(HEAD);
+        sb.Append("<w:styles xmlns:w=\"" + WNS + "\">");
+        sb.Append("<w:docDefaults><w:rPrDefault><w:rPr><w:rFonts w:ascii=\"Calibri\" w:hAnsi=\"Calibri\"/><w:sz w:val=\"22\"/></w:rPr></w:rPrDefault>");
+        sb.Append("<w:pPrDefault><w:pPr><w:spacing w:after=\"160\" w:line=\"259\" w:lineRule=\"auto\"/></w:pPr></w:pPrDefault></w:docDefaults>");
+        sb.Append("<w:style w:type=\"paragraph\" w:default=\"1\" w:styleId=\"Normal\"><w:name w:val=\"Normal\"/><w:qFormat/></w:style>");
+        sb.Append("</w:styles>");
+        return sb.ToString();
+    }
+
+    private static string SettingsXml() {
+        StringBuilder sb = new StringBuilder();
+        sb.Append(HEAD);
+        sb.Append("<w:settings xmlns:w=\"" + WNS + "\"><w:zoom w:percent=\"100\"/><w:defaultTabStop w:val=\"720\"/></w:settings>");
+        return sb.ToString();
+    }
+
+    private static string FontTableXml() {
+        StringBuilder sb = new StringBuilder();
+        sb.Append(HEAD);
+        sb.Append("<w:fonts xmlns:w=\"" + WNS + "\">");
+        sb.Append("<w:font w:name=\"Calibri\"><w:charset w:val=\"00\"/><w:family w:val=\"swiss\"/><w:pitch w:val=\"variable\"/></w:font>");
+        sb.Append("<w:font w:name=\"宋体\"><w:charset w:val=\"86\"/><w:family w:val=\"auto\"/><w:pitch w:val=\"variable\"/></w:font>");
+        sb.Append("</w:fonts>");
+        return sb.ToString();
+    }
+
+    private static string ThemeXml() {
+        StringBuilder sb = new StringBuilder();
+        sb.Append(HEAD);
+        sb.Append("<a:theme xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" name=\"SyntheticTheme\">");
+        sb.Append("<a:themeElements>");
+        sb.Append("<a:clrScheme name=\"Synthetic\">");
+        sb.Append("<a:dk1><a:sysClr val=\"windowText\" lastClr=\"000000\"/></a:dk1>");
+        sb.Append("<a:lt1><a:sysClr val=\"window\" lastClr=\"FFFFFF\"/></a:lt1>");
+        sb.Append("<a:dk2><a:srgbClr val=\"44546A\"/></a:dk2>");
+        sb.Append("<a:lt2><a:srgbClr val=\"E7E6E6\"/></a:lt2>");
+        sb.Append("<a:accent1><a:srgbClr val=\"4472C4\"/></a:accent1>");
+        sb.Append("<a:accent2><a:srgbClr val=\"ED7D31\"/></a:accent2>");
+        sb.Append("<a:accent3><a:srgbClr val=\"A5A5A5\"/></a:accent3>");
+        sb.Append("<a:accent4><a:srgbClr val=\"FFC000\"/></a:accent4>");
+        sb.Append("<a:accent5><a:srgbClr val=\"5B9BD5\"/></a:accent5>");
+        sb.Append("<a:accent6><a:srgbClr val=\"70AD47\"/></a:accent6>");
+        sb.Append("<a:hlink><a:srgbClr val=\"0563C1\"/></a:hlink>");
+        sb.Append("<a:folHlink><a:srgbClr val=\"954F72\"/></a:folHlink>");
+        sb.Append("</a:clrScheme>");
+        sb.Append("<a:fontScheme name=\"Synthetic\">");
+        sb.Append("<a:majorFont><a:latin typeface=\"Calibri Light\"/><a:ea typeface=\"\"/><a:cs typeface=\"\"/></a:majorFont>");
+        sb.Append("<a:minorFont><a:latin typeface=\"Calibri\"/><a:ea typeface=\"\"/><a:cs typeface=\"\"/></a:minorFont>");
+        sb.Append("</a:fontScheme>");
+        sb.Append("<a:fmtScheme name=\"Synthetic\">");
+        sb.Append("<a:fillStyleLst><a:solidFill><a:schemeClr val=\"phClr\"/></a:solidFill></a:fillStyleLst>");
+        sb.Append("<a:lnStyleLst><a:ln w=\"6350\" cap=\"flat\" cmpd=\"sng\" algn=\"ctr\"><a:solidFill><a:schemeClr val=\"phClr\"/></a:solidFill><a:prstDash val=\"solid\"/></a:ln></a:lnStyleLst>");
+        sb.Append("<a:effectStyleLst><a:effectStyle><a:effectLst/></a:effectStyle></a:effectStyleLst>");
+        sb.Append("<a:bgFillStyleLst><a:solidFill><a:schemeClr val=\"phClr\"/></a:solidFill></a:bgFillStyleLst>");
+        sb.Append("</a:fmtScheme>");
+        sb.Append("</a:themeElements>");
+        sb.Append("</a:theme>");
+        return sb.ToString();
+    }
+
+    private static string HeaderXml() {
+        StringBuilder sb = new StringBuilder();
+        sb.Append(HEAD);
+        sb.Append("<w:hdr xmlns:w=\"" + WNS + "\" xmlns:r=\"" + RNS + "\">");
+        sb.Append("<w:p><w:r><w:t>Synthetic corpus header</w:t></w:r></w:p>");
+        sb.Append("</w:hdr>");
+        return sb.ToString();
+    }
+
+    private static string FooterXml() {
+        StringBuilder sb = new StringBuilder();
+        sb.Append(HEAD);
+        sb.Append("<w:ftr xmlns:w=\"" + WNS + "\" xmlns:r=\"" + RNS + "\">");
+        sb.Append("<w:p><w:r><w:t>Synthetic corpus footer</w:t></w:r></w:p>");
+        sb.Append("</w:ftr>");
+        return sb.ToString();
+    }
+
+    private static string CommentsXml() {
+        StringBuilder sb = new StringBuilder();
+        sb.Append(HEAD);
+        sb.Append("<w:comments xmlns:w=\"" + WNS + "\" xmlns:r=\"" + RNS + "\">");
+        sb.Append("<w:comment w:id=\"1\" w:author=\"mkcorpus\" w:initials=\"M\" w:date=\"2026-01-01T00:00:00Z\">");
+        sb.Append("<w:p><w:r><w:t>Synthetic corpus comment body.</w:t></w:r></w:p>");
+        sb.Append("</w:comment>");
+        sb.Append("</w:comments>");
+        return sb.ToString();
+    }
+
+    private static string CoreProps() {
+        StringBuilder sb = new StringBuilder();
+        sb.Append(HEAD);
+        sb.Append("<cp:coreProperties xmlns:cp=\"http://schemas.openxmlformats.org/package/2006/metadata/core-properties\"");
+        sb.Append(" xmlns:dc=\"http://purl.org/dc/elements/1.1/\" xmlns:dcterms=\"http://purl.org/dc/terms/\"");
+        sb.Append(" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">");
+        sb.Append("<dc:title>Zan Office synthetic corpus</dc:title>");
+        sb.Append("<dc:creator>mkcorpus</dc:creator>");
+        sb.Append("<cp:lastModifiedBy>mkcorpus</cp:lastModifiedBy>");
+        sb.Append("<dcterms:created xsi:type=\"dcterms:W3CDTF\">2026-01-01T00:00:00Z</dcterms:created>");
+        sb.Append("<dcterms:modified xsi:type=\"dcterms:W3CDTF\">2026-01-01T00:00:00Z</dcterms:modified>");
+        sb.Append("</cp:coreProperties>");
+        return sb.ToString();
+    }
+
+    private static string AppProps() {
+        StringBuilder sb = new StringBuilder();
+        sb.Append(HEAD);
+        sb.Append("<Properties xmlns=\"http://schemas.openxmlformats.org/officeDocument/2006/extended-properties\"");
+        sb.Append(" xmlns:vt=\"http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes\">");
+        sb.Append("<Application>mkcorpus</Application>");
+        sb.Append("</Properties>");
+        return sb.ToString();
+    }
+}

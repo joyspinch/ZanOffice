@@ -1,0 +1,414 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.IO.Compression;
+using System.Text;
+using System.Xml;
+using Office;
+using Office.Docx;
+
+/*
+ * docx 闸门（W10b）——**不依赖任何外部程序**（无 Word/Office 也可复跑）。
+ *
+ *   docx_gate passthrough <src.docx> <out.docx>   —— 保真透传判据
+ *   docx_gate roundtrip   <file.docx>              —— 模型往返一致性（读→写→读）
+ *
+ * passthrough 判据（全部为包级事实断言）：
+ *   1) 未建模部件字节保真：源包里除四个重建部件外的每个部件，在产物里存在且
+ *      字节完全一致（media/header/footer/comments/theme/numbering/settings/…）。
+ *   2) 模型内容不丢：产物用自家读器再读一遍，平文本与源文件平文本一致。
+ *   3) 关系闭合：产物里每条内部关系的目标部件都存在；document.xml 里引用的
+ *      rId 都能在 document.xml.rels 里找到。
+ *   4) 内容类型覆盖：产物里每个非 rels 部件在 [Content_Types].xml 里有
+ *      Default（按扩展名）或 Override（按部件名）。
+ *   5) 未建模元素留存：drawing/comment/headerReference 等元素在产物里计数不减。
+ *
+ * roundtrip 判据：纯模型重建与透传两条写路径，读→写→读后的模型指纹一致。
+ *
+ * 退出码：0 = 全过；1 = 有失败项（逐条打印）。
+ */
+
+public class Program {
+    private static int failed;
+    private static int passed;
+
+    public static int Main(string[] args) {
+        if (args.Length < 2) {
+            Console.WriteLine("usage: docx_gate passthrough <src.docx> <out.docx>");
+            Console.WriteLine("       docx_gate roundtrip <file.docx>");
+            return 1;
+        }
+        string mode = args[0];
+        if (mode == "passthrough") {
+            if (args.Length < 3) {
+                Console.WriteLine("usage: docx_gate passthrough <src.docx> <out.docx>");
+                return 1;
+            }
+            return Passthrough(args[1], args[2]);
+        }
+        if (mode == "roundtrip") {
+            return Roundtrip(args[1]);
+        }
+        Console.WriteLine("unknown mode: " + mode);
+        return 1;
+    }
+
+    // ---- 透传闸门 ----
+
+    private static int Passthrough(string srcPath, string outPath) {
+        byte[] srcBytes = File.ReadAllBytes(srcPath);
+        DocxReader reader = new DocxReader();
+        DocDocument doc = reader.Load(srcBytes);
+        if (doc == null) {
+            Console.WriteLine("FAIL 读取源文件失败：" + reader.error);
+            return 1;
+        }
+        DocxPackage pkg = reader.package;
+        if (pkg == null) {
+            Console.WriteLine("FAIL 读侧未产出透传上下文");
+            return 1;
+        }
+        string srcText = DocText.PlainText(doc);
+
+        // 透传写回。
+        DocxWriter writer = new DocxWriter();
+        writer.package = pkg;
+        byte[] outBytes = writer.Save(doc);
+        if (outBytes == null) {
+            Console.WriteLine("FAIL 写侧失败：" + writer.error);
+            return 1;
+        }
+        File.WriteAllBytes(outPath, outBytes);
+
+        // 判据 1：未建模部件字节保真。
+        Dictionary<string, bool> rebuilt = new Dictionary<string, bool>();
+        rebuilt.Add(pkg.contentTypesPath, true);
+        rebuilt.Add(pkg.rootRelsPath, true);
+        rebuilt.Add(pkg.documentPath, true);
+        rebuilt.Add(pkg.documentRelsPath, true);
+
+        List<ZipEntry> srcEntries = Zip.Read(srcBytes);
+        List<ZipEntry> outEntries = Zip.Read(outBytes);
+        if (srcEntries == null || outEntries == null) {
+            Console.WriteLine("FAIL zip 解析失败");
+            return 1;
+        }
+        int partCount = 0;
+        for (int i = 0; i < srcEntries.Count; i = i + 1) {
+            ZipEntry se = srcEntries[i];
+            if (se.isDirectory) { continue; }
+            if (rebuilt.ContainsKey(se.name)) { continue; }
+            partCount = partCount + 1;
+            byte[] sb = Zip.Extract(srcBytes, se);
+            byte[] ob = PartBytes(outBytes, outEntries, se.name);
+            if (ob == null) {
+                Fail("未建模部件丢失：" + se.name);
+                continue;
+            }
+            if (!SameBytes(sb, ob)) {
+                Fail("未建模部件字节不一致：" + se.name);
+            }
+        }
+        Pass("未建模部件字节保真（" + partCount + " 个）");
+
+        // 判据 2：模型内容不丢（自家读回）。
+        DocxReader reader2 = new DocxReader();
+        DocDocument doc2 = reader2.Load(outBytes);
+        if (doc2 == null) {
+            Fail("产物读回失败：" + reader2.error);
+        } else {
+            string outText = DocText.PlainText(doc2);
+            if (outText != srcText) {
+                Fail("平文本不一致：源 " + srcText.Length + " 字符 / 产物 " + outText.Length + " 字符");
+                Console.WriteLine("    源前 80：" + srcText.Substring(0, srcText.Length < 80 ? srcText.Length : 80));
+                Console.WriteLine("    产物前 80：" + outText.Substring(0, outText.Length < 80 ? outText.Length : 80));
+            } else {
+                Pass("模型内容不丢（平文本一致，" + srcText.Length + " 字符）");
+            }
+        }
+
+        // 判据 3：关系闭合。
+        CheckRels(outBytes, outEntries, pkg);
+
+        // 判据 4：内容类型覆盖。
+        CheckContentTypes(outBytes, outEntries, pkg);
+
+        // 判据 5：未建模元素留存（drawing/comment/页眉页脚引用等计数不减）。
+        CheckCarriedElements(srcBytes, srcEntries, outBytes, outEntries, pkg);
+
+        Console.WriteLine("---- 闸门结果：PASS " + passed + " / FAIL " + failed + " ----");
+        if (failed > 0) { return 1; }
+        return 0;
+    }
+
+    // ---- 往返闸门 ----
+
+    private static int Roundtrip(string path) {
+        byte[] srcBytes = File.ReadAllBytes(path);
+        DocxReader reader = new DocxReader();
+        DocDocument doc = reader.Load(srcBytes);
+        if (doc == null) {
+            Console.WriteLine("FAIL 读取失败：" + reader.error);
+            return 1;
+        }
+        string fp0 = Fingerprint(doc);
+
+        // 路径 A：纯模型重建（无透传上下文）。
+        DocxWriter plain = new DocxWriter();
+        byte[] a = plain.Save(doc);
+        if (a == null) {
+            Fail("纯模型重建失败：" + plain.error);
+        } else {
+            DocxReader r2 = new DocxReader();
+            DocDocument d2 = r2.Load(a);
+            if (d2 == null) {
+                Fail("纯模型重建产物读回失败：" + r2.error);
+            } else if (Fingerprint(d2) != fp0) {
+                Fail("纯模型重建往返指纹不一致");
+                Console.WriteLine("    源：" + fp0);
+                Console.WriteLine("    产：" + Fingerprint(d2));
+            } else {
+                Pass("纯模型重建往返一致");
+            }
+        }
+
+        // 路径 B：透传写回（带原包上下文）。
+        DocxWriter pass = new DocxWriter();
+        pass.package = reader.package;
+        byte[] b = pass.Save(doc);
+        if (b == null) {
+            Fail("透传写回失败：" + pass.error);
+        } else {
+            DocxReader r3 = new DocxReader();
+            DocDocument d3 = r3.Load(b);
+            if (d3 == null) {
+                Fail("透传产物读回失败：" + r3.error);
+            } else if (Fingerprint(d3) != fp0) {
+                Fail("透传往返指纹不一致");
+                Console.WriteLine("    源：" + fp0);
+                Console.WriteLine("    产：" + Fingerprint(d3));
+            } else {
+                Pass("透传往返一致");
+            }
+        }
+
+        Console.WriteLine("---- 闸门结果：PASS " + passed + " / FAIL " + failed + " ----");
+        if (failed > 0) { return 1; }
+        return 0;
+    }
+
+    // 模型指纹：块级序列（类型 + 文本）+ 样式表 + 页面设置。
+    private static string Fingerprint(DocDocument doc) {
+        StringBuilder sb = new StringBuilder();
+        sb.Append("blocks=" + doc.blocks.Count + ";");
+        for (int i = 0; i < doc.blocks.Count; i = i + 1) {
+            DocBlock b = doc.blocks[i];
+            if (b is DocParagraph) {
+                sb.Append("P[" + DocText.ParaText((DocParagraph)b) + "];");
+            } else if (b is DocTable) {
+                sb.Append("T[" + DocText.TableText((DocTable)b) + "];");
+            } else {
+                sb.Append("R[raw];");
+            }
+        }
+        sb.Append("styles=" + doc.styles.items.Count + ";");
+        for (int i = 0; i < doc.styles.items.Count; i = i + 1) {
+            DocStyle st = doc.styles.items[i];
+            sb.Append(st.styleId + ":" + st.name + ";");
+        }
+        sb.Append("page=" + doc.page.pageW.ToString() + "x" + doc.page.pageH.ToString() +
+            "/" + doc.page.marginTop.ToString() + "," + doc.page.marginRight.ToString() +
+            "," + doc.page.marginBottom.ToString() + "," + doc.page.marginLeft.ToString() + ";");
+        return sb.ToString();
+    }
+
+    // 内部关系目标存在 + document.xml 的 rId 引用可解析。
+    private static void CheckRels(byte[] outBytes, List<ZipEntry> outEntries, DocxPackage pkg) {
+        List<OoxmlRelEntry> rels = OoxmlPackage.ParseRels(PartBytes(outBytes, outEntries, pkg.documentRelsPath));
+        Dictionary<string, bool> ids = new Dictionary<string, bool>();
+        int dangling = 0;
+        if (rels != null) {
+            for (int i = 0; i < rels.Count; i = i + 1) {
+                OoxmlRelEntry rel = rels[i];
+                ids.Add(rel.id, true);
+                if (rel.mode == "External") { continue; }
+                string target = OoxmlPackage.ResolveTarget(pkg.documentPath, rel.target);
+                if (FindEntry(outEntries, target) == null) {
+                    Fail("关系目标缺失：" + rel.id + " → " + target);
+                    dangling = dangling + 1;
+                }
+            }
+        }
+        // document.xml 里引用的 rId 必须都在关系表里。
+        byte[] docBytes = PartBytes(outBytes, outEntries, pkg.documentPath);
+        int missing = 0;
+        if (docBytes != null) {
+            XmlDocument xd = null;
+            try {
+                xd = XmlDocument.Parse(Encoding.GetString(docBytes));
+            } catch (XmlException e) {
+                Fail("产物 document.xml 解析失败：" + e.Message);
+            }
+            if (xd != null) {
+                List<string> refs = new List<string>();
+                CollectRIds(xd.RootElement(), refs);
+                for (int i = 0; i < refs.Count; i = i + 1) {
+                    if (!ids.ContainsKey(refs[i])) {
+                        Fail("document.xml 引用未定义的关系 id：" + refs[i]);
+                        missing = missing + 1;
+                    }
+                }
+            }
+        }
+        if (dangling == 0 && missing == 0) {
+            Pass("关系闭合（目标存在 + rId 可解析）");
+        }
+    }
+
+    // 递归收集形如 rIdN 的属性值。
+    private static void CollectRIds(XmlNode n, List<string> outRefs) {
+        if (n == null) { return; }
+        if (n.attrs != null) {
+            for (int i = 0; i < n.attrs.Count; i = i + 1) {
+                string v = n.attrs[i].value;
+                if (v != null && v.StartsWith("rId") && v.Length > 3) { outRefs.Add(v); }
+            }
+        }
+        if (n.children == null) { return; }
+        for (int i = 0; i < n.children.Count; i = i + 1) {
+            CollectRIds(n.children[i], outRefs);
+        }
+    }
+
+    // 每个非 rels 部件都要有内容类型。
+    private static void CheckContentTypes(byte[] outBytes, List<ZipEntry> outEntries, DocxPackage pkg) {
+        byte[] ctBytes = PartBytes(outBytes, outEntries, pkg.contentTypesPath);
+        if (ctBytes == null) {
+            Fail("产物缺 [Content_Types].xml");
+            return;
+        }
+        Dictionary<string, bool> defaults = new Dictionary<string, bool>();
+        Dictionary<string, bool> overrides = new Dictionary<string, bool>();
+        XmlDocument ct = null;
+        try {
+            ct = XmlDocument.Parse(Encoding.GetString(ctBytes));
+        } catch (XmlException e) {
+            Fail("[Content_Types].xml 解析失败：" + e.Message);
+            return;
+        }
+        XmlNode root = ct.RootElement();
+        List<XmlNode> kids = root.ElementChildren();
+        for (int i = 0; i < kids.Count; i = i + 1) {
+            XmlNode n = kids[i];
+            if (n.name == "Default") {
+                defaults.Add(OoxmlPackage.FoldedKey(n.AttrOr("Extension", "")), true);
+            } else if (n.name == "Override") {
+                overrides.Add(n.AttrOr("PartName", ""), true);
+            }
+        }
+        int missing = 0;
+        for (int i = 0; i < outEntries.Count; i = i + 1) {
+            ZipEntry e = outEntries[i];
+            if (e.isDirectory) { continue; }
+            if (e.name == pkg.contentTypesPath) { continue; }
+            if (e.name.EndsWith(".rels")) { continue; }
+            string ext = OoxmlPackage.FoldedKey(OoxmlPackage.ExtensionOf(e.name));
+            if (defaults.ContainsKey(ext)) { continue; }
+            if (overrides.ContainsKey("/" + e.name)) { continue; }
+            Fail("部件无内容类型：" + e.name);
+            missing = missing + 1;
+        }
+        if (missing == 0) { Pass("内容类型覆盖完整"); }
+    }
+
+    // 未建模元素留存：drawing/pict/commentReference/headerReference 等计数不减。
+    private static void CheckCarriedElements(byte[] srcBytes, List<ZipEntry> srcEntries,
+        byte[] outBytes, List<ZipEntry> outEntries, DocxPackage pkg) {
+        string[] watched = new string[] {
+            "drawing", "pict", "commentRangeStart", "commentRangeEnd", "commentReference",
+            "headerReference", "footerReference", "fldChar", "instrText", "sdt"
+        };
+        Dictionary<string, int> srcCounts = CountElements(PartBytes(srcBytes, srcEntries, pkg.documentPath), watched);
+        Dictionary<string, int> outCounts = CountElements(PartBytes(outBytes, outEntries, pkg.documentPath), watched);
+        int lost = 0;
+        for (int i = 0; i < watched.Length; i = i + 1) {
+            string name = watched[i];
+            int sc = 0;
+            int oc = 0;
+            srcCounts.TryGetValue(name, out sc);
+            outCounts.TryGetValue(name, out oc);
+            if (oc < sc) {
+                Fail("未建模元素减少：" + name + " 源 " + sc + " → 产物 " + oc);
+                lost = lost + 1;
+            }
+        }
+        if (lost == 0) { Pass("未建模元素留存（drawing/comment/页眉页脚引用等）"); }
+    }
+
+    // 按局部名统计元素个数。
+    private static Dictionary<string, int> CountElements(byte[] xmlBytes, string[] watched) {
+        Dictionary<string, int> counts = new Dictionary<string, int>();
+        for (int i = 0; i < watched.Length; i = i + 1) { counts.Add(watched[i], 0); }
+        if (xmlBytes == null) { return counts; }
+        XmlDocument doc = null;
+        try {
+            doc = XmlDocument.Parse(Encoding.GetString(xmlBytes));
+        } catch (XmlException e) {
+            return counts;
+        }
+        CountInto(doc.RootElement(), counts);
+        return counts;
+    }
+
+    private static void CountInto(XmlNode n, Dictionary<string, int> counts) {
+        if (n == null) { return; }
+        if (n.kind == 0) {
+            string ln = n.LocalName();
+            if (counts.ContainsKey(ln)) {
+                int v = 0;
+                counts.TryGetValue(ln, out v);
+                counts[ln] = v + 1;
+            }
+        }
+        if (n.children == null) { return; }
+        for (int i = 0; i < n.children.Count; i = i + 1) {
+            CountInto(n.children[i], counts);
+        }
+    }
+
+    // 条目表里按名字找条目（找不到给 null）。
+    private static ZipEntry FindEntry(List<ZipEntry> entries, string name) {
+        if (entries == null || name == null) { return null; }
+        for (int i = 0; i < entries.Count; i = i + 1) {
+            ZipEntry e = entries[i];
+            if (!e.isDirectory && e.name == name) { return e; }
+        }
+        return null;
+    }
+
+    // 取部件字节（不存在给 null）。
+    private static byte[] PartBytes(byte[] zip, List<ZipEntry> entries, string name) {
+        ZipEntry e = FindEntry(entries, name);
+        if (e == null) { return null; }
+        return Zip.Extract(zip, e);
+    }
+
+    private static bool SameBytes(byte[] a, byte[] b) {
+        if (a == null || b == null) { return false; }
+        if (a.Length != b.Length) { return false; }
+        for (int i = 0; i < a.Length; i = i + 1) {
+            if (a[i] != b[i]) { return false; }
+        }
+        return true;
+    }
+
+    private static void Pass(string msg) {
+        passed = passed + 1;
+        Console.WriteLine("PASS " + msg);
+    }
+
+    private static void Fail(string msg) {
+        failed = failed + 1;
+        Console.WriteLine("FAIL " + msg);
+    }
+}

@@ -27,6 +27,9 @@ public class DocxReader {
     public string error;
     // 非致命问题清单（每次 Load 开始清空；同名去重）。
     public List<string> warnings;
+    // 透传上下文（W10b）：Load 成功后非 null；写侧 DocxWriter.package 接此对象，
+    // 走"透传 + 剪贴"路径（未建模部件与原文片段原样保留）。
+    public DocxPackage package;
 
     private byte[] zipData;
     private List<ZipEntry> zipEntries;
@@ -36,6 +39,7 @@ public class DocxReader {
     public DocxReader() {
         this.error = "";
         this.warnings = new List<string>();
+        this.package = null;
         this.zipData = null;
         this.zipEntries = null;
         this.seenWarning = new Dictionary<string, bool>();
@@ -46,6 +50,7 @@ public class DocxReader {
         this.error = "";
         this.warnings = new List<string>();
         this.seenWarning = new Dictionary<string, bool>();
+        this.package = null;
         this.zipData = null;
         this.zipEntries = null;
         if (data == null || data.Length == 0) {
@@ -128,10 +133,38 @@ public class DocxReader {
             } else if (ln == "sectPr") {
                 this.ParseSectPr(n, doc.page);
             } else {
-                this.Warn("body: 未支持的块级元素 <" + ln + "> 跳过");
+                // body 级未建模元素（sdt/altChunk/customXml/…）：原文保留为不透明块
+                // ——内容不进编辑模型，但保存后不丢。
+                doc.blocks.Add(new DocRawBlock(DocxReader.RawXml(n)));
+                this.Warn("body: 未建模块级元素 <" + ln + "> 按原文保留");
+            }
+        }
+
+        // 7) 透传上下文（W10b）：原归档字节 + 部件路径 + 原根元素属性。
+        this.package = new DocxPackage();
+        this.package.zipData = this.zipData;
+        this.package.zipEntries = this.zipEntries;
+        this.package.documentPath = docPath;
+        this.package.documentRelsPath = relsPath;
+        if (stylesRel != null) {
+            this.package.stylesPath = OoxmlPackage.ResolveTarget(docPath, stylesRel.target);
+        }
+        if (numRel != null) {
+            this.package.numberingPath = OoxmlPackage.ResolveTarget(docPath, numRel.target);
+        }
+        if (docRoot.attrs != null) {
+            for (int i = 0; i < docRoot.attrs.Count; i = i + 1) {
+                this.package.rootAttrs.Add(docRoot.attrs[i]);
             }
         }
         return doc;
+    }
+
+    // 节点 → 原始 XML 文本（紧凑单行；未建模内容的原文留存靠它）。
+    public static string RawXml(XmlNode n) {
+        StringBuilder sb = new StringBuilder();
+        XmlDocument.WriteNode(sb, n, 0, false);
+        return sb.ToString();
     }
 
     // 文件路径便捷入口（读不了文件抛 IO 异常——调用方语义）。
@@ -154,16 +187,25 @@ public class DocxReader {
             } else if (ln == "r") {
                 this.ParseRun(n, para);
             } else if (ln == "hyperlink") {
-                // 超链接展平为普通 run（链接目标本版不记——边界）。
+                // 超链接展平为普通 run（链接目标本版不记——边界；关系条目仍在 rels 里透传）。
                 this.Warn("hyperlink: 展平为普通 run（链接目标不保留）");
                 List<XmlNode> inner = n.ElementChildren();
                 for (int k = 0; k < inner.Count; k = k + 1) {
                     if (inner[k].LocalName() == "r") { this.ParseRun(inner[k], para); }
                 }
-            } else if (ln == "bookmarkStart" || ln == "bookmarkEnd" || ln == "proofErr") {
-                // 书签/拼写标记：纯标注噪声，静默跳过。
+            } else if (ln == "bookmarkStart" || ln == "commentRangeStart") {
+                // 书签/批注锚点起点：原文留存（写侧段首回写）。
+                para.rawHead = para.rawHead + DocxReader.RawXml(n);
+            } else if (ln == "bookmarkEnd" || ln == "commentRangeEnd") {
+                // 书签/批注锚点终点：原文留存（写侧段末回写）。
+                para.rawTail = para.rawTail + DocxReader.RawXml(n);
+            } else if (ln == "proofErr") {
+                // 拼写/语法标记：纯噪声，不留。
             } else {
-                this.Warn("p: 未支持的子元素 <" + ln + "> 跳过");
+                // 未建模的段落级元素（fldSimple/ins/del/sdt/smartTag/…）：原文留存，
+                // 不解析其内部 run——否则文本会与原文重复。
+                para.rawHead = para.rawHead + DocxReader.RawXml(n);
+                this.Warn("p: 未建模子元素 <" + ln + "> 按原文保留");
             }
         }
         return para;
@@ -208,16 +250,23 @@ public class DocxReader {
                 string rid = this.FindEmbedRid(n);
                 if (rid.Length > 0) {
                     cur.imageRid = rid;
-                    this.Warn("drawing: 图片只记引用（rId=" + rid + "），内容不解析");
-                } else {
-                    this.Warn("drawing: 未找到 blip 引用，跳过");
                 }
-            } else if (ln == "fldChar" || ln == "instrText" || ln == "sym") {
-                this.Warn("r: 未支持的子元素 <" + ln + "> 跳过（域代码/符号边界）");
+                // 图片原文留存（写侧原样内嵌回 <w:r>——关系 id 靠 rels 透传续接）。
+                cur.rawXml = cur.rawXml + DocxReader.RawXml(n);
+                this.Warn("drawing: 图片只记引用（rId=" + rid + "），图形原文保留");
+            } else if (ln == "pict" || ln == "object") {
+                // VML 图片/嵌入对象：原文留存。
+                cur.rawXml = cur.rawXml + DocxReader.RawXml(n);
+            } else if (ln == "fldChar" || ln == "instrText" || ln == "sym" ||
+                ln == "footnoteReference" || ln == "endnoteReference" ||
+                ln == "commentReference" || ln == "footnoteRef" || ln == "endnoteRef") {
+                // 域代码/符号/脚注尾注与批注引用：原文留存。
+                cur.rawXml = cur.rawXml + DocxReader.RawXml(n);
             } else if (ln == "rPr") {
                 // 不可能（上面已接），防御分支。
             } else {
-                this.Warn("r: 未支持的子元素 <" + ln + "> 跳过");
+                cur.rawXml = cur.rawXml + DocxReader.RawXml(n);
+                this.Warn("r: 未建模子元素 <" + ln + "> 按原文保留");
             }
         }
         if (!cur.IsEmpty()) { para.runs.Add(cur); }
@@ -353,8 +402,17 @@ public class DocxReader {
                 if (DocxXml.TryParseInt(n.AttrOr("bottom", ""), out v)) { page.marginBottom = v; }
                 if (DocxXml.TryParseInt(n.AttrOr("left", ""), out v)) { page.marginLeft = v; }
                 if (DocxXml.TryParseInt(n.AttrOr("right", ""), out v)) { page.marginRight = v; }
+            } else {
+                // 未建模的 sectPr 子元素：按 schema 位置分两档留存——
+                // 页眉页脚引用等在 pgSz 之前，其余在 pgMar 之后。
+                string l2 = n.LocalName();
+                if (l2 == "headerReference" || l2 == "footerReference" ||
+                    l2 == "footnotePr" || l2 == "endnotePr" || l2 == "type") {
+                    page.extraHead = page.extraHead + DocxReader.RawXml(n);
+                } else {
+                    page.extraTail = page.extraTail + DocxReader.RawXml(n);
+                }
             }
-            // headerReference/footerReference/cols 等：本版忽略。
         }
     }
 
