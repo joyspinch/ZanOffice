@@ -5,8 +5,8 @@
 - 命名空间：`Office.UI`（唯一）。
 - 依赖方向：`Zan.Gui` + `Zan.Office.Core` + `Zan.Xlsx`（NumText）+
   `Zan.Office.Format`（FormatCode，W5b 展示接线）+ **W7b 起 `Zan.Docx` +
-  `Zan.Pptx` + `Zan.TextLayout`**（文字/演示窗体的格式层与排版引擎；单向，
-  无反向——引擎包零 Gui/零 UI 依赖不变）。
+  `Zan.Pptx` + `Zan.TextLayout`** + **`Zan.Office.Pdf`（三端 PDF 导出）**
+  （单向，无反向——引擎包零 Gui/零 UI 依赖不变）。
 - **headless 分层**：`GridMetrics` / `EditorDoc` / `GridModel` / `ClipboardOps` /
   `FindReplace` / `SelectionStats`（+ EditorDoc.zan 内的 `StyleApplySpec`）、
   **W7 壳层模型** `ShellMenu`（MenuBarModel/MenuItem/MenuSpec/ShellCmd/DocCmd/
@@ -249,14 +249,14 @@ void  ClampScroll()
 
 | 类型 | 形态 | 职责 |
 |---|---|---|
-| `ShellCmd` | static const | 命令 id 常量（菜单/工具栏/右键/快捷键共用一套）：`FileNew/FileOpen/FileSave/FileSaveAs/FileExit`、`EditUndo/EditRedo/EditCut/EditCopy/EditPaste/EditFindReplace`、`ViewFreezeRow/ViewFreezeCol/ViewZoom/ViewZoomIn/ViewZoomOut/ViewZoom100`、`InsertRow/InsertCol/InsertSheet`、`FormatCell/FormatRowHeight/FormatColWidth/FormatBold/FormatItalic/FormatQuickFill`、`DataSort/DataFilter`、`HelpAbout`、`CellClear`；**W7b 同文件增补 `DocCmd`**（doc.* 18 个）**与 `PresCmd`**（pres.* 14 个，见文字/演示窗体节） |
+| `ShellCmd` | static const | 命令 id 常量（菜单/工具栏/右键/快捷键共用一套）：`FileNew/FileOpen/FileSave/FileSaveAs/FileExportPdf/FileExit`、`EditUndo/EditRedo/EditCut/EditCopy/EditPaste/EditFindReplace`、`ViewFreezeRow/ViewFreezeCol/ViewZoom/ViewZoomIn/ViewZoomOut/ViewZoom100`、`InsertRow/InsertCol/InsertSheet`、`FormatCell/FormatRowHeight/FormatColWidth/FormatBold/FormatItalic/FormatQuickFill`、`DataSort/DataFilter`、`HelpAbout`、`CellClear`；**W7b 同文件增补 `DocCmd`**（doc.* 18 个）**与 `PresCmd`**（pres.* 14 个，见文字/演示窗体节） |
 | `MenuItem` | class | 菜单项：`id/label/accel/accelKey/accelMods/enabled/separator`；工厂 `Cmd(id,label,enabled)`、`Accel(...,key,mods,enabled)`、`Sep()`。enabled=false = 禁用占位（灰显可点但不动作 → "未实现"状态栏反馈） |
 | `MenuSpec` | class | 下拉菜单：`id/label/mnemonic（ASCII 助记，Alt+字母）/items` |
 | `MenuBarModel` | class | 菜单条模型：树 + 下拉/右键状态 + 键盘路由（headless 可测）。`Add/MenuCount/MenuAt/FindItem/IsOpen/OpenMenu/CloseAll/OpenContext/SelectItem/ActivateByAlt/HandleKey`；`lastAction/lastEnabled` 携带最近执行 |
 | `ToolItemSpec` | class | 工具栏项：`id/label/kind（0 按钮 1 分隔）/enabled`；工厂 `Btn/Sep` |
 | `ShellMenus` | static | 默认构建：`BuildTableDefaults()`（七菜单全树）、`BuildCellContext()`（右键）、`BuildTableToolbar()`（单行工具条） |
-| `CmdResult` | class | 命令结果：`handled/ok/status/clipboardOut/overlay（0无 1查找 2替换 3格式 4打开 5保存 6缩放 7行高 8列宽）/rebindNew/exit/changed` |
-| `ShellCommandCenter` | class | 命令中心（壳层 Gui 依赖收敛点）：`Run(id, pasteTsv)` 中央分发 + 各命令直调方法（`Undo/Redo/Cut/Copy/Paste/ClearContents/FreezeRows/FreezeCols/InsertRow/InsertCol/InsertSheet/ToggleBold/ToggleItalic/ToggleQuickFill/FindReplace/CellFormat/Save/SaveAs/NewDocument/NotImplemented/About`）；字段 `doc/model/quickFill/menus` |
+| `CmdResult` | class | 命令结果：`handled/ok/status/clipboardOut/overlay（0无 1查找 2替换 3格式 4打开 5保存 6缩放 7行高 8列宽 9排序 10筛选 11/12翻页 13导出PDF）/rebindNew/exit/changed` |
+| `ShellCommandCenter` | class | 命令中心（壳层 Gui 依赖收敛点）：`Run(id, pasteTsv)` 中央分发 + 各命令直调方法（含 `ExportPdf`/`ExportPdfToPath`、`Undo/Redo/...`）；字段 `doc/model/quickFill/menus` |
 
 ```
 // MenuBarModel（headless 键盘路由；键码 = Windows VK，返回 0 不消费 / 1 消费 /

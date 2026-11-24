@@ -1,0 +1,243 @@
+using System;
+using System.Collections.Generic;
+using Document.Pdf;
+using Office;
+using Office.Pptx;
+using Office.TextLayout;
+
+namespace Office.Pdf;
+
+class PptPdfRunSpan {
+    public int byteStart;
+    public int byteEnd;
+    public PptRunFormat fmt;
+
+    public PptPdfRunSpan(int s, int e, PptRunFormat f) {
+        this.byteStart = s;
+        this.byteEnd = e;
+        this.fmt = f;
+    }
+}
+
+class PptPdfParaLayout {
+    public string text;
+    public List<PptPdfRunSpan> spans;
+    public List<LayoutLine> lines;
+    public double fontPt;
+    public double lineAdv;
+
+    public PptPdfParaLayout(string text, double fontPt, double lineAdv) {
+        this.text = text;
+        this.spans = new List<PptPdfRunSpan>();
+        this.lines = new List<LayoutLine>();
+        this.fontPt = fontPt;
+        this.lineAdv = lineAdv;
+    }
+}
+
+// 演示文稿（Presentation）→ PDF 导出器（纯 headless，一页幻灯片一页 PDF）。
+public static class PptxPdfExporter {
+    public static PdfExportResult Export(Presentation pres, string outPath) {
+        PdfExportResult res;
+        byte[] bytes = PptxPdfExporter.ExportToBytes(pres, out res);
+        if (!res.ok) { return res; }
+        if (outPath == null || outPath == "") {
+            return PdfExportResult.Fail("导出路径为空");
+        }
+        try {
+            System.IO.File.WriteAllBytes(outPath, bytes);
+            return res;
+        } catch (Exception ex) {
+            return PdfExportResult.Fail(ex.Message);
+        }
+    }
+
+    public static byte[] ExportToBytes(Presentation pres, out PdfExportResult result) {
+        if (pres == null) {
+            result = PdfExportResult.Fail("演示文稿为空");
+            return new byte[0];
+        }
+        double slideW = pres.slideW > 0 ? Units.PointsFromEmu(pres.slideW) : 960.0;
+        double slideH = pres.slideH > 0 ? Units.PointsFromEmu(pres.slideH) : 540.0;
+
+        PdfCanvas canvas = new PdfCanvas();
+        canvas.title = "Zan Office Presentation";
+
+        if (pres.slides.Count == 0) {
+            canvas.AddPage(slideW, slideH);
+            canvas.FillRect(0.0, 0.0, slideW, slideH, PdfColor.White);
+        } else {
+            for (int i = 0; i < pres.slides.Count; i = i + 1) {
+                Slide slide = pres.slides[i];
+                canvas.AddPage(slideW, slideH);
+                canvas.FillRect(0.0, 0.0, slideW, slideH, PdfColor.White);
+                PptxPdfExporter.RenderSlide(canvas, pres, slide);
+            }
+        }
+
+        byte[] data = canvas.ToBytes();
+        result = PdfExportResult.Success(canvas.PageCount());
+        return data;
+    }
+
+    static void RenderSlide(PdfCanvas canvas, Presentation pres, Slide slide) {
+        PdfColor shapeStroke = PdfColor.FromRgb(46, 117, 182);
+        PdfColor defaultInk = PdfColor.FromRgb(51, 51, 51);
+
+        for (int i = 0; i < slide.shapes.Count; i = i + 1) {
+            PptShape sp = slide.shapes[i];
+            PptXfrm xf = PptInherit.EffectiveXfrm(pres, slide, sp);
+            if (xf == null || xf.cx <= 0 || xf.cy <= 0) { continue; }
+            double x = Units.PointsFromEmu(xf.x);
+            double y = Units.PointsFromEmu(xf.y);
+            double w = Units.PointsFromEmu(xf.cx);
+            double h = Units.PointsFromEmu(xf.cy);
+
+            string geom = sp.prstGeom == null ? "" : sp.prstGeom;
+            if (geom == "line") {
+                canvas.DrawLine(x, y, x + w, y + h, shapeStroke, 1.0, false);
+            } else if (geom == "ellipse") {
+                canvas.StrokeEllipse(x, y, w, h, shapeStroke, 1.0);
+            } else if (geom == "roundRect") {
+                canvas.StrokeRoundRect(x, y, w, h, 8.0, shapeStroke, 1.0);
+            } else if (!sp.isTextBox || geom != "") {
+                canvas.StrokeRect(x, y, w, h, shapeStroke, 1.0, false);
+            }
+
+            PptTextBody tb = PptInherit.EffectiveTextBody(pres, slide, sp);
+            if (tb == null || tb.paras.Count == 0) { continue; }
+
+            double padX = 6.0;
+            double padY = 4.0;
+            double boxW = w - padX * 2.0;
+            double boxH = h - padY * 2.0;
+            if (boxW < 4.0) { boxW = 4.0; }
+            if (boxH < 4.0) { boxH = 4.0; }
+
+            List<PptPdfParaLayout> layouts = new List<PptPdfParaLayout>();
+            double totalH = 0.0;
+            for (int pi = 0; pi < tb.paras.Count; pi = pi + 1) {
+                PptParagraph p = tb.paras[pi];
+                PptPdfParaLayout pl = PptxPdfExporter.LayoutPara(p, boxW);
+                layouts.Add(pl);
+                totalH = totalH + pl.lines.Count * pl.lineAdv;
+                if (p.paraFormat.spcAftPts > 0) {
+                    totalH = totalH + p.paraFormat.spcAftPts / 100.0;
+                }
+            }
+
+            VAlign va = VAlign.Top;
+            if (tb.anchor == "ctr") { va = VAlign.Center; }
+            else if (tb.anchor == "b") { va = VAlign.Bottom; }
+            double vOff = TextLayoutEngine.VerticalOffset(va, totalH, boxH);
+            if (vOff < 0.0) { vOff = 0.0; }
+
+            canvas.PushClip(x + 0.5, y + 0.5, w - 1.0, h - 1.0);
+            double curY = y + padY + vOff;
+            for (int pi = 0; pi < layouts.Count; pi = pi + 1) {
+                PptPdfParaLayout pl = layouts[pi];
+                PptParagraph p = tb.paras[pi];
+                if (p.paraFormat.spcBefPts > 0 && pi > 0) {
+                    curY = curY + p.paraFormat.spcBefPts / 100.0;
+                }
+                double asc = pl.fontPt * 0.85;
+                for (int li = 0; li < pl.lines.Count; li = li + 1) {
+                    LayoutLine ln = pl.lines[li];
+                    PptxPdfExporter.DrawParaLine(canvas, x + padX, curY + asc,
+                        ln, pl, defaultInk);
+                    curY = curY + pl.lineAdv;
+                }
+                if (p.paraFormat.spcAftPts > 0) {
+                    curY = curY + p.paraFormat.spcAftPts / 100.0;
+                }
+            }
+            canvas.PopClip();
+        }
+    }
+
+    static PptPdfParaLayout LayoutPara(PptParagraph p, double boxW) {
+        StringBuilder sb = new StringBuilder();
+        List<PptPdfRunSpan> spans = new List<PptPdfRunSpan>();
+        double maxPt = 0.0;
+        int bytePos = 0;
+
+        for (int i = 0; i < p.runs.Count; i = i + 1) {
+            PptRun r = p.runs[i];
+            if (r.runFormat.sz > 0) {
+                double pt = r.runFormat.sz / 100.0;
+                if (pt > maxPt) { maxPt = pt; }
+            }
+            if (r.isBr) {
+                sb.Append("\n");
+                spans.Add(new PptPdfRunSpan(bytePos, bytePos + 1, r.runFormat));
+                bytePos = bytePos + 1;
+            } else if (r.text != null && r.text != "") {
+                sb.Append(r.text);
+                spans.Add(new PptPdfRunSpan(bytePos, bytePos + r.text.Length, r.runFormat));
+                bytePos = bytePos + r.text.Length;
+            }
+        }
+
+        double domPt = maxPt > 0.0 ? maxPt : 18.0;
+        ParagraphStyle st = new ParagraphStyle();
+        string algn = p.paraFormat.algn;
+        if (algn == "ctr") { st.align = HAlign.Center; }
+        else if (algn == "r") { st.align = HAlign.Right; }
+        else if (algn == "just") { st.align = HAlign.Justify; }
+        else { st.align = HAlign.Left; }
+
+        if (p.paraFormat.marL > 0) {
+            st.leftIndent = Units.PointsFromEmu(p.paraFormat.marL);
+        }
+        if (p.paraFormat.indent != 0) {
+            st.firstLineIndent = Units.PointsFromEmu(p.paraFormat.indent);
+        }
+        if (p.paraFormat.lnSpcPct > 0) {
+            st.lineSpacing = p.paraFormat.lnSpcPct / 100000.0;
+        } else {
+            st.lineSpacing = 1.15;
+        }
+
+        PdfFontMetrics fm = new PdfFontMetrics(domPt, false);
+        double adv = TextLayoutEngine.LineAdvance(fm, st);
+        if (p.paraFormat.lnSpcPts > 0) {
+            adv = p.paraFormat.lnSpcPts / 100.0;
+        }
+
+        PptPdfParaLayout pl = new PptPdfParaLayout(sb.ToString(), domPt, adv);
+        pl.spans = spans;
+        pl.lines = TextLayoutEngine.LayoutParagraph(pl.text, fm, st, boxW);
+        return pl;
+    }
+
+    static void DrawParaLine(PdfCanvas canvas, double boxX, double baseY,
+        LayoutLine ln, PptPdfParaLayout pl, PdfColor defaultInk) {
+        if (ln.text == null || ln.text == "" || pl.spans.Count == 0) {
+            if (ln.text != null && ln.text != "") {
+                canvas.DrawTextRunJustified(boxX + ln.startX, baseY, ln.text, pl.fontPt,
+                    defaultInk, false, false, false, false, ln.spaceExtra);
+            }
+            return;
+        }
+        double curX = boxX + ln.startX;
+        int lineStart = ln.byteStart;
+        int lineEnd = ln.byteEnd;
+        for (int i = 0; i < pl.spans.Count; i = i + 1) {
+            PptPdfRunSpan sp = pl.spans[i];
+            int os = sp.byteStart > lineStart ? sp.byteStart : lineStart;
+            int oe = sp.byteEnd < lineEnd ? sp.byteEnd : lineEnd;
+            if (os >= oe || os >= pl.text.Length) { continue; }
+            if (oe > pl.text.Length) { oe = pl.text.Length; }
+            string slice = pl.text.Substring(os, oe - os);
+            if (slice == "" || slice == "\n") { continue; }
+            PptRunFormat rf = sp.fmt;
+            double szPt = rf.sz > 0 ? (rf.sz / 100.0) : pl.fontPt;
+            bool bold = rf.bold == PptTriState.On;
+            bool italic = rf.italic == PptTriState.On;
+            bool under = rf.underline != "" && rf.underline != "none";
+            PdfColor ink = PdfCanvas.ColorFromArgb(rf.color, defaultInk);
+            curX = canvas.DrawTextRunJustified(curX, baseY, slice, szPt,
+                ink, bold, italic, under, false, ln.spaceExtra);
+        }
+    }
+}

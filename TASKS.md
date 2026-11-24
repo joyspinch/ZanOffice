@@ -222,6 +222,22 @@ autoMinus 关闭按负节语义（`[>0]"pos";0.00` + -1234.5 → "1234.50"），
   浮层、Ctrl+F/H/Enter/+/-/0 与 PageUp/PageDown 与 Ctrl+滚轮缩放接线。探针
   `_scratch/w12f/doc_view_ops.zan` 100/100 + `doc_view_ops_gui.zan` 56/56
   （`--check-leaks` 零泄漏 + 优化编译全绿），W12 原探针 71/71、65/65 不回退
+- [x] 三端 PDF 导出引擎与 UI 接线（结单 2026-11-24）：新增纯 headless 包
+  `packages/Zan.Office.Pdf`（复用 `.zan-packages/Zan.Pdf` 的 `PdfBuffer`/`PdfColor`/
+  `PdfPageSize`，零 `Zan.Gui` 依赖）：`PdfCanvas`（Type1 Helvetica 标准字体 +
+  Type0 `STSong-Light` + `UniGB-UCS2-H` + `FontDescriptor` 双字体 PDF 1.4 写器，
+  支持中英文混排、加粗/斜体/下划线/删除线/高亮/虚线/圆角矩形/椭圆/裁剪栈）、
+  `PdfFontMetrics`（`IFontMetrics` 适配器，Helvetica AFM 宽度 + 1.0em CJK）、
+  `XlsxPdfExporter`（横版 A4 网格分片分页、合并单元格统一底色、边框与网格线、
+  `FormatCode`/`NumText` 展示格式与自动换行）、`DocxPdfExporter`（`DocPageSetup`
+  页面与 3 级样式继承、`TextLayoutEngine` 分页、混合 run 样式与两端对齐、
+  `DocTable` 跨格/跨页表格）及 `PptxPdfExporter`（每页一页按 `slideW`/`slideH`
+  等比映射、`PptInherit` 继承链、形状与垂直锚定多行文本）；UI 三窗体
+  `EditorShell`/`DocShell`/`PresShell` 接入「文件 → 导出 PDF...」（`ShellCmd.FileExportPdf`
+  → `overlay = 13` → `FilePickerModel.mode = 2` 补 `.pdf` 并导出）。探针：headless
+  `_scratch/pdf/pdf_export_probe.zan` 19/19 + UI `_scratch/pdf/pdf_ui_probe.zan` 19/19
+  （`--check-leaks` 零泄漏 + 优化编译全绿），Python `pymupdf`/`pypdf` 解析与渲染图
+  目检全绿；`OfficeSmoke` 1092 文件编译通过
 - [ ] 表格功能剩余项：CSV 双向、多 sheet 成组/公式提示/填充样式复制
 - [ ] 文字窗体剩余编辑项：图片/表格/页码插入、样式应用、引用（目录/脚注）、拼写检查
 - [ ] 结构命令（插删行列）公式引用翻译——Core 未做，属冻结变更，需评审后才动

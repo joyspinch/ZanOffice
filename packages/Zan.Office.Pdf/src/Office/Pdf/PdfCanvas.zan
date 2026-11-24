@@ -1,0 +1,585 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using Document.Pdf;
+using Office;
+
+namespace Office.Pdf;
+
+// 单页内容流累加器（内部使用，坐标为左上角原点 pt，y 向下）。
+public class PdfCanvasPage {
+    public double width;
+    public double height;
+    public StringBuilder ops;
+
+    public PdfCanvasPage(double w, double h) {
+        this.width = w > 1.0 ? w : 595.28;
+        this.height = h > 1.0 ? h : 841.89;
+        this.ops = new StringBuilder();
+    }
+
+    public double FlipY(double y) {
+        return this.height - y;
+    }
+}
+
+// 无头 PDF 1.4 画布与写盘器：
+//   - 复用 Document.Pdf 的 PdfBuffer / PdfColor / PdfPageSize；
+//   - /F1 Helvetica, /F2 Helvetica-Bold, /F3 Helvetica-Oblique, /F4 Helvetica-BoldOblique, /F5 Courier;
+//   - /F6 Type0 STSong-Light (/Encoding /UniGB-UCS2-H + CIDFontType0 + FontDescriptor)，支持中文与全角标点；
+//   - 所有输入坐标均为左上角原点 pt（y 向下）。
+public class PdfCanvas {
+    public string title;
+    public string creator;
+    public List<PdfCanvasPage> pages;
+    public PdfCanvasPage current;
+
+    public PdfCanvas() {
+        this.title = "";
+        this.creator = "Zan Office";
+        this.pages = new List<PdfCanvasPage>();
+        this.current = null;
+    }
+
+    public PdfCanvasPage AddPage(double widthPt, double heightPt) {
+        PdfCanvasPage p = new PdfCanvasPage(widthPt, heightPt);
+        this.pages.Add(p);
+        this.current = p;
+        return p;
+    }
+
+    public int PageCount() {
+        return this.pages.Count;
+    }
+
+    // ---- 颜色转换 ----
+
+    public static PdfColor ColorFromArgb(Argb c, PdfColor fallback) {
+        if (c.IsNone()) { return fallback; }
+        return PdfColor.FromRgb(c.R(), c.G(), c.B());
+    }
+
+    // ---- 矢量图形 ----
+
+    public void PushClip(double x, double y, double w, double h) {
+        if (this.current == null || w <= 0.0 || h <= 0.0) { return; }
+        double botY = this.current.FlipY(y + h);
+        this.current.ops.Append("q\n");
+        this.current.ops.Append(PdfBuffer.Format(x));
+        this.current.ops.Append(" ");
+        this.current.ops.Append(PdfBuffer.Format(botY));
+        this.current.ops.Append(" ");
+        this.current.ops.Append(PdfBuffer.Format(w));
+        this.current.ops.Append(" ");
+        this.current.ops.Append(PdfBuffer.Format(h));
+        this.current.ops.Append(" re W n\n");
+    }
+
+    public void PopClip() {
+        if (this.current == null) { return; }
+        this.current.ops.Append("Q\n");
+    }
+
+    public void FillRect(double x, double y, double w, double h, PdfColor fill) {
+        if (this.current == null || w <= 0.0 || h <= 0.0) { return; }
+        double botY = this.current.FlipY(y + h);
+        this.current.ops.Append("q\n");
+        this.AppendFillColor(fill);
+        this.current.ops.Append(PdfBuffer.Format(x));
+        this.current.ops.Append(" ");
+        this.current.ops.Append(PdfBuffer.Format(botY));
+        this.current.ops.Append(" ");
+        this.current.ops.Append(PdfBuffer.Format(w));
+        this.current.ops.Append(" ");
+        this.current.ops.Append(PdfBuffer.Format(h));
+        this.current.ops.Append(" re f\nQ\n");
+    }
+
+    public void StrokeRect(double x, double y, double w, double h,
+        PdfColor stroke, double lineWidth, bool dashed) {
+        if (this.current == null || w <= 0.0 || h <= 0.0) { return; }
+        double lw = lineWidth > 0.0 ? lineWidth : 0.5;
+        double botY = this.current.FlipY(y + h);
+        this.current.ops.Append("q\n");
+        this.AppendStrokeColor(stroke);
+        this.current.ops.Append(PdfBuffer.Format(lw));
+        this.current.ops.Append(" w\n");
+        if (dashed) { this.current.ops.Append("[3 2] 0 d\n"); }
+        this.current.ops.Append(PdfBuffer.Format(x));
+        this.current.ops.Append(" ");
+        this.current.ops.Append(PdfBuffer.Format(botY));
+        this.current.ops.Append(" ");
+        this.current.ops.Append(PdfBuffer.Format(w));
+        this.current.ops.Append(" ");
+        this.current.ops.Append(PdfBuffer.Format(h));
+        this.current.ops.Append(" re S\nQ\n");
+    }
+
+    public void DrawLine(double x1, double y1, double x2, double y2,
+        PdfColor stroke, double lineWidth, bool dashed) {
+        if (this.current == null) { return; }
+        double lw = lineWidth > 0.0 ? lineWidth : 0.5;
+        this.current.ops.Append("q\n");
+        this.AppendStrokeColor(stroke);
+        this.current.ops.Append(PdfBuffer.Format(lw));
+        this.current.ops.Append(" w\n");
+        if (dashed) { this.current.ops.Append("[3 2] 0 d\n"); }
+        this.current.ops.Append(PdfBuffer.Format(x1));
+        this.current.ops.Append(" ");
+        this.current.ops.Append(PdfBuffer.Format(this.current.FlipY(y1)));
+        this.current.ops.Append(" m ");
+        this.current.ops.Append(PdfBuffer.Format(x2));
+        this.current.ops.Append(" ");
+        this.current.ops.Append(PdfBuffer.Format(this.current.FlipY(y2)));
+        this.current.ops.Append(" l S\nQ\n");
+    }
+
+    public void DrawDottedLine(double x1, double y1, double x2, double y2,
+        PdfColor stroke, double lineWidth) {
+        if (this.current == null) { return; }
+        double lw = lineWidth > 0.0 ? lineWidth : 0.5;
+        this.current.ops.Append("q\n");
+        this.AppendStrokeColor(stroke);
+        this.current.ops.Append(PdfBuffer.Format(lw));
+        this.current.ops.Append(" w\n[1 1.5] 0 d\n");
+        this.current.ops.Append(PdfBuffer.Format(x1));
+        this.current.ops.Append(" ");
+        this.current.ops.Append(PdfBuffer.Format(this.current.FlipY(y1)));
+        this.current.ops.Append(" m ");
+        this.current.ops.Append(PdfBuffer.Format(x2));
+        this.current.ops.Append(" ");
+        this.current.ops.Append(PdfBuffer.Format(this.current.FlipY(y2)));
+        this.current.ops.Append(" l S\nQ\n");
+    }
+
+    // 圆角矩形描边（可填底或只描边）。
+    public void StrokeRoundRect(double x, double y, double w, double h,
+        double radius, PdfColor stroke, double lineWidth) {
+        if (this.current == null || w <= 0.0 || h <= 0.0) { return; }
+        double r = radius;
+        if (r > w * 0.5) { r = w * 0.5; }
+        if (r > h * 0.5) { r = h * 0.5; }
+        if (r <= 0.5) {
+            this.StrokeRect(x, y, w, h, stroke, lineWidth, false);
+            return;
+        }
+        double lw = lineWidth > 0.0 ? lineWidth : 0.75;
+        double k = r * 0.5522847;
+        double xL = x;
+        double xR = x + w;
+        double yT = this.current.FlipY(y);
+        double yB = this.current.FlipY(y + h);
+        this.current.ops.Append("q\n");
+        this.AppendStrokeColor(stroke);
+        this.current.ops.Append(PdfBuffer.Format(lw));
+        this.current.ops.Append(" w\n");
+        this.AppendMoveTo(xL + r, yT);
+        this.AppendLineTo(xR - r, yT);
+        this.AppendCurveTo(xR - r + k, yT, xR, yT - r + k, xR, yT - r);
+        this.AppendLineTo(xR, yB + r);
+        this.AppendCurveTo(xR, yB + r - k, xR - r + k, yB, xR - r, yB);
+        this.AppendLineTo(xL + r, yB);
+        this.AppendCurveTo(xL + r - k, yB, xL, yB + r - k, xL, yB + r);
+        this.AppendLineTo(xL, yT - r);
+        this.AppendCurveTo(xL, yT - r + k, xL + r - k, yT, xL + r, yT);
+        this.current.ops.Append("S\nQ\n");
+    }
+
+    // 椭圆描边（4 段三次 Bezier 逼近圆/椭圆）。
+    public void StrokeEllipse(double x, double y, double w, double h,
+        PdfColor stroke, double lineWidth) {
+        if (this.current == null || w <= 0.0 || h <= 0.0) { return; }
+        double lw = lineWidth > 0.0 ? lineWidth : 0.75;
+        double rx = w * 0.5;
+        double ry = h * 0.5;
+        double cx = x + rx;
+        double cy = this.current.FlipY(y + ry);
+        double kx = rx * 0.5522847;
+        double ky = ry * 0.5522847;
+        this.current.ops.Append("q\n");
+        this.AppendStrokeColor(stroke);
+        this.current.ops.Append(PdfBuffer.Format(lw));
+        this.current.ops.Append(" w\n");
+        this.AppendMoveTo(cx, cy + ry);
+        this.AppendCurveTo(cx + kx, cy + ry, cx + rx, cy + ky, cx + rx, cy);
+        this.AppendCurveTo(cx + rx, cy - ky, cx + kx, cy - ry, cx, cy - ry);
+        this.AppendCurveTo(cx - kx, cy - ry, cx - rx, cy - ky, cx - rx, cy);
+        this.AppendCurveTo(cx - rx, cy + ky, cx - kx, cy + ry, cx, cy + ry);
+        this.current.ops.Append("S\nQ\n");
+    }
+
+    // ---- 文本绘制（自动按 ASCII vs 非 ASCII 切段切换 /F1../F4 与 /F6 STSong-Light）----
+
+    // 按基线绘制文本，返回绘制后的末端 x（pt）。
+    public double DrawTextRun(double x, double baselineY, string text,
+        double fontSizePt, PdfColor color, bool bold, bool italic,
+        bool underline, bool strikeout) {
+        return this.DrawTextRunJustified(x, baselineY, text, fontSizePt, color,
+            bold, italic, underline, strikeout, 0.0);
+    }
+
+    // 支持两端对齐空格附加宽度的文本段绘制，返回绘制后末端 x（pt）。
+    public double DrawTextRunJustified(double x, double baselineY, string text,
+        double fontSizePt, PdfColor color, bool bold, bool italic,
+        bool underline, bool strikeout, double spaceExtraPt) {
+        if (this.current == null || text == null || text == "") { return x; }
+        double sz = fontSizePt > 1.0 ? fontSizePt : 10.0;
+        PdfFontMetrics fm = new PdfFontMetrics(sz, bold);
+        double curX = x;
+        double pdfY = this.current.FlipY(baselineY);
+
+        string latinTag = "/F1";
+        if (bold && italic) { latinTag = "/F4"; }
+        else if (bold) { latinTag = "/F2"; }
+        else if (italic) { latinTag = "/F3"; }
+
+        this.current.ops.Append("q\n");
+        this.AppendFillColor(color);
+        if (bold) { this.AppendStrokeColor(color); }
+
+        int i = 0;
+        int[] cpBuf = new int[1];
+        while (i < text.Length) {
+            int used = Encoding.DecodeCodePoint(text, i, cpBuf);
+            if (used <= 0) { break; }
+            int cp = cpBuf[0];
+
+            // 制表符直接推 x。
+            if (cp == 9) {
+                curX = curX + fm.AdvanceOf(32) * 4.0;
+                i = i + used;
+                continue;
+            }
+            if (cp == 10 || cp == 13) {
+                i = i + used;
+                continue;
+            }
+            // 两端对齐空格附加宽存在时，空格单独推进位置以保齐。
+            if (cp == 32 && spaceExtraPt > 0.001) {
+                curX = curX + fm.AdvanceOf(32) + spaceExtraPt;
+                i = i + used;
+                continue;
+            }
+
+            if (cp >= 32 && cp <= 126) {
+                // 收集连续 ASCII 可打印字符（若带 spaceExtraPt，在空格处断开以便精准加宽）。
+                StringBuilder seg = new StringBuilder();
+                double segW = 0.0;
+                while (i < text.Length) {
+                    int u2 = Encoding.DecodeCodePoint(text, i, cpBuf);
+                    if (u2 <= 0) { break; }
+                    int c2 = cpBuf[0];
+                    if (c2 < 32 || c2 > 126) { break; }
+                    if (c2 == 32 && spaceExtraPt > 0.001 && seg.Length > 0) { break; }
+                    if (c2 == 9 || c2 == 10 || c2 == 13) { break; }
+                    seg.Append(PdfCanvas.EscapeAsciiByte(c2));
+                    segW = segW + fm.AdvanceOf(c2);
+                    i = i + u2;
+                    if (c2 == 32 && spaceExtraPt > 0.001) {
+                        segW = segW + spaceExtraPt;
+                        break;
+                    }
+                }
+                string lit = seg.ToString();
+                if (lit.Length > 0) {
+                    this.current.ops.Append("BT\n0 Tr\n");
+                    this.current.ops.Append(latinTag);
+                    this.current.ops.Append(" ");
+                    this.current.ops.Append(PdfBuffer.Format(sz));
+                    this.current.ops.Append(" Tf\n1 0 0 1 ");
+                    this.current.ops.Append(PdfBuffer.Format(curX));
+                    this.current.ops.Append(" ");
+                    this.current.ops.Append(PdfBuffer.Format(pdfY));
+                    this.current.ops.Append(" Tm\n(");
+                    this.current.ops.Append(lit);
+                    this.current.ops.Append(") Tj\nET\n");
+                }
+                curX = curX + segW;
+            } else {
+                // 收集连续非 ASCII BMP 码点走 /F6 (STSong-Light UniGB-UCS2-H) UTF-16BE Hex。
+                StringBuilder hex = new StringBuilder();
+                double segW = 0.0;
+                while (i < text.Length) {
+                    int u2 = Encoding.DecodeCodePoint(text, i, cpBuf);
+                    if (u2 <= 0) { break; }
+                    int c2 = cpBuf[0];
+                    if ((c2 >= 32 && c2 <= 126) || c2 == 9 || c2 == 10 || c2 == 13) { break; }
+                    int ucs2 = (c2 >= 0 && c2 <= 0xFFFF) ? c2 : 63; // '?'
+                    hex.Append(PdfCanvas.Hex4(ucs2));
+                    segW = segW + fm.AdvanceOf(c2);
+                    i = i + u2;
+                }
+                string hexStr = hex.ToString();
+                if (hexStr.Length > 0) {
+                    this.current.ops.Append("BT\n");
+                    if (bold) {
+                        this.current.ops.Append("2 Tr\n");
+                        this.current.ops.Append(PdfBuffer.Format(sz * 0.03));
+                        this.current.ops.Append(" w\n");
+                    } else {
+                        this.current.ops.Append("0 Tr\n");
+                    }
+                    this.current.ops.Append("/F6 ");
+                    this.current.ops.Append(PdfBuffer.Format(sz));
+                    this.current.ops.Append(" Tf\n1 0 0 1 ");
+                    this.current.ops.Append(PdfBuffer.Format(curX));
+                    this.current.ops.Append(" ");
+                    this.current.ops.Append(PdfBuffer.Format(pdfY));
+                    this.current.ops.Append(" Tm\n<");
+                    this.current.ops.Append(hexStr);
+                    this.current.ops.Append("> Tj\nET\n");
+                }
+                curX = curX + segW;
+            }
+        }
+        this.current.ops.Append("Q\n");
+
+        if (underline && curX > x) {
+            this.DrawLine(x, baselineY + sz * 0.14, curX, baselineY + sz * 0.14,
+                color, sz * 0.06, false);
+        }
+        if (strikeout && curX > x) {
+            this.DrawLine(x, baselineY - sz * 0.30, curX, baselineY - sz * 0.30,
+                color, sz * 0.06, false);
+        }
+        return curX;
+    }
+
+    // ---- 序列化与写盘 ----
+
+    public byte[] ToBytes() {
+        if (this.pages.Count == 0) {
+            PdfPageSize a4 = PdfPageSize.A4();
+            this.AddPage(a4.Width, a4.Height);
+        }
+        int pageCount = this.pages.Count;
+        // 1: Catalog, 2: Pages, 3: Info,
+        // 4..8: F1..F5 (Standard 14),
+        // 9: F6 (Type0 STSong-Light), 10: CIDFontType0, 11: FontDescriptor
+        int firstPageObj = 12;
+        int totalObjs = firstPageObj - 1 + pageCount * 2;
+        List<int> offsets = new List<int>();
+        for (int i = 0; i < totalObjs; i = i + 1) { offsets.Add(0); }
+
+        PdfBuffer buf = new PdfBuffer();
+        buf.Ascii("%PDF-1.4\n");
+        buf.Raw(37); buf.Raw(226); buf.Raw(227); buf.Raw(207); buf.Raw(211);
+        buf.Ascii("\n");
+
+        // 1: Catalog
+        offsets[0] = buf.Length();
+        buf.Ascii("1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+
+        // 2: Pages
+        offsets[1] = buf.Length();
+        StringBuilder kids = new StringBuilder();
+        for (int i = 0; i < pageCount; i = i + 1) {
+            if (i > 0) { kids.Append(" "); }
+            kids.Append((firstPageObj + i * 2).ToString());
+            kids.Append(" 0 R");
+        }
+        buf.Ascii("2 0 obj\n<< /Type /Pages /Kids [");
+        buf.Ascii(kids.ToString());
+        buf.Ascii("] /Count ");
+        buf.Ascii(pageCount.ToString());
+        buf.Ascii(" >>\nendobj\n");
+
+        // 3: Info
+        offsets[2] = buf.Length();
+        buf.Ascii("3 0 obj\n<< /Producer (Zan.Office.Pdf)");
+        if (this.creator != null && this.creator != "") {
+            buf.Ascii(" /Creator (");
+            buf.Ascii(PdfCanvas.EscapePdfLiteral(this.creator));
+            buf.Ascii(")");
+        }
+        if (this.title != null && this.title != "") {
+            buf.Ascii(" /Title <FEFF");
+            buf.Ascii(PdfCanvas.EncodeUtf16BeHex(this.title));
+            buf.Ascii(">");
+        }
+        buf.Ascii(" >>\nendobj\n");
+
+        // 4..8: Standard 14 Latin fonts
+        string[] latinFonts = new string[] {
+            "Helvetica", "Helvetica-Bold", "Helvetica-Oblique",
+            "Helvetica-BoldOblique", "Courier"
+        };
+        for (int i = 0; i < 5; i = i + 1) {
+            int objNum = 4 + i;
+            offsets[objNum - 1] = buf.Length();
+            buf.Ascii(objNum.ToString());
+            buf.Ascii(" 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /");
+            buf.Ascii(latinFonts[i]);
+            buf.Ascii(" /Encoding /WinAnsiEncoding >>\nendobj\n");
+        }
+
+        // 9..11: CJK Type0 Font (STSong-Light + UniGB-UCS2-H + CIDFontType0 + FontDescriptor)
+        offsets[8] = buf.Length();
+        buf.Ascii("9 0 obj\n<< /Type /Font /Subtype /Type0 /BaseFont /STSong-Light /Encoding /UniGB-UCS2-H /DescendantFonts [10 0 R] >>\nendobj\n");
+        offsets[9] = buf.Length();
+        buf.Ascii("10 0 obj\n<< /Type /Font /Subtype /CIDFontType0 /BaseFont /STSong-Light /CIDSystemInfo << /Registry (Adobe) /Ordering (GB1) /Supplement 4 >> /FontDescriptor 11 0 R /DW 1000 >>\nendobj\n");
+        offsets[10] = buf.Length();
+        buf.Ascii("11 0 obj\n<< /Type /FontDescriptor /FontName /STSong-Light /Flags 6 /FontBBox [-250 -250 1000 1000] /ItalicAngle 0 /Ascent 880 /Descent -120 /CapHeight 700 /StemV 80 >>\nendobj\n");
+
+        // Pages + Content streams
+        string resDict = "<< /Font << /F1 4 0 R /F2 5 0 R /F3 6 0 R /F4 7 0 R /F5 8 0 R /F6 9 0 R >> >>";
+        for (int i = 0; i < pageCount; i = i + 1) {
+            PdfCanvasPage pg = this.pages[i];
+            int pageObj = firstPageObj + i * 2;
+            int contentObj = pageObj + 1;
+            string stream = pg.ops.ToString();
+
+            offsets[pageObj - 1] = buf.Length();
+            buf.Ascii(pageObj.ToString());
+            buf.Ascii(" 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ");
+            buf.Number(pg.width);
+            buf.Ascii(" ");
+            buf.Number(pg.height);
+            buf.Ascii("] /Resources ");
+            buf.Ascii(resDict);
+            buf.Ascii(" /Contents ");
+            buf.Ascii(contentObj.ToString());
+            buf.Ascii(" 0 R >>\nendobj\n");
+
+            offsets[contentObj - 1] = buf.Length();
+            buf.Ascii(contentObj.ToString());
+            buf.Ascii(" 0 obj\n<< /Length ");
+            buf.Ascii(stream.Length.ToString());
+            buf.Ascii(" >>\nstream\n");
+            buf.Ascii(stream);
+            buf.Ascii("endstream\nendobj\n");
+        }
+
+        int xrefOffset = buf.Length();
+        buf.Ascii("xref\n0 ");
+        buf.Ascii((totalObjs + 1).ToString());
+        buf.Ascii("\n0000000000 65535 f \n");
+        for (int i = 0; i < totalObjs; i = i + 1) {
+            buf.Ascii(PdfCanvas.Pad10(offsets[i]));
+            buf.Ascii(" 00000 n \n");
+        }
+        buf.Ascii("trailer\n<< /Size ");
+        buf.Ascii((totalObjs + 1).ToString());
+        buf.Ascii(" /Root 1 0 R /Info 3 0 R >>\nstartxref\n");
+        buf.Ascii(xrefOffset.ToString());
+        buf.Ascii("\n%%EOF\n");
+        return buf.ToArray();
+    }
+
+    public bool SaveFile(string path, out string errorOut) {
+        errorOut = "";
+        if (path == null || path == "") {
+            errorOut = "路径为空";
+            return false;
+        }
+        try {
+            byte[] data = this.ToBytes();
+            File.WriteAllBytes(path, data);
+            return true;
+        } catch (Exception ex) {
+            errorOut = ex.Message;
+            return false;
+        }
+    }
+
+    // ---- 私有辅助 ----
+
+    void AppendFillColor(PdfColor c) {
+        this.current.ops.Append(PdfBuffer.Format(c.R));
+        this.current.ops.Append(" ");
+        this.current.ops.Append(PdfBuffer.Format(c.G));
+        this.current.ops.Append(" ");
+        this.current.ops.Append(PdfBuffer.Format(c.B));
+        this.current.ops.Append(" rg\n");
+    }
+
+    void AppendStrokeColor(PdfColor c) {
+        this.current.ops.Append(PdfBuffer.Format(c.R));
+        this.current.ops.Append(" ");
+        this.current.ops.Append(PdfBuffer.Format(c.G));
+        this.current.ops.Append(" ");
+        this.current.ops.Append(PdfBuffer.Format(c.B));
+        this.current.ops.Append(" RG\n");
+    }
+
+    void AppendMoveTo(double x, double y) {
+        this.current.ops.Append(PdfBuffer.Format(x));
+        this.current.ops.Append(" ");
+        this.current.ops.Append(PdfBuffer.Format(y));
+        this.current.ops.Append(" m\n");
+    }
+
+    void AppendLineTo(double x, double y) {
+        this.current.ops.Append(PdfBuffer.Format(x));
+        this.current.ops.Append(" ");
+        this.current.ops.Append(PdfBuffer.Format(y));
+        this.current.ops.Append(" l\n");
+    }
+
+    void AppendCurveTo(double x1, double y1, double x2, double y2,
+        double x3, double y3) {
+        this.current.ops.Append(PdfBuffer.Format(x1));
+        this.current.ops.Append(" ");
+        this.current.ops.Append(PdfBuffer.Format(y1));
+        this.current.ops.Append(" ");
+        this.current.ops.Append(PdfBuffer.Format(x2));
+        this.current.ops.Append(" ");
+        this.current.ops.Append(PdfBuffer.Format(y2));
+        this.current.ops.Append(" ");
+        this.current.ops.Append(PdfBuffer.Format(x3));
+        this.current.ops.Append(" ");
+        this.current.ops.Append(PdfBuffer.Format(y3));
+        this.current.ops.Append(" c\n");
+    }
+
+    static string EscapeAsciiByte(int c) {
+        if (c == 40) { return "\\("; }
+        if (c == 41) { return "\\)"; }
+        if (c == 92) { return "\\\\"; }
+        return Encoding.Utf8FromCodePoint(c);
+    }
+
+    static string EscapePdfLiteral(string s) {
+        if (s == null) { return ""; }
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < s.Length; i = i + 1) {
+            int c = s[i] & 255;
+            if (c < 32 || c > 126) { c = 63; }
+            if (c == 40) { sb.Append("\\("); }
+            else if (c == 41) { sb.Append("\\)"); }
+            else if (c == 92) { sb.Append("\\\\"); }
+            else { sb.Append(Encoding.Utf8FromCodePoint(c)); }
+        }
+        return sb.ToString();
+    }
+
+    static string Hex4(int v) {
+        string digits = "0123456789ABCDEF";
+        return digits.Substring((v >> 12) & 15, 1)
+            + digits.Substring((v >> 8) & 15, 1)
+            + digits.Substring((v >> 4) & 15, 1)
+            + digits.Substring(v & 15, 1);
+    }
+
+    static string EncodeUtf16BeHex(string s) {
+        if (s == null) { return ""; }
+        StringBuilder sb = new StringBuilder();
+        int i = 0;
+        int[] cpBuf = new int[1];
+        while (i < s.Length) {
+            int used = Encoding.DecodeCodePoint(s, i, cpBuf);
+            if (used <= 0) { break; }
+            int cp = cpBuf[0];
+            int ucs2 = (cp >= 0 && cp <= 0xFFFF) ? cp : 63;
+            sb.Append(PdfCanvas.Hex4(ucs2));
+            i = i + used;
+        }
+        return sb.ToString();
+    }
+
+    static string Pad10(int n) {
+        string s = n.ToString();
+        while (s.Length < 10) { s = "0" + s; }
+        return s;
+    }
+}
