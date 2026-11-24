@@ -4,8 +4,11 @@ using System.IO;
 using Office;
 using Office.Commands;
 using Office.Docx;
+using Office.Format;
 using Office.TextLayout;
+using Office.Xlsx;
 using Gui;
+using Gui.Widget;
 using Gui.Backend;
 
 namespace Office.UI;
@@ -96,12 +99,15 @@ public class DocCommander {
     public MenuBarModel menus;     // 占位反馈取项标签用（可空）
     // W12 编辑模型（headless）：撤销/重做/剪贴/格式/对齐的命令语义落这里。
     public DocEditModel edit;
+    // W12f 视图模型（headless）：页码/滚动/缩放档位。
+    public DocViewModel view;
     // 宿主传入的剪贴板文本（粘贴用；headless 探针直传）。
     public string clipboardIn;
 
     public DocCommander() {
         this.menus = null;
         this.edit = null;
+        this.view = new DocViewModel();
         this.clipboardIn = "";
     }
 
@@ -123,23 +129,40 @@ public class DocCommander {
         if (id == ShellCmd.EditCut) { return this.Cut(); }
         if (id == ShellCmd.EditCopy) { return this.Copy(); }
         if (id == ShellCmd.EditPaste) { return this.Paste(); }
+        if (id == ShellCmd.EditFindReplace) {
+            CmdResult fr = CmdResult.Of(true, "");
+            fr.overlay = 1;
+            return fr;
+        }
         if (id == DocCmd.FormatBold) { return this.ToggleFormat(0); }
         if (id == DocCmd.FormatItalic) { return this.ToggleFormat(1); }
         if (id == DocCmd.FormatUnderline) { return this.ToggleFormat(2); }
         if (id == DocCmd.AlignLeft) { return this.Align("left"); }
         if (id == DocCmd.AlignCenter) { return this.Align("center"); }
         if (id == DocCmd.AlignRight) { return this.Align("right"); }
+        // W12f：页面设置 / 分页符 / 翻页 / 缩放。
+        if (id == DocCmd.LayoutMargin || id == DocCmd.LayoutPageSetup) {
+            CmdResult ps = CmdResult.Of(true, "");
+            ps.overlay = 7;
+            return ps;
+        }
+        if (id == DocCmd.LayoutOrient) { return this.ToggleOrientation(state); }
+        if (id == DocCmd.LayoutPageBreak) { return this.InsertPageBreak(); }
+        if (id == DocCmd.ViewPrevPage) { return this.PageStep(0 - 1); }
+        if (id == DocCmd.ViewNextPage) { return this.PageStep(1); }
+        if (id == DocCmd.ViewPageView) { return this.ZoomFit(); }
+        if (id == ShellCmd.ViewZoomIn) { return this.Zoom(1); }
+        if (id == ShellCmd.ViewZoomOut) { return this.Zoom(0 - 1); }
+        if (id == ShellCmd.ViewZoom100) { return this.Zoom100(); }
+        if (id == ShellCmd.ViewZoom) { return this.ZoomToggle(); }
         if (id == ShellCmd.HelpAbout) {
             return CmdResult.Of(true,
                 "Zan Office 文字 — Docx 引擎（W2c）+ OfficeShell 壳层（W7）");
         }
-        if (id == ShellCmd.ViewZoom
-            || id == DocCmd.HomeStyle || id == DocCmd.InsertPicture
+        if (id == DocCmd.HomeStyle || id == DocCmd.InsertPicture
             || id == DocCmd.InsertTable || id == DocCmd.InsertPageNum
-            || id == DocCmd.LayoutMargin || id == DocCmd.LayoutOrient
-            || id == DocCmd.LayoutPageBreak || id == DocCmd.RefToc
-            || id == DocCmd.RefFootnote || id == DocCmd.ReviewSpelling
-            || id == DocCmd.ViewPageView) {
+            || id == DocCmd.RefToc || id == DocCmd.RefFootnote
+            || id == DocCmd.ReviewSpelling) {
             return this.NotImplemented(id);
         }
         CmdResult unknown = CmdResult.Of(false, "未知命令 " + id);
@@ -294,6 +317,72 @@ public class DocCommander {
         return r;
     }
 
+    // ---- W12f：分页符 / 页面设置 / 翻页 / 缩放 ----
+
+    public CmdResult InsertPageBreak() {
+        if (this.edit == null) { return this.NoEdit(); }
+        if (!this.edit.InsertPageBreak()) { return CmdResult.Of(false, "插入分页符失败"); }
+        CmdResult r = CmdResult.Of(true, "已插入分页符");
+        r.changed = true;
+        return r;
+    }
+
+    public CmdResult ToggleOrientation(DocDocState state) {
+        if (this.edit != null) {
+            if (!this.edit.ToggleOrientation()) {
+                return CmdResult.Of(false, "纸张方向切换失败");
+            }
+        } else if (state != null && state.doc != null) {
+            DocPageSetup pg = state.doc.page;
+            int t = pg.pageW;
+            pg.pageW = pg.pageH;
+            pg.pageH = t;
+            pg.orient = pg.pageW > pg.pageH ? "landscape" : "portrait";
+        } else {
+            return this.NoEdit();
+        }
+        string label = (state != null && state.doc != null && state.doc.page.pageW > state.doc.page.pageH)
+            ? "横向" : "纵向";
+        CmdResult r = CmdResult.Of(true, "纸张方向已切换为" + label);
+        r.changed = true;
+        return r;
+    }
+
+    public CmdResult PageStep(int delta) {
+        if (this.view == null) { return CmdResult.Of(false, "视图未就绪"); }
+        bool moved = delta < 0 ? this.view.PrevPage() : this.view.NextPage();
+        CmdResult r = CmdResult.Of(true,
+            "第 " + (this.view.currentPage + 1).ToString() + " / " + this.view.pageCount.ToString() + " 页");
+        r.overlay = moved ? (delta < 0 ? 11 : 12) : 0;
+        return r;
+    }
+
+    public CmdResult ZoomFit() {
+        if (this.view == null) { return CmdResult.Of(false, "视图未就绪"); }
+        this.view.ZoomFit();
+        return CmdResult.Of(true, "缩放：适应页宽");
+    }
+
+    public CmdResult Zoom(int dir) {
+        if (this.view == null) { return CmdResult.Of(false, "视图未就绪"); }
+        if (dir > 0) { this.view.ZoomIn(); }
+        else { this.view.ZoomOut(); }
+        return CmdResult.Of(true, "缩放：" + this.view.ZoomLabel());
+    }
+
+    public CmdResult Zoom100() {
+        if (this.view == null) { return CmdResult.Of(false, "视图未就绪"); }
+        this.view.SetZoom(100);
+        return CmdResult.Of(true, "缩放：100%");
+    }
+
+    public CmdResult ZoomToggle() {
+        if (this.view == null) { return CmdResult.Of(false, "视图未就绪"); }
+        if (this.view.zoomFit) { this.view.SetZoom(100); }
+        else { this.view.ZoomFit(); }
+        return CmdResult.Of(true, "缩放：" + this.view.ZoomLabel());
+    }
+
     // 占位反馈（与表格 NotImplemented 同文案口径）。
     public CmdResult NotImplemented(string id) {
         string label = "";
@@ -422,6 +511,381 @@ public class DocCanvasMetrics : IFontMetrics {
     public double Size() { return this.pxFont; }
 }
 
+// ---- W12f：文字查找替换浮层（overlay=1/2）----
+
+public class DocFindInput : Input {
+    public weak DocFindPanel panel;
+
+    public DocFindInput(DocFindPanel p) : base("") {
+        this.panel = p;
+    }
+
+    public override void OnKeyDown(RoutedEventArgs e) {
+        if (!e.handled) {
+            DocFindPanel p = this.panel;
+            if (p != null) {
+                if (e.keyCode == 27) { e.Handle(); p.Close(); return; }
+                if (e.keyCode == 13) { e.Handle(); p.OnConfirm(); return; }
+            }
+        }
+        base.OnKeyDown(e);
+    }
+}
+
+public class DocFindPanel : ShellDialog {
+    public weak DocShell host;
+    public DocFindInput searchInput;
+    public DocFindInput replaceInput;
+    public bool matchCase;
+
+    int searchY;
+    int replaceY;
+    int rowH;
+    int cbY;
+    int cbBox;
+    int repBtnX;
+    int repBtnW;
+    int repBtnH;
+
+    public DocFindPanel(DocShell h) : base("查找和替换", 340, 162) {
+        this.host = h;
+        this.matchCase = false;
+        this.searchInput = new DocFindInput(this);
+        this.searchInput.SetHint("查找内容（Enter 下一个）");
+        this.replaceInput = new DocFindInput(this);
+        this.replaceInput.SetHint("替换为");
+        this.rowH = 26;
+        this.searchY = 30;
+        this.replaceY = 62;
+        this.cbY = 96;
+        this.cbBox = 14;
+        this.repBtnW = 56;
+        this.repBtnH = 20;
+        this.repBtnX = this.pw - this.pad - this.repBtnW;
+        this.extraLabel = "全部替换";
+        this.confirmLabel = "查找下一个";
+        this.cancelLabel = "关闭";
+    }
+
+    public override string Kind() { return "DocFindPanel"; }
+
+    public void Open(bool focusReplace) {
+        this.visible = true;
+        if (focusReplace) {
+            this.replaceInput.Focus();
+            this.replaceInput.SelectAll();
+        } else {
+            this.searchInput.Focus();
+            this.searchInput.SelectAll();
+        }
+    }
+
+    public override void Close() {
+        this.visible = false;
+        DocShell h = this.host;
+        if (h != null) { h.OnOverlayClosed(); }
+    }
+
+    public override void OnConfirm() {
+        DocShell h = this.host;
+        if (h != null) { h.FindNextAction(); return; }
+        this.Close();
+    }
+
+    public override void OnExtra() {
+        DocShell h = this.host;
+        if (h != null) { h.ReplaceAllAction(); }
+    }
+
+    public void Render(App app, int x, int y) {
+        base.Render(app, x, y);
+        int inW = this.pw - this.pad * 2;
+        this.searchInput.Render(app, x + this.pad, y + this.searchY, inW, this.rowH);
+        this.replaceInput.Render(app, x + this.pad, y + this.replaceY, inW, this.rowH);
+    }
+
+    public override void PaintContent(App app) {
+        Canvas c = app.canvas;
+        Theme t = app.theme;
+        int x0 = this.bx;
+        int y0 = this.by;
+        int cx = x0 + this.pad;
+        int cy = y0 + this.cbY;
+        c.FillRect(cx, cy, this.cbBox, this.cbBox, t.bgPrimary);
+        c.DrawRect(cx, cy, this.cbBox, this.cbBox,
+            this.matchCase ? t.primary : t.borderSecondary, 1);
+        if (this.matchCase) {
+            c.FillRect(cx + 3, cy + 3, this.cbBox - 6, this.cbBox - 6, t.primary);
+        }
+        c.DrawText(cx + this.cbBox + 6, cy + 1, "区分大小写", t.textSecondary, 12);
+
+        // 单处替换按钮。
+        int rx = x0 + this.repBtnX;
+        int ry = cy - 2;
+        c.FillRect(rx, ry, this.repBtnW, this.repBtnH, t.bgTertiary);
+        c.DrawRect(rx, ry, this.repBtnW, this.repBtnH, t.borderSecondary, 1);
+        c.DrawTextCentered(rx, ry, this.repBtnW, this.repBtnH, "替换",
+            t.textPrimary, 12);
+    }
+
+    public override void OnContentDown(int lx, int ly) {
+        if (ly >= this.cbY - 2 && ly < this.cbY + 20) {
+            if (lx >= this.repBtnX && lx < this.repBtnX + this.repBtnW) {
+                DocShell h = this.host;
+                if (h != null) { h.ReplaceOneAction(); }
+                return;
+            }
+            if (lx >= this.pad && lx <= this.pad + this.cbBox + 6
+                + Canvas.MeasureText("区分大小写", 12)) {
+                this.matchCase = !this.matchCase;
+                return;
+            }
+        }
+    }
+}
+
+// ---- W12f：页面设置浮层（overlay=7）----
+
+public class DocPageSetupInput : Input {
+    public weak DocPageSetupPanel panel;
+
+    public DocPageSetupInput(DocPageSetupPanel p) : base("") {
+        this.panel = p;
+    }
+
+    public override void OnKeyDown(RoutedEventArgs e) {
+        if (!e.handled) {
+            DocPageSetupPanel p = this.panel;
+            if (p != null) {
+                if (e.keyCode == 27) { e.Handle(); p.Close(); return; }
+                if (e.keyCode == 13) { e.Handle(); p.OnConfirm(); return; }
+            }
+        }
+        base.OnKeyDown(e);
+    }
+}
+
+public class DocPageSetupPanel : ShellDialog {
+    public weak DocShell host;
+    public int paperKind;          // 0=A4 1=A3 2=Letter 3=自定义
+    public bool landscape;
+    public int customW;
+    public int customH;
+    public DocPageSetupInput topInput;
+    public DocPageSetupInput bottomInput;
+    public DocPageSetupInput leftInput;
+    public DocPageSetupInput rightInput;
+    public string errorText;
+
+    int paperY;
+    int orientY;
+    int presetY;
+    int row1Y;
+    int row2Y;
+    int chipH;
+
+    public DocPageSetupPanel(DocShell h) : base("页面设置", 360, 290) {
+        this.host = h;
+        this.pad = 12;
+        this.paperKind = 0;
+        this.landscape = false;
+        this.customW = 11906;
+        this.customH = 16838;
+        this.topInput = new DocPageSetupInput(this);
+        this.bottomInput = new DocPageSetupInput(this);
+        this.leftInput = new DocPageSetupInput(this);
+        this.rightInput = new DocPageSetupInput(this);
+        this.errorText = "";
+        this.paperY = 34;
+        this.orientY = 66;
+        this.presetY = 98;
+        this.row1Y = 136;
+        this.row2Y = 170;
+        this.chipH = 22;
+        this.confirmLabel = "确定";
+        this.cancelLabel = "取消";
+    }
+
+    public override string Kind() { return "DocPageSetupPanel"; }
+
+    public static int TwipsFromMm(double mm) {
+        return Units.RoundHalfUp(mm * 1440.0 / 25.4);
+    }
+
+    public static string MmStr(int twips) {
+        double mm = Math.Round(twips * 25.4 / 144.0) / 10.0;
+        return FormatCode.General(mm);
+    }
+
+    public void OpenFrom(DocPageSetup pg) {
+        if (pg != null) {
+            int shortEdge = pg.pageW <= pg.pageH ? pg.pageW : pg.pageH;
+            int longEdge = pg.pageW >= pg.pageH ? pg.pageW : pg.pageH;
+            this.landscape = (pg.orient == "landscape" || pg.pageW > pg.pageH);
+            if (shortEdge == 11906 && longEdge == 16838) { this.paperKind = 0; }
+            else if (shortEdge == 16838 && longEdge == 23811) { this.paperKind = 1; }
+            else if (shortEdge == 12240 && longEdge == 15840) { this.paperKind = 2; }
+            else {
+                this.paperKind = 3;
+                this.customW = shortEdge;
+                this.customH = longEdge;
+            }
+            this.topInput.SetText(DocPageSetupPanel.MmStr(pg.marginTop));
+            this.bottomInput.SetText(DocPageSetupPanel.MmStr(pg.marginBottom));
+            this.leftInput.SetText(DocPageSetupPanel.MmStr(pg.marginLeft));
+            this.rightInput.SetText(DocPageSetupPanel.MmStr(pg.marginRight));
+        }
+        this.errorText = "";
+        this.visible = true;
+    }
+
+    public void ApplyMarginPreset(int kind) {
+        int tb = 1440;
+        int lr = 1800;
+        if (kind == 1) { tb = 720; lr = 720; }         // 窄
+        else if (kind == 2) { tb = 1440; lr = 1080; } // 适中
+        else if (kind == 3) { tb = 1440; lr = 2880; } // 宽
+        this.topInput.SetText(DocPageSetupPanel.MmStr(tb));
+        this.bottomInput.SetText(DocPageSetupPanel.MmStr(tb));
+        this.leftInput.SetText(DocPageSetupPanel.MmStr(lr));
+        this.rightInput.SetText(DocPageSetupPanel.MmStr(lr));
+        this.errorText = "";
+    }
+
+    public void SelectedPageSize(out int outW, out int outH) {
+        int sw = 11906;
+        int sh = 16838;
+        if (this.paperKind == 1) { sw = 16838; sh = 23811; }
+        else if (this.paperKind == 2) { sw = 12240; sh = 15840; }
+        else if (this.paperKind == 3) { sw = this.customW; sh = this.customH; }
+        if (this.landscape) {
+            outW = sh;
+            outH = sw;
+        } else {
+            outW = sw;
+            outH = sh;
+        }
+    }
+
+    public override void Close() {
+        this.visible = false;
+        DocShell h = this.host;
+        if (h != null) { h.OnOverlayClosed(); }
+    }
+
+    public override void OnConfirm() {
+        double topMm = 0.0;
+        double botMm = 0.0;
+        double leftMm = 0.0;
+        double rightMm = 0.0;
+        if (!NumText.TryParse(this.topInput.GetText(), out topMm)
+            || !NumText.TryParse(this.bottomInput.GetText(), out botMm)
+            || !NumText.TryParse(this.leftInput.GetText(), out leftMm)
+            || !NumText.TryParse(this.rightInput.GetText(), out rightMm)) {
+            this.errorText = "请输入有效边距数值（毫米）";
+            return;
+        }
+        int pw;
+        int ph;
+        this.SelectedPageSize(out pw, out ph);
+        int mt = DocPageSetupPanel.TwipsFromMm(topMm);
+        int mb = DocPageSetupPanel.TwipsFromMm(botMm);
+        int ml = DocPageSetupPanel.TwipsFromMm(leftMm);
+        int mr = DocPageSetupPanel.TwipsFromMm(rightMm);
+        string ori = this.landscape ? "landscape" : "portrait";
+        DocShell h = this.host;
+        if (h != null) {
+            if (!h.ApplyPageSetup(pw, ph, ori, mt, mb, ml, mr)) {
+                this.errorText = "边距过大或数值越界（至少保留 12.7mm 正文区）";
+                return;
+            }
+        }
+        this.errorText = "";
+        this.Close();
+    }
+
+    public void Render(App app, int x, int y) {
+        base.Render(app, x, y);
+        int x0 = x + this.pad + 56;
+        int x1 = x + 190 + 56;
+        int inW = 92;
+        int inH = 24;
+        this.topInput.Render(app, x0, y + this.row1Y, inW, inH);
+        this.bottomInput.Render(app, x1, y + this.row1Y, inW, inH);
+        this.leftInput.Render(app, x0, y + this.row2Y, inW, inH);
+        this.rightInput.Render(app, x1, y + this.row2Y, inW, inH);
+    }
+
+    void PaintChip(Canvas c, Theme t, int x, int y, int w, string label, bool active) {
+        c.FillRect(x, y, w, this.chipH, active ? t.primary : t.bgPrimary);
+        c.DrawRect(x, y, w, this.chipH, active ? t.primary : t.borderSecondary, 1);
+        c.DrawTextCentered(x, y, w, this.chipH, label,
+            active ? t.bgPrimary : t.textPrimary, 12);
+    }
+
+    public override void PaintContent(App app) {
+        Canvas c = app.canvas;
+        Theme t = app.theme;
+        int x0 = this.bx;
+        int y0 = this.by;
+        int lx = x0 + this.pad;
+        int bx0 = lx + 48;
+
+        c.DrawText(lx, y0 + this.paperY + 4, "纸张：", t.textSecondary, 12);
+        this.PaintChip(c, t, bx0, y0 + this.paperY, 56, "A4", this.paperKind == 0);
+        this.PaintChip(c, t, bx0 + 62, y0 + this.paperY, 56, "A3", this.paperKind == 1);
+        this.PaintChip(c, t, bx0 + 124, y0 + this.paperY, 64, "Letter", this.paperKind == 2);
+
+        c.DrawText(lx, y0 + this.orientY + 4, "方向：", t.textSecondary, 12);
+        this.PaintChip(c, t, bx0, y0 + this.orientY, 68, "纵向", !this.landscape);
+        this.PaintChip(c, t, bx0 + 74, y0 + this.orientY, 68, "横向", this.landscape);
+
+        c.DrawText(lx, y0 + this.presetY + 4, "边距：", t.textSecondary, 12);
+        this.PaintChip(c, t, bx0, y0 + this.presetY, 52, "常规", false);
+        this.PaintChip(c, t, bx0 + 58, y0 + this.presetY, 44, "窄", false);
+        this.PaintChip(c, t, bx0 + 108, y0 + this.presetY, 52, "适中", false);
+        this.PaintChip(c, t, bx0 + 166, y0 + this.presetY, 44, "宽", false);
+
+        c.DrawText(lx, y0 + this.row1Y + 5, "上(mm):", t.textSecondary, 12);
+        c.DrawText(x0 + 190, y0 + this.row1Y + 5, "下(mm):", t.textSecondary, 12);
+        c.DrawText(lx, y0 + this.row2Y + 5, "左(mm):", t.textSecondary, 12);
+        c.DrawText(x0 + 190, y0 + this.row2Y + 5, "右(mm):", t.textSecondary, 12);
+
+        if (this.errorText != null && this.errorText != "") {
+            c.DrawText(lx, y0 + 208, this.errorText, 0xFFD13438, 12);
+        } else {
+            int pw;
+            int ph;
+            this.SelectedPageSize(out pw, out ph);
+            c.DrawText(lx, y0 + 208,
+                "尺寸：" + DocPageSetupPanel.MmStr(pw) + " × "
+                + DocPageSetupPanel.MmStr(ph) + " mm", t.textDisabled, 12);
+        }
+    }
+
+    public override void OnContentDown(int lx, int ly) {
+        int bx0 = this.pad + 48;
+        if (ly >= this.paperY && ly < this.paperY + this.chipH) {
+            if (lx >= bx0 && lx < bx0 + 56) { this.paperKind = 0; }
+            else if (lx >= bx0 + 62 && lx < bx0 + 118) { this.paperKind = 1; }
+            else if (lx >= bx0 + 124 && lx < bx0 + 188) { this.paperKind = 2; }
+            return;
+        }
+        if (ly >= this.orientY && ly < this.orientY + this.chipH) {
+            if (lx >= bx0 && lx < bx0 + 68) { this.landscape = false; }
+            else if (lx >= bx0 + 74 && lx < bx0 + 142) { this.landscape = true; }
+            return;
+        }
+        if (ly >= this.presetY && ly < this.presetY + this.chipH) {
+            if (lx >= bx0 && lx < bx0 + 52) { this.ApplyMarginPreset(0); }
+            else if (lx >= bx0 + 58 && lx < bx0 + 102) { this.ApplyMarginPreset(1); }
+            else if (lx >= bx0 + 108 && lx < bx0 + 160) { this.ApplyMarginPreset(2); }
+            else if (lx >= bx0 + 166 && lx < bx0 + 210) { this.ApplyMarginPreset(3); }
+            return;
+        }
+    }
+}
+
 // 文字窗体外壳（app.rootControl 借根，W7b）：
 // 菜单条（ShellMenuBar + DocMenus.BuildDefaults，Word 惯例七菜单）
 // + 工具条（ShellToolBar + DocMenus.BuildToolbar）
@@ -436,9 +900,14 @@ public class DocShell : Control {
     public ShellToolBar toolBar;
     // W8 文件选择器浮层（打开/另存为共用；确认/取消经 DocPickerRelay）。
     public FilePickerPanel filePanel;
+    // W12f 查找替换 / 页面设置浮层（weak 宿主回看）。
+    public DocFindPanel findPanel;
+    public DocPageSetupPanel pagePanel;
     // W12 编辑模型（headless 语义）+ 光标映射（像素 ↔ 码点，UI 层自建）。
     public DocEditModel edit;
     public DocCaretMap caretMap;
+    // W12f 视图模型（与 DocCommander 共用同一实例）。
+    public DocViewModel view;
     // 上下移动光标时保持的目标列 x（排版盒内坐标）。
     public double caretPrefX;
     // 窗体内剪贴板缓冲（系统剪贴板不可用时的回落——headless 探针可断言）。
@@ -451,8 +920,9 @@ public class DocShell : Control {
     public bool pendingExit;
 
     // 渲染事实（RecomputeLayout 维护；像素口径）。
-    public List<LayoutLine> pageLines;   // 第一页的行（只读渲染）
-    public int layoutFont;               // 布局所用像素字号（fit 缩放后）
+    public List<LayoutPage> pages;       // 全文档分页（>= 1 页）
+    public List<LayoutLine> pageLines;   // 当前页的行（兼容旧字段）
+    public int layoutFont;               // 布局所用像素字号（fit/zoom 后）
     double pageWNat;                     // 页面自然像素尺寸（twip/15）
     double pageHNat;
     double marginLNat;
@@ -489,12 +959,23 @@ public class DocShell : Control {
     int pageY;
     int pageW;
     int pageH;
+    int pageGap;
+    int stackTopY;
+    int maxScrollY;
+    int statusBarY;
+    int prevBtnX;
+    int prevBtnW;
+    int nextBtnX;
+    int nextBtnW;
+    int zoomBtnX;
+    int zoomBtnW;
     bool firstFrame;
 
     public DocShell(string path) {
         this.InitControl("docshell");
         this.state = new DocDocState();
         this.commands = new DocCommander();
+        this.view = this.commands.view;
         // W12：编辑模型挂在当前文档上（命令中心共用同一实例）。
         this.edit = new DocEditModel(this.state.doc);
         this.caretMap = new DocCaretMap();
@@ -504,6 +985,8 @@ public class DocShell : Control {
         this.clipError = "";
         this.statusText = "";
         this.pendingExit = false;
+        this.pages = new List<LayoutPage>();
+        this.pages.Add(new LayoutPage(0));
         this.pageLines = new List<LayoutLine>();
         this.layoutFont = 16;
         this.menuBase = 24;
@@ -514,6 +997,16 @@ public class DocShell : Control {
         this.toolH = 28;
         this.statusH = 24;
         this.sideW = 200;
+        this.pageGap = 16;
+        this.stackTopY = 0;
+        this.maxScrollY = 0;
+        this.statusBarY = 0;
+        this.prevBtnX = 0;
+        this.prevBtnW = 0;
+        this.nextBtnX = 0;
+        this.nextBtnW = 0;
+        this.zoomBtnX = 0;
+        this.zoomBtnW = 0;
         this.firstFrame = true;
         this.wiresOwnEvents = true;
         // 壳层件（W7a 消费）：菜单树/工具条 Word 惯例；事件经 weak relay
@@ -529,6 +1022,9 @@ public class DocShell : Control {
         DocPickerRelay pickRelay = new DocPickerRelay(this);
         this.filePanel.Confirmed = pickRelay.Confirmed;
         this.filePanel.Cancelled = pickRelay.Cancelled;
+        // W12f 查找替换与页面设置浮层（weak 宿主引用）。
+        this.findPanel = new DocFindPanel(this);
+        this.pagePanel = new DocPageSetupPanel(this);
         if (path != null && path != "") { this.LoadFile(path); }
     }
 
@@ -617,18 +1113,30 @@ public class DocShell : Control {
         this.state.charCount = DocPipeline.CountChars(DocText.PlainText(doc));
         this.state.firstPara = DocPipeline.FirstParagraph(doc);
         this.layoutFont = fontPx;
+        this.pages = new List<LayoutPage>();
         this.pageLines = new List<LayoutLine>();
         if (paras.Count == 0) {
             this.state.pageCount = 1;      // 空文档：一页白纸
+            this.pages.Add(new LayoutPage(0));
+            this.view.SetPageCount(1);
+            this.caretMap.Build(new List<LayoutLine>(), new List<string>(),
+                new List<double>(), fontPx);
             return;
         }
         DocCanvasMetrics fm = new DocCanvasMetrics(fontPx);
         LayoutFacts facts = TextLayoutEngine.Layout(paras, fm, boxW, boxH);
         this.state.pageCount = facts.PageCount();
         if (this.state.pageCount <= 0) { this.state.pageCount = 1; }
-        if (facts.PageCount() > 0) {
-            this.pageLines = facts.pages[0].lines;
+        this.view.SetPageCount(this.state.pageCount);
+        for (int i = 0; i < facts.pages.Count; i = i + 1) {
+            this.pages.Add(facts.pages[i]);
         }
+        if (this.pages.Count == 0) {
+            this.pages.Add(new LayoutPage(0));
+        }
+        int cpIdx = this.view.currentPage;
+        if (cpIdx < 0 || cpIdx >= this.pages.Count) { cpIdx = 0; }
+        this.pageLines = this.pages[cpIdx].lines;
         // W12 光标映射（全部页的行事实；段文本 = 排版输入文本——布局码点
         // 空间，含段内换行占位）。
         List<string> texts = new List<string>();
@@ -638,6 +1146,11 @@ public class DocShell : Control {
             spacing.Add(paras[i].style.lineSpacing);
         }
         this.caretMap.Build(facts.lines, texts, spacing, fontPx);
+    }
+
+    // 第 p 页屏幕顶部 Y（Frame 写入 stackTopY / pageH / pageGap 后有效）。
+    public int PageTopY(int p) {
+        return this.stackTopY + p * (this.pageH + this.pageGap);
     }
 
     // ---- 每帧入口（app.RunLoop 的 body 调用）----
@@ -664,30 +1177,59 @@ public class DocShell : Control {
         this.bodyH = h - this.menuH - this.toolH - this.statusH;
         if (this.bodyW < 0) { this.bodyW = 0; }
         if (this.bodyH < 0) { this.bodyH = 0; }
-        // 页面等比 fit（页像素口径超窗时缩小；字号随 fit 重排保持一致）。
-        int pad = app.Scale(24);
-        int availW = this.bodyW - pad * 2;
-        int availH = this.bodyH - pad * 2;
+        // 页面缩放（适应页宽 <= 100% 或显式 zoomPct 50..400%）；字号随缩放重排。
+        int pad = app.Scale(20);
+        this.pageGap = app.Scale(16);
+        int availW = this.bodyW - pad * 2 - app.Scale(10);
+        if (availW < 40) { availW = 40; }
         double fit = 1.0;
-        if (this.pageWNat > availW && this.pageWNat > 0) { fit = availW / this.pageWNat; }
-        if (this.pageHNat * fit > availH && this.pageHNat > 0) {
-            fit = availH / this.pageHNat;
+        if (this.view.zoomFit) {
+            if (this.pageWNat > availW && this.pageWNat > 0) {
+                fit = availW / this.pageWNat;
+            }
+            if (fit <= 0 || fit > 1.0) { fit = 1.0; }
+            int pct = Units.RoundHalfUp(fit * 100.0);
+            if (pct < 25) { pct = 25; }
+            this.view.fitPct = pct;
+        } else {
+            fit = this.view.zoomPct / 100.0;
         }
-        if (fit <= 0 || fit > 1) { fit = 1; }
-        int wantFont = (int)(DocShell.BASE_FONT * fit);
+        int wantFont = Units.RoundHalfUp(DocShell.BASE_FONT * fit);
         if (wantFont < 6) { wantFont = 6; }
         if (wantFont != this.layoutFont) { this.RecomputeLayout(wantFont); }
         this.pageW = Units.RoundHalfUp(this.pageWNat * fit);
         this.pageH = Units.RoundHalfUp(this.pageHNat * fit);
         if (this.pageW < 1) { this.pageW = 1; }
         if (this.pageH < 1) { this.pageH = 1; }
-        this.pageX = this.bodyX + (this.bodyW - this.pageW) / 2;
-        this.pageY = this.bodyY + (this.bodyH - this.pageH) / 2;
-        // 几何就绪后渲染（OnPaint 画文档面/侧栏/状态栏）→ 工具条 → 菜单条
-        // 最后画（下拉浮层压在全部内容之上）。
+        int count = this.pages.Count > 0 ? this.pages.Count : 1;
+        int totalStackH = count * this.pageH + (count - 1) * this.pageGap;
+        int totalContentH = totalStackH + pad * 2;
+        if (totalContentH <= this.bodyH) {
+            this.maxScrollY = 0;
+            this.view.scrollY = 0;
+            this.stackTopY = this.bodyY + (this.bodyH - totalStackH) / 2;
+        } else {
+            this.maxScrollY = totalContentH - this.bodyH;
+            this.view.ClampScroll(this.pageW, this.bodyW, totalContentH, this.bodyH);
+            this.stackTopY = this.bodyY + pad - this.view.scrollY;
+        }
+        this.pageX = this.bodyX + (this.bodyW - this.pageW) / 2 - this.view.scrollX;
+        this.pageY = this.PageTopY(this.view.currentPage);
+        // 几何就绪后渲染（OnPaint 画文档面/侧栏/状态栏）→ 工具条 → 浮层 → 菜单条。
         this.MeasureTree(app);
         this.RenderTree(app);
         this.toolBar.Render(app, 0, top + this.menuH, W, this.toolH);
+        int overlayY = top + this.menuH + this.toolH + 20;
+        if (this.findPanel.visible) {
+            int fx = this.bodyW - this.findPanel.pw - 16;
+            if (fx < 8) { fx = 8; }
+            this.findPanel.Render(app, fx, overlayY);
+        }
+        if (this.pagePanel.visible) {
+            int px = (W - this.pagePanel.pw) / 2;
+            if (px < 0) { px = 0; }
+            this.pagePanel.Render(app, px, overlayY);
+        }
         // W8 文件选择器（居中浮层，先于菜单条画——下拉浮层压其上）。
         if (this.filePanel.visible) {
             int fpx = (W - this.filePanel.pw) / 2;
@@ -702,13 +1244,43 @@ public class DocShell : Control {
         }
     }
 
-    // ---- 借根覆写：指针/焦点路由（v1 骨架无输入控件，正文只读）----
+    // ---- 借根覆写：指针/焦点路由 ----
 
     public override Control HitTest(int x, int y, int pointerType) {
         if (!this.StyleVisible()) { return null; }
         if (!this.ContainsPoint(x, y, pointerType)) { return null; }
         // 菜单条（含下拉浮层/右键菜单）优先——浮层语义在最上层。
         if (this.menuBar.HitAny(x, y) != 0) { return this.menuBar; }
+        // W12f 查找替换浮层。
+        if (this.findPanel.visible) {
+            if (this.findPanel.searchInput.ContainsPoint(x, y, pointerType)) {
+                return this.findPanel.searchInput;
+            }
+            if (this.findPanel.replaceInput.ContainsPoint(x, y, pointerType)) {
+                return this.findPanel.replaceInput;
+            }
+            if (this.findPanel.ContainsPoint(x, y, pointerType)) {
+                return this.findPanel;
+            }
+        }
+        // W12f 页面设置浮层。
+        if (this.pagePanel.visible) {
+            if (this.pagePanel.topInput.ContainsPoint(x, y, pointerType)) {
+                return this.pagePanel.topInput;
+            }
+            if (this.pagePanel.bottomInput.ContainsPoint(x, y, pointerType)) {
+                return this.pagePanel.bottomInput;
+            }
+            if (this.pagePanel.leftInput.ContainsPoint(x, y, pointerType)) {
+                return this.pagePanel.leftInput;
+            }
+            if (this.pagePanel.rightInput.ContainsPoint(x, y, pointerType)) {
+                return this.pagePanel.rightInput;
+            }
+            if (this.pagePanel.ContainsPoint(x, y, pointerType)) {
+                return this.pagePanel;
+            }
+        }
         // W8 文件选择器（浮层压在工具条/画布之上）。
         if (this.filePanel.visible && this.filePanel.ContainsPoint(x, y, pointerType)) {
             return this.filePanel;
@@ -722,6 +1294,16 @@ public class DocShell : Control {
 
     public override Control FindInputFocus(App app) {
         if (app == null) { return null; }
+        if (this.findPanel.visible) {
+            if (this.findPanel.searchInput.IsFocused(app)) { return this.findPanel.searchInput; }
+            if (this.findPanel.replaceInput.IsFocused(app)) { return this.findPanel.replaceInput; }
+        }
+        if (this.pagePanel.visible) {
+            if (this.pagePanel.topInput.IsFocused(app)) { return this.pagePanel.topInput; }
+            if (this.pagePanel.bottomInput.IsFocused(app)) { return this.pagePanel.bottomInput; }
+            if (this.pagePanel.leftInput.IsFocused(app)) { return this.pagePanel.leftInput; }
+            if (this.pagePanel.rightInput.IsFocused(app)) { return this.pagePanel.rightInput; }
+        }
         // W8：文件名输入框（选择器打开且持焦时接键盘）。
         if (this.filePanel.visible && this.filePanel.nameInput.IsFocused(app)) {
             return this.filePanel.nameInput;
@@ -732,6 +1314,14 @@ public class DocShell : Control {
     }
 
     public override bool ContainsInputControl(Control control) {
+        if (this.findPanel.visible && (control == this.findPanel
+            || control == this.findPanel.searchInput
+            || control == this.findPanel.replaceInput)) { return true; }
+        if (this.pagePanel.visible && (control == this.pagePanel
+            || control == this.pagePanel.topInput
+            || control == this.pagePanel.bottomInput
+            || control == this.pagePanel.leftInput
+            || control == this.pagePanel.rightInput)) { return true; }
         if (this.filePanel.visible && (control == this.filePanel
             || control == this.filePanel.nameInput)) { return true; }
         return control == this;
@@ -741,7 +1331,7 @@ public class DocShell : Control {
         return this.ContainsInputControl(control);
     }
 
-    // ---- 绘制（文档画布 + 样式窗格位 + 状态栏；壳层件自绘）----
+    // ---- 绘制（多页文档画布 + 滚动条 + 样式窗格位 + 状态栏；壳层件自绘）----
 
     public override void OnPaint(App app) {
         Canvas c = app.canvas;
@@ -750,17 +1340,9 @@ public class DocShell : Control {
         int y0 = this.by;
         int w = this.bw;
         int h = this.bh;
-        // 文档画布：灰色页边距衬底（恒浅色）。
+        // 文档画布：灰色页边距衬底（恒浅色），裁剪到 body 区防止滚出。
+        c.PushClip(x0, this.bodyY, this.bodyW, this.bodyH);
         c.FillRect(x0, this.bodyY, this.bodyW, this.bodyH, this.colSurround);
-        // 页面阴影描边 + 白页。
-        c.FillRect(this.pageX + 3, this.pageY + 3, this.pageW, this.pageH,
-            this.colShadow);
-        c.FillRect(this.pageX, this.pageY, this.pageW, this.pageH,
-            this.colPageBg);
-        c.DrawRect(this.pageX, this.pageY, this.pageW, this.pageH,
-            this.colPageBorder, 1);
-        // 首页静态排文（TextLayout 行事实；基线 → 顶部 y 换算）。
-        // 页边距按 fit 同缩（与 RecomputeLayout 的盒宽口径一致）。
         int font = this.layoutFont;
         if (font < 6) { font = 6; }
         double fitScale = font / (double)DocShell.BASE_FONT;
@@ -769,31 +1351,66 @@ public class DocShell : Control {
         int mR = Units.RoundHalfUp(this.marginRNat * fitScale);
         int mT = Units.RoundHalfUp(this.marginTNat * fitScale);
         int mB = Units.RoundHalfUp(this.marginBNat * fitScale);
-        int clipX = this.pageX + mL - 2;
-        int clipY = this.pageY + mT - 2;
-        int clipW = this.pageW - mL - mR + 4;
-        int clipH = this.pageH - mT - mB + 4;
-        if (clipW < 1) { clipW = 1; }
-        if (clipH < 1) { clipH = 1; }
-        c.PushClip(clipX, clipY, clipW, clipH);
-        // W12：选区高亮（在文字之下，Word 口径）。
-        this.PaintSelection(c, mL, mT);
-        for (int i = 0; i < this.pageLines.Count; i = i + 1) {
-            LayoutLine ln = this.pageLines[i];
-            if (ln.text == null || ln.text == "") { continue; }
-            int tx = this.pageX + mL + Units.RoundHalfUp(ln.startX);
-            int ty = this.pageY + mT + Units.RoundHalfUp(ln.baselineY) - ascent;
-            c.DrawText(tx, ty, ln.text, this.colInk, font);
+        int count = this.pages.Count > 0 ? this.pages.Count : 1;
+        int totalPages = this.state.pageCount > 0 ? this.state.pageCount : count;
+        int hintFont = app.Scale(11);
+        if (hintFont < 9) { hintFont = 9; }
+        for (int p = 0; p < count; p = p + 1) {
+            int py = this.PageTopY(p);
+            if (py + this.pageH + 4 < this.bodyY || py > this.bodyY + this.bodyH) {
+                continue;
+            }
+            // 页面阴影描边 + 白页。
+            c.FillRect(this.pageX + 3, py + 3, this.pageW, this.pageH,
+                this.colShadow);
+            c.FillRect(this.pageX, py, this.pageW, this.pageH,
+                this.colPageBg);
+            c.DrawRect(this.pageX, py, this.pageW, this.pageH,
+                this.colPageBorder, 1);
+            int clipX = this.pageX + mL - 2;
+            int clipY = py + mT - 2;
+            int clipW = this.pageW - mL - mR + 4;
+            int clipH = this.pageH - mT - mB + 4;
+            if (clipW < 1) { clipW = 1; }
+            if (clipH < 1) { clipH = 1; }
+            c.PushClip(clipX, clipY, clipW, clipH);
+            this.PaintSelectionOnPage(c, p, py, mL, mT);
+            if (p < this.pages.Count) {
+                List<LayoutLine> lines = this.pages[p].lines;
+                for (int i = 0; i < lines.Count; i = i + 1) {
+                    LayoutLine ln = lines[i];
+                    if (ln.text == null || ln.text == "") { continue; }
+                    int tx = this.pageX + mL + Units.RoundHalfUp(ln.startX);
+                    int ty = py + mT + Units.RoundHalfUp(ln.baselineY) - ascent;
+                    c.DrawText(tx, ty, ln.text, this.colInk, font);
+                }
+            }
+            this.PaintCaretOnPage(c, p, py, mL, mT, ascent, font);
+            c.PopClip();
+            // 每页页脚居中页码。
+            string pageHint = "第 " + (p + 1).ToString() + " / "
+                + totalPages.ToString() + " 页";
+            int hintY = py + this.pageH - app.Scale(22);
+            if (hintY < py) { hintY = py; }
+            c.DrawTextCentered(this.pageX, hintY, this.pageW, app.Scale(16),
+                pageHint, this.colHint, hintFont);
         }
-        // W12：光标（正文持焦时画竖线；并同步 IME 组合窗位置）。
-        this.PaintCaret(c, mL, mT, ascent, font);
+        // 纵向滚动条指示。
+        if (this.maxScrollY > 0 && this.bodyH > 16) {
+            int sbW = app.Scale(8);
+            if (sbW < 6) { sbW = 6; }
+            int sbX = x0 + this.bodyW - sbW - 2;
+            int pad = app.Scale(20);
+            int totalH = count * this.pageH + (count - 1) * this.pageGap + pad * 2;
+            int thumbH = (this.bodyH * this.bodyH) / (totalH > 0 ? totalH : 1);
+            if (thumbH < 24) { thumbH = 24; }
+            if (thumbH > this.bodyH) { thumbH = this.bodyH; }
+            int trackRange = this.bodyH - thumbH;
+            int thumbY = this.bodyY + (this.view.scrollY * trackRange) / this.maxScrollY;
+            c.FillRect(sbX, this.bodyY + 2, sbW, this.bodyH - 4, 0x22000000);
+            c.FillRect(sbX, thumbY, sbW, thumbH, 0x66000000);
+        }
         c.PopClip();
-        // 页码提示（页底居中；多页 v1 只画第一页）。
-        string pageHint = "第 1 / " + this.state.pageCount.ToString() + " 页";
-        int hintY = this.pageY + this.pageH - app.Scale(24);
-        if (hintY < this.pageY) { hintY = this.pageY; }
-        c.DrawTextCentered(this.pageX, hintY, this.pageW, app.Scale(16),
-            pageHint, this.colHint, 12);
         // 右侧样式窗格位（占位面板，壳层主题色）。
         int sx = x0 + this.bodyW;
         c.FillRect(sx, this.bodyY, this.sideW, this.bodyH, t.bgSecondary);
@@ -804,7 +1421,6 @@ public class DocShell : Control {
             t.textSecondary, sfont);
         c.DrawText(sx + app.Scale(12), this.bodyY + app.Scale(28), "（占位）",
             t.textDisabled, sfont);
-        // 占位条（样式库骨架视觉）。
         int unit = app.Scale(1);
         int barY = this.bodyY + app.Scale(52);
         for (int i = 0; i < 5; i = i + 1) {
@@ -812,20 +1428,54 @@ public class DocShell : Control {
             c.FillRect(sx + 12 * unit, barY, bw2, app.Scale(10), t.divider);
             barY = barY + app.Scale(24);
         }
-        // 状态栏（底部：页码 / 字数 / 反馈）。
+        // 状态栏（底部：页码 / 字数 / 反馈 + 右侧翻页/缩放按钮）。
         int sy = y0 + h - this.statusH;
+        this.statusBarY = sy;
         c.FillRect(x0, sy, w, this.statusH, t.bgSecondary);
         c.DrawLine(x0, sy, x0 + w, sy, t.divider, 1);
-        string left = "第 1 / " + this.state.pageCount.ToString() + " 页  字数: "
+        string zoomText = this.view.ZoomLabel();
+        int zw = Units.RoundHalfUp(Canvas.MeasureText(zoomText, sfont)) + app.Scale(16);
+        int pw2 = app.Scale(54);
+        int nw2 = app.Scale(54);
+        int btnH = this.statusH - 6;
+        if (btnH < 14) { btnH = 14; }
+        int btnY = sy + (this.statusH - btnH) / 2;
+        this.zoomBtnW = zw;
+        this.zoomBtnX = x0 + w - zw - 8;
+        this.nextBtnW = nw2;
+        this.nextBtnX = this.zoomBtnX - nw2 - 6;
+        this.prevBtnW = pw2;
+        this.prevBtnX = this.nextBtnX - pw2 - 4;
+        string left = "第 " + (this.view.currentPage + 1).ToString() + " / "
+            + totalPages.ToString() + " 页  字数: "
             + this.state.charCount.ToString();
         if (this.statusText != null && this.statusText != "") {
             left = left + "  |  " + this.statusText;
         }
-        c.DrawText(x0 + 10, Canvas.CenterTextY(sy, this.statusH, sfont), left,
+        int leftMaxW = this.prevBtnX - (x0 + 16);
+        if (leftMaxW > 10) {
+            c.PushClip(x0 + 10, sy, leftMaxW, this.statusH);
+            c.DrawText(x0 + 10, Canvas.CenterTextY(sy, this.statusH, sfont), left,
+                t.textSecondary, sfont);
+            c.PopClip();
+        }
+        bool canPrev = this.view.currentPage > 0;
+        bool canNext = this.view.currentPage + 1 < totalPages;
+        c.FillRect(this.prevBtnX, btnY, this.prevBtnW, btnH, t.bgPrimary);
+        c.DrawRect(this.prevBtnX, btnY, this.prevBtnW, btnH, t.borderSecondary, 1);
+        c.DrawTextCentered(this.prevBtnX, btnY, this.prevBtnW, btnH, "上一页",
+            canPrev ? t.textPrimary : t.textDisabled, sfont);
+        c.FillRect(this.nextBtnX, btnY, this.nextBtnW, btnH, t.bgPrimary);
+        c.DrawRect(this.nextBtnX, btnY, this.nextBtnW, btnH, t.borderSecondary, 1);
+        c.DrawTextCentered(this.nextBtnX, btnY, this.nextBtnW, btnH, "下一页",
+            canNext ? t.textPrimary : t.textDisabled, sfont);
+        c.FillRect(this.zoomBtnX, btnY, this.zoomBtnW, btnH, t.bgPrimary);
+        c.DrawRect(this.zoomBtnX, btnY, this.zoomBtnW, btnH, t.borderSecondary, 1);
+        c.DrawTextCentered(this.zoomBtnX, btnY, this.zoomBtnW, btnH, zoomText,
             t.textSecondary, sfont);
     }
 
-    // ---- 指针（菜单外点击关闭；正文点选定位光标）----
+    // ---- 指针（菜单外点击关闭；状态栏翻页/缩放按钮；多页正文点选）----
 
     public override void OnPointerDown(RoutedEventArgs e) {
         if (e == null || e.handled) { return; }
@@ -837,10 +1487,27 @@ public class DocShell : Control {
             app.RequestRedraw();
             return;
         }
-        // 正文点选 = 定位光标（Shift+点 = 扩选）。右键留给浮层/菜单。
         bool right = false;
         if (app != null) { right = app.window.EventButton() == 1; }
         if (!right) {
+            // 状态栏翻页 / 缩放按钮命中。
+            if (e.y >= this.statusBarY && e.y < this.statusBarY + this.statusH) {
+                if (e.x >= this.prevBtnX && e.x < this.prevBtnX + this.prevBtnW) {
+                    this.RunCommand(DocCmd.ViewPrevPage);
+                    e.Handle();
+                    return;
+                }
+                if (e.x >= this.nextBtnX && e.x < this.nextBtnX + this.nextBtnW) {
+                    this.RunCommand(DocCmd.ViewNextPage);
+                    e.Handle();
+                    return;
+                }
+                if (e.x >= this.zoomBtnX && e.x < this.zoomBtnX + this.zoomBtnW) {
+                    this.RunCommand(ShellCmd.ViewZoom);
+                    e.Handle();
+                    return;
+                }
+            }
             bool shift = Modifiers.HasShift(e.modifiers);
             if (this.PlaceCaretAt(e.x, e.y, shift)) {
                 e.Handle();
@@ -854,23 +1521,72 @@ public class DocShell : Control {
         e.Handle();
     }
 
-    // 页面坐标 → 光标位置（命中页面内返回 true）。模型码点 ↔ 布局码点
-    // 经 edit 换算（段内软换行占位只存在于布局空间）。
+    // 滚轮：Ctrl+滚轮 = 缩放；普通滚轮 = 纵向滚动多页并同步当前页。
+    public override void OnWheel(RoutedEventArgs e) {
+        if (e == null || e.handled) { return; }
+        App app = this.App;
+        if (Modifiers.HasCtrl(e.modifiers)) {
+            if (e.delta > 0) { this.RunCommand(ShellCmd.ViewZoomIn); }
+            else if (e.delta < 0) { this.RunCommand(ShellCmd.ViewZoomOut); }
+            e.Handle();
+            return;
+        }
+        if (this.maxScrollY > 0) {
+            int dy = e.delta;
+            if (dy > 0 && dy < 24) { dy = 48; }
+            else if (dy < 0 && dy > 0 - 24) { dy = 0 - 48; }
+            this.view.scrollY = this.view.scrollY - dy;
+            if (this.view.scrollY < 0) { this.view.scrollY = 0; }
+            if (this.view.scrollY > this.maxScrollY) { this.view.scrollY = this.maxScrollY; }
+            this.SyncCurrentPageFromScroll();
+            e.Handle();
+            if (app != null) { app.RequestRedraw(); }
+        }
+    }
+
+    // 页面坐标 → 光标位置（遍历全部页命中；模型码点 ↔ 布局码点经 edit 换算）。
     public bool PlaceCaretAt(int px, int py, bool extend) {
         if (this.edit == null || this.caretMap.LineCount() == 0) { return false; }
         if (px < this.pageX || px >= this.pageX + this.pageW) { return false; }
-        if (py < this.pageY || py >= this.pageY + this.pageH) { return false; }
         int font = this.layoutFont;
         if (font < 6) { font = 6; }
         double fitScale = font / (double)DocShell.BASE_FONT;
         int mL = Units.RoundHalfUp(this.marginLNat * fitScale);
         int mT = Units.RoundHalfUp(this.marginTNat * fitScale);
-        double bx = px - (this.pageX + mL);
-        double by = py - (this.pageY + mT);
-        return this.PlaceCaretInBox(bx, by, extend);
+        int count = this.pages.Count > 0 ? this.pages.Count : 1;
+        for (int p = 0; p < count; p = p + 1) {
+            int py0 = this.PageTopY(p);
+            if (py >= py0 && py < py0 + this.pageH) {
+                double bx = px - (this.pageX + mL);
+                double by = py - (py0 + mT);
+                return this.PlaceCaretOnPage(p, bx, by, extend);
+            }
+        }
+        return false;
     }
 
-    // 排版盒内坐标 → 光标位置（命中返回 true；无窗口可测）。
+    // 指定页排版盒内坐标 → 光标位置（命中返回 true；同步当前页）。
+    public bool PlaceCaretOnPage(int pageIndex, double bx, double by, bool extend) {
+        if (this.edit == null || this.caretMap.LineCount() == 0) { return false; }
+        int[] hit = this.caretMap.HitTestOnPage(pageIndex, bx, by);
+        if (hit[0] < 0) { return false; }
+        int para = hit[0];
+        int modelCp = this.edit.ModelCpOf(para, hit[1]);
+        if (extend) {
+            this.edit.ExtendSelectionTo(para, modelCp);
+        } else {
+            this.edit.SetCaret(para, modelCp);
+            this.edit.hasSelection = false;
+        }
+        this.view.GoToPage(pageIndex);
+        if (pageIndex >= 0 && pageIndex < this.pages.Count) {
+            this.pageLines = this.pages[pageIndex].lines;
+        }
+        this.caretPrefX = this.CaretBoxX();
+        return true;
+    }
+
+    // 排版盒内坐标 → 光标位置（兼容单页盒坐标调用；无窗口可测）。
     public bool PlaceCaretInBox(double bx, double by, bool extend) {
         if (this.edit == null || this.caretMap.LineCount() == 0) { return false; }
         int[] hit = this.caretMap.HitTest(bx, by);
@@ -922,27 +1638,77 @@ public class DocShell : Control {
 
     // 编辑键位。返回是否消费。
     bool HandleEditKey(int kc, bool ctrl, bool shift) {
+        if (kc == 27) {
+            if (this.findPanel.visible || this.pagePanel.visible
+                || this.filePanel.visible) {
+                this.HidePanels();
+                return true;
+            }
+            return false;
+        }
         if (ctrl) {
             if (kc == 90) { this.RunCommand(ShellCmd.EditUndo); return true; }
             if (kc == 89) { this.RunCommand(ShellCmd.EditRedo); return true; }
             if (kc == 67) { this.RunCommand(ShellCmd.EditCopy); return true; }
             if (kc == 88) { this.RunCommand(ShellCmd.EditCut); return true; }
             if (kc == 86) { this.RunCommand(ShellCmd.EditPaste); return true; }
+            if (kc == 70) { this.RunCommand(ShellCmd.EditFindReplace); return true; }
+            if (kc == 72) { this.ShowFindDialog(true); return true; }
             if (kc == 66) { this.RunCommand(DocCmd.FormatBold); return true; }
             if (kc == 73) { this.RunCommand(DocCmd.FormatItalic); return true; }
             if (kc == 85) { this.RunCommand(DocCmd.FormatUnderline); return true; }
             if (kc == 65) { this.edit.SelectAll(); return true; }
             if (kc == 83) { this.RunCommand(ShellCmd.FileSave); return true; }
-            if (kc == 36) { this.edit.MoveToDocStart(); this.edit.hasSelection = false; return true; }
-            if (kc == 35) { this.edit.MoveToDocEnd(); this.edit.hasSelection = false; return true; }
-            if (kc == 37) { return this.edit.MoveCaretHorizontal(0, shift); }
-            if (kc == 39) { return this.edit.MoveCaretHorizontal(1, shift); }
+            if (kc == 13) { this.RunCommand(DocCmd.LayoutPageBreak); return true; }
+            if (kc == 187 || kc == 61) { this.RunCommand(ShellCmd.ViewZoomIn); return true; }
+            if (kc == 189 || kc == 173) { this.RunCommand(ShellCmd.ViewZoomOut); return true; }
+            if (kc == 48) { this.RunCommand(ShellCmd.ViewZoom100); return true; }
+            if (kc == 36) {
+                this.edit.MoveToDocStart();
+                this.edit.hasSelection = false;
+                this.EnsureCaretVisible();
+                return true;
+            }
+            if (kc == 35) {
+                this.edit.MoveToDocEnd();
+                this.edit.hasSelection = false;
+                this.EnsureCaretVisible();
+                return true;
+            }
+            if (kc == 37) {
+                bool ok = this.edit.MoveCaretHorizontal(0, shift);
+                if (ok) { this.EnsureCaretVisible(); }
+                return ok;
+            }
+            if (kc == 39) {
+                bool ok = this.edit.MoveCaretHorizontal(1, shift);
+                if (ok) { this.EnsureCaretVisible(); }
+                return ok;
+            }
             return false;
         }
-        if (kc == 37) { return this.edit.MoveCaretHorizontal(0, shift); }
-        if (kc == 39) { return this.edit.MoveCaretHorizontal(1, shift); }
-        if (kc == 38) { return this.MoveCaretVertical(0 - 1, shift); }
-        if (kc == 40) { return this.MoveCaretVertical(1, shift); }
+        if (kc == 33) { this.FlipPage(0 - 1); return true; }
+        if (kc == 34) { this.FlipPage(1); return true; }
+        if (kc == 37) {
+            bool ok = this.edit.MoveCaretHorizontal(0, shift);
+            if (ok) { this.EnsureCaretVisible(); }
+            return ok;
+        }
+        if (kc == 39) {
+            bool ok = this.edit.MoveCaretHorizontal(1, shift);
+            if (ok) { this.EnsureCaretVisible(); }
+            return ok;
+        }
+        if (kc == 38) {
+            bool ok = this.MoveCaretVertical(0 - 1, shift);
+            if (ok) { this.EnsureCaretVisible(); }
+            return ok;
+        }
+        if (kc == 40) {
+            bool ok = this.MoveCaretVertical(1, shift);
+            if (ok) { this.EnsureCaretVisible(); }
+            return ok;
+        }
         if (kc == 36) { return this.MoveCaretLineEdge(0, shift); }
         if (kc == 35) { return this.MoveCaretLineEdge(1, shift); }
         if (kc == 8) { this.ApplyEdit(this.edit.Backspace()); return true; }
@@ -1012,9 +1778,10 @@ public class DocShell : Control {
         this.AfterEdit();
     }
 
-    // 编辑后：重排 + 重绘（状态栏字数随之更新）。
+    // 编辑后：重排 + 光标入视 + 重绘（状态栏字数/页码随之更新）。
     public void AfterEdit() {
         this.RecomputeLayout(this.layoutFont);
+        this.EnsureCaretVisible();
         App app = this.App;
         if (app != null) { app.RequestRedraw(); }
     }
@@ -1025,10 +1792,9 @@ public class DocShell : Control {
         return true;
     }
 
-    // ---- W12 绘制：选区高亮 + 光标 ----
+    // ---- W12/W12f 绘制：选区高亮 + 光标（按页渲染）----
 
-    // 选区高亮（逐行矩形；只画第一页——v1 只渲染第一页）。
-    void PaintSelection(Canvas c, int mL, int mT) {
+    void PaintSelectionOnPage(Canvas c, int pageIdx, int py, int mL, int mT) {
         if (this.edit == null || this.edit.SelEmpty()) { return; }
         int[] sp = new int[1];
         int[] sc = new int[1];
@@ -1039,7 +1805,7 @@ public class DocShell : Control {
         int lep = this.edit.LayoutCpOf(ep[0], ec[0]);
         for (int i = 0; i < this.caretMap.LineCount(); i = i + 1) {
             LayoutLine ln = this.caretMap.lines[i];
-            if (ln.pageIndex != 0) { continue; }
+            if (ln.pageIndex != pageIdx) { continue; }
             int para = ln.paragraphIndex;
             if (para < sp[0] || para > ep[0]) { continue; }
             int lineFrom = this.caretMap.CpOfByteInPara(para, ln.byteStart);
@@ -1059,7 +1825,7 @@ public class DocShell : Control {
             int rx = this.pageX + mL + Units.RoundHalfUp(x0);
             int rw = Units.RoundHalfUp(x1 - x0);
             if (rw < 1) { rw = 1; }
-            int ry = this.pageY + mT + Units.RoundHalfUp(ln.baselineY)
+            int ry = py + mT + Units.RoundHalfUp(ln.baselineY)
                 - Units.RoundHalfUp(this.caretMap.ascent);
             int rh = Units.RoundHalfUp(this.caretMap.ascent + this.caretMap.descent);
             if (rh < 1) { rh = 1; }
@@ -1067,8 +1833,9 @@ public class DocShell : Control {
         }
     }
 
-    // 光标竖线（持焦时画；并把 IME 组合窗放到光标处）。
-    void PaintCaret(Canvas c, int mL, int mT, int ascent, int font) {
+    // 光标竖线（持焦且位于 pageIdx 页时画；并把 IME 组合窗放到光标处）。
+    void PaintCaretOnPage(Canvas c, int pageIdx, int py, int mL, int mT,
+        int ascent, int font) {
         if (this.edit == null) { return; }
         App app = this.App;
         if (app == null || !this.IsFocused(app)) { return; }
@@ -1077,10 +1844,10 @@ public class DocShell : Control {
         int line = this.caretMap.LineOfCaret(para, lcp);
         if (line < 0) { return; }
         LayoutLine ln = this.caretMap.lines[line];
-        if (ln.pageIndex != 0) { return; }    // v1 只渲染第一页
+        if (ln.pageIndex != pageIdx) { return; }
         double x = this.caretMap.CaretX(line, para, lcp);
         int cx = this.pageX + mL + Units.RoundHalfUp(x);
-        int cy = this.pageY + mT + Units.RoundHalfUp(ln.baselineY) - ascent;
+        int cy = py + mT + Units.RoundHalfUp(ln.baselineY) - ascent;
         int ch = Units.RoundHalfUp(this.caretMap.ascent + this.caretMap.descent);
         if (ch < 4) { ch = 4; }
         c.DrawLine(cx, cy, cx, cy + ch, this.colCaret, 1);
@@ -1092,10 +1859,219 @@ public class DocShell : Control {
         }
     }
 
+    // ---- W12f：翻页 / 滚动同步 / 浮层互斥 ----
+
+    public void HidePanels() {
+        this.filePanel.visible = false;
+        this.findPanel.visible = false;
+        this.pagePanel.visible = false;
+    }
+
+    public void OnOverlayClosed() {
+        App app = this.App;
+        if (app != null) {
+            this.Focus(app);
+            app.RequestRedraw();
+        }
+    }
+
+    // 按当前滚动位置同步最可见页为 currentPage。
+    public void SyncCurrentPageFromScroll() {
+        int count = this.pages.Count > 0 ? this.pages.Count : 1;
+        if (count <= 1 || this.pageH <= 0) {
+            this.view.GoToPage(0);
+            return;
+        }
+        int midY = this.bodyY + this.bodyH / 2;
+        int bestP = 0;
+        int bestDist = 1000000000;
+        for (int p = 0; p < count; p = p + 1) {
+            int py = this.PageTopY(p);
+            int pMid = py + this.pageH / 2;
+            int d = pMid - midY;
+            if (d < 0) { d = 0 - d; }
+            if (d < bestDist) {
+                bestDist = d;
+                bestP = p;
+            }
+        }
+        this.view.GoToPage(bestP);
+        if (bestP >= 0 && bestP < this.pages.Count) {
+            this.pageLines = this.pages[bestP].lines;
+        }
+    }
+
+    // 跳转到指定页（更新滚动与光标到该页首行）。
+    public bool GoToPage(int pageIndex) {
+        bool moved = this.view.GoToPage(pageIndex);
+        this.ScrollToPage(this.view.currentPage);
+        int p = this.view.currentPage;
+        if (this.edit != null) {
+            int firstLine = this.caretMap.FirstLineOfPage(p);
+            if (firstLine >= 0) {
+                LayoutLine ln = this.caretMap.lines[firstLine];
+                int lcp = this.caretMap.CpOfByteInPara(ln.paragraphIndex, ln.byteStart);
+                int mcp = this.edit.ModelCpOf(ln.paragraphIndex, lcp);
+                this.edit.SetCaret(ln.paragraphIndex, mcp);
+                this.edit.hasSelection = false;
+            }
+        }
+        this.statusText = "第 " + (p + 1).ToString() + " / "
+            + this.view.pageCount.ToString() + " 页";
+        return moved;
+    }
+
+    public bool FlipPage(int delta) {
+        return this.GoToPage(this.view.currentPage + delta);
+    }
+
+    // 把指定页滚入视口顶部（不改光标——由调用方或按钮各自决定）。
+    public void ScrollToPage(int pageIndex) {
+        int p = pageIndex;
+        if (p < 0) { p = 0; }
+        int count = this.pages.Count > 0 ? this.pages.Count : 1;
+        if (p >= count) { p = count - 1; }
+        if (p >= 0 && p < this.pages.Count) {
+            this.pageLines = this.pages[p].lines;
+        }
+        if (this.maxScrollY > 0) {
+            int sy = p * (this.pageH + this.pageGap);
+            if (sy < 0) { sy = 0; }
+            if (sy > this.maxScrollY) { sy = this.maxScrollY; }
+            this.view.scrollY = sy;
+        }
+    }
+
+    // 确保光标所在页和行处于可视区。
+    public void EnsureCaretVisible() {
+        if (this.edit == null || this.caretMap.LineCount() == 0) { return; }
+        int para = this.edit.caretPara;
+        int lcp = this.edit.LayoutCpOf(para, this.edit.caretCp);
+        int line = this.caretMap.LineOfCaret(para, lcp);
+        if (line < 0) { return; }
+        LayoutLine ln = this.caretMap.lines[line];
+        int pg = ln.pageIndex;
+        if (pg >= 0 && pg < this.view.pageCount) {
+            this.view.GoToPage(pg);
+            if (pg < this.pages.Count) { this.pageLines = this.pages[pg].lines; }
+        }
+        if (this.maxScrollY <= 0 || this.bodyH <= 0) { return; }
+        int font = this.layoutFont > 0 ? this.layoutFont : DocShell.BASE_FONT;
+        double fitScale = font / (double)DocShell.BASE_FONT;
+        int mT = Units.RoundHalfUp(this.marginTNat * fitScale);
+        int ascent = Canvas.FontAscent(font);
+        int lineTop = this.PageTopY(pg) + mT + Units.RoundHalfUp(ln.baselineY) - ascent;
+        int lineBot = lineTop + Units.RoundHalfUp(this.caretMap.ascent + this.caretMap.descent);
+        int pad = 12;
+        if (lineTop < this.bodyY + pad) {
+            this.view.scrollY = this.view.scrollY - (this.bodyY + pad - lineTop);
+        } else if (lineBot > this.bodyY + this.bodyH - pad) {
+            this.view.scrollY = this.view.scrollY + (lineBot - (this.bodyY + this.bodyH - pad));
+        }
+        if (this.view.scrollY < 0) { this.view.scrollY = 0; }
+        if (this.view.scrollY > this.maxScrollY) { this.view.scrollY = this.maxScrollY; }
+    }
+
+    // ---- W12f：查找替换 / 页面设置交互入口 ----
+
+    public void ShowFindDialog(bool focusReplace) {
+        this.HidePanels();
+        if (this.edit != null && !this.edit.SelEmpty()) {
+            string sel = this.edit.SelectedText();
+            if (sel != "" && sel.IndexOf("\n") < 0) {
+                this.findPanel.searchInput.SetText(sel);
+            }
+        }
+        this.findPanel.Open(focusReplace);
+        App app = this.App;
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+    public void FindNextAction() {
+        string q = this.findPanel.searchInput.GetText();
+        if (q == null || q == "") {
+            this.statusText = "请输入查找内容";
+            return;
+        }
+        if (this.edit != null && this.edit.FindNext(q, this.findPanel.matchCase)) {
+            this.EnsureCaretVisible();
+            this.statusText = "已定位匹配项";
+        } else {
+            this.statusText = "未找到 \"" + q + "\"";
+        }
+        App app = this.App;
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+    public void ReplaceOneAction() {
+        string q = this.findPanel.searchInput.GetText();
+        string rep = this.findPanel.replaceInput.GetText();
+        if (q == null || q == "") {
+            this.statusText = "请输入查找内容";
+            return;
+        }
+        if (this.edit == null) { return; }
+        int rc = this.edit.ReplaceOne(q, rep, this.findPanel.matchCase);
+        if (rc == 2) {
+            this.AfterEdit();
+            this.statusText = "已替换当前项";
+        } else if (rc == 1) {
+            this.EnsureCaretVisible();
+            this.statusText = "已选中匹配项（再次点击替换）";
+        } else {
+            this.statusText = "未找到 \"" + q + "\"";
+        }
+        App app = this.App;
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+    public void ReplaceAllAction() {
+        string q = this.findPanel.searchInput.GetText();
+        string rep = this.findPanel.replaceInput.GetText();
+        if (q == null || q == "") {
+            this.statusText = "请输入查找内容";
+            return;
+        }
+        if (this.edit == null) { return; }
+        int n = this.edit.ReplaceAll(q, rep, this.findPanel.matchCase);
+        if (n > 0) {
+            this.AfterEdit();
+            this.statusText = "已全部替换 " + n.ToString() + " 处";
+        } else {
+            this.statusText = "未找到 \"" + q + "\"";
+        }
+        App app = this.App;
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+    public void ShowPageSetupDialog() {
+        this.HidePanels();
+        if (this.state != null && this.state.doc != null) {
+            this.pagePanel.OpenFrom(this.state.doc.page);
+        }
+        App app = this.App;
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+    public bool ApplyPageSetup(int pageW, int pageH, string orient,
+        int mTop, int mBottom, int mLeft, int mRight) {
+        if (this.edit == null) { return false; }
+        if (!this.edit.ApplyPageSetup(pageW, pageH, orient,
+            mTop, mBottom, mLeft, mRight)) {
+            return false;
+        }
+        this.RecomputeLayout(this.layoutFont);
+        this.EnsureCaretVisible();
+        this.statusText = "已更新页面设置";
+        App app = this.App;
+        if (app != null) { app.RequestRedraw(); }
+        return true;
+    }
+
     // ---- 命令分发（壳层 Gui 胶水，语义全在 DocCommander）----
 
     // 菜单/工具栏统一入口：headless 分发 + 状态栏反馈 + 换档/退出胶水
-    // + W8 文件选择器浮层（overlay=4 打开 / 5 另存为）。
+    // + 浮层路由（overlay=1/2 查找替换，4/5 文件选择器，7 页面设置，11/12 翻页）。
     public void RunCommand(string id) {
         if (id == ShellCmd.EditPaste) {
             this.commands.clipboardIn = this.ReadClipboard();
@@ -1106,15 +2082,29 @@ public class DocShell : Control {
             this.WriteClipboard(r.clipboardOut);
         }
         if (r.status != null && r.status != "") { this.statusText = r.status; }
-        if (r.rebindNew) { this.RebindDocument(); }
-        if (r.changed) { this.RecomputeLayout(this.layoutFont); }
+        if (r.rebindNew) {
+            this.view.GoToPage(0);
+            this.view.scrollX = 0;
+            this.view.scrollY = 0;
+            this.RebindDocument();
+        }
+        if (r.changed) {
+            this.RecomputeLayout(this.layoutFont);
+            this.EnsureCaretVisible();
+        }
         if (r.exit) {
             this.pendingExit = true;
             App appExit = this.App;
             if (appExit != null) { appExit.RequestClose(); }
         }
-        if (r.overlay == 4) { this.ShowFilePicker(false); }
+        if (r.overlay == 1) { this.ShowFindDialog(false); }
+        else if (r.overlay == 2) { this.ShowFindDialog(true); }
+        else if (r.overlay == 4) { this.ShowFilePicker(false); }
         else if (r.overlay == 5) { this.ShowFilePicker(true); }
+        else if (r.overlay == 7) { this.ShowPageSetupDialog(); }
+        else if (r.overlay == 11 || r.overlay == 12) {
+            this.ScrollToPage(this.view.currentPage);
+        }
         App app = this.App;
         if (app != null) { app.RequestRedraw(); }
     }
@@ -1148,6 +2138,7 @@ public class DocShell : Control {
     // 打开浮层：docx 过滤；默认目录 = 当前文档所在目录（新建/无路径 = 工作
     // 目录）；保存模式种子名 = 当前文件名或 untitled.docx。
     public void ShowFilePicker(bool saveMode) {
+        this.HidePanels();
         string seedDir = FilePickerModel.DefaultDirFor(this.state.filePath);
         string seedName = "";
         if (saveMode) {
@@ -1186,7 +2177,6 @@ public class DocShell : Control {
 
     // 选择器取消/关闭（relay）。
     public void OnFilePickerClosed() {
-        App app = this.App;
-        if (app != null) { app.RequestRedraw(); }
+        this.OnOverlayClosed();
     }
 }

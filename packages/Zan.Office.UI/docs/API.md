@@ -440,15 +440,19 @@ void   RunCommand(string id)       // 菜单/工具栏统一入口 → DocComman
 | 文件(F) | 另存为 | file.saveas | 已接 | 派生"<原名>-副本.docx"（选择器 W8） |
 | 文件(F) | 退出 | file.exit | 已接 | `pendingExit` + `app.RequestClose()` |
 | 开始(H) | 粘贴/剪切/复制（Ctrl+V/X/C） | edit.paste/cut/copy | 已接 | `DocEditModel.PasteText/CutText/CopyText`（选区文本经 `clipboardOut` 交宿主写系统剪贴板；纯文本，富文本缺口同表格） |
+| 开始(H) | 查找和替换（Ctrl+F） | edit.findreplace | 已接（W12f） | `DocFindPanel`（overlay=1）+ `DocEditModel.FindNext/ReplaceOne/ReplaceAll`（大小写开关、保留 run 格式、全部替换一次撤销） |
 | 开始(H) | 加粗/斜体/下划线（Ctrl+B/I/U） | doc.format.bold/italic/underline | 已接 | `DocEditModel.ToggleBold/Italic/Underline`（有选区 = 直接改 run 格式，再按一次取消；无选区 = 设待输入格式，新输入继承） |
 | 开始(H) | 样式 | doc.home.style | **占位** | 样式应用模型未建（TODO） |
 | 插入(I) | 图片/表格/页码 | doc.insert.picture/table/pagenum | **占位** | 插入命令层未建（TODO） |
-| 布局(L) | 页边距/纸张方向/分页符 | doc.layout.margin/orient/pagebreak | **占位** | 页面设置编辑未建（TODO） |
+| 布局(L) | 页边距/页面设置... | doc.layout.margin/pagesetup | 已接（W12f） | `DocPageSetupPanel`（overlay=7）+ `DocEditModel.ApplyPageSetup`（A4/A3/Letter、横纵向、边距预设/mm 校验、一次撤销） |
+| 布局(L) | 纸张方向 | doc.layout.orient | 已接（W12f） | `DocEditModel.ToggleOrientation`（纵向 ↔ 横向，一次撤销） |
+| 布局(L) | 分页符（Ctrl+Enter） | doc.layout.pagebreak | 已接（W12f） | `DocEditModel.InsertPageBreak`（劈段 + `pageBreakBefore=On`，一次撤销） |
 | 引用(R) | 目录/脚注 | doc.ref.toc/footnote | **占位** | 引用功能未建（TODO） |
 | 审阅(U) | 拼写检查 | doc.review.spelling | **占位** | 拼写引擎未建（TODO） |
 | 审阅(U) | 字数统计 | doc.review.wordcount | 已接 | `DocPipeline.CountChars`（非空白码点）→ 状态栏反馈 |
-| 视图(V) | 页面视图 | doc.view.pageview | **占位** | 视图切换 v1 只有页面视图（TODO：Web 版式/阅读版式） |
-| 视图(V) | 缩放 | view.zoom | **占位** | 缩放模型未建（与表格同口径 TODO） |
+| 视图(V) | 页面视图（适应页宽） | doc.view.pageview | 已接（W12f） | `DocViewModel.ZoomFit`（<=100% 自适应页宽） |
+| 视图(V) | 上一页/下一页（PageUp/Down） | doc.view.prevpage/nextpage | 已接（W12f） | `DocViewModel.PrevPage/NextPage` + `DocShell.ScrollToPage`（overlay=11/12） |
+| 视图(V) | 放大/缩小/100%/缩放 | view.zoomin/zoomout/zoom100/zoom | 已接（W12f） | `DocViewModel` 缩放档位（50..400% / 适应页宽）+ 重排 + 滚轮/状态栏联动 |
 | 工具栏 | 新建/打开/保存 | file.new/open/save | 已接/已接/已接 | 同菜单（W8 起打开走文件选择器浮层） |
 | 工具栏 | 撤销/重做 | edit.undo/redo | 已接 | `DocEditModel.Undo/Redo`（快照式撤销域：一个编辑动作一个快照；连续键入合并为一个撤销单位） |
 | 工具栏 | 加粗/斜体/下划线 | doc.format.* | 已接 | 同开始菜单 |
@@ -681,11 +685,14 @@ Slide  ViewSlide()                    // 当前渲染页（放映态=放映页�
     （字号/颜色/高亮）v1 不渲染（整段统一墨色 16px，样式语义已在 DocStyles
     备好）；run 级分页符（DocBreakKind.Page）未拆段（ParaText 落 '\n'，页数
     提示为近似值）；jc=distribute 按 Left 近似（TextLayout v1 边界同源）。
-  - **多页只渲染第一页**：排版事实覆盖全部页（页数提示准确），但页面画布与
-    光标/选区高亮只画第一页——翻页/滚动 v1 未建（光标在第二页时正文区不画
-    光标线）。
+  - **多页渲染、翻页与缩放（W12f 已接）**：全文档多页纵向堆叠绘制（视口裁剪 +
+    纵向滚动条），`DocCaretMap.HitTestOnPage/LineAtYOnPage/FirstLineOfPage`
+    支持跨页精确点选与每页独立选区/光标绘制；支持 `PageUp/PageDown`、状态栏按钮与
+    菜单翻页、Ctrl+滚轮 / Ctrl+=/-/0 / 适应页宽缩放（50..400%）、`DocFindPanel`
+    查找替换浮层（保留 run 格式）、`DocPageSetupPanel` 页面设置浮层及 `Ctrl+Enter`
+    分页符（`pageBreakBefore=On`）。
   - 页面 fit：页像素口径超窗等比缩小且字号随 fit 重排（resize 触发一次
-    TextLayout 重排；缩放倍率 v1 无用户入口）。
+    TextLayout 重排；W12f 起可在「适应页宽」与 50..400% 缩放档位间切换）。
   - **演示窗体（PresShell）形状描边渲染**：roundRect/任意 prstGeom 都按矩形
     描边（v1 无 prst 路径表）；椭圆 = 48 段折线近似（Canvas 无椭圆原语）；
     线 = 左上→右下对角（flipH/flipV/rot 未建模——Pptx 边界同源）；形状

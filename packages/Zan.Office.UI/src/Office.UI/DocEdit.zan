@@ -58,13 +58,20 @@ public class DocParaState {
     }
 }
 
-// 文档快照（块序列：段落快照 + 表格引用）。
+// 文档快照（块序列：段落快照 + 表格引用 + 页面设置）。
 public class DocSnapshot {
     public List<DocParaState> paras;
     public List<DocBlock> tables;     // 与 paras 交错的位置由 blocks 序还原
     public List<bool> isTable;
     public int caretPara;
     public int caretCp;
+    public int pageW;
+    public int pageH;
+    public string orient;
+    public int marginTop;
+    public int marginBottom;
+    public int marginLeft;
+    public int marginRight;
 
     public DocSnapshot() {
         this.paras = new List<DocParaState>();
@@ -72,6 +79,13 @@ public class DocSnapshot {
         this.isTable = new List<bool>();
         this.caretPara = 0;
         this.caretCp = 0;
+        this.pageW = 11906;
+        this.pageH = 16838;
+        this.orient = "";
+        this.marginTop = 1440;
+        this.marginBottom = 1440;
+        this.marginLeft = 1800;
+        this.marginRight = 1800;
     }
 }
 
@@ -467,6 +481,13 @@ public class DocEditModel {
         }
         s.caretPara = this.caretPara;
         s.caretCp = this.caretCp;
+        s.pageW = this.doc.page.pageW;
+        s.pageH = this.doc.page.pageH;
+        s.orient = this.doc.page.orient;
+        s.marginTop = this.doc.page.marginTop;
+        s.marginBottom = this.doc.page.marginBottom;
+        s.marginLeft = this.doc.page.marginLeft;
+        s.marginRight = this.doc.page.marginRight;
         return s;
     }
 
@@ -491,6 +512,13 @@ public class DocEditModel {
                 this.doc.blocks.Add(p);
             }
         }
+        this.doc.page.pageW = s.pageW;
+        this.doc.page.pageH = s.pageH;
+        this.doc.page.orient = s.orient;
+        this.doc.page.marginTop = s.marginTop;
+        this.doc.page.marginBottom = s.marginBottom;
+        this.doc.page.marginLeft = s.marginLeft;
+        this.doc.page.marginRight = s.marginRight;
         this.SetCaret(s.caretPara, s.caretCp);
         this.hasSelection = false;
         this.dirty = true;
@@ -995,6 +1023,204 @@ public class DocEditModel {
         return true;
     }
 
+    // ---- W12f：分页符 / 查找替换 / 页面设置 ----
+
+    // 在光标处插入分页符（劈段并在新段置 pageBreakBefore = On；一次撤销）。
+    public bool InsertPageBreak() {
+        if (!this.SplitParagraph()) { return false; }
+        DocParagraph np = this.ParaAt(this.caretPara);
+        if (np != null) {
+            np.paraFormat.pageBreakBefore = DocTriState.On;
+        }
+        this.lastAction = "pagebreak";
+        return true;
+    }
+
+    // 应用页面设置（twip；一次撤销，保留页眉脚原文 extraHead/extraTail）。
+    public bool ApplyPageSetup(int pageW, int pageH, string orient,
+        int mTop, int mBottom, int mLeft, int mRight) {
+        if (pageW < 1440 || pageH < 1440) { return false; }
+        if (mTop < 0 || mBottom < 0 || mLeft < 0 || mRight < 0) { return false; }
+        if (pageW - mLeft - mRight < 720) { return false; }
+        if (pageH - mTop - mBottom < 720) { return false; }
+        this.PushUndo();
+        this.doc.page.pageW = pageW;
+        this.doc.page.pageH = pageH;
+        this.doc.page.orient = orient == null ? "" : orient;
+        this.doc.page.marginTop = mTop;
+        this.doc.page.marginBottom = mBottom;
+        this.doc.page.marginLeft = mLeft;
+        this.doc.page.marginRight = mRight;
+        this.dirty = true;
+        this.lastAction = "pagesetup";
+        return true;
+    }
+
+    // 切换纸张方向（纵向 ↔ 横向；一次撤销）。
+    public bool ToggleOrientation() {
+        DocPageSetup pg = this.doc.page;
+        int nw = pg.pageH;
+        int nh = pg.pageW;
+        string ori = nw > nh ? "landscape" : "portrait";
+        return this.ApplyPageSetup(nw, nh, ori, pg.marginTop, pg.marginBottom,
+            pg.marginLeft, pg.marginRight);
+    }
+
+    // UTF-8 安全的 ASCII 小写化（仅转 A..Z → a..z，字节长与码点下标完全不变）。
+    static string AsciiLower(string s) {
+        if (s == null || s.Length == 0) { return ""; }
+        byte[] b = new byte[s.Length];
+        bool changed = false;
+        for (int i = 0; i < s.Length; i = i + 1) {
+            byte ch = s[i];
+            if (ch >= 65 && ch <= 90) {
+                b[i] = (byte)(ch + 32);
+                changed = true;
+            } else {
+                b[i] = ch;
+            }
+        }
+        if (!changed) { return s; }
+        return b.ToStr(0, s.Length);
+    }
+
+    static bool StrEqual(string a, string b, bool matchCase) {
+        if (a == null) { a = ""; }
+        if (b == null) { b = ""; }
+        if (matchCase) { return a == b; }
+        return DocEditModel.AsciiLower(a) == DocEditModel.AsciiLower(b);
+    }
+
+    // 在段文本从 startCp 起查 query；找到返回起始码点下标，否则 -1。
+    static int FindInParaText(string paraText, string query, int startCp, bool matchCase) {
+        if (paraText == null || query == null || query.Length == 0) { return 0 - 1; }
+        int totalCp = DocCp.CpLen(paraText);
+        if (startCp < 0) { startCp = 0; }
+        if (startCp > totalCp) { return 0 - 1; }
+        int startByte = DocCp.CpToByte(paraText, startCp);
+        string hay = matchCase ? paraText : DocEditModel.AsciiLower(paraText);
+        string needle = matchCase ? query : DocEditModel.AsciiLower(query);
+        int idx = hay.IndexOf(needle, startByte);
+        if (idx < 0) { return 0 - 1; }
+        return DocCp.CpLen(paraText.Substring(0, idx));
+    }
+
+    // 查找下一个（从选区终点/光标起向后，未命中则从文首回绕；命中则选中返回 true）。
+    public bool FindNext(string query, bool matchCase) {
+        if (query == null || query.Length == 0) { return false; }
+        int pc = this.ParaCount();
+        if (pc == 0) { return false; }
+        int qCpLen = DocCp.CpLen(query);
+        int startPara = this.caretPara;
+        int startCp = this.caretCp;
+        if (!this.SelEmpty()) {
+            int[] se = this.SelEnd();
+            startPara = se[0];
+            startCp = se[1];
+        }
+        if (startPara < 0 || startPara >= pc) {
+            startPara = 0;
+            startCp = 0;
+        }
+        for (int p = startPara; p < pc; p = p + 1) {
+            int sc = (p == startPara) ? startCp : 0;
+            int hit = DocEditModel.FindInParaText(this.ParaText(p), query, sc, matchCase);
+            if (hit >= 0) {
+                this.SetSelection(p, hit, p, hit + qCpLen);
+                return true;
+            }
+        }
+        // 回绕到文首（包含 startPara 从 0 起，支持原地唯一命中再找）。
+        for (int p = 0; p <= startPara; p = p + 1) {
+            int hit = DocEditModel.FindInParaText(this.ParaText(p), query, 0, matchCase);
+            if (hit >= 0) {
+                this.SetSelection(p, hit, p, hit + qCpLen);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // 替换当前选区（仅当单段选区与 query 匹配时替换并跳下一处）→
+    // 返回 0=全文无匹配，1=已选中下一处（未替换），2=已替换当前处并尝试跳下一处。
+    public int ReplaceOne(string query, string replacement, bool matchCase) {
+        if (query == null || query.Length == 0) { return 0; }
+        string rep = replacement == null ? "" : replacement;
+        if (!this.SelEmpty()) {
+            int[] sp = new int[1];
+            int[] sc = new int[1];
+            int[] ep = new int[1];
+            int[] ec = new int[1];
+            this.NormSel(sp, sc, ep, ec);
+            if (sp[0] == ep[0]) {
+                string sel = DocCp.CpSlice(this.ParaText(sp[0]), sc[0], ec[0]);
+                if (DocEditModel.StrEqual(sel, query, matchCase)) {
+                    this.PushUndo();
+                    DocRunFormat saved = this.pendingFmt;
+                    this.pendingFmt = null;
+                    int qCpLen = ec[0] - sc[0];
+                    int rCpLen = DocCp.CpLen(rep);
+                    if (rCpLen > 0) {
+                        this.SetCaret(sp[0], sc[0]);
+                        this.InsertAtCaret(rep);
+                    }
+                    this.DeleteInPara(sp[0], sc[0] + rCpLen, sc[0] + rCpLen + qCpLen);
+                    this.pendingFmt = saved;
+                    this.SetCaret(sp[0], sc[0] + rCpLen);
+                    this.hasSelection = false;
+                    this.dirty = true;
+                    this.lastAction = "replace";
+                    this.FindNext(query, matchCase);
+                    return 2;
+                }
+            }
+        }
+        if (this.FindNext(query, matchCase)) { return 1; }
+        return 0;
+    }
+
+    // 全部替换（一次撤销；返回替换次数，0=无匹配不记撤销）。
+    public int ReplaceAll(string query, string replacement, bool matchCase) {
+        if (query == null || query.Length == 0) { return 0; }
+        string rep = replacement == null ? "" : replacement;
+        int qCpLen = DocCp.CpLen(query);
+        int rCpLen = DocCp.CpLen(rep);
+        int pc = this.ParaCount();
+        // 先预检是否有命中，零命中不入撤销栈。
+        bool any = false;
+        for (int p = 0; p < pc; p = p + 1) {
+            if (DocEditModel.FindInParaText(this.ParaText(p), query, 0, matchCase) >= 0) {
+                any = true;
+                break;
+            }
+        }
+        if (!any) { return 0; }
+        this.PushUndo();
+        DocRunFormat saved = this.pendingFmt;
+        this.pendingFmt = null;
+        int count = 0;
+        for (int p = 0; p < pc; p = p + 1) {
+            int searchCp = 0;
+            while (true) {
+                int hit = DocEditModel.FindInParaText(this.ParaText(p), query, searchCp, matchCase);
+                if (hit < 0) { break; }
+                if (rCpLen > 0) {
+                    this.SetCaret(p, hit);
+                    this.InsertAtCaret(rep);
+                }
+                this.DeleteInPara(p, hit + rCpLen, hit + rCpLen + qCpLen);
+                this.SetCaret(p, hit + rCpLen);
+                count = count + 1;
+                searchCp = hit + rCpLen;
+            }
+        }
+        this.pendingFmt = saved;
+        this.hasSelection = false;
+        this.dirty = true;
+        this.lastAction = "replace";
+        return count;
+    }
+
     // ---- 工具 ----
 
     // 段落格式深拷（字段逐个复制——无 Clone 的结构体/类）。
@@ -1042,5 +1268,107 @@ public class DocEditModel {
             i = i + used;
         }
         return n;
+    }
+}
+
+// 文字窗体视图状态（W12f，headless 纯模型——当前页 / 滚动 / 缩放档位）。
+public class DocViewModel {
+    public int currentPage;       // 0-based 当前页
+    public int pageCount;         // >= 1
+    public int scrollX;           // 横向偏移 px（放大超视口时生效）
+    public int scrollY;           // 纵向滚动 px（多页堆叠）
+    public bool zoomFit;          // true = 适应页宽（<= 100%）；false = 按 zoomPct
+    public int zoomPct;           // 50..400（zoomFit=false 时生效）
+    public int fitPct;            // 最近一次适应页宽的实际百分比（状态栏展示）
+
+    private static int[] Steps = DocViewModel.MakeSteps();
+
+    private static int[] MakeSteps() {
+        int[] a = new int[8];
+        a[0] = 50; a[1] = 75; a[2] = 100; a[3] = 125;
+        a[4] = 150; a[5] = 200; a[6] = 300; a[7] = 400;
+        return a;
+    }
+
+    public DocViewModel() {
+        this.currentPage = 0;
+        this.pageCount = 1;
+        this.scrollX = 0;
+        this.scrollY = 0;
+        this.zoomFit = true;
+        this.zoomPct = 100;
+        this.fitPct = 100;
+    }
+
+    public void SetPageCount(int count) {
+        if (count < 1) { count = 1; }
+        this.pageCount = count;
+        if (this.currentPage >= count) { this.currentPage = count - 1; }
+        if (this.currentPage < 0) { this.currentPage = 0; }
+    }
+
+    public bool GoToPage(int pageIndex) {
+        int p = pageIndex;
+        if (p < 0) { p = 0; }
+        if (p >= this.pageCount) { p = this.pageCount - 1; }
+        bool ch = (p != this.currentPage);
+        this.currentPage = p;
+        return ch;
+    }
+
+    public bool PrevPage() { return this.GoToPage(this.currentPage - 1); }
+    public bool NextPage() { return this.GoToPage(this.currentPage + 1); }
+
+    public void SetZoom(int pct) {
+        if (pct < 50) { pct = 50; }
+        if (pct > 400) { pct = 400; }
+        this.zoomPct = pct;
+        this.zoomFit = false;
+    }
+
+    public void ZoomFit() {
+        this.zoomFit = true;
+        this.scrollX = 0;
+    }
+
+    public int EffectivePct() {
+        return this.zoomFit ? this.fitPct : this.zoomPct;
+    }
+
+    public void ZoomIn() {
+        int cur = this.EffectivePct();
+        for (int i = 0; i < DocViewModel.Steps.Length; i = i + 1) {
+            if (DocViewModel.Steps[i] > cur) {
+                this.SetZoom(DocViewModel.Steps[i]);
+                return;
+            }
+        }
+        this.SetZoom(400);
+    }
+
+    public void ZoomOut() {
+        int cur = this.EffectivePct();
+        for (int i = DocViewModel.Steps.Length - 1; i >= 0; i = i - 1) {
+            if (DocViewModel.Steps[i] < cur) {
+                this.SetZoom(DocViewModel.Steps[i]);
+                return;
+            }
+        }
+        this.SetZoom(50);
+    }
+
+    public string ZoomLabel() {
+        if (this.zoomFit) { return "适应(" + this.fitPct.ToString() + "%)"; }
+        return this.zoomPct.ToString() + "%";
+    }
+
+    public void ClampScroll(int totalW, int viewW, int totalH, int viewH) {
+        int maxX = 0;
+        if (totalW > viewW) { maxX = (totalW - viewW) / 2 + 16; }
+        if (this.scrollX > maxX) { this.scrollX = maxX; }
+        if (this.scrollX < 0 - maxX) { this.scrollX = 0 - maxX; }
+        int maxY = totalH > viewH ? totalH - viewH : 0;
+        if (this.scrollY < 0) { this.scrollY = 0; }
+        if (this.scrollY > maxY) { this.scrollY = maxY; }
     }
 }

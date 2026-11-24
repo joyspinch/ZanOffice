@@ -211,8 +211,18 @@ autoMinus 关闭按负节语义（`[>0]"pos";0.00` + -1234.5 → "1234.50"），
   清除筛选」、`Dialogs` 新增 `SortPanel`/`FilterPanel`（含关键字输入框与可滚动勾选区）、
   `EditorShell` 浮层互斥与命中接线。探针 `_scratch/w12d/sort_filter.zan` 67/67 +
   `sort_filter_gui.zan` 36/36（`--check-leaks` 零泄漏 + 优化编译全绿）
+- [x] 文字窗体多页渲染、翻页/缩放、查找替换与页面设置（结单 2026-11-24，W12f）：
+  `DocEdit.zan` 新增 `InsertPageBreak`（`pageBreakBefore=On`）、`ApplyPageSetup`/
+  `ToggleOrientation`（带边距合法性校验与快照撤销）、`FindNext`/`ReplaceOne`
+  （保留 run 格式）/`ReplaceAll`（UTF-8 安全 ASCII 大小写折叠，一次撤销）及
+  `DocViewModel`（页码/滚动/50..400% 缩放/适应页宽）；`DocCaretMap` 新增
+  `LineAtYOnPage`/`FirstLineOfPage`/`HitTestOnPage` 修复多页点选落页问题；
+  `ShellMenu` 启用查找替换/页面设置/翻页/缩放项；`DocShell` 完成多页堆叠渲染与
+  纵向滚动条、状态栏翻页与缩放按钮、`DocFindPanel` / `DocPageSetupPanel` 互斥
+  浮层、Ctrl+F/H/Enter/+/-/0 与 PageUp/PageDown 与 Ctrl+滚轮缩放接线。探针
+  `_scratch/w12f/doc_view_ops.zan` 100/100 + `doc_view_ops_gui.zan` 56/56
+  （`--check-leaks` 零泄漏 + 优化编译全绿），W12 原探针 71/71、65/65 不回退
 - [ ] 表格功能剩余项：CSV 双向、多 sheet 成组/公式提示/填充样式复制
-- [ ] 文字窗体剩余编辑项：图片/表格/页码插入、样式应用、查找替换、页面设置、
-  引用（目录/脚注）、拼写检查、多页渲染与翻页（v1 只渲染第一页）
+- [ ] 文字窗体剩余编辑项：图片/表格/页码插入、样式应用、引用（目录/脚注）、拼写检查
 - [ ] 结构命令（插删行列）公式引用翻译——Core 未做，属冻结变更，需评审后才动
 - [ ] 重算结果进撤销域的步数语义（"撤销一次输入"需两步）——根治需 Core 跨格事务语义，同上需评审
