@@ -1,0 +1,1211 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using Office;
+using Office.Docx;
+using Office.Pptx;
+using Office.UI;
+using Gui;
+using Gui.Backend;
+
+namespace Office.App;
+
+// ---- Zan Office 产品外壳（开始页 / 多文档标签页 / 设置 / MRU / 自动保存）----
+//
+// 架构（对齐 Zan.Office.UI 借根范式 + ARC 无环纪律）：
+//   - OfficeAppShell : Control 作为 app.rootControl；
+//   - 无 Gui 模型全部在 OfficeTabBarModel / OfficeSettings（headless 可测）；
+//   - 每个文档标签对应一个 OfficeTabHost（强持 EditorShell / DocShell / PresShell），
+//     通过 subShell.hostTop = tabStripH 与 embeddedHost = true 嵌宿在标签栏下方；
+//   - FilePickerPanel 确认/取消经 AppPickerRelay（weak OfficeAppShell）回调，不成环。
+
+public class AppPickerRelay {
+    weak OfficeAppShell owner;
+
+    public AppPickerRelay(OfficeAppShell s) {
+        this.owner = s;
+    }
+
+    public void Confirmed(string path) {
+        OfficeAppShell sh = this.owner;
+        if (sh != null) { sh.OnStartFilePicked(path); }
+    }
+
+    public void Cancelled(string path) {
+        OfficeAppShell sh = this.owner;
+        if (sh != null) { sh.OnStartFileClosed(); }
+    }
+}
+
+public class OfficeTabHost {
+    public int tabId;
+    public int kind;
+    public EditorShell tableShell;
+    public DocShell docShell;
+    public PresShell presShell;
+    public int savedUndoDepth;
+    public string lastKnownPath;
+
+    public OfficeTabHost(int id, int kind) {
+        this.tabId = id;
+        this.kind = kind;
+        this.tableShell = null;
+        this.docShell = null;
+        this.presShell = null;
+        this.savedUndoDepth = 0;
+        this.lastKnownPath = "";
+    }
+
+    public Control AsControl() {
+        if (this.kind == OfficeTabItem.KindTable) { return this.tableShell; }
+        if (this.kind == OfficeTabItem.KindDoc) { return this.docShell; }
+        if (this.kind == OfficeTabItem.KindPres) { return this.presShell; }
+        return null;
+    }
+
+    public string CurrentPath() {
+        if (this.kind == OfficeTabItem.KindTable && this.tableShell != null) {
+            return this.tableShell.doc.filePath == null ? "" : this.tableShell.doc.filePath;
+        }
+        if (this.kind == OfficeTabItem.KindDoc && this.docShell != null) {
+            return this.docShell.state.filePath == null ? "" : this.docShell.state.filePath;
+        }
+        if (this.kind == OfficeTabItem.KindPres && this.presShell != null) {
+            return this.presShell.state.filePath == null ? "" : this.presShell.state.filePath;
+        }
+        return "";
+    }
+
+    public bool IsDirty() {
+        if (this.kind == OfficeTabItem.KindTable && this.tableShell != null) {
+            return this.tableShell.doc.history.UndoDepth != this.savedUndoDepth;
+        }
+        if (this.kind == OfficeTabItem.KindDoc && this.docShell != null && this.docShell.edit != null) {
+            return this.docShell.edit.dirty;
+        }
+        if (this.kind == OfficeTabItem.KindPres && this.presShell != null && this.presShell.edit != null) {
+            return this.presShell.edit.dirty;
+        }
+        return false;
+    }
+
+    public bool PendingExit() {
+        if (this.kind == OfficeTabItem.KindTable && this.tableShell != null) {
+            return this.tableShell.pendingExit;
+        }
+        if (this.kind == OfficeTabItem.KindDoc && this.docShell != null) {
+            return this.docShell.pendingExit;
+        }
+        if (this.kind == OfficeTabItem.KindPres && this.presShell != null) {
+            return this.presShell.pendingExit;
+        }
+        return false;
+    }
+
+    public bool IsPresentationShowMode() {
+        if (this.kind == OfficeTabItem.KindPres && this.presShell != null && this.presShell.view != null) {
+            return this.presShell.view.showMode;
+        }
+        return false;
+    }
+
+    public void ApplySettings(OfficeSettings s) {
+        if (s == null) { return; }
+        if (this.kind == OfficeTabItem.KindTable && this.tableShell != null) {
+            this.tableShell.grid.colGridLine = s.showGridlinesDefault ? 0xFFD4D4D4 : 0xFFFFFFFF;
+        }
+    }
+
+    public void FocusShell(App app) {
+        if (app == null) { return; }
+        if (this.kind == OfficeTabItem.KindTable && this.tableShell != null) {
+            this.tableShell.grid.Focus(app);
+        } else if (this.kind == OfficeTabItem.KindDoc && this.docShell != null) {
+            this.docShell.Focus(app);
+        } else if (this.kind == OfficeTabItem.KindPres && this.presShell != null) {
+            this.presShell.Focus(app);
+        }
+    }
+
+    public void CloseMenus() {
+        if (this.kind == OfficeTabItem.KindTable && this.tableShell != null) {
+            this.tableShell.menuBar.model.CloseAll();
+        } else if (this.kind == OfficeTabItem.KindDoc && this.docShell != null) {
+            this.docShell.menuBar.model.CloseAll();
+        } else if (this.kind == OfficeTabItem.KindPres && this.presShell != null) {
+            this.presShell.menuBar.model.CloseAll();
+        }
+    }
+
+    public bool AutoSaveIfNeeded() {
+        string path = this.CurrentPath();
+        if (path == "" || !this.IsDirty()) { return false; }
+        if (this.kind == OfficeTabItem.KindTable && this.tableShell != null) {
+            if (this.tableShell.doc.SaveTo(path)) {
+                this.savedUndoDepth = this.tableShell.doc.history.UndoDepth;
+                this.tableShell.statusText = "已自动保存 " + path;
+                return true;
+            }
+        } else if (this.kind == OfficeTabItem.KindDoc && this.docShell != null) {
+            CmdResult r = this.docShell.commands.Save(this.docShell.state);
+            if (r.ok) {
+                if (this.docShell.edit != null) { this.docShell.edit.dirty = false; }
+                this.docShell.statusText = "已自动保存 " + path;
+                return true;
+            }
+        } else if (this.kind == OfficeTabItem.KindPres && this.presShell != null) {
+            CmdResult r = this.presShell.commands.Save(this.presShell.state);
+            if (r.ok) {
+                if (this.presShell.edit != null) { this.presShell.edit.dirty = false; }
+                this.presShell.statusText = "已自动保存 " + path;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public void Frame(App app, int hostTop) {
+        if (this.kind == OfficeTabItem.KindTable && this.tableShell != null) {
+            this.tableShell.hostTop = hostTop;
+            this.tableShell.embeddedHost = true;
+            this.tableShell.Frame(app);
+        } else if (this.kind == OfficeTabItem.KindDoc && this.docShell != null) {
+            this.docShell.hostTop = hostTop;
+            this.docShell.embeddedHost = true;
+            this.docShell.Frame(app);
+        } else if (this.kind == OfficeTabItem.KindPres && this.presShell != null) {
+            this.presShell.hostTop = hostTop;
+            this.presShell.embeddedHost = true;
+            this.presShell.Frame(app);
+        }
+    }
+
+    public Control HitTest(int x, int y, int pointerType) {
+        if (this.kind == OfficeTabItem.KindTable && this.tableShell != null) {
+            return this.tableShell.HitTest(x, y, pointerType);
+        }
+        if (this.kind == OfficeTabItem.KindDoc && this.docShell != null) {
+            return this.docShell.HitTest(x, y, pointerType);
+        }
+        if (this.kind == OfficeTabItem.KindPres && this.presShell != null) {
+            return this.presShell.HitTest(x, y, pointerType);
+        }
+        return null;
+    }
+
+    public Control FindInputFocus(App app) {
+        if (this.kind == OfficeTabItem.KindTable && this.tableShell != null) {
+            return this.tableShell.FindInputFocus(app);
+        }
+        if (this.kind == OfficeTabItem.KindDoc && this.docShell != null) {
+            return this.docShell.FindInputFocus(app);
+        }
+        if (this.kind == OfficeTabItem.KindPres && this.presShell != null) {
+            return this.presShell.FindInputFocus(app);
+        }
+        return null;
+    }
+
+    public bool ContainsInputControl(Control control) {
+        if (control == null) { return false; }
+        if (this.kind == OfficeTabItem.KindTable && this.tableShell != null) {
+            return this.tableShell.ContainsInputControl(control);
+        }
+        if (this.kind == OfficeTabItem.KindDoc && this.docShell != null) {
+            return this.docShell.ContainsInputControl(control);
+        }
+        if (this.kind == OfficeTabItem.KindPres && this.presShell != null) {
+            return this.presShell.ContainsInputControl(control);
+        }
+        return false;
+    }
+}
+
+public class OfficeAppShell : Control {
+    public OfficeTabBarModel tabBar;
+    public OfficeSettings settings;
+    public string configPath;
+    public List<OfficeTabHost> hosts;
+    public FilePickerPanel startFilePanel;
+    public string statusMessage;
+    public bool pendingExit;
+
+    int tabStripBase;
+    int tabStripH;
+    int lastAutoSaveMs;
+    bool themeApplied;
+
+    // 顶部标签栏几何（Paint 与 HitTest 同源）。
+    int[] tabRectX;
+    int[] tabRectW;
+    int[] closeRectX;
+    int[] closeRectY;
+    int[] closeRectS;
+    int newBtnX;
+    int newBtnW;
+    int setBtnX;
+    int setBtnW;
+
+    // 开始页按钮几何（Paint 与 Click 同源）。
+    int[] cardX;
+    int cardY;
+    int cardW;
+    int cardH;
+    int openBtnX;
+    int openBtnY;
+    int openBtnW;
+    int openBtnH;
+    int[] sampleX;
+    int sampleY;
+    int sampleW;
+    int sampleH;
+    int recentListX;
+    int recentListY;
+    int recentListW;
+    int recentRowH;
+    int recentCountShown;
+
+    // 设置弹窗几何。
+    int modalX;
+    int modalY;
+    int modalW;
+    int modalH;
+    int stLightX;
+    int stDarkX;
+    int stThemeY;
+    int stThemeW;
+    int stBtnH;
+    int stGridX;
+    int stGridY;
+    int stGridW;
+    int stFontMinusX;
+    int stFontPlusX;
+    int stFontY;
+    int stAutoX;
+    int stAutoY;
+    int stAutoW;
+    int stClearRecentX;
+    int stClearRecentY;
+    int stClearRecentW;
+    int stResetX;
+    int stSaveX;
+    int stFooterY;
+    int stFooterW;
+
+    public OfficeAppShell(string cfgPath) {
+        this.InitControl("officeappshell");
+        this.configPath = (cfgPath == null || cfgPath == "")
+            ? OfficeSettings.DefaultConfigPath : cfgPath;
+        this.settings = new OfficeSettings();
+        this.settings.Load(this.configPath);
+        this.tabBar = new OfficeTabBarModel();
+        this.hosts = new List<OfficeTabHost>();
+        OfficeTabItem startTab = this.tabBar.TabAt(0);
+        int startId = startTab != null ? startTab.id : 1;
+        this.hosts.Add(new OfficeTabHost(startId, OfficeTabItem.KindStart));
+        this.startFilePanel = new FilePickerPanel();
+        AppPickerRelay relay = new AppPickerRelay(this);
+        this.startFilePanel.Confirmed = relay.Confirmed;
+        this.startFilePanel.Cancelled = relay.Cancelled;
+        this.statusMessage = "";
+        this.pendingExit = false;
+        this.tabStripBase = 34;
+        this.tabStripH = 34;
+        this.lastAutoSaveMs = Window.GetTickMs();
+        this.themeApplied = false;
+        this.wiresOwnEvents = true;
+        this.tabRectX = new int[0];
+        this.tabRectW = new int[0];
+        this.closeRectX = new int[0];
+        this.closeRectY = new int[0];
+        this.closeRectS = new int[0];
+        this.cardX = new int[3];
+        this.sampleX = new int[3];
+    }
+
+    public override string Kind() { return "OfficeAppShell"; }
+
+    public OfficeTabHost ActiveHost() {
+        int idx = this.tabBar.activeIndex;
+        if (idx < 0 || idx >= this.hosts.Count) { return null; }
+        return this.hosts[idx];
+    }
+
+    public string WindowTitle() {
+        OfficeTabItem t = this.tabBar.ActiveTab();
+        if (t == null || t.kind == OfficeTabItem.KindStart) {
+            return "Zan Office";
+        }
+        return "Zan Office — " + t.DisplayTitle();
+    }
+
+    // ---- 打开 / 新建 / 切换 / 关闭标签 ----
+
+    public int NewDocumentTab(int kind) {
+        if (kind != OfficeTabItem.KindTable && kind != OfficeTabItem.KindDoc
+            && kind != OfficeTabItem.KindPres) {
+            return 0 - 1;
+        }
+        OfficeTabHost prev = this.ActiveHost();
+        if (prev != null) { prev.CloseMenus(); }
+        OfficeTabItem tab = this.tabBar.AddTab(kind, "", "");
+        OfficeTabHost host = new OfficeTabHost(tab.id, kind);
+        if (kind == OfficeTabItem.KindTable) {
+            EditorDoc d = new EditorDoc();
+            EditorShell sh = new EditorShell(d);
+            sh.embeddedHost = true;
+            sh.statusText = "新建表格";
+            host.tableShell = sh;
+        } else if (kind == OfficeTabItem.KindDoc) {
+            DocShell sh = new DocShell("");
+            sh.embeddedHost = true;
+            sh.state.doc.styles.defaultRun.SetSizeHalf(this.settings.defaultFontPt * 2);
+            sh.RecomputeLayout(DocShell.BASE_FONT);
+            sh.statusText = "新建文字文档（" + this.settings.defaultFontPt.ToString() + "pt）";
+            host.docShell = sh;
+        } else if (kind == OfficeTabItem.KindPres) {
+            PresShell sh = new PresShell("");
+            sh.embeddedHost = true;
+            sh.statusText = "新建演示文稿";
+            host.presShell = sh;
+        }
+        host.ApplySettings(this.settings);
+        this.hosts.Add(host);
+        int idx = this.tabBar.activeIndex;
+        App app = this.App;
+        if (app != null) {
+            host.FocusShell(app);
+            app.RequestRedraw();
+        }
+        this.statusMessage = "";
+        return idx;
+    }
+
+    // 打开文件到标签页（同文件已打开则直接激活既有标签；失败不留空壳或保留反馈）。
+    public int OpenFileTab(string path) {
+        if (path == null || path == "") { return 0 - 1; }
+        int existing = this.tabBar.FindByPath(path);
+        if (existing >= 0) {
+            this.SelectTab(existing);
+            return existing;
+        }
+        int appKind = OfficeSettings.InferAppKind(path);
+        if (appKind < 0) {
+            this.statusMessage = "不支持的文件格式：" + path;
+            return 0 - 1;
+        }
+        int tabKind = appKind == 0 ? OfficeTabItem.KindTable
+            : (appKind == 1 ? OfficeTabItem.KindDoc : OfficeTabItem.KindPres);
+        OfficeTabHost prev = this.ActiveHost();
+        if (prev != null) { prev.CloseMenus(); }
+
+        OfficeTabHost host = new OfficeTabHost(0, tabKind);
+        bool ok = false;
+        string err = "";
+        if (tabKind == OfficeTabItem.KindTable) {
+            EditorDoc d = EditorDoc.OpenFile(path);
+            if (d.lastError == "") {
+                ok = true;
+                EditorShell sh = new EditorShell(d);
+                sh.embeddedHost = true;
+                sh.statusText = "已打开 " + path;
+                host.tableShell = sh;
+            } else {
+                err = d.lastError;
+            }
+        } else if (tabKind == OfficeTabItem.KindDoc) {
+            DocShell sh = new DocShell(path);
+            if (sh.state.loadOk) {
+                ok = true;
+                sh.embeddedHost = true;
+                host.docShell = sh;
+            } else {
+                err = sh.state.loadError;
+            }
+        } else if (tabKind == OfficeTabItem.KindPres) {
+            PresShell sh = new PresShell(path);
+            if (sh.state.loadOk) {
+                ok = true;
+                sh.embeddedHost = true;
+                host.presShell = sh;
+            } else {
+                err = sh.state.loadError;
+            }
+        }
+        if (!ok) {
+            this.statusMessage = "打开失败：" + path + "（" + err + "）";
+            return 0 - 1;
+        }
+        OfficeTabItem tab = this.tabBar.AddTab(tabKind, path, "");
+        host.tabId = tab.id;
+        host.lastKnownPath = path;
+        host.ApplySettings(this.settings);
+        this.hosts.Add(host);
+        this.settings.RecordRecent(path, appKind);
+        this.settings.Save(this.configPath);
+        this.statusMessage = "已打开 " + path;
+        App app = this.App;
+        if (app != null) {
+            host.FocusShell(app);
+            app.RequestRedraw();
+        }
+        return this.tabBar.activeIndex;
+    }
+
+    public bool SelectTab(int index) {
+        if (index < 0 || index >= this.hosts.Count) { return false; }
+        OfficeTabHost prev = this.ActiveHost();
+        if (prev != null) { prev.CloseMenus(); }
+        if (!this.tabBar.SelectTab(index)) { return false; }
+        OfficeTabHost next = this.ActiveHost();
+        App app = this.App;
+        if (app != null) {
+            if (next != null && next.kind != OfficeTabItem.KindStart) {
+                next.FocusShell(app);
+            } else {
+                this.Focus(app);
+            }
+            app.RequestRedraw();
+        }
+        return true;
+    }
+
+    public bool CloseTab(int index) {
+        if (index <= 0 || index >= this.hosts.Count) { return false; }
+        OfficeTabHost closing = this.hosts[index];
+        App app = this.App;
+        if (app != null && closing != null) {
+            Control sub = closing.AsControl();
+            if (sub != null) { app.CancelInputSubtree(sub); }
+        }
+        if (!this.tabBar.CloseTab(index)) { return false; }
+        this.hosts.RemoveAt(index);
+        OfficeTabHost now = this.ActiveHost();
+        if (app != null) {
+            if (now != null && now.kind != OfficeTabItem.KindStart) {
+                now.FocusShell(app);
+            } else {
+                this.Focus(app);
+            }
+            app.RequestRedraw();
+        }
+        return true;
+    }
+
+    public void ShowStartFilePicker() {
+        this.tabBar.OpenStartPage();
+        string seedDir = Directory.GetCurrentDirectory();
+        this.startFilePanel.OpenFor(0, "", seedDir, "", "打开办公文档");
+        App app = this.App;
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+    public void OnStartFilePicked(string path) {
+        int idx = this.OpenFileTab(path);
+        if (idx >= 0) {
+            this.startFilePanel.visible = false;
+        } else {
+            this.startFilePanel.model.lastError = this.statusMessage;
+        }
+        App app = this.App;
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+    public void OnStartFileClosed() {
+        App app = this.App;
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+    // ---- 每帧驱动 ----
+
+    public void Frame(App app) {
+        this.UseApp(app);
+        if (!this.themeApplied) {
+            this.themeApplied = true;
+            app.SetDark(this.settings.themeMode == 1);
+        }
+        int top = app.ContentTop();
+        int W = app.canvas.Width();
+        int H = app.canvas.Height();
+        this.tabStripH = app.Scale(this.tabStripBase);
+        this.bx = 0;
+        this.by = top;
+        this.bw = W;
+        this.bh = H - top;
+        if (this.bh < 0) { this.bh = 0; }
+
+        // 自动保存检查（按单调钟）。
+        this.TickAutoSave();
+        // 同步所有标签页路径/脏标记（捕捉子壳内部 打开/另存为 产生的路径变化进 MRU）。
+        this.SyncAllTabs(app);
+
+        OfficeTabHost active = this.ActiveHost();
+        bool showFs = active != null && active.IsPresentationShowMode();
+        int contentTop = showFs ? top : (top + this.tabStripH);
+
+        this.ComputeLayout(app, top, W, H);
+        this.MeasureTree(app);
+        this.RenderTree(app);
+
+        // 活动文档壳帧驱动（必须在 RenderTree 之后画在内容区；但设置弹窗画在最上层）。
+        if (active != null && active.kind != OfficeTabItem.KindStart) {
+            active.Frame(app, contentTop);
+        } else if (this.startFilePanel.visible) {
+            int fpx = (W - this.startFilePanel.pw) / 2;
+            if (fpx < 0) { fpx = 0; }
+            this.startFilePanel.Render(app, fpx, top + this.tabStripH + app.Scale(40));
+        }
+
+        // 顶部标签栏（非全屏放映时绘制）+ 设置弹窗（最上层）。
+        if (!showFs) {
+            this.PaintTabStrip(app, top, W);
+        }
+        if (this.tabBar.settingsOpen) {
+            this.PaintSettingsModal(app, W, H);
+        }
+    }
+
+    void TickAutoSave() {
+        if (this.settings.autoSaveIntervalSec <= 0) { return; }
+        int now = Window.GetTickMs();
+        int elapsed = now - this.lastAutoSaveMs;
+        if (elapsed < 0) { elapsed = 0; }
+        if (elapsed < this.settings.autoSaveIntervalSec * 1000) { return; }
+        this.lastAutoSaveMs = now;
+        for (int i = 1; i < this.hosts.Count; i = i + 1) {
+            this.hosts[i].AutoSaveIfNeeded();
+        }
+    }
+
+    void SyncAllTabs(App app) {
+        bool exitRequested = false;
+        for (int i = 1; i < this.hosts.Count && i < this.tabBar.TabCount(); i = i + 1) {
+            OfficeTabHost h = this.hosts[i];
+            string curPath = h.CurrentPath();
+            bool dirty = h.IsDirty();
+            if (curPath != "" && curPath != h.lastKnownPath) {
+                h.lastKnownPath = curPath;
+                int ak = OfficeSettings.InferAppKind(curPath);
+                if (ak >= 0) {
+                    this.settings.RecordRecent(curPath, ak);
+                    this.settings.Save(this.configPath);
+                }
+                if (h.kind == OfficeTabItem.KindTable && h.tableShell != null) {
+                    h.savedUndoDepth = h.tableShell.doc.history.UndoDepth;
+                }
+            }
+            this.tabBar.SyncTabMeta(i, curPath, dirty);
+            if (h.PendingExit()) { exitRequested = true; }
+        }
+        if (exitRequested) {
+            this.pendingExit = true;
+            this.settings.Save(this.configPath);
+            if (app != null) { app.RequestClose(); }
+        }
+    }
+
+    void ComputeLayout(App app, int top, int W, int H) {
+        int unit = app.Scale(1);
+        int brandW = 96 * unit;
+        this.setBtnW = 84 * unit;
+        this.setBtnX = W - this.setBtnW - 8 * unit;
+        int n = this.tabBar.TabCount();
+        this.tabRectX = new int[n];
+        this.tabRectW = new int[n];
+        this.closeRectX = new int[n];
+        this.closeRectY = new int[n];
+        this.closeRectS = new int[n];
+        int avail = this.setBtnX - brandW - 44 * unit;
+        if (avail < 80 * unit) { avail = 80 * unit; }
+        int maxTw = 156 * unit;
+        int tw = n > 0 ? avail / n : maxTw;
+        if (tw > maxTw) { tw = maxTw; }
+        if (tw < 64 * unit) { tw = 64 * unit; }
+        int x = brandW;
+        int cs = 14 * unit;
+        for (int i = 0; i < n; i = i + 1) {
+            OfficeTabItem t = this.tabBar.TabAt(i);
+            int w = (t != null && t.pinned) ? 84 * unit : tw;
+            if (w > tw && n > 4) { w = tw; }
+            this.tabRectX[i] = x;
+            this.tabRectW[i] = w;
+            if (t != null && !t.pinned) {
+                this.closeRectX[i] = x + w - cs - 6 * unit;
+                this.closeRectY[i] = top + (this.tabStripH - cs) / 2;
+                this.closeRectS[i] = cs;
+            } else {
+                this.closeRectS[i] = 0;
+            }
+            x = x + w + 2 * unit;
+        }
+        this.newBtnX = x + 4 * unit;
+        this.newBtnW = 26 * unit;
+
+        // 开始页布局。
+        int bodyTop = top + this.tabStripH;
+        int padX = 48 * unit;
+        int cw = (W - padX * 2 - 32 * unit) / 3;
+        if (cw > 240 * unit) { cw = 240 * unit; }
+        if (cw < 140 * unit) { cw = 140 * unit; }
+        this.cardW = cw;
+        this.cardH = 88 * unit;
+        this.cardY = bodyTop + 96 * unit;
+        for (int i = 0; i < 3; i = i + 1) {
+            this.cardX[i] = padX + i * (cw + 16 * unit);
+        }
+        this.openBtnX = padX;
+        this.openBtnY = this.cardY + this.cardH + 20 * unit;
+        this.openBtnW = 140 * unit;
+        this.openBtnH = 34 * unit;
+        this.sampleW = 140 * unit;
+        this.sampleH = 28 * unit;
+        this.sampleY = this.openBtnY + 3 * unit;
+        for (int i = 0; i < 3; i = i + 1) {
+            this.sampleX[i] = this.openBtnX + this.openBtnW + 18 * unit + i * (this.sampleW + 10 * unit);
+        }
+        this.recentListX = padX;
+        this.recentListY = this.openBtnY + this.openBtnH + 46 * unit;
+        this.recentListW = W - padX * 2;
+        if (this.recentListW < 240 * unit) { this.recentListW = 240 * unit; }
+        this.recentRowH = 32 * unit;
+
+        // 设置弹窗几何。
+        this.modalW = 460 * unit;
+        this.modalH = 330 * unit;
+        this.modalX = (W - this.modalW) / 2;
+        this.modalY = top + (H - top - this.modalH) / 2;
+        if (this.modalX < 8 * unit) { this.modalX = 8 * unit; }
+        if (this.modalY < top + 8 * unit) { this.modalY = top + 8 * unit; }
+        int col2 = this.modalX + 210 * unit;
+        this.stBtnH = 26 * unit;
+        this.stThemeW = 92 * unit;
+        this.stThemeY = this.modalY + 58 * unit;
+        this.stLightX = col2;
+        this.stDarkX = col2 + this.stThemeW + 10 * unit;
+        this.stGridY = this.stThemeY + 42 * unit;
+        this.stGridX = col2;
+        this.stGridW = 110 * unit;
+        this.stFontY = this.stGridY + 42 * unit;
+        this.stFontMinusX = col2;
+        this.stFontPlusX = col2 + 96 * unit;
+        this.stAutoY = this.stFontY + 42 * unit;
+        this.stAutoX = col2;
+        this.stAutoW = 110 * unit;
+        this.stClearRecentY = this.stAutoY + 42 * unit;
+        this.stClearRecentX = col2;
+        this.stClearRecentW = 110 * unit;
+        this.stFooterY = this.modalY + this.modalH - 46 * unit;
+        this.stFooterW = 104 * unit;
+        this.stResetX = this.modalX + 20 * unit;
+        this.stSaveX = this.modalX + this.modalW - 20 * unit - this.stFooterW;
+    }
+
+    // ---- 绘制 ----
+
+    public override void OnPaint(App app) {
+        OfficeTabHost active = this.ActiveHost();
+        if (active == null || active.kind == OfficeTabItem.KindStart) {
+            this.PaintStartPage(app);
+        }
+    }
+
+    void PaintTabStrip(App app, int top, int W) {
+        Canvas c = app.canvas;
+        Theme t = app.theme;
+        int unit = app.Scale(1);
+        int font = app.Scale(12);
+        if (font < 9) { font = 9; }
+
+        c.FillRect(0, top, W, this.tabStripH, t.bgTertiary);
+        c.DrawLine(0, top + this.tabStripH - 1, W, top + this.tabStripH - 1, t.divider, 1);
+
+        // 左侧品牌标志。
+        c.DrawTextCentered(8 * unit, top, 82 * unit, this.tabStripH,
+            "Zan Office", t.primary, font);
+
+        // 标签页签。
+        int n = this.tabBar.TabCount();
+        for (int i = 0; i < n && i < this.tabRectX.Length; i = i + 1) {
+            OfficeTabItem item = this.tabBar.TabAt(i);
+            int x = this.tabRectX[i];
+            int w = this.tabRectW[i];
+            bool isAct = i == this.tabBar.activeIndex;
+            int bg = isAct ? t.bgPrimary : (i == this.tabBar.hoveredIndex ? t.bgHover : t.bgSecondary);
+            c.FillRect(x, top + 4 * unit, w, this.tabStripH - 4 * unit, bg);
+            c.DrawRect(x, top + 4 * unit, w, this.tabStripH - 4 * unit, t.divider, 1);
+            int accent = t.primary;
+            if (item.kind == OfficeTabItem.KindTable) { accent = UiTheme.AccentExcel; }
+            else if (item.kind == OfficeTabItem.KindDoc) { accent = UiTheme.AccentWord; }
+            else if (item.kind == OfficeTabItem.KindPres) { accent = UiTheme.AccentPpt; }
+            if (isAct) {
+                c.FillRect(x, top + 4 * unit, w, 3 * unit, accent);
+            }
+            int textW = item.pinned ? (w - 12 * unit) : (w - 28 * unit);
+            if (textW < 10) { textW = 10; }
+            c.PushClip(x + 6 * unit, top + 4 * unit, textW, this.tabStripH - 4 * unit);
+            c.DrawText(x + 8 * unit, Canvas.CenterTextY(top + 4 * unit, this.tabStripH - 4 * unit, font),
+                item.DisplayTitle(), isAct ? t.textPrimary : t.textSecondary, font);
+            c.PopClip();
+            if (!item.pinned && this.closeRectS[i] > 0) {
+                int cx = this.closeRectX[i];
+                int cy = this.closeRectY[i];
+                int cs = this.closeRectS[i];
+                if (i == this.tabBar.hoveredCloseIndex) {
+                    c.FillRect(cx, cy, cs, cs, UiTheme.CloseHover);
+                    c.DrawTextCentered(cx, cy, cs, cs, "×", 0xFFFFFFFF, font);
+                } else {
+                    c.DrawTextCentered(cx, cy, cs, cs, "×", t.textSecondary, font);
+                }
+            }
+        }
+
+        // "+" 回开始页新建按钮。
+        c.FillRect(this.newBtnX, top + 6 * unit, this.newBtnW, this.tabStripH - 10 * unit, t.bgSecondary);
+        c.DrawRect(this.newBtnX, top + 6 * unit, this.newBtnW, this.tabStripH - 10 * unit, t.divider, 1);
+        c.DrawTextCentered(this.newBtnX, top + 6 * unit, this.newBtnW, this.tabStripH - 10 * unit,
+            "+", t.textPrimary, font);
+
+        // 右侧 "设置" 按钮。
+        int sbg = this.tabBar.settingsOpen ? t.primary : t.bgSecondary;
+        int stc = this.tabBar.settingsOpen ? 0xFFFFFFFF : t.textPrimary;
+        c.FillRect(this.setBtnX, top + 5 * unit, this.setBtnW, this.tabStripH - 8 * unit, sbg);
+        c.DrawRect(this.setBtnX, top + 5 * unit, this.setBtnW, this.tabStripH - 8 * unit, t.borderSecondary, 1);
+        c.DrawTextCentered(this.setBtnX, top + 5 * unit, this.setBtnW, this.tabStripH - 8 * unit,
+            "设置", stc, font);
+    }
+
+    void PaintStartPage(App app) {
+        Canvas c = app.canvas;
+        Theme t = app.theme;
+        int unit = app.Scale(1);
+        int top = app.ContentTop() + this.tabStripH;
+        int W = app.canvas.Width();
+        int H = app.canvas.Height();
+        int fTitle = app.Scale(22);
+        int fSub = app.Scale(12);
+        int fCard = app.Scale(14);
+        int fBody = app.Scale(12);
+        if (fSub < 9) { fSub = 9; }
+        if (fBody < 9) { fBody = 9; }
+
+        c.FillRect(0, top, W, H - top, t.bgPrimary);
+
+        int padX = 48 * unit;
+        c.DrawText(padX, top + 24 * unit, "Zan Office", t.textPrimary, fTitle);
+        c.DrawText(padX, top + 56 * unit,
+            "跨平台原生办公套件 · 表格 (.xlsx) / 文字 (.docx) / 演示 (.pptx)",
+            t.textSecondary, fSub);
+
+        // 三件套新建卡片。
+        string[] cTitles = new string[3];
+        string[] cSubs = new string[3];
+        int[] cAccents = new int[3];
+        cTitles[0] = "新建表格"; cSubs[0] = "电子表格 · .xlsx"; cAccents[0] = UiTheme.AccentExcel;
+        cTitles[1] = "新建文字"; cSubs[1] = "文档排版 · .docx"; cAccents[1] = UiTheme.AccentWord;
+        cTitles[2] = "新建演示"; cSubs[2] = "幻灯片 · .pptx"; cAccents[2] = UiTheme.AccentPpt;
+
+        for (int i = 0; i < 3; i = i + 1) {
+            int cx = this.cardX[i];
+            int cy = this.cardY;
+            c.FillRect(cx, cy, this.cardW, this.cardH, t.bgSecondary);
+            c.DrawRect(cx, cy, this.cardW, this.cardH, t.borderSecondary, 1);
+            c.FillRect(cx, cy, 6 * unit, this.cardH, cAccents[i]);
+            c.DrawText(cx + 18 * unit, cy + 20 * unit, cTitles[i], t.textPrimary, fCard);
+            c.DrawText(cx + 18 * unit, cy + 48 * unit, cSubs[i], t.textSecondary, fSub);
+        }
+
+        // 打开文件按钮 + 示例快速打开。
+        c.FillRect(this.openBtnX, this.openBtnY, this.openBtnW, this.openBtnH, t.primary);
+        c.DrawTextCentered(this.openBtnX, this.openBtnY, this.openBtnW, this.openBtnH,
+            "打开文件...", 0xFFFFFFFF, fBody);
+
+        string[] sLabels = new string[3];
+        sLabels[0] = "示例：表格";
+        sLabels[1] = "示例：文字";
+        sLabels[2] = "示例：演示";
+        for (int i = 0; i < 3; i = i + 1) {
+            c.FillRect(this.sampleX[i], this.sampleY, this.sampleW, this.sampleH, t.bgSecondary);
+            c.DrawRect(this.sampleX[i], this.sampleY, this.sampleW, this.sampleH, t.borderSecondary, 1);
+            c.DrawTextCentered(this.sampleX[i], this.sampleY, this.sampleW, this.sampleH,
+                sLabels[i], t.textPrimary, fSub);
+        }
+
+        // 状态反馈。
+        if (this.statusMessage != "") {
+            c.DrawText(padX, this.openBtnY + this.openBtnH + 10 * unit,
+                this.statusMessage, t.warning, fSub);
+        }
+
+        // 最近文档清单。
+        c.DrawText(this.recentListX, this.recentListY - 22 * unit,
+            "最近文档", t.textPrimary, fCard);
+        c.DrawLine(this.recentListX, this.recentListY - 4 * unit,
+            this.recentListX + this.recentListW, this.recentListY - 4 * unit, t.divider, 1);
+
+        int maxRows = (H - this.recentListY - 16 * unit) / this.recentRowH;
+        if (maxRows < 0) { maxRows = 0; }
+        int shown = this.settings.recentFiles.Count;
+        if (shown > maxRows) { shown = maxRows; }
+        this.recentCountShown = shown;
+        if (shown == 0) {
+            c.DrawText(this.recentListX, this.recentListY + 12 * unit,
+                "暂无最近文档 — 可点击上方「新建」或「打开文件...」开始",
+                t.textSecondary, fSub);
+            return;
+        }
+        for (int i = 0; i < shown; i = i + 1) {
+            RecentFileEntry re = this.settings.recentFiles[i];
+            int ry = this.recentListY + i * this.recentRowH;
+            c.FillRect(this.recentListX, ry, this.recentListW, this.recentRowH - 2 * unit, t.bgSecondary);
+            c.DrawRect(this.recentListX, ry, this.recentListW, this.recentRowH - 2 * unit, t.divider, 1);
+            int badgeCol = re.appKind == 0 ? UiTheme.AccentExcel
+                : (re.appKind == 1 ? UiTheme.AccentWord : UiTheme.AccentPpt);
+            c.FillRect(this.recentListX + 6 * unit, ry + 6 * unit, 44 * unit,
+                this.recentRowH - 14 * unit, badgeCol);
+            c.DrawTextCentered(this.recentListX + 6 * unit, ry + 6 * unit, 44 * unit,
+                this.recentRowH - 14 * unit, OfficeSettings.KindLabel(re.appKind), 0xFFFFFFFF, fSub);
+            c.DrawText(this.recentListX + 60 * unit, Canvas.CenterTextY(ry, this.recentRowH - 2 * unit, fBody),
+                re.name, t.textPrimary, fBody);
+            c.DrawText(this.recentListX + 220 * unit, Canvas.CenterTextY(ry, this.recentRowH - 2 * unit, fSub),
+                re.path, t.textSecondary, fSub);
+            int rx = this.recentListX + this.recentListW - 26 * unit;
+            c.DrawTextCentered(rx, ry, 24 * unit, this.recentRowH - 2 * unit, "×", t.textSecondary, fBody);
+        }
+    }
+
+    void PaintSettingsModal(App app, int W, int H) {
+        Canvas c = app.canvas;
+        Theme t = app.theme;
+        int unit = app.Scale(1);
+        int font = app.Scale(12);
+        int fTitle = app.Scale(15);
+        if (font < 9) { font = 9; }
+
+        c.FillRect(0, app.ContentTop(), W, H - app.ContentTop(), 0x70000000);
+        c.FillRect(this.modalX, this.modalY, this.modalW, this.modalH, t.bgPrimary);
+        c.DrawRect(this.modalX, this.modalY, this.modalW, this.modalH, t.borderPrimary, 1);
+        c.FillRect(this.modalX, this.modalY, this.modalW, 38 * unit, t.bgSecondary);
+        c.DrawLine(this.modalX, this.modalY + 38 * unit,
+            this.modalX + this.modalW, this.modalY + 38 * unit, t.divider, 1);
+        c.DrawText(this.modalX + 18 * unit, Canvas.CenterTextY(this.modalY, 38 * unit, fTitle),
+            "Zan Office 设置", t.textPrimary, fTitle);
+
+        int lx = this.modalX + 20 * unit;
+        c.DrawText(lx, Canvas.CenterTextY(this.stThemeY, this.stBtnH, font),
+            "外观主题", t.textPrimary, font);
+        bool isDark = this.settings.themeMode == 1;
+        this.PaintChoiceBtn(c, t, this.stLightX, this.stThemeY, this.stThemeW, this.stBtnH,
+            "浅色 Light", !isDark, font);
+        this.PaintChoiceBtn(c, t, this.stDarkX, this.stThemeY, this.stThemeW, this.stBtnH,
+            "深色 Dark", isDark, font);
+
+        c.DrawText(lx, Canvas.CenterTextY(this.stGridY, this.stBtnH, font),
+            "新建表格默认网格线", t.textPrimary, font);
+        this.PaintChoiceBtn(c, t, this.stGridX, this.stGridY, this.stGridW, this.stBtnH,
+            this.settings.showGridlinesDefault ? "显示" : "隐藏",
+            this.settings.showGridlinesDefault, font);
+
+        c.DrawText(lx, Canvas.CenterTextY(this.stFontY, this.stBtnH, font),
+            "新建文字默认字号", t.textPrimary, font);
+        this.PaintChoiceBtn(c, t, this.stFontMinusX, this.stFontY, 28 * unit, this.stBtnH,
+            "−", false, font);
+        c.DrawTextCentered(this.stFontMinusX + 30 * unit, this.stFontY, 64 * unit, this.stBtnH,
+            this.settings.defaultFontPt.ToString() + " pt", t.textPrimary, font);
+        this.PaintChoiceBtn(c, t, this.stFontPlusX, this.stFontY, 28 * unit, this.stBtnH,
+            "+", false, font);
+
+        c.DrawText(lx, Canvas.CenterTextY(this.stAutoY, this.stBtnH, font),
+            "自动保存间隔", t.textPrimary, font);
+        this.PaintChoiceBtn(c, t, this.stAutoX, this.stAutoY, this.stAutoW, this.stBtnH,
+            this.settings.AutoSaveLabel(), this.settings.autoSaveIntervalSec > 0, font);
+
+        c.DrawText(lx, Canvas.CenterTextY(this.stClearRecentY, this.stBtnH, font),
+            "最近文档 (" + this.settings.recentFiles.Count.ToString() + " 条)",
+            t.textPrimary, font);
+        this.PaintChoiceBtn(c, t, this.stClearRecentX, this.stClearRecentY,
+            this.stClearRecentW, this.stBtnH, "清空记录", false, font);
+
+        // 页脚按钮。
+        this.PaintChoiceBtn(c, t, this.stResetX, this.stFooterY, this.stFooterW, 30 * unit,
+            "恢复默认", false, font);
+        c.FillRect(this.stSaveX, this.stFooterY, this.stFooterW, 30 * unit, t.primary);
+        c.DrawTextCentered(this.stSaveX, this.stFooterY, this.stFooterW, 30 * unit,
+            "保存并关闭", 0xFFFFFFFF, font);
+    }
+
+    void PaintChoiceBtn(Canvas c, Theme t, int x, int y, int w, int h, string label,
+        bool active, int font) {
+        c.FillRect(x, y, w, h, active ? t.primary : t.bgSecondary);
+        c.DrawRect(x, y, w, h, active ? t.primary : t.borderSecondary, 1);
+        c.DrawTextCentered(x, y, w, h, label, active ? 0xFFFFFFFF : t.textPrimary, font);
+    }
+
+    // ---- 路由：指针 / 键盘 / 焦点 ----
+
+    public override Control HitTest(int x, int y, int pointerType) {
+        if (!this.StyleVisible()) { return null; }
+        if (!this.ContainsPoint(x, y, pointerType)) { return null; }
+        if (this.tabBar.settingsOpen) { return this; }
+        OfficeTabHost active = this.ActiveHost();
+        bool showFs = active != null && active.IsPresentationShowMode();
+        int top = this.by;
+        if (!showFs && y >= top && y < top + this.tabStripH) {
+            return this;
+        }
+        if (active == null || active.kind == OfficeTabItem.KindStart) {
+            if (this.startFilePanel.visible && this.startFilePanel.ContainsPoint(x, y, pointerType)) {
+                return this.startFilePanel;
+            }
+            return this;
+        }
+        Control sub = active.HitTest(x, y, pointerType);
+        return sub != null ? sub : this;
+    }
+
+    public override int InputFocusCapabilities() { return 1; }
+
+    public override Control FindInputFocus(App app) {
+        if (app == null) { return null; }
+        if (this.tabBar.settingsOpen) {
+            if (this.IsFocused(app)) { return this; }
+            return null;
+        }
+        OfficeTabHost active = this.ActiveHost();
+        if (active == null || active.kind == OfficeTabItem.KindStart) {
+            if (this.startFilePanel.visible && this.startFilePanel.nameInput.IsFocused(app)) {
+                return this.startFilePanel.nameInput;
+            }
+            if (this.IsFocused(app)) { return this; }
+            return null;
+        }
+        return active.FindInputFocus(app);
+    }
+
+    public override bool ContainsInputControl(Control control) {
+        if (control == null) { return false; }
+        if (control == this) { return true; }
+        if (this.startFilePanel.visible && (control == this.startFilePanel
+            || control == this.startFilePanel.nameInput)) { return true; }
+        OfficeTabHost active = this.ActiveHost();
+        if (active != null && active.kind != OfficeTabItem.KindStart) {
+            if (active.ContainsInputControl(control)) { return true; }
+        }
+        return false;
+    }
+
+    public override bool ContainsHostedControl(Control control) {
+        return this.ContainsInputControl(control);
+    }
+
+    public override void OnPointerMove(RoutedEventArgs e) {
+        if (e == null) { return; }
+        int top = this.by;
+        int oldHov = this.tabBar.hoveredIndex;
+        int oldClose = this.tabBar.hoveredCloseIndex;
+        this.tabBar.hoveredIndex = 0 - 1;
+        this.tabBar.hoveredCloseIndex = 0 - 1;
+        if (!this.tabBar.settingsOpen && e.y >= top && e.y < top + this.tabStripH) {
+            int n = this.tabBar.TabCount();
+            for (int i = 0; i < n && i < this.tabRectX.Length; i = i + 1) {
+                if (e.x >= this.tabRectX[i] && e.x < this.tabRectX[i] + this.tabRectW[i]) {
+                    this.tabBar.hoveredIndex = i;
+                    if (this.closeRectS[i] > 0 && e.x >= this.closeRectX[i]
+                        && e.x < this.closeRectX[i] + this.closeRectS[i]
+                        && e.y >= this.closeRectY[i]
+                        && e.y < this.closeRectY[i] + this.closeRectS[i]) {
+                        this.tabBar.hoveredCloseIndex = i;
+                    }
+                    break;
+                }
+            }
+        }
+        if (oldHov != this.tabBar.hoveredIndex || oldClose != this.tabBar.hoveredCloseIndex) {
+            App app = this.App;
+            if (app != null) { app.RequestRedraw(); }
+        }
+    }
+
+    public override void OnPointerDown(RoutedEventArgs e) {
+        if (e == null || e.handled) { return; }
+        App app = this.App;
+        int x = e.x;
+        int y = e.y;
+
+        if (this.tabBar.settingsOpen) {
+            this.HandleSettingsClick(app, x, y);
+            e.Handle();
+            return;
+        }
+
+        int top = this.by;
+        OfficeTabHost active = this.ActiveHost();
+        bool showFs = active != null && active.IsPresentationShowMode();
+        if (!showFs && y >= top && y < top + this.tabStripH) {
+            this.HandleTabStripClick(app, x, y);
+            e.Handle();
+            return;
+        }
+
+        if (active == null || active.kind == OfficeTabItem.KindStart) {
+            this.HandleStartPageClick(x, y);
+            e.Handle();
+        }
+    }
+
+    void HandleTabStripClick(App app, int x, int y) {
+        if (x >= this.setBtnX && x < this.setBtnX + this.setBtnW) {
+            this.tabBar.ToggleSettings();
+            if (app != null) { app.RequestRedraw(); }
+            return;
+        }
+        if (x >= this.newBtnX && x < this.newBtnX + this.newBtnW) {
+            this.SelectTab(0);
+            return;
+        }
+        if (x < 96 * (app == null ? 1 : app.Scale(1))) {
+            this.SelectTab(0);
+            return;
+        }
+        int n = this.tabBar.TabCount();
+        for (int i = 0; i < n && i < this.tabRectX.Length; i = i + 1) {
+            if (x >= this.tabRectX[i] && x < this.tabRectX[i] + this.tabRectW[i]) {
+                if (this.closeRectS[i] > 0 && x >= this.closeRectX[i]
+                    && x < this.closeRectX[i] + this.closeRectS[i]
+                    && y >= this.closeRectY[i]
+                    && y < this.closeRectY[i] + this.closeRectS[i]) {
+                    this.CloseTab(i);
+                } else {
+                    this.SelectTab(i);
+                }
+                return;
+            }
+        }
+    }
+
+    void HandleStartPageClick(int x, int y) {
+        if (y >= this.cardY && y < this.cardY + this.cardH) {
+            for (int i = 0; i < 3; i = i + 1) {
+                if (x >= this.cardX[i] && x < this.cardX[i] + this.cardW) {
+                    int k = i == 0 ? OfficeTabItem.KindTable
+                        : (i == 1 ? OfficeTabItem.KindDoc : OfficeTabItem.KindPres);
+                    this.NewDocumentTab(k);
+                    return;
+                }
+            }
+        }
+        if (x >= this.openBtnX && x < this.openBtnX + this.openBtnW
+            && y >= this.openBtnY && y < this.openBtnY + this.openBtnH) {
+            this.ShowStartFilePicker();
+            return;
+        }
+        if (y >= this.sampleY && y < this.sampleY + this.sampleH) {
+            string[] samples = new string[3];
+            samples[0] = "tests/fixtures/xlsx/minimal.xlsx";
+            samples[1] = "tests/fixtures/docx/t1_plain.docx";
+            samples[2] = "tests/fixtures/pptx/t3_shapes.pptx";
+            for (int i = 0; i < 3; i = i + 1) {
+                if (x >= this.sampleX[i] && x < this.sampleX[i] + this.sampleW) {
+                    this.OpenFileTab(samples[i]);
+                    return;
+                }
+            }
+        }
+        App app = this.App;
+        int unit = app == null ? 1 : app.Scale(1);
+        for (int i = 0; i < this.recentCountShown; i = i + 1) {
+            int ry = this.recentListY + i * this.recentRowH;
+            if (x >= this.recentListX && x < this.recentListX + this.recentListW
+                && y >= ry && y < ry + this.recentRowH - 2 * unit) {
+                int rx = this.recentListX + this.recentListW - 26 * unit;
+                RecentFileEntry re = this.settings.recentFiles[i];
+                if (x >= rx) {
+                    this.settings.RemoveRecent(re.path);
+                    this.settings.Save(this.configPath);
+                    if (app != null) { app.RequestRedraw(); }
+                } else {
+                    this.OpenFileTab(re.path);
+                }
+                return;
+            }
+        }
+    }
+
+    void HandleSettingsClick(App app, int x, int y) {
+        if (x < this.modalX || x >= this.modalX + this.modalW
+            || y < this.modalY || y >= this.modalY + this.modalH) {
+            this.tabBar.settingsOpen = false;
+            if (app != null) { app.RequestRedraw(); }
+            return;
+        }
+        int unit = app == null ? 1 : app.Scale(1);
+        if (y >= this.stThemeY && y < this.stThemeY + this.stBtnH) {
+            if (x >= this.stLightX && x < this.stLightX + this.stThemeW) {
+                this.settings.themeMode = 0;
+                if (app != null) { app.SetDark(false); }
+            } else if (x >= this.stDarkX && x < this.stDarkX + this.stThemeW) {
+                this.settings.themeMode = 1;
+                if (app != null) { app.SetDark(true); }
+            }
+        } else if (y >= this.stGridY && y < this.stGridY + this.stBtnH
+            && x >= this.stGridX && x < this.stGridX + this.stGridW) {
+            this.settings.showGridlinesDefault = !this.settings.showGridlinesDefault;
+            for (int i = 1; i < this.hosts.Count; i = i + 1) {
+                this.hosts[i].ApplySettings(this.settings);
+            }
+        } else if (y >= this.stFontY && y < this.stFontY + this.stBtnH) {
+            if (x >= this.stFontMinusX && x < this.stFontMinusX + 28 * unit) {
+                this.settings.SetFontPt(this.settings.defaultFontPt - 1);
+            } else if (x >= this.stFontPlusX && x < this.stFontPlusX + 28 * unit) {
+                this.settings.SetFontPt(this.settings.defaultFontPt + 1);
+            }
+        } else if (y >= this.stAutoY && y < this.stAutoY + this.stBtnH
+            && x >= this.stAutoX && x < this.stAutoX + this.stAutoW) {
+            this.settings.CycleAutoSave();
+        } else if (y >= this.stClearRecentY && y < this.stClearRecentY + this.stBtnH
+            && x >= this.stClearRecentX && x < this.stClearRecentX + this.stClearRecentW) {
+            this.settings.ClearRecent();
+        } else if (y >= this.stFooterY && y < this.stFooterY + 30 * unit) {
+            if (x >= this.stResetX && x < this.stResetX + this.stFooterW) {
+                this.settings.ResetDefaults();
+                if (app != null) { app.SetDark(this.settings.themeMode == 1); }
+                for (int i = 1; i < this.hosts.Count; i = i + 1) {
+                    this.hosts[i].ApplySettings(this.settings);
+                }
+            } else if (x >= this.stSaveX && x < this.stSaveX + this.stFooterW) {
+                this.settings.Save(this.configPath);
+                this.tabBar.settingsOpen = false;
+            }
+        }
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+    public override void OnKeyDown(RoutedEventArgs e) {
+        if (e == null || e.handled) { return; }
+        int kc = e.keyCode;
+        bool ctrl = Modifiers.HasCtrl(e.modifiers);
+        bool shift = Modifiers.HasShift(e.modifiers);
+        if (kc == 27 && this.tabBar.settingsOpen) {
+            this.tabBar.settingsOpen = false;
+            e.Handle();
+            App app = this.App;
+            if (app != null) { app.RequestRedraw(); }
+            return;
+        }
+        if (ctrl && kc == 9) {
+            if (shift) { this.tabBar.SelectPrev(); }
+            else { this.tabBar.SelectNext(); }
+            this.SelectTab(this.tabBar.activeIndex);
+            e.Handle();
+            return;
+        }
+        if (ctrl && kc == 87 && this.tabBar.activeIndex > 0) {
+            this.CloseTab(this.tabBar.activeIndex);
+            e.Handle();
+            return;
+        }
+        if (ctrl && kc == 79 && this.tabBar.activeIndex == 0) {
+            this.ShowStartFilePicker();
+            e.Handle();
+        }
+    }
+}

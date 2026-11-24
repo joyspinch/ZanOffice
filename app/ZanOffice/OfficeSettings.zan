@@ -1,0 +1,243 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Text;
+
+namespace Office.App;
+
+// ---- 产品外壳设置与最近文档模型（headless，零 Gui 依赖）----
+//
+// 职责：
+//   1. 用户偏好设置（外观主题 / 默认作者 / 新建文档字号 / 默认网格线 / 自动保存间隔）；
+//   2. 最近文档清单（MRU，最多 12 条，按打开时间倒序去重）；
+//   3. UTF-8 行式配置文件读写（.zan-office/settings.ini），探针可传临时路径实测。
+
+public class RecentFileEntry {
+    public int appKind;    // 0 = 表格(xlsx), 1 = 文字(docx), 2 = 演示(pptx)
+    public string path;
+    public string name;
+
+    public RecentFileEntry(int kind, string filePath) {
+        this.appKind = kind;
+        this.path = filePath == null ? "" : filePath;
+        this.name = Path.GetFileName(this.path);
+        if (this.name == null || this.name == "") { this.name = this.path; }
+    }
+}
+
+public class OfficeSettings {
+    public const int MaxRecent = 12;
+    public const string DefaultConfigPath = ".zan-office/settings.ini";
+
+    public int themeMode;              // 0 = 浅色(Light), 1 = 深色(Dark)
+    public string defaultAuthor;
+    public int defaultFontPt;          // 8..36，默认 12
+    public bool showGridlinesDefault;  // 新建表格默认网格线
+    public int autoSaveIntervalSec;    // 0 = 关, 30, 60, 300
+    public List<RecentFileEntry> recentFiles;
+    public string lastError;
+
+    public OfficeSettings() {
+        this.ResetDefaults();
+        this.recentFiles = new List<RecentFileEntry>();
+        this.lastError = "";
+    }
+
+    public void ResetDefaults() {
+        this.themeMode = 0;
+        this.defaultAuthor = "Zan Office User";
+        this.defaultFontPt = 12;
+        this.showGridlinesDefault = true;
+        this.autoSaveIntervalSec = 0;
+    }
+
+    // 按扩展名推断文档类型：0=xlsx, 1=docx, 2=pptx, -1=未知。
+    public static int InferAppKind(string path) {
+        if (path == null || path == "") { return 0 - 1; }
+        string lo = path.ToLower();
+        if (lo.EndsWith(".xlsx")) { return 0; }
+        if (lo.EndsWith(".docx")) { return 1; }
+        if (lo.EndsWith(".pptx")) { return 2; }
+        return 0 - 1;
+    }
+
+    public static string KindLabel(int kind) {
+        if (kind == 0) { return "表格"; }
+        if (kind == 1) { return "文字"; }
+        if (kind == 2) { return "演示"; }
+        return "文档";
+    }
+
+    // 记录最近打开/保存的文件（置于队首，按规范化路径大小写不敏感去重）。
+    public void RecordRecent(string path, int kind) {
+        if (path == null) { return; }
+        string clean = path.Trim();
+        if (clean == "") { return; }
+        int k = kind;
+        if (k < 0 || k > 2) { k = OfficeSettings.InferAppKind(clean); }
+        if (k < 0) { return; }
+        string key = OfficeSettings.NormalizeKey(clean);
+        for (int i = this.recentFiles.Count - 1; i >= 0; i = i - 1) {
+            if (OfficeSettings.NormalizeKey(this.recentFiles[i].path) == key) {
+                this.recentFiles.RemoveAt(i);
+            }
+        }
+        this.recentFiles.Insert(0, new RecentFileEntry(k, clean));
+        while (this.recentFiles.Count > OfficeSettings.MaxRecent) {
+            this.recentFiles.RemoveAt(this.recentFiles.Count - 1);
+        }
+    }
+
+    public bool RemoveRecent(string path) {
+        if (path == null || path == "") { return false; }
+        string key = OfficeSettings.NormalizeKey(path);
+        bool removed = false;
+        for (int i = this.recentFiles.Count - 1; i >= 0; i = i - 1) {
+            if (OfficeSettings.NormalizeKey(this.recentFiles[i].path) == key) {
+                this.recentFiles.RemoveAt(i);
+                removed = true;
+            }
+        }
+        return removed;
+    }
+
+    public void ClearRecent() {
+        this.recentFiles = new List<RecentFileEntry>();
+    }
+
+    public void SetFontPt(int pt) {
+        if (pt < 8) { pt = 8; }
+        if (pt > 36) { pt = 36; }
+        this.defaultFontPt = pt;
+    }
+
+    public void CycleAutoSave() {
+        if (this.autoSaveIntervalSec <= 0) { this.autoSaveIntervalSec = 30; }
+        else if (this.autoSaveIntervalSec <= 30) { this.autoSaveIntervalSec = 60; }
+        else if (this.autoSaveIntervalSec <= 60) { this.autoSaveIntervalSec = 300; }
+        else { this.autoSaveIntervalSec = 0; }
+    }
+
+    public string AutoSaveLabel() {
+        if (this.autoSaveIntervalSec <= 0) { return "关闭"; }
+        if (this.autoSaveIntervalSec == 30) { return "30 秒"; }
+        if (this.autoSaveIntervalSec == 60) { return "60 秒"; }
+        return (this.autoSaveIntervalSec / 60).ToString() + " 分钟";
+    }
+
+    public static string NormalizeKey(string path) {
+        if (path == null) { return ""; }
+        string norm = path.Replace("\\", "/").Trim().ToLower();
+        return norm;
+    }
+
+    // 从磁盘读取设置（文件不存在视为空配置，返回 true 保持默认）。
+    public bool Load(string configPath) {
+        this.lastError = "";
+        string p = (configPath == null || configPath == "")
+            ? OfficeSettings.DefaultConfigPath : configPath;
+        if (!File.Exists(p)) { return true; }
+        string raw = "";
+        try {
+            raw = File.ReadAllText(p);
+        } catch (Exception ex) {
+            this.lastError = "读取设置失败: " + ex.Message;
+            return false;
+        }
+        if (raw == null || raw == "") { return true; }
+        this.recentFiles = new List<RecentFileEntry>();
+        List<string> lines = raw.Split("\n");
+        for (int i = 0; i < lines.Count; i = i + 1) {
+            string line = lines[i].Trim();
+            if (line == "" || line.StartsWith("#")) { continue; }
+            int eq = line.IndexOf("=");
+            if (eq <= 0) { continue; }
+            string key = line.Substring(0, eq).Trim();
+            string val = line.Substring(eq + 1).Trim();
+            if (key == "theme") {
+                this.themeMode = val == "dark" ? 1 : 0;
+            } else if (key == "author") {
+                if (val != "") { this.defaultAuthor = val; }
+            } else if (key == "font_pt") {
+                int pt = OfficeSettings.ParseInt(val, 12);
+                this.SetFontPt(pt);
+            } else if (key == "gridlines") {
+                this.showGridlinesDefault = val != "0" && val != "false";
+            } else if (key == "autosave") {
+                int sec = OfficeSettings.ParseInt(val, 0);
+                if (sec < 0) { sec = 0; }
+                this.autoSaveIntervalSec = sec;
+            } else if (key == "recent") {
+                int tab = val.IndexOf("|");
+                if (tab > 0) {
+                    int kind = OfficeSettings.ParseInt(val.Substring(0, tab), 0 - 1);
+                    string fpath = val.Substring(tab + 1).Trim();
+                    if (fpath != "" && this.recentFiles.Count < OfficeSettings.MaxRecent) {
+                        if (kind < 0 || kind > 2) { kind = OfficeSettings.InferAppKind(fpath); }
+                        if (kind >= 0) { this.recentFiles.Add(new RecentFileEntry(kind, fpath)); }
+                    }
+                }
+            }
+        }
+        return true;
+    }
+
+    public bool Save(string configPath) {
+        this.lastError = "";
+        string p = (configPath == null || configPath == "")
+            ? OfficeSettings.DefaultConfigPath : configPath;
+        try {
+            string dir = Path.GetDirectoryName(p);
+            if (dir != null && dir != "" && !Directory.Exists(dir)) {
+                Directory.CreateDirectory(dir);
+            }
+            StringBuilder sb = new StringBuilder();
+            sb.Append("# Zan Office Settings\n");
+            sb.Append("theme=");
+            sb.Append(this.themeMode == 1 ? "dark" : "light");
+            sb.Append("\n");
+            sb.Append("author=");
+            sb.Append(this.defaultAuthor == null ? "Zan Office User" : this.defaultAuthor);
+            sb.Append("\n");
+            sb.Append("font_pt=");
+            sb.Append(this.defaultFontPt.ToString());
+            sb.Append("\n");
+            sb.Append("gridlines=");
+            sb.Append(this.showGridlinesDefault ? "1" : "0");
+            sb.Append("\n");
+            sb.Append("autosave=");
+            sb.Append(this.autoSaveIntervalSec.ToString());
+            sb.Append("\n");
+            for (int i = 0; i < this.recentFiles.Count; i = i + 1) {
+                RecentFileEntry e = this.recentFiles[i];
+                if (e == null || e.path == "") { continue; }
+                sb.Append("recent=");
+                sb.Append(e.appKind.ToString());
+                sb.Append("|");
+                sb.Append(e.path);
+                sb.Append("\n");
+            }
+            File.WriteAllText(p, sb.ToString());
+            return true;
+        } catch (Exception ex) {
+            this.lastError = "保存设置失败: " + ex.Message;
+            return false;
+        }
+    }
+
+    static int ParseInt(string s, int fallback) {
+        if (s == null || s == "") { return fallback; }
+        int sign = 1;
+        int i = 0;
+        if ((s[0] & 255) == 45) { sign = 0 - 1; i = 1; }
+        if (i >= s.Length) { return fallback; }
+        int v = 0;
+        while (i < s.Length) {
+            int c = s[i] & 255;
+            if (c < 48 || c > 57) { return fallback; }
+            v = v * 10 + (c - 48);
+            i = i + 1;
+        }
+        return v * sign;
+    }
+}

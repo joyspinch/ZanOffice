@@ -1,0 +1,173 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+
+namespace Office.App;
+
+// ---- 产品外壳多标签页状态机（headless，零 Gui 依赖）----
+//
+// 标签页模型：
+//   - 索引 0 恒为固定「开始」页（pinned = true，不可关闭）；
+//   - 文档标签页可为 表格(1) / 文字(2) / 演示(3)，支持路径去重激活、
+//     Ctrl+Tab 切换、关闭回落邻近标签、脏状态标记（*）与设置浮层开关。
+
+public class OfficeTabItem {
+    public const int KindStart = 0;
+    public const int KindTable = 1;
+    public const int KindDoc = 2;
+    public const int KindPres = 3;
+
+    public int id;
+    public int kind;
+    public string title;
+    public string filePath;
+    public bool dirty;
+    public bool pinned;
+
+    public OfficeTabItem(int id, int kind, string filePath, string title, bool pinned) {
+        this.id = id;
+        this.kind = kind;
+        this.filePath = filePath == null ? "" : filePath;
+        this.title = title == null ? "" : title;
+        this.dirty = false;
+        this.pinned = pinned;
+    }
+
+    public string DisplayTitle() {
+        return this.dirty ? this.title + " *" : this.title;
+    }
+}
+
+public class OfficeTabBarModel {
+    public List<OfficeTabItem> tabs;
+    public int activeIndex;
+    public int hoveredIndex;
+    public int hoveredCloseIndex;
+    public bool settingsOpen;
+    public int nextTabId;
+    public string lastError;
+
+    public OfficeTabBarModel() {
+        this.tabs = new List<OfficeTabItem>();
+        this.nextTabId = 1;
+        this.hoveredIndex = 0 - 1;
+        this.hoveredCloseIndex = 0 - 1;
+        this.settingsOpen = false;
+        this.lastError = "";
+        OfficeTabItem start = new OfficeTabItem(this.nextTabId, OfficeTabItem.KindStart,
+            "", "开始", true);
+        this.nextTabId = this.nextTabId + 1;
+        this.tabs.Add(start);
+        this.activeIndex = 0;
+    }
+
+    public int TabCount() { return this.tabs.Count; }
+
+    public OfficeTabItem TabAt(int i) {
+        if (i < 0 || i >= this.tabs.Count) { return null; }
+        return this.tabs[i];
+    }
+
+    public OfficeTabItem ActiveTab() {
+        return this.TabAt(this.activeIndex);
+    }
+
+    public static string DefaultTitleForKind(int kind) {
+        if (kind == OfficeTabItem.KindTable) { return "未命名表格"; }
+        if (kind == OfficeTabItem.KindDoc) { return "未命名文档"; }
+        if (kind == OfficeTabItem.KindPres) { return "未命名演示"; }
+        return "开始";
+    }
+
+    // 规范化路径查找已打开标签（防止同一文件开两份）；未找到返 -1。
+    public int FindByPath(string path) {
+        if (path == null || path == "") { return 0 - 1; }
+        string key = OfficeSettings.NormalizeKey(path);
+        for (int i = 0; i < this.tabs.Count; i = i + 1) {
+            OfficeTabItem t = this.tabs[i];
+            if (t.filePath != "" && OfficeSettings.NormalizeKey(t.filePath) == key) {
+                return i;
+            }
+        }
+        return 0 - 1;
+    }
+
+    public int IndexOfId(int id) {
+        for (int i = 0; i < this.tabs.Count; i = i + 1) {
+            if (this.tabs[i].id == id) { return i; }
+        }
+        return 0 - 1;
+    }
+
+    public OfficeTabItem AddTab(int kind, string filePath, string title) {
+        string t = title;
+        if (t == null || t == "") {
+            if (filePath != null && filePath != "") {
+                t = Path.GetFileName(filePath);
+            }
+            if (t == null || t == "") { t = OfficeTabBarModel.DefaultTitleForKind(kind); }
+        }
+        OfficeTabItem item = new OfficeTabItem(this.nextTabId, kind, filePath, t, false);
+        this.nextTabId = this.nextTabId + 1;
+        this.tabs.Add(item);
+        this.activeIndex = this.tabs.Count - 1;
+        this.settingsOpen = false;
+        return item;
+    }
+
+    public bool SelectTab(int index) {
+        if (index < 0 || index >= this.tabs.Count) { return false; }
+        this.activeIndex = index;
+        this.settingsOpen = false;
+        return true;
+    }
+
+    public void SelectNext() {
+        if (this.tabs.Count <= 1) { return; }
+        this.activeIndex = (this.activeIndex + 1) % this.tabs.Count;
+        this.settingsOpen = false;
+    }
+
+    public void SelectPrev() {
+        if (this.tabs.Count <= 1) { return; }
+        this.activeIndex = (this.activeIndex + this.tabs.Count - 1) % this.tabs.Count;
+        this.settingsOpen = false;
+    }
+
+    // 关闭指定标签页（固定页拒绝关闭）；关闭后活动页落到右邻或左邻。
+    public bool CloseTab(int index) {
+        if (index < 0 || index >= this.tabs.Count) { return false; }
+        if (this.tabs[index].pinned) { return false; }
+        this.tabs.RemoveAt(index);
+        if (this.activeIndex >= this.tabs.Count) {
+            this.activeIndex = this.tabs.Count - 1;
+        } else if (this.activeIndex > index) {
+            this.activeIndex = this.activeIndex - 1;
+        }
+        if (this.activeIndex < 0) { this.activeIndex = 0; }
+        return true;
+    }
+
+    public void SyncTabMeta(int index, string filePath, bool dirty) {
+        OfficeTabItem t = this.TabAt(index);
+        if (t == null || t.pinned) { return; }
+        t.dirty = dirty;
+        if (filePath != null && filePath != "") {
+            t.filePath = filePath;
+            string name = Path.GetFileName(filePath);
+            if (name != null && name != "") { t.title = name; }
+        } else {
+            t.filePath = "";
+            t.title = OfficeTabBarModel.DefaultTitleForKind(t.kind);
+        }
+    }
+
+    public void OpenStartPage() {
+        this.activeIndex = 0;
+        this.settingsOpen = false;
+    }
+
+    public void ToggleSettings() {
+        this.settingsOpen = !this.settingsOpen;
+    }
+}

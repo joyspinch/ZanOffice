@@ -238,6 +238,19 @@ autoMinus 关闭按负节语义（`[>0]"pos";0.00` + -1234.5 → "1234.50"），
   `_scratch/pdf/pdf_export_probe.zan` 19/19 + UI `_scratch/pdf/pdf_ui_probe.zan` 19/19
   （`--check-leaks` 零泄漏 + 优化编译全绿），Python `pymupdf`/`pypdf` 解析与渲染图
   目检全绿；`OfficeSmoke` 1092 文件编译通过
+- [x] `app/ZanOffice` 产品外壳（结单 2026-11-24）：新增产品应用外壳
+  `app/ZanOffice/`（`OfficeSettings.zan`、`OfficeTabModel.zan`、`OfficeAppShell.zan`、
+  `ZanOffice.zan`）并在 `EditorShell`/`DocShell`/`PresShell` 补齐最小嵌入宿主支撑
+  （`hostTop` / `embeddedHost` / `pendingExit`）。能力：开始页（新建表格/文字/演示
+  卡片、统一文件选择器打开 `.xlsx`/`.docx`/`.pptx`、3 个内置示例快捷入口、最近文档
+  MRU 最多 12 条倒序去重与单条清除）；多文档标签页（固定「开始」页、路径去重激活、
+  脏标记 `*`、`Ctrl+Tab`/`Ctrl+Shift+Tab`/`Ctrl+W`/`Ctrl+O`/`Esc`、邻近回落、切换
+  自动清理输入子树）；设置浮层（浅色/深色主题即时切换 `app.SetDark`、新建表格默认
+  网格线、新建文字默认字号 8..36pt、自动保存间隔 关/30s/60s/5min 单调钟轮询、清空
+  MRU、恢复默认），UTF-8 行式配置落盘 `.zan-office/settings.ini`。探针：headless
+  `_scratch/app/app_headless_probe.zan` 38/38 + Gui `_scratch/app/app_gui_probe.zan`
+  25/25（`--check-leaks` 零泄漏 + 优化编译全绿）；`build/ZanOffice.exe`（1095 文件）
+  与 `build/OfficeSmoke.exe`（1092 文件）双双编译通过
 - [ ] 表格功能剩余项：CSV 双向、多 sheet 成组/公式提示/填充样式复制
 - [ ] 文字窗体剩余编辑项：图片/表格/页码插入、样式应用、引用（目录/脚注）、拼写检查
 - [ ] 结构命令（插删行列）公式引用翻译——Core 未做，属冻结变更，需评审后才动

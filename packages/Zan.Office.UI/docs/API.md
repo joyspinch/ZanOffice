@@ -768,3 +768,11 @@ EditorDoc/Core 命令层真调用）或禁用占位（灰显可点但不动作�
 | 工具栏 | 加粗（Ctrl+B） | format.bold | 已接 | `ApplyFontFlags`：活动格状态取反应用到选区；`setNumberFormat/setAlign/setItalic/setFill=false` 其余按格保留（Office 工具栏口径）；一次撤销 |
 | 工具栏 | 斜体（Ctrl+I） | format.italic | 已接 | 同上斜体 |
 | 工具栏 | 填充色 | format.quickfill | 已接 | 活动格已是快捷黄 → 清除选区填充；否则施加（0xFFFFFF00，palette[0] 同源）；一次撤销 |
+
+## 嵌入宿主支撑（`EditorShell` / `DocShell` / `PresShell`）
+
+三端窗体同时支持独立作 `app.rootControl` 或作为 `app/ZanOffice`（`OfficeAppShell`）的多标签页子壳嵌入：
+- `int hostTop`（默认 `-1`）：`>= 0` 时覆盖 `Frame(App)` 的 `app.ContentTop()`，为外层标签栏留出顶部空间（`PresShell.view.showMode` 全屏放映仍走 `app.ContentTop()`）。
+- `bool embeddedHost`（默认 `false`）：为 `true` 时 `file.exit` 仅置 `pendingExit = true`，不直接调 `app.RequestClose()`，由外层产品外壳先持久化设置/最近文档后再决定退出。
+- `ContainsInputControl` 同时覆盖子壳的 `menuBar` / `toolBar` /（表格）`statusBar`，保证产品外壳 `OfficeAppShell.ContainsInputControl` 转发无死角。
+
