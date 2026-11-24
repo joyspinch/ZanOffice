@@ -200,7 +200,18 @@ autoMinus 关闭按负节语义（`[>0]"pos";0.00` + -1234.5 → "1234.50"），
   `ShellStatusBar` 右侧显示当前缩放百分比。探针 `_scratch/w12c/sheet_view.zan`
   63/63 + `sheet_view_gui.zan` 57/57（`--check-leaks` 零泄漏）；W8 57/57、W13b 69/69、
   三包门禁（xlsx 78/78、docx 2/2、pptx 2/2）全绿；`OfficeSmoke` 1086 文件编译通过
-- [ ] 表格功能剩余项（W12d/W12e）：排序、筛选、CSV 双向、多 sheet 成组/公式提示/填充样式复制
+- [x] 表格排序与自动筛选（结单 2026-11-24，W12d/W12e）：`FindReplace.zan` 新增
+  `SheetDataOps.DetectRegion`（8 邻域 BFS 连续数据区探测）、`SheetSort`（数值感知 /
+  大小写不敏感 / Number<Text<Bool<Error 序 / 空白恒置底 / 稳定排序 / 值与 `styleId`
+  随行迁移 / `CompositeCommand("排序")` 一次撤销 + 全量重算 / 含公式区域拒绝）与
+  视图级 `SheetFilterState`（不改 Core、不污染撤销栈，多列交集 / 关键字包含 / 唯一值勾选）；
+  `GridModel` 挂接 `filter`（`IsRowHidden` 统筹筛选行与 Core `Row.hidden`，`RowHAt`
+  隐藏行返 0 使滚动/行高/键盘非跳转上下移自动跳过）、`GridControl` 表头行筛选小按钮
+  绘制/点击与行缘跳过隐藏行、`ShellMenu`/`ShellCommands` 接通「数据 → 排序.../筛选.../
+  清除筛选」、`Dialogs` 新增 `SortPanel`/`FilterPanel`（含关键字输入框与可滚动勾选区）、
+  `EditorShell` 浮层互斥与命中接线。探针 `_scratch/w12d/sort_filter.zan` 67/67 +
+  `sort_filter_gui.zan` 36/36（`--check-leaks` 零泄漏 + 优化编译全绿）
+- [ ] 表格功能剩余项：CSV 双向、多 sheet 成组/公式提示/填充样式复制
 - [ ] 文字窗体剩余编辑项：图片/表格/页码插入、样式应用、查找替换、页面设置、
   引用（目录/脚注）、拼写检查、多页渲染与翻页（v1 只渲染第一页）
 - [ ] 结构命令（插删行列）公式引用翻译——Core 未做，属冻结变更，需评审后才动

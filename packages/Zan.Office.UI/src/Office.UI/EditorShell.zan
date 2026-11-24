@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using Office;
 using Office.Commands;
@@ -123,6 +124,9 @@ public class EditorShell : Control {
     // W12c 浮层：缩放对话框 + 行高/列宽对话框。
     public ZoomPanel zoomPanel;
     public SizePanel sizePanel;
+    // W12d/W12e 浮层：排序对话框 + 自动筛选浮层。
+    public SortPanel sortPanel;
+    public FilterPanel filterPanel;
     // W8 文件选择器浮层（打开/另存为共用；确认/取消经 FilePickerRelay）。
     public FilePickerPanel filePanel;
     // W7 统一壳层件。
@@ -175,6 +179,11 @@ public class EditorShell : Control {
         this.zoomPanel.shell = this;
         this.sizePanel = new SizePanel();
         this.sizePanel.shell = this;
+        // W12d/W12e 排序/筛选浮层。
+        this.sortPanel = new SortPanel();
+        this.sortPanel.shell = this;
+        this.filterPanel = new FilterPanel();
+        this.filterPanel.shell = this;
         // W8 文件选择器（确认/取消经 weak relay 背向接线——ARC 无环）。
         this.filePanel = new FilePickerPanel();
         FilePickerRelay pickRelay = new FilePickerRelay(this);
@@ -279,6 +288,17 @@ public class EditorShell : Control {
             if (sx < 0) { sx = 0; }
             this.sizePanel.Render(app, sx, top + chromeTop + this.barH + 20);
         }
+        // W12d/W12e 排序/筛选浮层（居中）。
+        if (this.sortPanel.visible) {
+            int sox = (W - this.sortPanel.pw) / 2;
+            if (sox < 0) { sox = 0; }
+            this.sortPanel.Render(app, sox, top + chromeTop + this.barH + 20);
+        }
+        if (this.filterPanel.visible) {
+            int fix = (W - this.filterPanel.pw) / 2;
+            if (fix < 0) { fix = 0; }
+            this.filterPanel.Render(app, fix, top + chromeTop + this.barH + 20);
+        }
         // W8 文件选择器（居中浮层，先于菜单条画——下拉浮层压其上）。
         if (this.filePanel.visible) {
             int fpx = (W - this.filePanel.pw) / 2;
@@ -329,6 +349,18 @@ public class EditorShell : Control {
                 return this.sizePanel;
             }
         }
+        // W12d/W12e 排序/筛选浮层。
+        if (this.sortPanel.visible && this.sortPanel.ContainsPoint(x, y, pointerType)) {
+            return this.sortPanel;
+        }
+        if (this.filterPanel.visible) {
+            if (this.filterPanel.searchInput.ContainsPoint(x, y, pointerType)) {
+                return this.filterPanel.searchInput;
+            }
+            if (this.filterPanel.ContainsPoint(x, y, pointerType)) {
+                return this.filterPanel;
+            }
+        }
         // W8 文件选择器（浮层语义压在网格之上）。
         if (this.filePanel.visible && this.filePanel.ContainsPoint(x, y, pointerType)) {
             return this.filePanel;
@@ -357,6 +389,9 @@ public class EditorShell : Control {
         if (this.sizePanel.visible && this.sizePanel.valueInput.IsFocused(app)) {
             return this.sizePanel.valueInput;
         }
+        if (this.filterPanel.visible && this.filterPanel.searchInput.IsFocused(app)) {
+            return this.filterPanel.searchInput;
+        }
         if (this.filePanel.visible && this.filePanel.nameInput.IsFocused(app)) {
             return this.filePanel.nameInput;
         }
@@ -378,6 +413,9 @@ public class EditorShell : Control {
             || control == this.zoomPanel.pctInput)) { return true; }
         if (this.sizePanel.visible && (control == this.sizePanel
             || control == this.sizePanel.valueInput)) { return true; }
+        if (this.sortPanel.visible && control == this.sortPanel) { return true; }
+        if (this.filterPanel.visible && (control == this.filterPanel
+            || control == this.filterPanel.searchInput)) { return true; }
         if (this.filePanel.visible && (control == this.filePanel
             || control == this.filePanel.nameInput)) { return true; }
         return control == this.grid || control == this.formulaInput
@@ -682,6 +720,8 @@ public class EditorShell : Control {
         else if (r.overlay == 6) { this.ShowZoomDialog(); }
         else if (r.overlay == 7) { this.ShowSizeDialog(true); }
         else if (r.overlay == 8) { this.ShowSizeDialog(false); }
+        else if (r.overlay == 9) { this.ShowSortDialog(); }
+        else if (r.overlay == 10) { this.ShowFilterDialog(this.model.activeCol); }
         if (r.changed) {
             this.model.InvalidateExtent();
             this.SyncFormulaBar();
@@ -766,6 +806,8 @@ public class EditorShell : Control {
         this.formatPanel.visible = false;
         this.zoomPanel.visible = false;
         this.sizePanel.visible = false;
+        this.sortPanel.visible = false;
+        this.filterPanel.visible = false;
         this.filePanel.visible = false;
     }
 
@@ -773,7 +815,8 @@ public class EditorShell : Control {
     public bool CloseOverlays() {
         bool any = this.findPanel.visible || this.formatPanel.visible
             || this.filePanel.visible || this.zoomPanel.visible
-            || this.sizePanel.visible;
+            || this.sizePanel.visible || this.sortPanel.visible
+            || this.filterPanel.visible;
         this.HidePanels();
         if (any) {
             App app = this.App;
@@ -981,6 +1024,112 @@ public class EditorShell : Control {
         this.sizePanel.visible = false;
         this.statusText = "列宽已设为 " + FormatCode.General(chars) + " 字符";
         this.model.InvalidateExtent();
+        App app = this.App;
+        if (app != null) {
+            this.grid.Focus(app);
+            app.RequestRedraw();
+        }
+    }
+
+    // ---- W12d/W12e：排序 / 自动筛选对话框 ----
+
+    public void ShowSortDialog() {
+        Sheet sheet = this.model.Sheet();
+        RangeRef range;
+        string err;
+        if (!SheetSort.ResolveSortRange(sheet, this.model.Selection(),
+            this.model.activeRow, this.model.activeCol, out range, out err)) {
+            this.statusText = err;
+            App app0 = this.App;
+            if (app0 != null) { app0.RequestRedraw(); }
+            return;
+        }
+        if (!SheetSort.CanSort(sheet, range, false, out err)) {
+            this.statusText = err;
+            App app1 = this.App;
+            if (app1 != null) { app1.RequestRedraw(); }
+            return;
+        }
+        this.HidePanels();
+        this.sortPanel.OpenFor(this.doc.wb, sheet, range, this.model.activeCol);
+        App app = this.App;
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+    public void ApplySort(RangeRef range, int sortCol, bool ascending, bool hasHeader) {
+        SheetSortSpec spec = new SheetSortSpec();
+        spec.range = range;
+        spec.sortCol = sortCol;
+        spec.ascending = ascending;
+        spec.hasHeader = hasHeader;
+        string err;
+        if (!SheetSort.Apply(this.doc, this.model.sheetId, spec, out err)) {
+            this.statusText = err;
+            App app0 = this.App;
+            if (app0 != null) { app0.RequestRedraw(); }
+            return;
+        }
+        this.sortPanel.visible = false;
+        if (this.model.filter != null && this.model.filter.active) {
+            this.model.filter.Recompute(this.doc.wb, this.model.Sheet());
+        }
+        this.model.InvalidateExtent();
+        this.SyncFormulaBar();
+        this.statusText = "已按列 " + A1.ColumnName(sortCol)
+            + (ascending ? " 升序" : " 降序") + "排序（一次撤销）";
+        App app = this.App;
+        if (app != null) {
+            this.grid.Focus(app);
+            app.RequestRedraw();
+        }
+    }
+
+    public void ShowFilterDialog(int col) {
+        Sheet sheet = this.model.Sheet();
+        if (!this.model.filter.active) {
+            RangeRef region;
+            if (!SheetDataOps.DetectRegion(sheet, this.model.activeRow,
+                this.model.activeCol, out region) || region.RowCount() < 2) {
+                this.statusText = "未找到可筛选的数据区域";
+                App app0 = this.App;
+                if (app0 != null) { app0.RequestRedraw(); }
+                return;
+            }
+            this.model.filter.Enable(sheet, region);
+        }
+        this.HidePanels();
+        this.filterPanel.OpenFor(this.doc.wb, sheet, this.model.filter, col);
+        App app = this.App;
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+    public void ApplyFilter(int col, string searchSub, List<string> allowed, bool useAllowed) {
+        Sheet sheet = this.model.Sheet();
+        this.model.filter.SetColFilter(this.doc.wb, sheet, col, searchSub, allowed, useAllowed);
+        this.filterPanel.visible = false;
+        if (this.model.IsRowHidden(sheet, this.model.activeRow)) {
+            this.model.activeRow = this.model.filter.range.minRow;
+            this.model.anchorRow = this.model.activeRow;
+        }
+        this.model.InvalidateExtent();
+        this.SyncFormulaBar();
+        this.statusText = "已筛选：显示 " + this.model.filter.VisibleDataCount().ToString()
+            + " / " + this.model.filter.TotalDataCount().ToString() + " 条记录";
+        App app = this.App;
+        if (app != null) {
+            this.grid.Focus(app);
+            app.RequestRedraw();
+        }
+    }
+
+    public void ClearColFilter(int col) {
+        Sheet sheet = this.model.Sheet();
+        this.model.filter.ClearColFilter(this.doc.wb, sheet, col);
+        this.filterPanel.visible = false;
+        this.model.InvalidateExtent();
+        this.statusText = "已清除列 " + A1.ColumnName(col) + " 筛选（显示 "
+            + this.model.filter.VisibleDataCount().ToString() + " / "
+            + this.model.filter.TotalDataCount().ToString() + " 条）";
         App app = this.App;
         if (app != null) {
             this.grid.Focus(app);

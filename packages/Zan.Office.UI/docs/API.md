@@ -170,6 +170,17 @@ static int  ReplaceAll(EditorDoc, int sheetId, FindQuery, string replacement)
        // 无命中 0（不产生命令）；公式口径命中仍以 '=' 开头 → 更新公式（重算刷新），
        // 否则落值清公式（Office "Values" 同向）；成功后按需 RebuildGraph+重算
 
+// SheetDataOps / SheetSort / SheetFilterState（W12d/W12e，位于 FindReplace.zan）
+static bool DetectRegion(Sheet, int row, int col, out RangeRef region)
+       // 以活动格（或 8 邻域非空起格）作 BFS 连通分量，产出最小包围连续数据区
+static bool SheetSort.ResolveSortRange(Sheet, RangeRef sel, int activeRow, int activeCol, out RangeRef range, out string err)
+static bool SheetSort.CanSort(Sheet, RangeRef range, bool hasHeader, out string err)
+static bool SheetSort.Apply(EditorDoc, int sheetId, SheetSortSpec spec, out string err)
+       // 稳定排序（Number < Text < Bool < Error，空白恒置底），值与 styleId 随行迁，
+       // 一个 CompositeCommand("排序") + 全量重算；含公式区域显式拒绝
+SheetFilterState // 视图级筛选状态（挂 GridModel.filter）：Enable/Disable/IsRowHidden/
+                 // HasColFilter/UniqueValues/SetColFilter/ClearColFilter/ClearAllFilters/Recompute
+
 // GridModel（W5b 增补）
 string CopySelectionText()                     // 选区 → TSV；null = 超上限
 bool   PasteText(string tsv)                   // TSV → 矩阵粘贴到活动格；编辑态拒绝
@@ -271,7 +282,9 @@ CmdResult Run(string id, string pasteTsv)
 //   单元 + SyncAfterHistory（公式引用不随移 = Core 已知边界）；format.bold/
 //   italic → ApplyFontFlags（单字段开关，其余按格保留）；format.quickfill →
 //   快捷黄施加/清除（活动格状态取反）；view.freezerow/col → Sheet 结构位 +
-//   视图同步（不进撤销域，W5b 口径）
+//   视图同步（不进撤销域，W5b 口径）；data.sort → overlay 9（SortPanel）；
+//   data.filter → 自动探测数据区开筛选并 overlay 10（FilterPanel）；
+//   data.clearfilter → 彻底关闭筛选视图
 ```
 
 ### 壳层 Gui 层皮（ShellWidgets.zan / Dialogs.zan）
@@ -288,6 +301,8 @@ CmdResult Run(string id, string pasteTsv)
 | `FormatPanel : ShellDialog`（W5b→W7） | 对话框 | 单元格格式（Ctrl+1）：迁移为 ShellDialog 消费者，12 常用码 + 自定义码 + FormatCode 真引擎实时预览 + 对齐/加粗/斜体/8 色填充板；应用走 ApplyStyle 一次撤销 |
 | `ZoomPanel : ShellDialog`（W12c） | 对话框 | 视图缩放（overlay=6）：预设 200/100/75/50% 单选 + 自定义百分比输入（50..400 钳制）；`ZoomInput` 点击或输入自动切自定义档 |
 | `SizePanel : ShellDialog`（W12c） | 对话框 | 行高（磅）/列宽（字符）输入浮层（overlay=7/8）：`FormatCode.General` 预填活动行/列当前值 + 作用范围提示；应用走 `SetRowHeightSelection`/`SetColWidthSelection` 一次撤销 |
+| `SortPanel : ShellDialog`（W12d） | 对话框 | 排序对话框（overlay=9）：排序列 `<` / `>` 步进 + 升序/降序切换 + 「数据包含标题行」复选框；确定走 `EditorShell.ApplySort` 一次撤销 |
+| `FilterPanel : ShellDialog`（W12e） | 对话框 | 自动筛选对话框（overlay=10）：关键字 `FilterSearchInput` + 全选/清空 + 可滚动唯一值勾选列表 + `清除本列` 扩展按钮 |
 | `GridControl : Control` | 保留控件 | W3~W6b 全部键位指针 + W7 增补：右键 → 活动格移位（点在选区外先选中，Office 口径）+ `menuBar.OpenContextMenu`；Ctrl+B/I → 命令中心；菜单打开时键盘先路由外壳（`MenuWantsKeys/HandleMenuKeys`）；`shell` 改 weak 背向引用 |
 | `FormulaInput` / `RenameInput : Input` | 输入框 | 公式栏/表重命名；`shell` 改 weak；Submit 经 `ShellEventRelay`（weak）接线 |
 | `FindInput` / `FormatCodeInput : Input` | 输入框 | 浮层输入框（Enter 面板动作、Esc 关浮层）；`panel` 改 weak；FormatCodeInput.Change 经 `FormatPanelRelay`（weak）接线 |

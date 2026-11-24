@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using Office;
 using Office.Commands;
+using Office.Formula;
 
 namespace Office.UI;
 
@@ -220,5 +221,441 @@ public class FindReplace {
             }
             a[j + 1] = v;
         }
+    }
+}
+
+// ---- W12d/W12e：数据区探测 / 排序 / 筛选（headless）----
+
+// 数据区探测（Excel CurrentRegion 口径）：从 (row, col) 出发向上下左右扩张，
+// 直到四边全为空行/空列为止（限在 usedRange 内，避免大空表扫描）。
+public class SheetDataOps {
+    public static bool CellHasData(Sheet sheet, int r, int c) {
+        if (sheet == null) { return false; }
+        Cell cell = sheet.GetCell(r, c);
+        if (cell == null) { return false; }
+        return cell.HasFormula || cell.kind != CellValueKind.Blank;
+    }
+
+    public static bool DetectRegion(Sheet sheet, int row, int col, out RangeRef region) {
+        region = RangeRef.Cell(row, col);
+        if (sheet == null) { return false; }
+        int sr = row;
+        int sc = col;
+        if (!SheetDataOps.CellHasData(sheet, sr, sc)) {
+            if (sr > 0 && SheetDataOps.CellHasData(sheet, sr - 1, sc)) { sr = sr - 1; }
+            else if (sr + 1 < Sheet.MaxRows && SheetDataOps.CellHasData(sheet, sr + 1, sc)) { sr = sr + 1; }
+            else if (sc > 0 && SheetDataOps.CellHasData(sheet, sr, sc - 1)) { sc = sc - 1; }
+            else if (sc + 1 < Sheet.MaxCols && SheetDataOps.CellHasData(sheet, sr, sc + 1)) { sc = sc + 1; }
+            else { return false; }
+        }
+        RangeRef used = sheet.GetUsedRange();
+        int uMaxR = used.maxRow;
+        int uMaxC = used.maxCol;
+        int r0 = sr;
+        int r1 = sr;
+        int c0 = sc;
+        int c1 = sc;
+        bool grew = true;
+        while (grew) {
+            grew = false;
+            if (r0 > 0) {
+                bool hit = false;
+                for (int c = c0; c <= c1; c = c + 1) {
+                    if (SheetDataOps.CellHasData(sheet, r0 - 1, c)) { hit = true; break; }
+                }
+                if (hit) { r0 = r0 - 1; grew = true; }
+            }
+            if (r1 < uMaxR) {
+                bool hit = false;
+                for (int c = c0; c <= c1; c = c + 1) {
+                    if (SheetDataOps.CellHasData(sheet, r1 + 1, c)) { hit = true; break; }
+                }
+                if (hit) { r1 = r1 + 1; grew = true; }
+            }
+            if (c0 > 0) {
+                bool hit = false;
+                for (int r = r0; r <= r1; r = r + 1) {
+                    if (SheetDataOps.CellHasData(sheet, r, c0 - 1)) { hit = true; break; }
+                }
+                if (hit) { c0 = c0 - 1; grew = true; }
+            }
+            if (c1 < uMaxC) {
+                bool hit = false;
+                for (int r = r0; r <= r1; r = r + 1) {
+                    if (SheetDataOps.CellHasData(sheet, r, c1 + 1)) { hit = true; break; }
+                }
+                if (hit) { c1 = c1 + 1; grew = true; }
+            }
+        }
+        region = RangeRef.Rect(r0, c0, r1, c1);
+        return true;
+    }
+}
+
+// 排序规格（headless）。
+public class SheetSortSpec {
+    public RangeRef range;
+    public int sortCol;
+    public bool ascending;
+    public bool hasHeader;
+
+    public SheetSortSpec() {
+        this.range = RangeRef.Cell(0, 0);
+        this.sortCol = 0;
+        this.ascending = true;
+        this.hasHeader = true;
+    }
+}
+
+// 表格排序引擎（headless）：数值感知比较 + 空白恒置底 + 稳定排序 + 一次撤销。
+// 边界：排序区若含公式，明确拒绝（Core 未提供排序公式引用迁移）。
+public class SheetSort {
+    public const long SORT_AREA_CAP = 65536;
+
+    // 解析待排序区域：多行选区直接用选区，否则自动探测活动格所在连续数据区。
+    public static bool ResolveSortRange(Sheet sheet, RangeRef selIn, int activeRow,
+        int activeCol, out RangeRef range, out string err) {
+        err = "";
+        RangeRef sel = selIn.Normalized();
+        if (sel.RowCount() >= 2) {
+            range = sel;
+            return true;
+        }
+        if (!SheetDataOps.DetectRegion(sheet, activeRow, activeCol, out range)
+            || range.RowCount() < 2) {
+            err = "未找到可排序的多行数据";
+            return false;
+        }
+        return true;
+    }
+
+    // 校验是否可排序（行数 / 面积上限 / 不含公式）。
+    public static bool CanSort(Sheet sheet, RangeRef rangeIn, bool hasHeader, out string err) {
+        err = "";
+        if (sheet == null) { err = "表不存在"; return false; }
+        RangeRef range = rangeIn.Normalized();
+        int startRow = hasHeader ? range.minRow + 1 : range.minRow;
+        if (range.maxRow - startRow + 1 < 2) {
+            err = "至少需要 2 行数据才可排序";
+            return false;
+        }
+        if (range.Area() > SheetSort.SORT_AREA_CAP) {
+            err = "排序区域过大（上限 65536 格）";
+            return false;
+        }
+        for (int r = range.minRow; r <= range.maxRow; r = r + 1) {
+            for (int c = range.minCol; c <= range.maxCol; c = c + 1) {
+                Cell cell = sheet.GetCell(r, c);
+                if (cell != null && cell.HasFormula) {
+                    err = "排序范围含公式，暂不支持重排";
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    static int TypeRank(CellValue v) {
+        if (v.kind == CellValueKind.Number) { return 0; }
+        if (v.kind == CellValueKind.Text) { return 1; }
+        if (v.kind == CellValueKind.Bool) { return 2; }
+        if (v.kind == CellValueKind.Error) { return 3; }
+        return 4;
+    }
+
+    // Excel 排序比较：数字 < 文本 < 布尔 < 错误；空白在升序与降序中均置底。
+    public static int CompareValues(CellValue a, CellValue b, bool ascending) {
+        bool aBlank = a == null || a.IsBlank();
+        bool bBlank = b == null || b.IsBlank();
+        if (aBlank && bBlank) { return 0; }
+        if (aBlank) { return 1; }
+        if (bBlank) { return 0 - 1; }
+        int ra = SheetSort.TypeRank(a);
+        int rb = SheetSort.TypeRank(b);
+        int cmp = 0;
+        if (ra != rb) {
+            cmp = ra < rb ? (0 - 1) : 1;
+        } else if (ra == 0) {
+            cmp = a.number < b.number ? (0 - 1) : (a.number > b.number ? 1 : 0);
+        } else if (ra == 1) {
+            string sa = a.text == null ? "" : a.text;
+            string sb = b.text == null ? "" : b.text;
+            cmp = FormulaEval.StrCompare(sa.ToLower(), sb.ToLower());
+            if (cmp == 0) { cmp = FormulaEval.StrCompare(sa, sb); }
+        } else if (ra == 2) {
+            if (a.flag != b.flag) { cmp = a.flag ? 1 : (0 - 1); }
+        } else {
+            cmp = FormulaEval.StrCompare(
+                CellErrorText.Display(a.error), CellErrorText.Display(b.error));
+        }
+        return ascending ? cmp : (0 - cmp);
+    }
+
+    static bool ValuesEqual(CellValue a, CellValue b) {
+        bool ab = a == null || a.IsBlank();
+        bool bb = b == null || b.IsBlank();
+        if (ab && bb) { return true; }
+        if (ab || bb) { return false; }
+        if (a.kind != b.kind) { return false; }
+        if (a.kind == CellValueKind.Number) { return a.number == b.number; }
+        if (a.kind == CellValueKind.Text) {
+            string sa = a.text == null ? "" : a.text;
+            string sb = b.text == null ? "" : b.text;
+            return sa == sb;
+        }
+        if (a.kind == CellValueKind.Bool) { return a.flag == b.flag; }
+        return a.error == b.error;
+    }
+
+    // 执行排序：值与单元格样式随行迁移，打包一个 CompositeCommand("排序") 进撤销域。
+    public static bool Apply(EditorDoc doc, int sheetId, SheetSortSpec spec, out string err) {
+        err = "";
+        if (doc == null || spec == null) { err = "无效排序参数"; return false; }
+        Sheet sheet = doc.wb.GetSheet(sheetId);
+        RangeRef range = spec.range.Normalized();
+        if (!SheetSort.CanSort(sheet, range, spec.hasHeader, out err)) { return false; }
+        int sortCol = spec.sortCol;
+        if (sortCol < range.minCol) { sortCol = range.minCol; }
+        if (sortCol > range.maxCol) { sortCol = range.maxCol; }
+        int dataStart = spec.hasHeader ? range.minRow + 1 : range.minRow;
+        int n = range.maxRow - dataStart + 1;
+        int cols = range.ColCount();
+
+        // 抓取数据行原序与全格快照（值 + 样式 id）。
+        int[] order = new int[n];
+        List<CellValue> keyVals = new List<CellValue>();
+        List<CellValue> snapVals = new List<CellValue>();
+        List<int> snapStyles = new List<int>();
+        for (int i = 0; i < n; i = i + 1) {
+            int r = dataStart + i;
+            order[i] = i;
+            keyVals.Add(sheet.GetCellValue(r, sortCol));
+            for (int c = range.minCol; c <= range.maxCol; c = c + 1) {
+                snapVals.Add(sheet.GetCellValue(r, c));
+                Cell cell = sheet.GetCell(r, c);
+                snapStyles.Add(cell != null ? cell.styleId : 0);
+            }
+        }
+
+        // 稳定插入排序（相等键不交换，保持原相对顺序）。
+        for (int i = 1; i < n; i = i + 1) {
+            int curIdx = order[i];
+            CellValue curVal = keyVals[curIdx];
+            int j = i - 1;
+            while (j >= 0 && SheetSort.CompareValues(
+                keyVals[order[j]], curVal, spec.ascending) > 0) {
+                order[j + 1] = order[j];
+                j = j - 1;
+            }
+            order[j + 1] = curIdx;
+        }
+
+        bool anyMoved = false;
+        for (int i = 0; i < n; i = i + 1) {
+            if (order[i] != i) { anyMoved = true; break; }
+        }
+        if (!anyMoved) { return true; }
+
+        CompositeCommand comp = new CompositeCommand("排序");
+        int emitted = 0;
+        for (int i = 0; i < n; i = i + 1) {
+            int srcIdx = order[i];
+            if (srcIdx == i) { continue; }
+            int dstRow = dataStart + i;
+            for (int ci = 0; ci < cols; ci = ci + 1) {
+                int c = range.minCol + ci;
+                CellValue newV = snapVals[srcIdx * cols + ci];
+                CellValue oldV = snapVals[i * cols + ci];
+                if (!SheetSort.ValuesEqual(oldV, newV)) {
+                    comp.Add(new SetCellValueCommand(sheetId, dstRow, c, newV));
+                    emitted = emitted + 1;
+                }
+                int newS = snapStyles[srcIdx * cols + ci];
+                int oldS = snapStyles[i * cols + ci];
+                if (oldS != newS) {
+                    comp.Add(new SetCellStyleCommand(sheetId, RangeRef.Cell(dstRow, c), newS));
+                    emitted = emitted + 1;
+                }
+            }
+        }
+        if (emitted == 0) { return true; }
+        if (!doc.history.Execute(doc.wb, comp)) {
+            err = "排序命令执行失败";
+            return false;
+        }
+        doc.engine.RecalculateAll();
+        return true;
+    }
+}
+
+// 表格自动筛选视图状态（headless，持于 GridModel 上）：
+//   - 筛选为视图层隐藏行（不写 Core Workbook，不入撤销域），GridModel.RowHAt
+//     对隐藏行返回 0，使绘制/命中/滚动/键盘自然跳过；
+//   - 多列条件取交集（AND）：任一已筛选列不匹配即隐藏该数据行；表头行恒不隐藏。
+public class SheetFilterState {
+    public const string BlankLabel = "(空白)";
+
+    public bool active;
+    public RangeRef range;
+    public Dictionary<int, List<string>> colAllowed;
+    public Dictionary<int, string> colSearch;
+    public Dictionary<int, bool> hiddenRows;
+
+    public SheetFilterState() {
+        this.active = false;
+        this.range = RangeRef.Cell(0, 0);
+        this.colAllowed = new Dictionary<int, List<string>>();
+        this.colSearch = new Dictionary<int, string>();
+        this.hiddenRows = new Dictionary<int, bool>();
+    }
+
+    public void Disable() {
+        this.active = false;
+        this.range = RangeRef.Cell(0, 0);
+        this.colAllowed.Clear();
+        this.colSearch.Clear();
+        this.hiddenRows.Clear();
+    }
+
+    public bool Enable(Sheet sheet, RangeRef regionIn) {
+        if (sheet == null) { return false; }
+        RangeRef region = regionIn.Normalized();
+        if (region.RowCount() < 2) { return false; }
+        this.active = true;
+        this.range = region;
+        this.colAllowed.Clear();
+        this.colSearch.Clear();
+        this.hiddenRows.Clear();
+        return true;
+    }
+
+    public bool IsRowHidden(int row) {
+        if (!this.active) { return false; }
+        bool v = false;
+        return this.hiddenRows.TryGetValue(row, out v) && v;
+    }
+
+    public bool HasColFilter(int col) {
+        if (this.colAllowed.ContainsKey(col)) { return true; }
+        string s = "";
+        return this.colSearch.TryGetValue(col, out s) && s != null && s != "";
+    }
+
+    public bool HasAnyCondition() {
+        return this.colAllowed.Count > 0 || this.colSearch.Count > 0;
+    }
+
+    public int TotalDataCount() {
+        if (!this.active) { return 0; }
+        int cnt = this.range.maxRow - this.range.minRow;
+        return cnt > 0 ? cnt : 0;
+    }
+
+    public int VisibleDataCount() {
+        if (!this.active) { return 0; }
+        int total = this.TotalDataCount();
+        return total - this.hiddenRows.Count;
+    }
+
+    public static string DisplayForFilter(Workbook wb, Sheet sheet, int row, int col) {
+        string s = GridMetrics.CellDisplay(wb, sheet, row, col);
+        if (s == null || s == "") { return SheetFilterState.BlankLabel; }
+        return s;
+    }
+
+    // 收集该列数据行的唯一展示值列表（升序，"(空白)" 置底）。
+    public List<string> UniqueValues(Workbook wb, Sheet sheet, int col) {
+        List<string> vals = new List<string>();
+        if (!this.active || sheet == null) { return vals; }
+        Dictionary<string, bool> seen = new Dictionary<string, bool>();
+        bool hasBlank = false;
+        for (int r = this.range.minRow + 1; r <= this.range.maxRow; r = r + 1) {
+            string d = SheetFilterState.DisplayForFilter(wb, sheet, r, col);
+            if (d == SheetFilterState.BlankLabel) { hasBlank = true; continue; }
+            if (!seen.ContainsKey(d)) {
+                seen.Add(d, true);
+                vals.Add(d);
+            }
+        }
+        for (int i = 1; i < vals.Count; i = i + 1) {
+            string cur = vals[i];
+            int j = i - 1;
+            while (j >= 0 && SheetFilterState.CompareLabel(vals[j], cur) > 0) {
+                vals[j + 1] = vals[j];
+                j = j - 1;
+            }
+            vals[j + 1] = cur;
+        }
+        if (hasBlank) { vals.Add(SheetFilterState.BlankLabel); }
+        return vals;
+    }
+
+    static int CompareLabel(string a, string b) {
+        int c = FormulaEval.StrCompare(a.ToLower(), b.ToLower());
+        if (c != 0) { return c; }
+        return FormulaEval.StrCompare(a, b);
+    }
+
+    public void SetColFilter(Workbook wb, Sheet sheet, int col, string searchSub,
+        List<string> allowed, bool useAllowed) {
+        if (!this.active) { return; }
+        if (searchSub != null && searchSub != "") {
+            this.colSearch[col] = searchSub;
+        } else {
+            this.colSearch.Remove(col);
+        }
+        if (useAllowed && allowed != null) {
+            List<string> copy = new List<string>();
+            for (int i = 0; i < allowed.Count; i = i + 1) { copy.Add(allowed[i]); }
+            this.colAllowed[col] = copy;
+        } else {
+            this.colAllowed.Remove(col);
+        }
+        this.Recompute(wb, sheet);
+    }
+
+    public void ClearColFilter(Workbook wb, Sheet sheet, int col) {
+        this.colSearch.Remove(col);
+        this.colAllowed.Remove(col);
+        this.Recompute(wb, sheet);
+    }
+
+    public void ClearAllFilters(Workbook wb, Sheet sheet) {
+        this.colSearch.Clear();
+        this.colAllowed.Clear();
+        this.hiddenRows.Clear();
+    }
+
+    public void Recompute(Workbook wb, Sheet sheet) {
+        this.hiddenRows.Clear();
+        if (!this.active || sheet == null || wb == null) { return; }
+        if (!this.HasAnyCondition()) { return; }
+        for (int r = this.range.minRow + 1; r <= this.range.maxRow; r = r + 1) {
+            if (!this.RowMatches(wb, sheet, r)) {
+                this.hiddenRows[r] = true;
+            }
+        }
+    }
+
+    bool RowMatches(Workbook wb, Sheet sheet, int row) {
+        for (int c = this.range.minCol; c <= this.range.maxCol; c = c + 1) {
+            string q = null;
+            bool hasQ = this.colSearch.TryGetValue(c, out q) && q != null && q != "";
+            List<string> allowed = null;
+            bool hasA = this.colAllowed.TryGetValue(c, out allowed) && allowed != null;
+            if (!hasQ && !hasA) { continue; }
+            string disp = SheetFilterState.DisplayForFilter(wb, sheet, row, c);
+            if (hasQ && !FindReplace.ContainsMatch(disp, q, false)) {
+                return false;
+            }
+            if (hasA) {
+                bool ok = false;
+                for (int i = 0; i < allowed.Count; i = i + 1) {
+                    if (allowed[i] == disp) { ok = true; break; }
+                }
+                if (!ok) { return false; }
+            }
+        }
+        return true;
     }
 }
