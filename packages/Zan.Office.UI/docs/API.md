@@ -195,6 +195,19 @@ void   ScrollVPx(int pos, int gridH) / ScrollWPx(int pos, int gridW)
                                                // 绝对滚动（thumb 拖拽/翻页驱动），
                                                // 钳制 [0, max]，状态落 firstRow(+残量)
 
+// W12c 视图缩放与选区行列尺寸（只改像素口径，模型/落盘仍是 100% 真实数值）：
+void   SetZoom(int pct)                        // 钳制 [50, 400] + InvalidateExtent
+void   ZoomIn() / ZoomOut()                    // 档位 50/75/100/125/150/200/300/400
+string ZoomLabel()                             // "100%"
+int    ColWAt(Sheet sheet, int col) / ColW(int col)   // 缩放后列宽 px
+int    RowHAt(Sheet sheet, int row) / RowH(int row)   // 缩放后行高 px
+int    DefaultRowPx() / DefaultColPx()         // 缩放后默认行高/列宽 px
+int    FontPx(int basePx)                      // 缩放后文档面字号 px
+int    ScreenPxToModel(int px)                 // 屏幕 px 还原 100% 模型 px
+bool   SetRowHeightSelection(double points)    // (0, 409]；选区覆盖全部行一次撤销
+bool   SetColWidthSelection(double chars)      // (0, 255]；选区覆盖全部列一次撤销
+double CurrentRowHeight() / CurrentColWidth()  // 活动行/列当前模型尺寸（对话框预填）
+
 // GridModel
 GridModel(EditorDoc doc)                       // 绑定活动表；选区 A1；滚动归零
 Sheet Sheet()                                  // sheetId 失效回落活动表
@@ -225,13 +238,13 @@ void  ClampScroll()
 
 | 类型 | 形态 | 职责 |
 |---|---|---|
-| `ShellCmd` | static const | 命令 id 常量（菜单/工具栏/右键/快捷键共用一套）：`FileNew/FileOpen/FileSave/FileSaveAs/FileExit`、`EditUndo/EditRedo/EditCut/EditCopy/EditPaste/EditFindReplace`、`ViewFreezeRow/ViewFreezeCol/ViewZoom`、`InsertRow/InsertCol/InsertSheet`、`FormatCell/FormatRowHeight/FormatColWidth/FormatBold/FormatItalic/FormatQuickFill`、`DataSort/DataFilter`、`HelpAbout`、`CellClear`；**W7b 同文件增补 `DocCmd`**（doc.* 18 个）**与 `PresCmd`**（pres.* 14 个，见文字/演示窗体节） |
+| `ShellCmd` | static const | 命令 id 常量（菜单/工具栏/右键/快捷键共用一套）：`FileNew/FileOpen/FileSave/FileSaveAs/FileExit`、`EditUndo/EditRedo/EditCut/EditCopy/EditPaste/EditFindReplace`、`ViewFreezeRow/ViewFreezeCol/ViewZoom/ViewZoomIn/ViewZoomOut/ViewZoom100`、`InsertRow/InsertCol/InsertSheet`、`FormatCell/FormatRowHeight/FormatColWidth/FormatBold/FormatItalic/FormatQuickFill`、`DataSort/DataFilter`、`HelpAbout`、`CellClear`；**W7b 同文件增补 `DocCmd`**（doc.* 18 个）**与 `PresCmd`**（pres.* 14 个，见文字/演示窗体节） |
 | `MenuItem` | class | 菜单项：`id/label/accel/accelKey/accelMods/enabled/separator`；工厂 `Cmd(id,label,enabled)`、`Accel(...,key,mods,enabled)`、`Sep()`。enabled=false = 禁用占位（灰显可点但不动作 → "未实现"状态栏反馈） |
 | `MenuSpec` | class | 下拉菜单：`id/label/mnemonic（ASCII 助记，Alt+字母）/items` |
 | `MenuBarModel` | class | 菜单条模型：树 + 下拉/右键状态 + 键盘路由（headless 可测）。`Add/MenuCount/MenuAt/FindItem/IsOpen/OpenMenu/CloseAll/OpenContext/SelectItem/ActivateByAlt/HandleKey`；`lastAction/lastEnabled` 携带最近执行 |
 | `ToolItemSpec` | class | 工具栏项：`id/label/kind（0 按钮 1 分隔）/enabled`；工厂 `Btn/Sep` |
 | `ShellMenus` | static | 默认构建：`BuildTableDefaults()`（七菜单全树）、`BuildCellContext()`（右键）、`BuildTableToolbar()`（单行工具条） |
-| `CmdResult` | class | 命令结果：`handled/ok/status/clipboardOut/overlay（0无 1查找 2替换 3格式）/rebindNew/exit/changed` |
+| `CmdResult` | class | 命令结果：`handled/ok/status/clipboardOut/overlay（0无 1查找 2替换 3格式 4打开 5保存 6缩放 7行高 8列宽）/rebindNew/exit/changed` |
 | `ShellCommandCenter` | class | 命令中心（壳层 Gui 依赖收敛点）：`Run(id, pasteTsv)` 中央分发 + 各命令直调方法（`Undo/Redo/Cut/Copy/Paste/ClearContents/FreezeRows/FreezeCols/InsertRow/InsertCol/InsertSheet/ToggleBold/ToggleItalic/ToggleQuickFill/FindReplace/CellFormat/Save/SaveAs/NewDocument/NotImplemented/About`）；字段 `doc/model/quickFill/menus` |
 
 ```
@@ -273,6 +286,8 @@ CmdResult Run(string id, string pasteTsv)
 | `EditorShell : Control` | 借根外壳（W7 重排） | 菜单条/工具条/公式栏/网格/标签带/状态栏六段布局；命令分发入口 `RunCommand(id)`（headless 分发 + 胶水位转交：剪贴板/浮层/换档/退出）；`RebindDocument`（新建换档）；`MenuWantsKeys/HandleMenuKeys`（菜单键盘路由，网格焦点时转入）；查找/格式浮层宿主（W5b 行为不变） |
 | `FindPanel : ShellDialog`（W5b→W7） | 对话框 | 查找替换（Ctrl+F/H 同面板）：迁移为 ShellDialog 消费者（标题/页脚/关闭块由框架绘制），行为逐项不变：Enter=下一个、Esc=关闭、双复选框、BuildQuery 口径 |
 | `FormatPanel : ShellDialog`（W5b→W7） | 对话框 | 单元格格式（Ctrl+1）：迁移为 ShellDialog 消费者，12 常用码 + 自定义码 + FormatCode 真引擎实时预览 + 对齐/加粗/斜体/8 色填充板；应用走 ApplyStyle 一次撤销 |
+| `ZoomPanel : ShellDialog`（W12c） | 对话框 | 视图缩放（overlay=6）：预设 200/100/75/50% 单选 + 自定义百分比输入（50..400 钳制）；`ZoomInput` 点击或输入自动切自定义档 |
+| `SizePanel : ShellDialog`（W12c） | 对话框 | 行高（磅）/列宽（字符）输入浮层（overlay=7/8）：`FormatCode.General` 预填活动行/列当前值 + 作用范围提示；应用走 `SetRowHeightSelection`/`SetColWidthSelection` 一次撤销 |
 | `GridControl : Control` | 保留控件 | W3~W6b 全部键位指针 + W7 增补：右键 → 活动格移位（点在选区外先选中，Office 口径）+ `menuBar.OpenContextMenu`；Ctrl+B/I → 命令中心；菜单打开时键盘先路由外壳（`MenuWantsKeys/HandleMenuKeys`）；`shell` 改 weak 背向引用 |
 | `FormulaInput` / `RenameInput : Input` | 输入框 | 公式栏/表重命名；`shell` 改 weak；Submit 经 `ShellEventRelay`（weak）接线 |
 | `FindInput` / `FormatCodeInput : Input` | 输入框 | 浮层输入框（Enter 面板动作、Esc 关浮层）；`panel` 改 weak；FormatCodeInput.Change 经 `FormatPanelRelay`（weak）接线 |

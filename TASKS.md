@@ -190,7 +190,17 @@ autoMinus 关闭按负节语义（`[>0]"pos";0.00` + -1234.5 → "1234.50"），
   探针 `_scratch/w13b/pres_view.zan` 72/72 + `pres_view_gui.zan` 69/69；
   W12b 演示 118/79、W12 文字 71/65、W8 89/57 全不回退；泄漏零报告；UI 包
   1082 文件编译通过；`OfficeSmoke` 应用可编可跑（实窗放映/缩放手感待用户验收）
-- [ ] 表格功能补齐（W12c）：行高/列宽菜单接线（拖拽已由 W8 结单）、排序、缩放
+- [x] 表格缩放与行高列宽对话框（结单 2026-11-24，W12c）：`GridModel` 缩放状态（50..400%、
+  档位 50/75/100/125/150/200/300/400、`ColWAt`/`RowHAt`/`FontPx`/`ScreenPxToModel`）+
+  选区批量行高/列宽（`SetRowHeightSelection`/`SetColWidthSelection` 走 Core 一次撤销、
+  越界拒绝）；`GridControl` 全量像素换算随缩放（拖拽写回还原 100% 口径、Ctrl+滚轮、
+  Ctrl+=/-/0）；`ShellMenu`/`ShellCommands` 接通「视图 → 放大/缩小/100%/缩放...」与
+  「格式 → 行高.../列宽...」；`Dialogs` 新增 `ZoomPanel`/`SizePanel`（`FormatCode.General`
+  预填防 `8.4299999999999997` 浮点毛边），`EditorShell` 互斥浮层与直命中输入框，
+  `ShellStatusBar` 右侧显示当前缩放百分比。探针 `_scratch/w12c/sheet_view.zan`
+  63/63 + `sheet_view_gui.zan` 57/57（`--check-leaks` 零泄漏）；W8 57/57、W13b 69/69、
+  三包门禁（xlsx 78/78、docx 2/2、pptx 2/2）全绿；`OfficeSmoke` 1086 文件编译通过
+- [ ] 表格功能剩余项（W12d/W12e）：排序、筛选、CSV 双向、多 sheet 成组/公式提示/填充样式复制
 - [ ] 文字窗体剩余编辑项：图片/表格/页码插入、样式应用、查找替换、页面设置、
   引用（目录/脚注）、拼写检查、多页渲染与翻页（v1 只渲染第一页）
 - [ ] 结构命令（插删行列）公式引用翻译——Core 未做，属冻结变更，需评审后才动
