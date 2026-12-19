@@ -1,0 +1,490 @@
+using System;
+using System.Collections.Generic;
+using Zan.Gui;
+using Zan.Gui.Workflow;
+using Zan.Gui.Widget;
+using Office.UI;
+using Zan.Office.Workflow;
+
+namespace Office.Workflow.UI;
+
+// WorkflowShell 渲染层（带全量 Hover/Pressed/Tooltip、左侧搜索与拖拽幽灵卡、
+// 左右侧栏分隔线高亮、右侧文件浏览按钮与节点执行输出预览、画布右键菜单与浮动 Toast）。
+public partial class WorkflowShell {
+    public override void OnPaint(App app) {
+        if (app == null || app.canvas == null) { return; }
+        Canvas c = app.canvas;
+        Theme t = app.theme;
+        bool dark = UiTheme.IsDark(t.bgPrimary);
+        int accent = UiTheme.AccentOf(UiTheme.AppWorkflow);
+        int accentInk = UiTheme.AccentInkOf(UiTheme.AppWorkflow, dark);
+        int W = app.canvas.Width();
+        int H = app.canvas.Height();
+        int top = this.by;
+        int font = app.Scale(13);
+        int fSm = app.Scale(12);
+        int fXs = app.Scale(11);
+        int rad4 = app.Scale(4);
+        int rad6 = app.Scale(6);
+
+        this.RebuildFilteredCatalog();
+
+        // 1. 顶部工具栏（含 Hover/Pressed 态 + 快捷键 Tooltip）
+        int barBg = t.glass != 0 ? UiTheme.WithAlpha(t.bgSecondary, 224) : t.bgSecondary;
+        c.FillRect(0, top, W, this.topBarH, barBg);
+        c.DrawLine(0, top + this.topBarH - 1, W, top + this.topBarH - 1, t.divider, 1);
+
+        for (int i = 0; i < this.toolCmds.Count; i = i + 1) {
+            int bx = this.toolBtnX[i];
+            int bw = this.toolBtnW[i];
+            if (bx + bw > W - app.Scale(6)) { continue; }
+            string cmd = this.toolCmds[i];
+            bool isPrimary = cmd == "run";
+            bool isActive = (cmd == "toggle_palette" && this.showPalette)
+                || (cmd == "toggle_insp" && this.showInspector);
+            bool isHover = this.hoverToolIdx == i;
+            bool isPressed = this.pressedToolIdx == i;
+
+            int bg = t.bgPrimary;
+            int bd = t.borderSecondary;
+            int fg = t.textPrimary;
+            if (isPrimary) {
+                bg = isPressed ? UiTheme.BlendArgb(accent, 0xFF000000, 18)
+                    : (isHover ? UiTheme.BlendArgb(accent, 0xFFFFFFFF, 14) : accent);
+                bd = bg;
+                fg = 0xFFFFFFFF;
+            } else if (isActive) {
+                bg = UiTheme.WithAlpha(accent, isHover ? (dark ? 74 : 44) : (dark ? 52 : 28));
+                bd = accentInk;
+                fg = accentInk;
+            } else if (isPressed) {
+                bg = UiTheme.WithAlpha(accent, dark ? 56 : 32);
+                bd = accentInk;
+            } else if (isHover) {
+                bg = dark ? UiTheme.WithAlpha(0xFFFFFFFF, 24) : UiTheme.WithAlpha(accent, 18);
+                bd = UiTheme.WithAlpha(accentInk, 150);
+            }
+            c.SurfaceRoundRect(bx, this.toolBtnY, bw, this.toolBtnH, rad4, bg, bd, 1);
+            c.DrawTextCentered(bx, this.toolBtnY, bw, this.toolBtnH, this.toolLabels[i], fg, fSm);
+            if (isHover && i < this.toolTips.Count && this.toolTips[i] != "") {
+                Tooltip.Request(app, bx + bw / 2, this.toolBtnY + this.toolBtnH + app.Scale(4),
+                    this.toolTips[i], Tooltip.Bottom(), app.Scale(260));
+            }
+        }
+
+        // 2. 左侧办公节点库
+        if (this.paletteW > 0) {
+            this.PaintPalette(app, c, t, dark, accent, accentInk, fSm, fXs, rad4, rad6);
+        }
+
+        // 3. 中央原生无限画布
+        if (this.canvas != null) {
+            this.canvas.Visible = true;
+            this.canvas.UseApp(app);
+            this.canvas.Arrange(this.canvasX, this.canvasY, this.canvasW, this.canvasH);
+            if (this.fitAfterArrange && this.canvasW > 40 && this.canvasH > 40) {
+                this.canvas.FitToView();
+                this.fitAfterArrange = false;
+            }
+            this.canvas.RenderTree(app);
+        }
+
+        // 4. 右侧属性检视器
+        if (this.inspectorW > 0) {
+            this.PaintInspector(app, c, t, dark, accent, accentInk, W, font, fSm, fXs, rad4, rad6);
+        }
+
+        // 4b. 左右侧栏分隔线悬停/拖拽高亮
+        if (this.paletteW > 0 && (this.hoverSplitLeft || this.dragSplit == 1)) {
+            c.FillRect(this.paletteW - app.Scale(2), this.bodyTop, app.Scale(3), this.bodyH,
+                UiTheme.WithAlpha(accent, this.dragSplit == 1 ? 210 : 120));
+        }
+        if (this.inspectorW > 0 && (this.hoverSplitRight || this.dragSplit == 2)) {
+            c.FillRect(W - this.inspectorW - app.Scale(1), this.bodyTop, app.Scale(3), this.bodyH,
+                UiTheme.WithAlpha(accent, this.dragSplit == 2 ? 210 : 120));
+        }
+
+        // 5. 底部状态栏
+        int sy = H - this.statusBarH;
+        int statBg = t.glass != 0 ? UiTheme.WithAlpha(t.bgTertiary, 212) : t.bgTertiary;
+        c.FillRect(0, sy, W, this.statusBarH, statBg);
+        c.DrawLine(0, sy, W, sy, t.divider, 1);
+        WorkflowGraph g = this.canvas != null ? this.canvas.Graph() : null;
+        int nCnt = g != null ? g.Nodes.Count : 0;
+        int eCnt = g != null ? g.Edges.Count : 0;
+        string leftStat = "办公工作流  ·  " + Convert.ToString(nCnt) + " 节点 / " + Convert.ToString(eCnt)
+            + " 连线  ·  " + this.statusText;
+        c.DrawText(app.Scale(12), Canvas.CenterTextY(sy, this.statusBarH, fXs), leftStat, t.textSecondary, fXs);
+        string rightStat = (this.dirty ? "未保存  ·  " : "已保存  ·  ")
+            + (this.filePath == "" ? "内存流程 (.zanflow.json)" : this.filePath);
+        int rw = Canvas.MeasureText(rightStat, fXs);
+        c.DrawText(W - rw - app.Scale(12), Canvas.CenterTextY(sy, this.statusBarH, fXs), rightStat, t.textSecondary, fXs);
+
+        // 6. 拖拽节点卡片到画布的半透明幽灵预览
+        if (this.dragCatalogIdx >= 0 && this.dragCatalogIdx < this.catalog.Count && this.dragCatMoved) {
+            this.PaintDragGhost(app, c, t, dark, accent, fSm, fXs, rad6);
+        }
+
+        // 7. 画布右键上下文菜单
+        if (this.ctxOpen && this.ctxIds.Count > 0) {
+            this.PaintContextMenu(app, c, t, dark, accent, fSm, fXs, rad6);
+        }
+
+        // 8. 浮动轻提示 Toast
+        if (this.toast != null && this.toast.IsActive()) {
+            this.toast.Render(app, this.canvasX, this.bodyTop + app.Scale(12), this.canvasW);
+        }
+
+        // 9. 文件选择器浮层
+        if (this.filePicker != null && this.filePicker.visible) {
+            this.filePicker.EnsureScale(app);
+            int fpx = (W - this.filePicker.pw) / 2;
+            int fpy = this.bodyTop + app.Scale(20);
+            this.filePicker.Render(app, fpx > 0 ? fpx : 0, fpy);
+        }
+    }
+
+    private void PaintPalette(App app, Canvas c, Theme t, bool dark, int accent, int accentInk,
+                              int fSm, int fXs, int rad4, int rad6) {
+        int px = 0;
+        int py = this.bodyTop;
+        int pw = this.paletteW;
+        int ph = this.bodyH;
+        c.PushClipRect(px, py, pw, ph);
+        c.FillRect(px, py, pw, ph, t.bgSecondary);
+        c.DrawLine(pw - 1, py, pw - 1, py + ph, t.divider, 1);
+
+        int headH = app.Scale(32);
+        c.DrawTextBold(px + app.Scale(12), Canvas.CenterTextY(py, headH, fSm), "办公节点库（点击或拖入画布）", t.textPrimary, fXs);
+        c.DrawLine(px + app.Scale(8), py + headH, pw - app.Scale(8), py + headH, t.divider, 1);
+
+        // 快捷搜索框
+        if (this.searchInput != null) {
+            this.searchInput.Render(app, this.searchBoxX, this.searchBoxY, this.searchBoxW, this.searchBoxH);
+            string q = this.searchInput.GetText();
+            if (q == "" && !this.searchInput.IsFocused(app)) {
+                c.DrawText(this.searchBoxX + app.Scale(8),
+                    Canvas.CenterTextY(this.searchBoxY, this.searchBoxH, fXs),
+                    "搜索节点名称/分组…", t.textSecondary, fXs);
+            } else if (q != "") {
+                int clrBg = this.hoverSearchClear ? UiTheme.WithAlpha(t.textSecondary, 48) : 0;
+                if (clrBg != 0) {
+                    c.FillRoundRect(this.searchClearX, this.searchClearY, this.searchClearSz, this.searchClearSz, rad4, clrBg);
+                }
+                c.DrawTextCentered(this.searchClearX, this.searchClearY, this.searchClearSz, this.searchClearSz,
+                    "×", t.textSecondary, fSm);
+            }
+        }
+
+        int listTop = this.searchBoxY + this.searchBoxH + app.Scale(8);
+        c.PushClipRect(px, listTop, pw - 1, py + ph - listTop);
+        int pad = app.Scale(10);
+        int cardH = app.Scale(48);
+        int gap = app.Scale(7);
+        int y = listTop - this.paletteScrollY;
+        if (this.filteredCatIdx.Count == 0) {
+            c.DrawText(px + pad, listTop + app.Scale(12), "无匹配节点", t.textSecondary, fXs);
+        }
+        for (int fi = 0; fi < this.filteredCatIdx.Count; fi = fi + 1) {
+            int rawIdx = this.filteredCatIdx[fi];
+            OfficeNodeDef def = this.catalog[rawIdx];
+            if (y + cardH >= listTop && y <= py + ph) {
+                int catCol = WorkflowPort.CategoryColor(def.category);
+                bool isHov = this.hoverCatIdx == fi;
+                bool isDrag = this.dragCatalogIdx == rawIdx && this.dragCatMoved;
+                int cardBg = isHov ? (dark ? UiTheme.WithAlpha(catCol, 34) : UiTheme.WithAlpha(catCol, 14)) : t.bgPrimary;
+                int cardBd = (isHov || isDrag) ? catCol : t.borderSecondary;
+                if (isHov) {
+                    c.ShadowRoundRect(px + pad, y + app.Scale(1), pw - pad * 2, cardH, rad6,
+                        app.Scale(6), UiTheme.WithAlpha(0xFF000000, dark ? 54 : 22));
+                }
+                c.SurfaceRoundRect(px + pad, y, pw - pad * 2, cardH, rad6, cardBg, cardBd, 1);
+                c.FillRoundRect(px + pad + 1, y + app.Scale(7), app.Scale(4), cardH - app.Scale(14), 2, catCol);
+                int tagW = Canvas.MeasureText(def.groupName, fXs) + app.Scale(10);
+                int tagX = pw - pad - tagW - app.Scale(6);
+                int titleMaxW = tagX - (px + pad + app.Scale(14));
+                c.DrawTextBold(px + pad + app.Scale(12), y + app.Scale(7),
+                    UiText.Ellipsize(def.title, titleMaxW, fSm), t.textPrimary, fSm);
+                c.DrawText(px + pad + app.Scale(12), y + app.Scale(27),
+                    UiText.Ellipsize(def.subtitle, pw - pad * 2 - app.Scale(18), fXs), t.textSecondary, fXs);
+                c.FillRoundRect(tagX, y + app.Scale(7), tagW, app.Scale(16), 4, UiTheme.WithAlpha(catCol, dark ? 44 : 26));
+                c.DrawTextCentered(tagX, y + app.Scale(7), tagW, app.Scale(16), def.groupName, catCol, fXs);
+            }
+            y = y + cardH + gap;
+        }
+        c.PopClipRect();
+        c.PopClipRect();
+    }
+
+    private int HistoryPageSize(App app) {
+        int rows = (this.bodyH - app.Scale(128)) / app.Scale(52);
+        return rows < 1 ? 1 : rows;
+    }
+
+    private void PaintHistory(App app, Canvas c, Theme t, int ink, int x, int y, int w, int font, int small) {
+        int pad = app.Scale(12);
+        int half = w / 2;
+        int size = this.HistoryPageSize(app);
+        int count = this.history.entries.Count;
+        int start = this.history.offset;
+        int muted = t.textSecondary;
+        int buttons = y + app.Scale(40);
+        int bh = app.Scale(28);
+        c.DrawTextCentered(x, buttons, half, bh, "撤回 AI 确认", this.aiRunner.ApprovedCount() > 0 ? ink : muted, font);
+        c.DrawTextCentered(x + half, buttons, half, bh, "清空历史", count > 0 ? ink : muted, font);
+        c.DrawText(x + pad, y + app.Scale(76), "当前画布 · 最近 24 条 · 仅本次会话", muted, small);
+        int top = y + app.Scale(100);
+        if (count == 0) { c.DrawText(x + pad, top, "按 F5 运行后查看记录", muted, font); }
+        for (int i = start; i < count && i < start + size; i++) {
+            WorkflowRunEntry item = this.history.entries[i];
+            c.DrawLine(x + pad, top, x + w - pad, top, t.divider, 1);
+            int color = item.failed ? unchecked((int)0xFFDC2626) : t.textPrimary;
+            c.DrawTextBold(x + pad, top + app.Scale(7), UiText.Ellipsize(item.state, w - pad * 2 - app.Scale(60), font), color, font);
+            c.DrawText(x + w - pad - Canvas.MeasureText(item.time, small), top + app.Scale(8), item.time, muted, small);
+            c.DrawText(x + pad, top + app.Scale(27), UiText.Ellipsize(item.detail, w - pad * 2, small), muted, small);
+            top += app.Scale(52);
+        }
+        int bottom = y + this.bodyH - bh;
+        if (start > 0) { c.DrawTextCentered(x, bottom, half, bh, "较新记录", ink, font); }
+        if (start + size < count) { c.DrawTextCentered(x + half, bottom, half, bh, "更早记录", ink, font); }
+    }
+
+    private void PaintInspector(App app, Canvas c, Theme t, bool dark, int accent, int accentInk,
+                                int W, int font, int fSm, int fXs, int rad4, int rad6) {
+        int ix = W - this.inspectorW;
+        int iy = this.bodyTop;
+        int iw = this.inspectorW;
+        int ih = this.bodyH;
+        c.PushClipRect(ix, iy, iw, ih);
+        c.FillRect(ix, iy, iw, ih, t.bgSecondary);
+        c.DrawLine(ix, iy, ix, iy + ih, t.divider, 1);
+
+        int pad = app.Scale(12);
+        int headH = app.Scale(32);
+        int half = iw / 2;
+        c.DrawTextCentered(ix, iy, half, headH, "节点属性", this.showHistory ? t.textSecondary : accentInk, fSm);
+        c.DrawTextCentered(ix + half, iy, half, headH, "运行历史", this.showHistory ? accentInk : t.textSecondary, fSm);
+        c.FillRect(ix + (this.showHistory ? half : 0) + pad, iy + headH - app.Scale(2), half - pad * 2, app.Scale(2), accentInk);
+        c.DrawLine(ix + app.Scale(8), iy + headH, ix + iw - app.Scale(8), iy + headH, t.divider, 1);
+
+        this.inspParamKeys.Clear();
+        this.inspRowY.Clear();
+        this.inspBrowseX.Clear();
+        this.inspBrowseW.Clear();
+        this.inspDupBtnW = 0;
+        this.inspDelBtnW = 0;
+        if (this.showHistory) {
+            this.PaintHistory(app, c, t, accentInk, ix, iy, iw, fSm, fXs);
+            c.PopClipRect();
+            return;
+        }
+
+        WorkflowGraph g = this.canvas != null ? this.canvas.Graph() : null;
+        string selId = this.canvas != null ? this.canvas.SelectedNodeId() : "";
+        WorkflowNode sel = (g != null && selId != "") ? g.FindNode(selId) : null;
+
+        int y = iy + headH + app.Scale(10);
+        if (sel == null) {
+            c.DrawTextBold(ix + pad, y, "未选中节点", t.textPrimary, fSm);
+            y = y + app.Scale(26);
+            c.DrawText(ix + pad, y, "· 点击或拖动左侧节点卡片到画布", t.textSecondary, fXs);
+            y = y + app.Scale(20);
+            c.DrawText(ix + pad, y, "· 拖输出端口到输入端口建立连线", t.textSecondary, fXs);
+            y = y + app.Scale(20);
+            c.DrawText(ix + pad, y, "· 空格/中键平移 · 滚轮缩放 · 右键菜单", t.textSecondary, fXs);
+            y = y + app.Scale(20);
+            c.DrawText(ix + pad, y, "· Shift+拖空白框选 · Alt+拖划断连线", t.textSecondary, fXs);
+            y = y + app.Scale(20);
+            c.DrawText(ix + pad, y, "· F5 运行 · F 适配 · L 自动排版", t.textSecondary, fXs);
+            c.PopClipRect();
+            return;
+        }
+
+        // 节点头部卡片
+        int catCol = WorkflowPort.CategoryColor(sel.Category);
+        int infoH = app.Scale(62);
+        c.SurfaceRoundRect(ix + pad, y, iw - pad * 2, infoH, rad6, t.bgPrimary, t.borderSecondary, 1);
+        c.FillRoundRect(ix + pad + 1, y + app.Scale(8), app.Scale(4), infoH - app.Scale(16), 2, catCol);
+        c.DrawTextBold(ix + pad + app.Scale(12), y + app.Scale(8),
+            UiText.Ellipsize(sel.Title, iw - pad * 2 - app.Scale(18), font), t.textPrimary, font);
+        c.DrawText(ix + pad + app.Scale(12), y + app.Scale(30),
+            sel.Kind + " · " + WorkflowLang.StatusLabel(sel.Status), t.textSecondary, fXs);
+        if (sel.Preview != null && sel.Preview != "") {
+            c.DrawText(ix + pad + app.Scale(12), y + app.Scale(45),
+                UiText.Ellipsize(sel.Preview, iw - pad * 2 - app.Scale(18), fXs), accentInk, fXs);
+        }
+        y = y + infoH + app.Scale(10);
+
+        // 复制 / 删除快捷按钮（带 Hover 反馈）
+        int btnW = (iw - pad * 2 - app.Scale(8)) / 2;
+        int btnH = app.Scale(28);
+        this.inspDupBtnX = ix + pad;
+        this.inspDupBtnY = y;
+        this.inspDupBtnW = btnW;
+        this.inspDelBtnX = ix + pad + btnW + app.Scale(8);
+        this.inspDelBtnY = y;
+        this.inspDelBtnW = btnW;
+        this.inspActBtnH = btnH;
+        int dupBg = this.hoverInspBtn == 0 ? UiTheme.WithAlpha(accent, dark ? 44 : 20) : t.bgPrimary;
+        int dupBd = this.hoverInspBtn == 0 ? accentInk : t.borderSecondary;
+        c.SurfaceRoundRect(this.inspDupBtnX, y, btnW, btnH, rad4, dupBg, dupBd, 1);
+        c.DrawTextCentered(this.inspDupBtnX, y, btnW, btnH, "复制节点", t.textPrimary, fXs);
+        int red = unchecked((int)0xFFEF4444);
+        int delBg = this.hoverInspBtn == 1 ? UiTheme.WithAlpha(red, dark ? 48 : 22) : t.bgPrimary;
+        c.SurfaceRoundRect(this.inspDelBtnX, y, btnW, btnH, rad4, delBg, red, 1);
+        c.DrawTextCentered(this.inspDelBtnX, y, btnW, btnH, "删除节点", red, fXs);
+        y = y + btnH + app.Scale(14);
+
+        c.DrawTextBold(ix + pad, y, "节点参数（点击编辑，Enter 确认）", t.textSecondary, fXs);
+        y = y + app.Scale(20);
+
+        // 列出参数
+        List<string> keys = new List<string>();
+        OfficeNodeDef def = null;
+        for (int k = 0; k < this.catalog.Count; k++) {
+            if (this.catalog[k].kind == sel.Kind) { def = this.catalog[k]; break; }
+        }
+        if (def != null) {
+            for (int i = 0; i < def.paramKeys.Count; i = i + 1) {
+                keys.Add(def.paramKeys[i]);
+            }
+        }
+        foreach (string k in sel.Params.Keys) {
+            bool found = false;
+            for (int j = 0; j < keys.Count; j = j + 1) {
+                if (keys[j] == k) { found = true; break; }
+            }
+            if (!found) { keys.Add(k); }
+        }
+
+        // 底部为执行输出预览留出空间
+        bool hasLog = this.nodeRunDetail.ContainsKey(sel.Id);
+        int logReserve = hasLog ? app.Scale(96) : app.Scale(10);
+
+        this.inspRowH = app.Scale(46);
+        int browseW = app.Scale(46);
+        int browseGap = app.Scale(4);
+        for (int i = 0; i < keys.Count; i = i + 1) {
+            string pk = keys[i];
+            if (y + this.inspRowH > iy + ih - logReserve) { break; }
+            bool canBrowse = !WorkflowAiRunner.IsAiKind(sel.Kind) && WorkflowShell.IsPathParamKey(pk);
+            int bx = canBrowse ? (ix + iw - pad - browseW) : 0;
+            int bw = canBrowse ? browseW : 0;
+            this.inspParamKeys.Add(pk);
+            this.inspRowY.Add(y);
+            this.inspBrowseX.Add(bx);
+            this.inspBrowseW.Add(bw);
+
+            string paramLabel = pk;
+            if (WorkflowAiRunner.IsAiKind(sel.Kind)) {
+                if (pk == "inputColumns") { paramLabel = "输入列（逗号分隔，多维表必填）"; }
+                if (pk == "columns") { paramLabel = "输出列名（逗号分隔）"; }
+                if (pk == "prompt") { paramLabel = "任务要求"; }
+                if (pk == "source") { paramLabel = "输入文本（未连接上游时使用）"; }
+            }
+            c.DrawText(ix + pad, y, paramLabel, t.textSecondary, fXs);
+            int boxY = y + app.Scale(16);
+            int boxH = app.Scale(26);
+            int boxW = canBrowse ? (iw - pad * 2 - browseW - browseGap) : (iw - pad * 2);
+            if (this.editingNodeId == sel.Id && this.editingParamKey == pk) {
+                this.paramInput.Render(app, ix + pad, boxY, boxW, boxH);
+            } else {
+                bool isHovP = this.hoverParamIdx == i;
+                string val = sel.Params.ContainsKey(pk) ? sel.Params[pk] : "";
+                int pBg = isHovP ? (dark ? UiTheme.WithAlpha(0xFFFFFFFF, 14) : UiTheme.WithAlpha(accent, 10)) : t.bgPrimary;
+                int pBd = isHovP ? accentInk : t.borderSecondary;
+                c.SurfaceRoundRect(ix + pad, boxY, boxW, boxH, rad4, pBg, pBd, 1);
+                string disp = val != "" ? UiText.Ellipsize(val, boxW - app.Scale(14), fXs) : "（空，点击输入）";
+                int fg = val != "" ? t.textPrimary : t.textSecondary;
+                c.DrawText(ix + pad + app.Scale(8), Canvas.CenterTextY(boxY, boxH, fXs), disp, fg, fXs);
+            }
+            if (canBrowse) {
+                bool isHovB = this.hoverBrowseIdx == i;
+                int bBg = isHovB ? UiTheme.WithAlpha(accent, dark ? 52 : 24) : t.bgPrimary;
+                int bBd = isHovB ? accentInk : t.borderSecondary;
+                c.SurfaceRoundRect(bx, boxY, browseW, boxH, rad4, bBg, bBd, 1);
+                c.DrawTextCentered(bx, boxY, browseW, boxH, "浏览", isHovB ? accentInk : t.textPrimary, fXs);
+                if (isHovB) {
+                    Tooltip.Request(app, bx + browseW / 2, boxY - app.Scale(4),
+                        "选择本地文件路径填入 " + pk, Tooltip.Top(), app.Scale(200));
+                }
+            }
+            y = y + this.inspRowH + app.Scale(6);
+        }
+
+        // 最近运行输出预览卡片
+        if (hasLog) {
+            int logH = app.Scale(82);
+            int logY = iy + ih - logH - app.Scale(10);
+            if (logY < y + app.Scale(4)) { logY = y + app.Scale(4); }
+            string badge = this.nodeRunBadge.ContainsKey(sel.Id) ? this.nodeRunBadge[sel.Id] : "输出";
+            string detail = this.nodeRunDetail[sel.Id];
+            int stCol = badge == "执行异常" ? unchecked((int)0xFFDC2626)
+                : (badge.StartsWith("缓存命中") || badge == "等待人工确认" ? unchecked((int)0xFF0284C7) : unchecked((int)0xFF16A34A));
+            c.SurfaceRoundRect(ix + pad, logY, iw - pad * 2, logH, rad6, t.bgPrimary, UiTheme.WithAlpha(stCol, 140), 1);
+            int bdgW = Canvas.MeasureText(badge, fXs) + app.Scale(12);
+            c.FillRoundRect(ix + pad + app.Scale(8), logY + app.Scale(8), bdgW, app.Scale(18), 4, UiTheme.WithAlpha(stCol, dark ? 56 : 28));
+            c.DrawTextCentered(ix + pad + app.Scale(8), logY + app.Scale(8), bdgW, app.Scale(18), badge, stCol, fXs);
+            c.DrawText(ix + pad + app.Scale(14) + bdgW, logY + app.Scale(10), "最近运行结果", t.textSecondary, fXs);
+
+            // 自动折行 2 行展示输出摘要
+            int innerW = iw - pad * 2 - app.Scale(16);
+            string line1 = UiText.Ellipsize(detail, innerW, fXs);
+            c.DrawText(ix + pad + app.Scale(8), logY + app.Scale(34), line1, t.textPrimary, fXs);
+            if (detail.Length > 28 && line1.EndsWith("…")) {
+                int cut = line1.Length - "…".Length;
+                if (cut < detail.Length) {
+                    string rest = detail.Substring(cut, detail.Length - cut);
+                    c.DrawText(ix + pad + app.Scale(8), logY + app.Scale(52),
+                        UiText.Ellipsize(rest, innerW, fXs), t.textSecondary, fXs);
+                }
+            }
+        }
+        c.PopClipRect();
+    }
+
+    private void PaintDragGhost(App app, Canvas c, Theme t, bool dark, int accent, int fSm, int fXs, int rad6) {
+        OfficeNodeDef def = this.catalog[this.dragCatalogIdx];
+        int catCol = WorkflowPort.CategoryColor(def.category);
+        int gw = app.Scale(210);
+        int gh = app.Scale(52);
+        int gx = this.dragCatCurX - gw / 2;
+        int gy = this.dragCatCurY - gh / 2;
+        bool overCanvas = this.dragCatCurX >= this.canvasX && this.dragCatCurX < this.canvasX + this.canvasW
+            && this.dragCatCurY >= this.canvasY && this.dragCatCurY < this.canvasY + this.canvasH;
+        int bg = UiTheme.WithAlpha(t.bgPrimary, overCanvas ? 236 : 185);
+        int bd = overCanvas ? catCol : t.borderSecondary;
+        c.ShadowRoundRect(gx, gy + app.Scale(3), gw, gh, rad6, app.Scale(12), UiTheme.WithAlpha(0xFF000000, 48));
+        c.SurfaceRoundRect(gx, gy, gw, gh, rad6, bg, bd, overCanvas ? 2 : 1);
+        c.FillRoundRect(gx + 1, gy + app.Scale(8), app.Scale(4), gh - app.Scale(16), 2, catCol);
+        c.DrawTextBold(gx + app.Scale(12), gy + app.Scale(8), def.title, t.textPrimary, fSm);
+        string hint = overCanvas ? "松开鼠标放置到画布此处" : "拖至中央画布松开以添加";
+        c.DrawText(gx + app.Scale(12), gy + app.Scale(29), hint, overCanvas ? catCol : t.textSecondary, fXs);
+    }
+
+    private void PaintContextMenu(App app, Canvas c, Theme t, bool dark, int accent, int fSm, int fXs, int rad6) {
+        int pad = app.Scale(5);
+        int itemH = app.Scale(28);
+        c.ShadowRoundRect(this.ctxX, this.ctxY + app.Scale(3), this.ctxW, this.ctxH, rad6,
+            app.Scale(12), UiTheme.WithAlpha(0xFF000000, dark ? 96 : 44));
+        c.SurfaceRoundRect(this.ctxX, this.ctxY, this.ctxW, this.ctxH, rad6, t.bgPrimary, t.borderSecondary, 1);
+        for (int i = 0; i < this.ctxIds.Count; i = i + 1) {
+            int iy = this.ctxY + pad + i * itemH;
+            bool hov = this.ctxHoverIdx == i;
+            bool isDanger = this.ctxIds[i] == "del" || this.ctxIds[i] == "stitch_del";
+            if (hov) {
+                int hBg = isDanger ? UiTheme.WithAlpha(0xFFEF4444, dark ? 44 : 22)
+                    : UiTheme.WithAlpha(accent, dark ? 52 : 24);
+                c.FillRoundRect(this.ctxX + pad, iy, this.ctxW - pad * 2, itemH, app.Scale(4), hBg);
+            }
+            int fg = isDanger ? unchecked((int)0xFFEF4444) : t.textPrimary;
+            c.DrawText(this.ctxX + pad + app.Scale(8), Canvas.CenterTextY(iy, itemH, fSm), this.ctxLabels[i], fg, fSm);
+            string sc = this.ctxShortcuts[i];
+            if (sc != "") {
+                int sw = Canvas.MeasureText(sc, fXs);
+                c.DrawText(this.ctxX + this.ctxW - pad - sw - app.Scale(8),
+                    Canvas.CenterTextY(iy, itemH, fXs), sc, t.textSecondary, fXs);
+            }
+        }
+    }
+}

@@ -1,0 +1,72 @@
+using System;
+using System.Collections.Generic;
+using Zan.Json;
+using Zan.Bitable.Core;
+using Zan.Office.Workflow;
+
+namespace Office.Bitable.UI;
+
+// 同步器只支持 触发 → 可选条件 → 动作。先验证整张图，避免部分同步或静默丢弃分支。
+public static class BitableAutomationPreview {
+    public static string Validate(string json) {
+        JsonValue root = null;
+        try { root = JsonValue.Parse(json); } catch (Exception) { return "无法读取规则流"; }
+        if (root == null || !root.IsObject()) { return "无法读取规则流"; }
+        JsonValue nodes = root.Get("nodes");
+        JsonValue edges = root.Get("edges");
+        if (nodes == null || !nodes.IsArray() || nodes.Count() == 0 || edges == null || !edges.IsArray()) { return "请先添加规则流"; }
+        Dictionary<string, string> kinds = new Dictionary<string, string>();
+        Dictionary<string, string> incoming = new Dictionary<string, string>();
+        Dictionary<string, string> outgoing = new Dictionary<string, string>();
+        Dictionary<string, string> triggers = new Dictionary<string, string>();
+        for (int i = 0; i < nodes.Count(); i++) {
+            JsonValue node = nodes.At(i);
+            string id = node.Str("id", "");
+            string kind = node.Str("kind", "");
+            JsonValue args = node.Get("params");
+            if (id == "" || kinds.ContainsKey(id) || args == null || !args.IsObject()) { return "节点标识或参数无效"; }
+            if (kind == "bitable_trigger") {
+                string ruleId = args.Str("ruleId", "");
+                if (ruleId != "" && triggers.ContainsKey(ruleId)) { return "同一条规则存在多个触发器"; }
+                triggers[ruleId] = id;
+            } else if (kind != "bitable_condition" && kind != "bitable_action") { return "包含不支持的自动化节点"; }
+            kinds[id] = kind;
+        }
+        for (int i = 0; i < edges.Count(); i++) {
+            JsonValue edge = edges.At(i);
+            string a = edge.Str("fromNode", "");
+            string b = edge.Str("toNode", "");
+            if (!kinds.ContainsKey(a) || !kinds.ContainsKey(b)) { return "连线端点缺失"; }
+            if (incoming.ContainsKey(b) || outgoing.ContainsKey(a)) { return "规则流不支持分叉或合并，请拆分规则"; }
+            bool valid = (kinds[a] == "bitable_trigger" && (kinds[b] == "bitable_condition" || kinds[b] == "bitable_action"))
+                || (kinds[a] == "bitable_condition" && kinds[b] == "bitable_action");
+            if (!valid) { return "请按触发、可选条件、动作的顺序连线"; }
+            incoming[b] = a;
+            outgoing[a] = b;
+        }
+        for (int i = 0; i < nodes.Count(); i++) {
+            string id = nodes.At(i).Str("id", "");
+            if ((kinds[id] != "bitable_trigger" && !incoming.ContainsKey(id))
+                || (kinds[id] != "bitable_action" && !outgoing.ContainsKey(id))) { return "规则流已断开，请补全连线"; }
+        }
+        return "";
+    }
+
+    public static BitableBase Snapshot(BitableBase model, string json, out int skipped) {
+        skipped = 0;
+        if (model == null || BitableAutomationPreview.Validate(json) != "") { return null; }
+        string err = "";
+        BitableBase trial = BitableCodec.FromJson(BitableCodec.ToJson(model), out err);
+        int updated = 0;
+        int added = 0;
+        if (trial == null || !BitableWorkflowBridge.SyncAutomationGraphToBase(json, trial, out updated, out added)) { return null; }
+        for (int i = 0; i < trial.automations.Count; i++) {
+            AutomationRule rule = trial.automations[i];
+            if (rule.actionKind == AutomationActionKind.HttpWebhook && rule.enabled) {
+                rule.enabled = false;
+                skipped++;
+            }
+        }
+        return trial;
+    }
+}

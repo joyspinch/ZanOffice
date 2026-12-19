@@ -1,0 +1,221 @@
+using System;
+using System.Collections.Generic;
+using System.Text;
+using Zan.Docx;
+using Zan.Office.Core;
+using Zan.IO.Compression;
+using Zan.Xml;
+
+namespace Office.UI;
+
+// 不可变的小图表包。快照只共享引用，保存时才合并原档，避免每次键入都复制整份 DOCX。
+public class DocChartEdit {
+    public int number;
+    public string rid;
+    public string part;
+    public string book;
+    public DocxPackage unit;
+    public bool inserted;
+    public const string UnitChart = "word/charts/chart1.xml";
+    public const string UnitBook = "word/embeddings/ZanChartData1.xlsx";
+
+    public DocChartEdit(int n) {
+        this.number = n;
+        this.rid = "rIdChart" + n.ToString();
+        this.part = "word/charts/chart" + n.ToString() + ".xml";
+        this.book = "word/embeddings/ZanChartData" + n.ToString() + ".xlsx";
+    }
+
+    public static DocxPackage Build(OfficeChartData data) {
+        if (data == null) { return null; }
+        List<OfficeChartData> items = new List<OfficeChartData>();
+        items.Add(data);
+        return PresChartExport.WordPackage(items);
+    }
+
+    public static DocChartEdit Find(List<DocChartEdit> changes, string rid) {
+        for (int i = 0; i < changes.Count; i++) {
+            if (changes[i].rid == rid) { return changes[i]; }
+        }
+        return null;
+    }
+
+    public static DocChartEdit Allocate(DocxPackage pkg, List<DocChartEdit> changes) {
+        string body = "";
+        string links = "";
+        if (pkg != null) {
+            if (pkg.documentPath != "word/document.xml") { return null; }
+            byte[] raw = pkg.PartBytes(pkg.documentPath);
+            if (raw != null) { body = Encoding.GetString(raw); }
+            raw = pkg.PartBytes(pkg.documentRelsPath);
+            if (raw != null) { links = Encoding.GetString(raw); }
+        }
+        // 高号段避开 SDK 新绘制的图片与形状。原档中已有的编号、关系和部件都不能复用。
+        for (int n = 100001; n <= 110001; n++) {
+            DocChartEdit item = new DocChartEdit(n);
+            if (DocChartEdit.Find(changes, item.rid) != null) { continue; }
+            if (body.Contains(n.ToString()) || links.Contains(item.rid)) { continue; }
+            if (pkg != null && (pkg.HasPart(item.part) || pkg.HasPart(item.book) || pkg.HasPart(OoxmlPackage.RelsPathFor(item.part)))) { continue; }
+            item.inserted = true;
+            return item;
+        }
+        return null;
+    }
+
+    public bool SameData(DocxPackage other) {
+        return this.unit != null && other != null && DocChartEdit.Same(this.unit.PartBytes(UnitChart), other.PartBytes(UnitChart));
+    }
+
+    private static bool Same(byte[] a, byte[] b) {
+        if (a == null || b == null || a.Length != b.Length) { return false; }
+        for (int i = 0; i < a.Length; i++) { if (a[i] != b[i]) { return false; } }
+        return true;
+    }
+
+    // 工作簿 ZIP 时间戳可能不同，逐部件比对。任意额外的工作表、格式、公式均拒绝重建。
+    private static bool SameBook(byte[] a, byte[] b) {
+        if (a == null || b == null || a.Length > 4194304) { return false; }
+        List<ZipEntry> left = Zip.Read(a);
+        List<ZipEntry> right = Zip.Read(b);
+        if (left == null || right == null || left.Count != right.Count) { return false; }
+        for (int i = 0; i < left.Count; i++) {
+            if (left[i].name != right[i].name || left[i].uncompressedSize != right[i].uncompressedSize) { return false; }
+            if (!DocChartEdit.Same(Zip.Extract(a, left[i], 4194304), Zip.Extract(b, right[i], 4194304))) { return false; }
+        }
+        return true;
+    }
+
+    // 旧版导出未显式写入系列配色默认值。只从新生成的对照件中去掉这一项，
+    // 保持原件不动，并继续逐字节检查其余图表数据与样式。
+    public static bool SameChart(byte[] original, byte[] generated) {
+        if (original == null || generated == null) { return false; }
+        if (Same(original, generated)) { return true; }
+        string marker = "<c:varyColors val=\"0\"/>";
+        if (original.Length >= generated.Length || (generated.Length - original.Length) % marker.Length != 0) { return false; }
+        string legacy = Encoding.GetString(generated).Replace(marker, "");
+        return Same(original, Encoding.GetBytes(legacy));
+    }
+
+    // 只允许无损重建的本地二维图表。不能只凭文件名覆盖用户在 Excel 中改过的工作簿。
+    public static DocChartEdit Open(DocxPackage pkg, string id) {
+        int n = 0;
+        if (pkg == null || !id.StartsWith("rIdChart") || !int.TryParse(id.Substring(8), out n) || n <= 0) { return null; }
+        DocChartEdit item = new DocChartEdit(n);
+        if (item.rid != id) { return null; }
+        List<OoxmlRelEntry> rels = OoxmlPackage.ParseRels(pkg.PartBytes(pkg.documentRelsPath));
+        if (rels == null) { return null; }
+        int matched = 0;
+        for (int i = 0; i < rels.Count; i++) {
+            OoxmlRelEntry rel = rels[i];
+            string target = OoxmlPackage.ResolveTarget(pkg.documentPath, rel.target);
+            if (rel.id != id && target != item.part) { continue; }
+            if (rel.id != id || target != item.part || rel.tail != "chart" || rel.mode == "External") { return null; }
+            matched++;
+        }
+        if (matched != 1 || pkg.zipEntries == null) { return null; }
+        // 共享工作簿不能随单个图表覆盖。其他部件即使使用不同名称，也按相对关系检查。
+        for (int i = 0; i < pkg.zipEntries.Count; i++) {
+            string path = pkg.zipEntries[i].name;
+            if (!path.EndsWith(".rels") || path == OoxmlPackage.RelsPathFor(item.part)) { continue; }
+            string parent = path.Replace("/_rels/", "/");
+            if (path == "_rels/.rels") { parent = ""; }
+            List<OoxmlRelEntry> others = OoxmlPackage.ParseRels(pkg.PartBytes(path));
+            if (others == null) { return null; }
+            for (int j = 0; j < others.Count; j++) {
+                if (others[j].mode == "External") { continue; }
+                string resolved = OoxmlPackage.ResolveTarget(parent, others[j].target);
+                if (resolved == item.book || (resolved == item.part && path != pkg.documentRelsPath)) { return null; }
+            }
+        }
+        byte[] xml = pkg.PartBytes(item.part);
+        DocxPackage unit = DocChartEdit.Build(OfficeChartData.ReadWord(xml));
+        if (unit == null || !DocChartEdit.SameChart(xml, unit.PartBytes(UnitChart))) { return null; }
+        if (!DocChartEdit.Same(pkg.PartBytes(OoxmlPackage.RelsPathFor(item.part)), item.ChartLinks(unit))) { return null; }
+        if (!DocChartEdit.SameBook(pkg.PartBytes(item.book), unit.PartBytes(UnitBook))) { return null; }
+        item.unit = unit;
+        return item;
+    }
+
+    public byte[] ChartLinks(DocxPackage source) {
+        byte[] links = source.PartBytes(OoxmlPackage.RelsPathFor(UnitChart));
+        return Encoding.GetBytes(Encoding.GetString(links).Replace(UnitBook, this.book));
+    }
+
+    // 用原包副本组装关系，交回 DocxWriter 统一写正文、图片和加密。没有修改时完全走原路径。
+    public static DocxPackage Merge(DocxPackage pkg, List<DocChartEdit> changes) {
+        if (changes.Count == 0) { return pkg; }
+        DocxPackage result = new DocxPackage();
+        Dictionary<string, ZipEntry> index = new Dictionary<string, ZipEntry>();
+        List<ZipEntry> entries = new List<ZipEntry>();
+        if (pkg != null) {
+            result.documentPath = pkg.documentPath;
+            result.documentRelsPath = pkg.documentRelsPath;
+            result.stylesPath = pkg.stylesPath;
+            result.numberingPath = pkg.numberingPath;
+            result.rootAttrs = pkg.rootAttrs;
+            if (pkg.zipEntries == null || pkg.zipEntries.Count > OoxmlPackage.MaxZipEntries) { return null; }
+            for (int i = 0; i < pkg.zipEntries.Count; i++) {
+                ZipEntry old = pkg.zipEntries[i];
+                if (old.isDirectory) { continue; }
+                if (index.ContainsKey(old.name) || old.name != OoxmlPackage.NormalizeSegments(old.name)) { return null; }
+                byte[] raw = pkg.PartBytes(old.name);
+                if (raw == null) { return null; }
+                DocChartEdit.Put(index, entries, old.name, raw);
+            }
+        }
+        string ct = result.contentTypesPath;
+        string rt = result.documentRelsPath;
+        XmlDocument types = XmlDocument.Parse(index.ContainsKey(ct) ? Encoding.GetString(index[ct].data) : "<Types xmlns='http://schemas.openxmlformats.org/package/2006/content-types'/>" );
+        XmlDocument links = XmlDocument.Parse(index.ContainsKey(rt) ? Encoding.GetString(index[rt].data) : "<Relationships xmlns='http://schemas.openxmlformats.org/package/2006/relationships'/>" );
+        XmlNode t = types.RootElement();
+        XmlNode r = links.RootElement();
+        if (t == null || r == null) { return null; }
+        for (int i = 0; i < changes.Count; i++) {
+            DocChartEdit edit = changes[i];
+            if (edit.inserted) {
+                edit.Register(t, r);
+                DocChartEdit.Put(index, entries, OoxmlPackage.RelsPathFor(edit.part), edit.ChartLinks(edit.unit));
+            }
+            DocChartEdit.Put(index, entries, edit.part, edit.unit.PartBytes(UnitChart));
+            DocChartEdit.Put(index, entries, edit.book, edit.unit.PartBytes(UnitBook));
+        }
+        DocChartEdit.Put(index, entries, ct, Encoding.GetBytes(types.ToXml()));
+        DocChartEdit.Put(index, entries, rt, Encoding.GetBytes(links.ToXml()));
+        if (entries.Count > OoxmlPackage.MaxZipEntries) { return null; }
+        long size = 0L;
+        for (int i = 0; i < entries.Count; i++) {
+            if (entries[i].data == null || entries[i].data.Length > OoxmlPackage.MaxPartUncompressedBytes) { return null; }
+            size += (long)entries[i].data.Length;
+            if (size > OoxmlPackage.MaxTotalUncompressedBytes) { return null; }
+        }
+        result.zipData = Zip.Create(entries, 6);
+        if (result.zipData == null) { return null; }
+        result.zipEntries = Zip.Read(result.zipData);
+        if (result.zipEntries == null || result.zipEntries.Count != entries.Count) { return null; }
+        return result;
+    }
+
+    private static void Put(Dictionary<string, ZipEntry> index, List<ZipEntry> entries, string path, byte[] data) {
+        if (index.ContainsKey(path)) { index[path].data = data; return; }
+        ZipEntry entry = new ZipEntry(path, data);
+        entries.Add(entry);
+        index[path] = entry;
+    }
+
+    private static void AddType(XmlNode types, string partName, string contentType) {
+        XmlNode node = XmlNode.NewElement("Override");
+        node.SetAttr("PartName", "/" + partName);
+        node.SetAttr("ContentType", contentType);
+        types.AddChild(node);
+    }
+
+    public void Register(XmlNode types, XmlNode links) {
+        DocChartEdit.AddType(types, this.part, "application/vnd.openxmlformats-officedocument.drawingml.chart+xml");
+        DocChartEdit.AddType(types, this.book, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
+        XmlNode rel = XmlNode.NewElement("Relationship");
+        rel.SetAttr("Id", this.rid);
+        rel.SetAttr("Type", "http://schemas.openxmlformats.org/officeDocument/2006/relationships/chart");
+        rel.SetAttr("Target", this.part.Substring(5));
+        links.AddChild(rel);
+    }
+}

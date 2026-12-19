@@ -1,0 +1,1165 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Text;
+using Zan.Gui.Backend;
+using Zan.Office.Core;
+using Zan.Docx;
+
+namespace Office.UI;
+
+// Wave 4E：HTML Format (CF_HTML) 剪贴板编解码与 Win32 双格式剪贴板。
+// - 无头纯逻辑部分（ClipboardHtml）可在无窗口探针/门禁中直接测试；
+// - 平台调用部分（ClipboardWin32）在 #if WINDOWS 下同时写入 CF_UNICODETEXT 与 HTML Format，
+//   并从系统剪贴板读取 HTML Format 片段，实现与 MS Excel / MS Word / WPS 的富文本双向互粘贴。
+
+public class HtmlClipRun {
+    public string text;
+    public bool bold;
+    public bool italic;
+    public bool underline;
+    public bool strike;
+    public int colorArgb;
+    public int szHalf;
+    public string hyperlinkUrl;
+    public bool newPara;
+
+    public HtmlClipRun() {
+        this.text = "";
+        this.bold = false;
+        this.italic = false;
+        this.underline = false;
+        this.strike = false;
+        this.colorArgb = 0;
+        this.szHalf = 0;
+        this.hyperlinkUrl = "";
+        this.newPara = false;
+    }
+}
+
+public static class ClipboardHtml {
+    public static string HtmlEscape(string s) {
+        if (s == null || s == "") { return ""; }
+        StringBuilder sb = new StringBuilder();
+        int n = s.Length;
+        for (int i = 0; i < n; i = i + 1) {
+            int b = s[i] & 255;
+            if (b == 38) { sb.Append("&amp;"); }
+            else if (b == 60) { sb.Append("&lt;"); }
+            else if (b == 62) { sb.Append("&gt;"); }
+            else if (b == 34) { sb.Append("&quot;"); }
+            else { sb.Append(s.Substring(i, 1)); }
+        }
+        return sb.ToString();
+    }
+
+    public static string HtmlUnescape(string s) {
+        if (s == null || s == "") { return ""; }
+        StringBuilder sb = new StringBuilder();
+        int n = s.Length;
+        int i = 0;
+        while (i < n) {
+            int b = s[i] & 255;
+            if (b == 38) {
+                int semi = s.IndexOf(";", i + 1);
+                if (semi > i + 1 && semi - i <= 12) {
+                    string ent = s.Substring(i + 1, semi - i - 1);
+                    string low = ent.ToLower();
+                    if (low == "amp") { sb.Append("&"); i = semi + 1; continue; }
+                    if (low == "lt") { sb.Append("<"); i = semi + 1; continue; }
+                    if (low == "gt") { sb.Append(">"); i = semi + 1; continue; }
+                    if (low == "quot") { sb.Append("\""); i = semi + 1; continue; }
+                    if (low == "apos") { sb.Append("'"); i = semi + 1; continue; }
+                    if (low == "nbsp") { sb.Append(" "); i = semi + 1; continue; }
+                    if (low.Length >= 2 && (low[0] & 255) == 35) {
+                        int cp = ClipboardHtml.ParseHtmlEntityNum(low.Substring(1));
+                        if (cp > 0 && cp <= 0x10FFFF) {
+                            sb.Append(ClipboardHtml.EncodeUtf8Cp(cp));
+                            i = semi + 1;
+                            continue;
+                        }
+                    }
+                }
+            }
+            sb.Append(s.Substring(i, 1));
+            i = i + 1;
+        }
+        return sb.ToString();
+    }
+
+    static int ParseHtmlEntityNum(string s) {
+        if (s == null || s == "") { return 0; }
+        bool hex = (s[0] & 255) == 120; // 'x'
+        int start = hex ? 1 : 0;
+        if (start >= s.Length) { return 0; }
+        int acc = 0;
+        for (int i = start; i < s.Length; i = i + 1) {
+            int c = s[i] & 255;
+            if (hex) {
+                int d = 0 - 1;
+                if (c >= 48 && c <= 57) { d = c - 48; }
+                else if (c >= 97 && c <= 102) { d = c - 87; }
+                if (d < 0) { return 0; }
+                acc = acc * 16 + d;
+            } else {
+                if (c < 48 || c > 57) { return 0; }
+                acc = acc * 10 + (c - 48);
+            }
+            if (acc > 0x10FFFF) { return 0; }
+        }
+        return acc;
+    }
+
+    static string EncodeUtf8Cp(int cp) {
+        byte[] buf = new byte[4];
+        if (cp <= 0x7F) {
+            buf[0] = (byte)cp;
+            return buf.ToStr(0, 1);
+        }
+        if (cp <= 0x7FF) {
+            buf[0] = (byte)(0xC0 | (cp >> 6));
+            buf[1] = (byte)(0x80 | (cp & 0x3F));
+            return buf.ToStr(0, 2);
+        }
+        if (cp <= 0xFFFF) {
+            buf[0] = (byte)(0xE0 | (cp >> 12));
+            buf[1] = (byte)(0x80 | ((cp >> 6) & 0x3F));
+            buf[2] = (byte)(0x80 | (cp & 0x3F));
+            return buf.ToStr(0, 3);
+        }
+        buf[0] = (byte)(0xF0 | (cp >> 18));
+        buf[1] = (byte)(0x80 | ((cp >> 12) & 0x3F));
+        buf[2] = (byte)(0x80 | ((cp >> 6) & 0x3F));
+        buf[3] = (byte)(0x80 | (cp & 0x3F));
+        return buf.ToStr(0, 4);
+    }
+
+    static string Pad10(int v) {
+        if (v < 0) { v = 0; }
+        string s = v.ToString();
+        while (s.Length < 10) { s = "0" + s; }
+        return s;
+    }
+
+    // 组装 Windows HTML Format (Version:0.9) UTF-8 字节精确偏移头。
+    public static string BuildCfHtml(string fragment) {
+        string frag = fragment == null ? "" : fragment;
+        string hdr = "Version:0.9\r\n"
+            + "StartHTML:0000000105\r\n"
+            + "EndHTML:0000000000\r\n"
+            + "StartFragment:0000000000\r\n"
+            + "EndFragment:0000000000\r\n";
+        string pre = "<html><body>\r\n<!--StartFragment-->";
+        string post = "<!--EndFragment-->\r\n</body></html>";
+        int startHtml = hdr.Length;
+        int startFrag = startHtml + pre.Length;
+        int endFrag = startFrag + frag.Length;
+        int endHtml = endFrag + post.Length;
+        string realHdr = "Version:0.9\r\n"
+            + "StartHTML:" + ClipboardHtml.Pad10(startHtml) + "\r\n"
+            + "EndHTML:" + ClipboardHtml.Pad10(endHtml) + "\r\n"
+            + "StartFragment:" + ClipboardHtml.Pad10(startFrag) + "\r\n"
+            + "EndFragment:" + ClipboardHtml.Pad10(endFrag) + "\r\n";
+        return realHdr + pre + frag + post;
+    }
+
+    static int ParseHeaderOffset(string raw, string key) {
+        int idx = raw.IndexOf(key);
+        if (idx < 0) { return 0 - 1; }
+        int pos = idx + key.Length;
+        int end = pos;
+        while (end < raw.Length) {
+            int b = raw[end] & 255;
+            if (b < 48 || b > 57) { break; }
+            end = end + 1;
+        }
+        if (end <= pos) { return 0 - 1; }
+        int val = 0;
+        if (int.TryParse(raw.Substring(pos, end - pos), out val)) { return val; }
+        return 0 - 1;
+    }
+
+    // 从 CF_HTML 载荷提取 HTML 片段（优先 <!--StartFragment-->，次选 StartFragment/EndFragment 偏移）。
+    public static string ExtractHtmlFromCfHtml(string raw) {
+        if (raw == null || raw == "") { return ""; }
+        string mk0 = "<!--StartFragment-->";
+        string mk1 = "<!--EndFragment-->";
+        int p0 = raw.IndexOf(mk0);
+        if (p0 >= 0) {
+            int s0 = p0 + mk0.Length;
+            int p1 = raw.IndexOf(mk1, s0);
+            if (p1 >= s0) { return raw.Substring(s0, p1 - s0); }
+        }
+        int sf = ClipboardHtml.ParseHeaderOffset(raw, "StartFragment:");
+        int ef = ClipboardHtml.ParseHeaderOffset(raw, "EndFragment:");
+        if (sf >= 0 && ef > sf && ef <= raw.Length) {
+            return raw.Substring(sf, ef - sf);
+        }
+        int sh = ClipboardHtml.ParseHeaderOffset(raw, "StartHTML:");
+        if (sh >= 0 && sh < raw.Length) {
+            return raw.Substring(sh);
+        }
+        return raw;
+    }
+
+    public static string ArgbToCssHex(int argb) {
+        int r = (argb >> 16) & 255;
+        int g = (argb >> 8) & 255;
+        int b = argb & 255;
+        return "#" + ClipboardHtml.Hex2(r) + ClipboardHtml.Hex2(g) + ClipboardHtml.Hex2(b);
+    }
+
+    static string Hex2(int v) {
+        string digits = "0123456789ABCDEF";
+        int hi = (v >> 4) & 15;
+        int lo = v & 15;
+        return digits.Substring(hi, 1) + digits.Substring(lo, 1);
+    }
+
+    static int HexVal(int ch) {
+        if (ch >= 48 && ch <= 57) { return ch - 48; }
+        if (ch >= 65 && ch <= 70) { return ch - 55; }
+        if (ch >= 97 && ch <= 102) { return ch - 87; }
+        return 0 - 1;
+    }
+
+    public static int ParseCssColor(string raw) {
+        if (raw == null) { return 0; }
+        string s = raw.Trim().ToLower();
+        if (s == "" || s == "transparent" || s == "none" || s == "auto" || s == "windowtext") {
+            return 0;
+        }
+        if ((s[0] & 255) == 35) { // '#'
+            string h = s.Substring(1);
+            if (h.Length == 3) {
+                int r = ClipboardHtml.HexVal(h[0] & 255);
+                int g = ClipboardHtml.HexVal(h[1] & 255);
+                int b = ClipboardHtml.HexVal(h[2] & 255);
+                if (r < 0 || g < 0 || b < 0) { return 0; }
+                return (0xFF << 24) | ((r * 17) << 16) | ((g * 17) << 8) | (b * 17);
+            }
+            if (h.Length == 6) {
+                int r0 = ClipboardHtml.HexVal(h[0] & 255);
+                int r1 = ClipboardHtml.HexVal(h[1] & 255);
+                int g0 = ClipboardHtml.HexVal(h[2] & 255);
+                int g1 = ClipboardHtml.HexVal(h[3] & 255);
+                int b0 = ClipboardHtml.HexVal(h[4] & 255);
+                int b1 = ClipboardHtml.HexVal(h[5] & 255);
+                if (r0 < 0 || r1 < 0 || g0 < 0 || g1 < 0 || b0 < 0 || b1 < 0) { return 0; }
+                int r = (r0 << 4) | r1;
+                int g = (g0 << 4) | g1;
+                int b = (b0 << 4) | b1;
+                return (0xFF << 24) | (r << 16) | (g << 8) | b;
+            }
+            return 0;
+        }
+        if (s.StartsWith("rgb(") && s.EndsWith(")")) {
+            string inner = s.Substring(4, s.Length - 5);
+            List<string> parts = inner.Split(",");
+            if (parts.Count >= 3) {
+                int r = 0; int g = 0; int b = 0;
+                if (int.TryParse(parts[0].Trim(), out r)
+                    && int.TryParse(parts[1].Trim(), out g)
+                    && int.TryParse(parts[2].Trim(), out b)) {
+                    if (r < 0) { r = 0; } if (r > 255) { r = 255; }
+                    if (g < 0) { g = 0; } if (g > 255) { g = 255; }
+                    if (b < 0) { b = 0; } if (b > 255) { b = 255; }
+                    return (0xFF << 24) | (r << 16) | (g << 8) | b;
+                }
+            }
+            return 0;
+        }
+        if (s == "black") { return 0xFF000000; }
+        if (s == "white") { return 0xFFFFFFFF; }
+        if (s == "red") { return 0xFFFF0000; }
+        if (s == "green") { return 0xFF008000; }
+        if (s == "blue") { return 0xFF0000FF; }
+        if (s == "yellow") { return 0xFFFFFF00; }
+        if (s == "orange") { return 0xFFFFA500; }
+        if (s == "gray" || s == "grey") { return 0xFF808080; }
+        return 0;
+    }
+
+    // 严格等字节长 ASCII 小写（保证与原 UTF-8 字节下标 1:1 对齐，不因 Unicode 大小写映射改变字节偏移）。
+    static string AsciiLowerByteSafe(string s) {
+        if (s == null || s.Length == 0) { return ""; }
+        byte[] buf = new byte[s.Length];
+        for (int i = 0; i < s.Length; i = i + 1) {
+            int b = s[i] & 255;
+            if (b >= 65 && b <= 90) { b = b + 32; }
+            buf[i] = (byte)b;
+        }
+        return buf.ToStr(0, buf.Length);
+    }
+
+    static string GetAttrCI(string tag, string attrName) {
+        if (tag == null || attrName == null) { return ""; }
+        string low = ClipboardHtml.AsciiLowerByteSafe(tag);
+        string needle = ClipboardHtml.AsciiLowerByteSafe(attrName) + "=";
+        int pos = 0;
+        while (pos < low.Length) {
+            int hit = low.IndexOf(needle, pos);
+            if (hit < 0) { return ""; }
+            if (hit > 0) {
+                int prev = low[hit - 1] & 255;
+                if (prev != 32 && prev != 9 && prev != 10 && prev != 13) {
+                    pos = hit + needle.Length;
+                    continue;
+                }
+            }
+            int vStart = hit + needle.Length;
+            while (vStart < tag.Length && ((tag[vStart] & 255) == 32 || (tag[vStart] & 255) == 9)) {
+                vStart = vStart + 1;
+            }
+            if (vStart >= tag.Length) { return ""; }
+            int q = tag[vStart] & 255;
+            if (q == 34 || q == 39) {
+                int vEnd = vStart + 1;
+                while (vEnd < tag.Length && (tag[vEnd] & 255) != q) { vEnd = vEnd + 1; }
+                return tag.Substring(vStart + 1, vEnd - vStart - 1);
+            }
+            int wEnd = vStart;
+            while (wEnd < tag.Length) {
+                int ch = tag[wEnd] & 255;
+                if (ch == 32 || ch == 9 || ch == 62 || ch == 47) { break; }
+                wEnd = wEnd + 1;
+            }
+            return tag.Substring(vStart, wEnd - vStart);
+        }
+        return "";
+    }
+
+    static string StyleProp(string styleStr, string propName) {
+        if (styleStr == null || styleStr == "") { return ""; }
+        List<string> decls = styleStr.Split(";");
+        string target = propName.ToLower();
+        for (int i = 0; i < decls.Count; i = i + 1) {
+            string d = decls[i].Trim();
+            int colon = d.IndexOf(":");
+            if (colon <= 0) { continue; }
+            string k = d.Substring(0, colon).Trim().ToLower();
+            if (k == target) {
+                return d.Substring(colon + 1).Trim();
+            }
+        }
+        return "";
+    }
+
+    // ---- Excel HTML <table> 生成与解析 ----
+
+    public static string BuildExcelTableHtml(Workbook wb, Sheet sheet, RangeRef sel) {
+        return ClipboardHtml.BuildExcelTableHtmlFiltered(wb, sheet, sel, null);
+    }
+
+    public static string BuildExcelTableHtmlFiltered(Workbook wb, Sheet sheet, RangeRef sel, SheetFilterState filter) {
+        if (sheet == null) { return ""; }
+        RangeRef r = sel.Normalized();
+        if (r.Area() > ClipboardOps.COPY_CELL_CAP) { return null; }
+        bool skipHidden = r.RowCount() > 1;
+        bool hasMerges = sheet.merges != null && sheet.merges.Count > 0;
+        StringBuilder sb = new StringBuilder();
+        sb.Append("<table border=\"0\" cellspacing=\"0\" cellpadding=\"2\" style=\"border-collapse:collapse;\">");
+        for (int row = r.minRow; row <= r.maxRow; row = row + 1) {
+            if (skipHidden) {
+                if (filter != null && filter.IsRowHidden(row)) { continue; }
+                Row ro = sheet.GetRow(row);
+                if (ro != null && ro.hidden) { continue; }
+            }
+            sb.Append("<tr>");
+            for (int col = r.minCol; col <= r.maxCol; col = col + 1) {
+                int colspan = 1;
+                int rowspan = 1;
+                if (hasMerges) {
+                    bool skipSlave = false;
+                    for (int mi = 0; mi < sheet.merges.Count; mi = mi + 1) {
+                        RangeRef m = sheet.merges[mi];
+                        if (!m.Contains(row, col)) { continue; }
+                        if (row != m.minRow || col != m.minCol) {
+                            skipSlave = true;
+                            break;
+                        }
+                        int endC = m.maxCol < r.maxCol ? m.maxCol : r.maxCol;
+                        int endR = m.maxRow < r.maxRow ? m.maxRow : r.maxRow;
+                        if (endC > col) { colspan = endC - col + 1; }
+                        if (endR > row) {
+                            if (!skipHidden) {
+                                rowspan = endR - row + 1;
+                            } else {
+                                int visSpan = 0;
+                                for (int mr = row; mr <= endR; mr = mr + 1) {
+                                    if (filter != null && filter.IsRowHidden(mr)) { continue; }
+                                    Row mro = sheet.GetRow(mr);
+                                    if (mro != null && mro.hidden) { continue; }
+                                    visSpan = visSpan + 1;
+                                }
+                                rowspan = visSpan > 0 ? visSpan : 1;
+                            }
+                        }
+                        break;
+                    }
+                    if (skipSlave) { continue; }
+                }
+                string disp = GridMetrics.CellDisplay(wb, sheet, row, col);
+                Cell cell = sheet.GetCell(row, col);
+                CellStyle st = (cell != null && cell.styleId > 0) ? GridMetrics.StyleOf(wb, cell.styleId) : null;
+                StringBuilder css = new StringBuilder();
+                if (st != null) {
+                    if (st.bold) { css.Append("font-weight:bold;"); }
+                    if (st.italic) { css.Append("font-style:italic;"); }
+                    if (st.underline != UnderlineStyle.None) { css.Append("text-decoration:underline;"); }
+                    if (!st.fontColor.IsNone()) {
+                        css.Append("color:");
+                        css.Append(ClipboardHtml.ArgbToCssHex(st.fontColor.value));
+                        css.Append(";");
+                    }
+                    if (!st.fillColor.IsNone()) {
+                        css.Append("background-color:");
+                        css.Append(ClipboardHtml.ArgbToCssHex(st.fillColor.value));
+                        css.Append(";");
+                    }
+                    if (st.horizontal == HAlign.Left) { css.Append("text-align:left;"); }
+                    else if (st.horizontal == HAlign.Center) { css.Append("text-align:center;"); }
+                    else if (st.horizontal == HAlign.Right) { css.Append("text-align:right;"); }
+                }
+                string cssStr = css.ToString();
+                sb.Append("<td");
+                if (colspan > 1) {
+                    sb.Append(" colspan=\"");
+                    sb.Append(colspan.ToString());
+                    sb.Append("\"");
+                }
+                if (rowspan > 1) {
+                    sb.Append(" rowspan=\"");
+                    sb.Append(rowspan.ToString());
+                    sb.Append("\"");
+                }
+                if (cssStr != "") {
+                    sb.Append(" style=\"");
+                    sb.Append(cssStr);
+                    sb.Append("\"");
+                }
+                sb.Append(">");
+                sb.Append(ClipboardHtml.HtmlEscape(disp));
+                sb.Append("</td>");
+            }
+            sb.Append("</tr>");
+        }
+        sb.Append("</table>");
+        return sb.ToString();
+    }
+
+    public static readonly int MAX_HTML_TABLE_CELLS = 200000;
+    public static readonly int MAX_HTML_DOC_RUNS = 200000;
+
+    public static bool IsSafeHrefUrl(string url) {
+        if (url == null) { return false; }
+        string t = url.Trim();
+        if (t == "") { return false; }
+        string low = ClipboardHtml.AsciiLowerByteSafe(t);
+        if (low.StartsWith("http://") || low.StartsWith("https://")
+            || low.StartsWith("mailto:") || low.StartsWith("#")) {
+            return true;
+        }
+        return false;
+    }
+
+    // 查找完整开始标签名（避免 <tr 误匹配 <track>，或 <td/<th 前缀误匹配）。
+    static int FindHtmlStartTag(string low, string openPrefix, int start, int limit) {
+        int plen = openPrefix.Length;
+        int cur = start;
+        while (cur < limit) {
+            int p = low.IndexOf(openPrefix, cur);
+            if (p < 0 || p >= limit) { return 0 - 1; }
+            int after = p + plen;
+            if (after >= low.Length) { return 0 - 1; }
+            int b = low[after] & 255;
+            if (b == 62 || b == 32 || b == 9 || b == 10 || b == 13 || b == 47) {
+                return p;
+            }
+            cur = p + 1;
+        }
+        return 0 - 1;
+    }
+
+    // 解析 HTML <table> 为二维单元格矩阵（无 <td>/<th> 返回 null；兼容 HTML5 省略 </td>/</th> 隐式闭合）。
+    public static List<List<HtmlClipCell>> ParseHtmlTable(string html) {
+        if (html == null || html == "") { return null; }
+        string low = ClipboardHtml.AsciiLowerByteSafe(html);
+        if (low.IndexOf("<td") < 0 && low.IndexOf("<th") < 0) { return null; }
+        List<List<HtmlClipCell>> rows = new List<List<HtmlClipCell>>();
+        List<HtmlClipCell> curRow = null;
+        List<int> rowSpanRemain = new List<int>();
+        int totalCells = 0;
+        int pos = 0;
+        int n = html.Length;
+        while (pos < n && totalCells < ClipboardHtml.MAX_HTML_TABLE_CELLS) {
+            int trStart = ClipboardHtml.FindHtmlStartTag(low, "<tr", pos, n);
+            if (trStart < 0) { break; }
+            int trClose = low.IndexOf(">", trStart);
+            if (trClose < 0) { break; }
+            int trEnd = low.IndexOf("</tr>", trClose + 1);
+            int nextTr = ClipboardHtml.FindHtmlStartTag(low, "<tr", trClose + 1, n);
+            int rowLimit = n;
+            if (trEnd >= 0 && (nextTr < 0 || trEnd < nextTr)) { rowLimit = trEnd; }
+            else if (nextTr >= 0) { rowLimit = nextTr; }
+            curRow = new List<HtmlClipCell>();
+            int colIdx = 0;
+            int cPos = trClose + 1;
+            while (cPos < rowLimit && totalCells < ClipboardHtml.MAX_HTML_TABLE_CELLS) {
+                int tdPos = ClipboardHtml.FindHtmlStartTag(low, "<td", cPos, rowLimit);
+                int thPos = ClipboardHtml.FindHtmlStartTag(low, "<th", cPos, rowLimit);
+                int cellStart = 0 - 1;
+                bool isTh = false;
+                if (tdPos >= 0 && tdPos < rowLimit && (thPos < 0 || tdPos <= thPos)) {
+                    cellStart = tdPos;
+                } else if (thPos >= 0 && thPos < rowLimit) {
+                    cellStart = thPos;
+                    isTh = true;
+                }
+                if (cellStart < 0) { break; }
+                while (colIdx < rowSpanRemain.Count && rowSpanRemain[colIdx] > 0
+                    && totalCells < ClipboardHtml.MAX_HTML_TABLE_CELLS) {
+                    curRow.Add(new HtmlClipCell());
+                    rowSpanRemain[colIdx] = rowSpanRemain[colIdx] - 1;
+                    colIdx = colIdx + 1;
+                    totalCells = totalCells + 1;
+                }
+                int tagEnd = low.IndexOf(">", cellStart);
+                if (tagEnd < 0 || tagEnd >= rowLimit) { break; }
+                string openTag = html.Substring(cellStart, tagEnd - cellStart + 1);
+                string closeTag = isTh ? "</th>" : "</td>";
+                int explicitClose = low.IndexOf(closeTag, tagEnd + 1);
+                int nextTd = ClipboardHtml.FindHtmlStartTag(low, "<td", tagEnd + 1, rowLimit);
+                int nextTh = ClipboardHtml.FindHtmlStartTag(low, "<th", tagEnd + 1, rowLimit);
+                int cellClose = rowLimit;
+                bool matchedExplicit = false;
+                if (explicitClose >= 0 && explicitClose < cellClose) {
+                    cellClose = explicitClose;
+                    matchedExplicit = true;
+                }
+                if (nextTd >= 0 && nextTd < cellClose) {
+                    cellClose = nextTd;
+                    matchedExplicit = false;
+                }
+                if (nextTh >= 0 && nextTh < cellClose) {
+                    cellClose = nextTh;
+                    matchedExplicit = false;
+                }
+                string inner = html.Substring(tagEnd + 1, cellClose - (tagEnd + 1));
+
+                HtmlClipCell cell = new HtmlClipCell();
+                if (isTh) { cell.bold = true; }
+                string st = ClipboardHtml.GetAttrCI(openTag, "style");
+                if (st != "") {
+                    string fw = ClipboardHtml.StyleProp(st, "font-weight").ToLower();
+                    if (fw == "bold" || fw == "700" || fw == "800" || fw == "900") { cell.bold = true; }
+                    string fs = ClipboardHtml.StyleProp(st, "font-style").ToLower();
+                    if (fs == "italic" || fs == "oblique") { cell.italic = true; }
+                    string tdProp = ClipboardHtml.StyleProp(st, "text-decoration").ToLower();
+                    if (tdProp.IndexOf("underline") >= 0) { cell.underline = true; }
+                    int fg = ClipboardHtml.ParseCssColor(ClipboardHtml.StyleProp(st, "color"));
+                    if (fg != 0) { cell.colorArgb = fg; }
+                    int bg = ClipboardHtml.ParseCssColor(ClipboardHtml.StyleProp(st, "background-color"));
+                    if (bg == 0) {
+                        bg = ClipboardHtml.ParseCssColor(ClipboardHtml.StyleProp(st, "background"));
+                    }
+                    if (bg != 0) { cell.bgArgb = bg; }
+                    string ta = ClipboardHtml.StyleProp(st, "text-align").ToLower();
+                    if (ta == "left" || ta == "center" || ta == "right") { cell.hAlign = ta; }
+                }
+                string alAttr = ClipboardHtml.GetAttrCI(openTag, "align").ToLower();
+                if (cell.hAlign == "" && (alAttr == "left" || alAttr == "center" || alAttr == "right")) {
+                    cell.hAlign = alAttr;
+                }
+                string csAttr = ClipboardHtml.GetAttrCI(openTag, "colspan");
+                int csVal = 1;
+                if (csAttr != "" && int.TryParse(csAttr, out csVal) && csVal > 1 && csVal <= 64) {
+                    cell.colspan = csVal;
+                }
+                string rsAttr = ClipboardHtml.GetAttrCI(openTag, "rowspan");
+                int rsVal = 1;
+                if (rsAttr != "" && int.TryParse(rsAttr, out rsVal) && rsVal > 1 && rsVal <= 64) {
+                    cell.rowspan = rsVal;
+                } else {
+                    rsVal = 1;
+                }
+                string innerLow = inner.ToLower();
+                if (innerLow.IndexOf("<b>") >= 0 || innerLow.IndexOf("<strong>") >= 0) { cell.bold = true; }
+                if (innerLow.IndexOf("<i>") >= 0 || innerLow.IndexOf("<em>") >= 0) { cell.italic = true; }
+                if (innerLow.IndexOf("<u>") >= 0) { cell.underline = true; }
+                cell.text = ClipboardHtml.StripHtmlTagsAndTrim(inner);
+                curRow.Add(cell);
+                totalCells = totalCells + 1;
+                while (rowSpanRemain.Count < colIdx + cell.colspan) {
+                    rowSpanRemain.Add(0);
+                }
+                for (int k = 1; k < cell.colspan; k = k + 1) {
+                    if (totalCells < ClipboardHtml.MAX_HTML_TABLE_CELLS) {
+                        curRow.Add(new HtmlClipCell());
+                        totalCells = totalCells + 1;
+                    }
+                    if (rowSpanRemain[colIdx + k] > 0) {
+                        rowSpanRemain[colIdx + k] = rowSpanRemain[colIdx + k] - 1;
+                    }
+                }
+                if (rsVal > 1) {
+                    for (int k = 0; k < cell.colspan; k = k + 1) {
+                        if (rsVal - 1 > rowSpanRemain[colIdx + k]) {
+                            rowSpanRemain[colIdx + k] = rsVal - 1;
+                        }
+                    }
+                }
+                colIdx = colIdx + cell.colspan;
+                cPos = matchedExplicit ? (cellClose + closeTag.Length) : cellClose;
+                if (cPos > rowLimit) { cPos = rowLimit; }
+            }
+            while (colIdx < rowSpanRemain.Count) {
+                if (rowSpanRemain[colIdx] > 0) {
+                    if (totalCells < ClipboardHtml.MAX_HTML_TABLE_CELLS) {
+                        curRow.Add(new HtmlClipCell());
+                        totalCells = totalCells + 1;
+                    }
+                    rowSpanRemain[colIdx] = rowSpanRemain[colIdx] - 1;
+                }
+                colIdx = colIdx + 1;
+            }
+            if (curRow.Count > 0) { rows.Add(curRow); }
+            pos = trEnd >= 0 && trEnd == rowLimit ? (trEnd + 5) : rowLimit;
+        }
+        return rows.Count > 0 ? rows : null;
+    }
+
+    static string StripHtmlTagsAndTrim(string s) {
+        if (s == null || s == "") { return ""; }
+        StringBuilder sb = new StringBuilder();
+        int i = 0;
+        int n = s.Length;
+        while (i < n) {
+            int b = s[i] & 255;
+            if (b == 60) { // '<'
+                int gt = s.IndexOf(">", i + 1);
+                if (gt < 0) { break; }
+                string tag = s.Substring(i + 1, gt - i - 1).Trim().ToLower();
+                if (tag == "br" || tag == "br/") { sb.Append("\n"); }
+                i = gt + 1;
+                continue;
+            }
+            sb.Append(s.Substring(i, 1));
+            i = i + 1;
+        }
+        return ClipboardHtml.HtmlUnescape(sb.ToString()).Trim();
+    }
+
+    // ---- Word HTML 生成与解析 ----
+
+    public static string BuildDocRunsHtml(List<DocParagraph> paras) {
+        if (paras == null || paras.Count == 0) { return ""; }
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < paras.Count; i = i + 1) {
+            DocParagraph p = paras[i];
+            if (p == null) { continue; }
+            sb.Append("<p>");
+            for (int j = 0; j < p.runs.Count; j = j + 1) {
+                DocRun r = p.runs[j];
+                if (r == null) { continue; }
+                if (r.brType == DocBreakKind.Line) {
+                    sb.Append("<br/>");
+                    continue;
+                }
+                if (r.text == null || r.text == "") { continue; }
+                DocRunFormat rf = r.runFormat;
+                bool hasLink = ClipboardHtml.IsSafeHrefUrl(r.hyperlinkUrl);
+                if (hasLink) {
+                    sb.Append("<a href=\"");
+                    sb.Append(ClipboardHtml.HtmlEscape(r.hyperlinkUrl.Trim()));
+                    sb.Append("\">");
+                }
+                StringBuilder css = new StringBuilder();
+                if (rf != null) {
+                    if (!rf.color.IsNone()) {
+                        css.Append("color:");
+                        css.Append(ClipboardHtml.ArgbToCssHex(rf.color.value));
+                        css.Append(";");
+                    }
+                    if (rf.szHalf > 0) {
+                        double pt = rf.szHalf / 2.0;
+                        css.Append("font-size:");
+                        css.Append(pt.ToString());
+                        css.Append("pt;");
+                    }
+                }
+                string cssStr = css.ToString();
+                if (cssStr != "") {
+                    sb.Append("<span style=\"");
+                    sb.Append(cssStr);
+                    sb.Append("\">");
+                }
+                bool b = rf != null && rf.bold == DocTriState.On;
+                bool it = rf != null && rf.italic == DocTriState.On;
+                bool u = rf != null && rf.underline != null && rf.underline != "" && rf.underline != "none";
+                bool st = rf != null && rf.strike == DocTriState.On;
+                if (b) { sb.Append("<b>"); }
+                if (it) { sb.Append("<i>"); }
+                if (u) { sb.Append("<u>"); }
+                if (st) { sb.Append("<s>"); }
+                sb.Append(ClipboardHtml.HtmlEscape(r.text));
+                if (st) { sb.Append("</s>"); }
+                if (u) { sb.Append("</u>"); }
+                if (it) { sb.Append("</i>"); }
+                if (b) { sb.Append("</b>"); }
+                if (cssStr != "") { sb.Append("</span>"); }
+                if (hasLink) { sb.Append("</a>"); }
+            }
+            sb.Append("</p>");
+        }
+        return sb.ToString();
+    }
+
+    // 解析 HTML 片段为带样式段落 run 列表。
+    public static List<HtmlClipRun> ParseHtmlToDocRuns(string html) {
+        List<HtmlClipRun> outRuns = new List<HtmlClipRun>();
+        if (html == null || html == "") { return outRuns; }
+        bool bold = false;
+        bool italic = false;
+        bool under = false;
+        bool strike = false;
+        int curColor = 0;
+        int curSzHalf = 0;
+        string curHref = "";
+        bool pendingPara = false;
+        bool hasContent = false;
+        List<string> stTag = new List<string>();
+        List<bool> stBold = new List<bool>();
+        List<bool> stItalic = new List<bool>();
+        List<bool> stUnder = new List<bool>();
+        List<bool> stStrike = new List<bool>();
+        List<int> stColor = new List<int>();
+        List<int> stSzHalf = new List<int>();
+        List<string> stHref = new List<string>();
+
+        int i = 0;
+        int n = html.Length;
+        string skipBodyTag = "";
+        while (i < n && outRuns.Count < ClipboardHtml.MAX_HTML_DOC_RUNS) {
+            int b = html[i] & 255;
+            if (b == 60) { // '<'
+                int gt = html.IndexOf(">", i + 1);
+                if (gt < 0) { break; }
+                string rawTag = html.Substring(i + 1, gt - i - 1).Trim();
+                bool selfClosing = rawTag.EndsWith("/");
+                string lowTag = ClipboardHtml.AsciiLowerByteSafe(rawTag);
+                bool isClose = lowTag.StartsWith("/");
+                string name = isClose ? lowTag.Substring(1) : lowTag;
+                int wsIdx = 0 - 1;
+                for (int wi = 0; wi < name.Length; wi = wi + 1) {
+                    int wc = name[wi] & 255;
+                    if (wc == 32 || wc == 9 || wc == 10 || wc == 13 || wc == 47) {
+                        wsIdx = wi;
+                        break;
+                    }
+                }
+                if (wsIdx >= 0) { name = name.Substring(0, wsIdx); }
+
+                if (skipBodyTag != "") {
+                    if (isClose && name == skipBodyTag) {
+                        skipBodyTag = "";
+                    }
+                    i = gt + 1;
+                    continue;
+                }
+                if (!isClose && !selfClosing && (name == "script" || name == "style" || name == "noscript" || name == "title" || name == "head")) {
+                    skipBodyTag = name;
+                    i = gt + 1;
+                    continue;
+                }
+
+                bool isStyledTag = name == "span" || name == "p" || name == "font"
+                    || name == "b" || name == "strong" || name == "i" || name == "em"
+                    || name == "u" || name == "s" || name == "del" || name == "strike"
+                    || name == "a" || name == "h1" || name == "h2" || name == "h3";
+                if (!isClose && !selfClosing && isStyledTag && stBold.Count < 256) {
+                    stTag.Add(name);
+                    stBold.Add(bold);
+                    stItalic.Add(italic);
+                    stUnder.Add(under);
+                    stStrike.Add(strike);
+                    stColor.Add(curColor);
+                    stSzHalf.Add(curSzHalf);
+                    stHref.Add(curHref);
+                }
+
+                if (!isClose) {
+                    if (name == "b" || name == "strong") { bold = true; }
+                    else if (name == "i" || name == "em") { italic = true; }
+                    else if (name == "u") { under = true; }
+                    else if (name == "s" || name == "del" || name == "strike") { strike = true; }
+                    else if (name == "a") {
+                        string rawHref = ClipboardHtml.HtmlUnescape(ClipboardHtml.GetAttrCI("<" + rawTag + ">", "href")).Trim();
+                        curHref = ClipboardHtml.IsSafeHrefUrl(rawHref) ? rawHref : "";
+                    } else if (name == "br") {
+                        if (hasContent) { pendingPara = true; }
+                    } else if (name == "p" || name == "div" || name == "li"
+                        || name == "h1" || name == "h2" || name == "h3" || name == "h4" || name == "tr") {
+                        if (hasContent) { pendingPara = true; }
+                        if (name == "h1") { bold = true; curSzHalf = 40; }
+                        else if (name == "h2") { bold = true; curSzHalf = 32; }
+                        else if (name == "h3") { bold = true; curSzHalf = 28; }
+                    }
+                } else {
+                    if (name == "br") {
+                        if (hasContent) { pendingPara = true; }
+                    } else if (name == "p" || name == "div" || name == "li"
+                        || name == "h1" || name == "h2" || name == "h3" || name == "h4" || name == "tr") {
+                        if (hasContent) { pendingPara = true; }
+                    }
+                }
+                if (!isClose && !selfClosing && isStyledTag) {
+                    string st = ClipboardHtml.GetAttrCI("<" + rawTag + ">", "style");
+                    if (st != "") {
+                        string fw = ClipboardHtml.StyleProp(st, "font-weight").ToLower();
+                        if (fw == "bold" || fw == "700" || fw == "800" || fw == "900") { bold = true; }
+                        else if (fw == "normal" || fw == "400") { bold = false; }
+                        string fs = ClipboardHtml.StyleProp(st, "font-style").ToLower();
+                        if (fs == "italic" || fs == "oblique") { italic = true; }
+                        else if (fs == "normal") { italic = false; }
+                        string tdProp = ClipboardHtml.StyleProp(st, "text-decoration").ToLower();
+                        if (tdProp.IndexOf("underline") >= 0) { under = true; }
+                        if (tdProp.IndexOf("line-through") >= 0) { strike = true; }
+                        if (tdProp == "none") { under = false; strike = false; }
+                        int col = ClipboardHtml.ParseCssColor(ClipboardHtml.StyleProp(st, "color"));
+                        if (col != 0) { curColor = col; }
+                        string fsz = ClipboardHtml.StyleProp(st, "font-size").ToLower();
+                        if (fsz.EndsWith("pt")) {
+                            double pt = 0.0;
+                            if (NumText.TryParse(fsz.Substring(0, fsz.Length - 2).Trim(), out pt) && pt >= 6.0 && pt <= 72.0) {
+                                curSzHalf = (int)Math.Round(pt * 2.0);
+                            }
+                        }
+                    }
+                } else if (isClose && isStyledTag) {
+                    int matchIdx = 0 - 1;
+                    for (int si = stTag.Count - 1; si >= 0; si = si - 1) {
+                        if (stTag[si] == name) { matchIdx = si; break; }
+                    }
+                    if (matchIdx >= 0) {
+                        bold = stBold[matchIdx];
+                        italic = stItalic[matchIdx];
+                        under = stUnder[matchIdx];
+                        strike = stStrike[matchIdx];
+                        curColor = stColor[matchIdx];
+                        curSzHalf = stSzHalf[matchIdx];
+                        curHref = stHref[matchIdx];
+                        for (int ri = stTag.Count - 1; ri >= matchIdx; ri = ri - 1) {
+                            stTag.RemoveAt(ri);
+                            stBold.RemoveAt(ri);
+                            stItalic.RemoveAt(ri);
+                            stUnder.RemoveAt(ri);
+                            stStrike.RemoveAt(ri);
+                            stColor.RemoveAt(ri);
+                            stSzHalf.RemoveAt(ri);
+                            stHref.RemoveAt(ri);
+                        }
+                    } else if (name == "b" || name == "strong") {
+                        bold = false;
+                    } else if (name == "i" || name == "em") {
+                        italic = false;
+                    } else if (name == "u") {
+                        under = false;
+                    } else if (name == "s" || name == "del" || name == "strike") {
+                        strike = false;
+                    } else if (name == "a") {
+                        curHref = "";
+                    } else if (name == "h1" || name == "h2" || name == "h3") {
+                        bold = false;
+                        curSzHalf = 0;
+                    } else if (name == "span" || name == "p" || name == "font") {
+                        curColor = 0;
+                        curSzHalf = 0;
+                    }
+                }
+                i = gt + 1;
+                continue;
+            }
+            int nextLt = html.IndexOf("<", i);
+            int segEnd = nextLt >= 0 ? nextLt : n;
+            if (skipBodyTag != "") {
+                i = segEnd;
+                continue;
+            }
+            string rawTxt = html.Substring(i, segEnd - i);
+            string dec = ClipboardHtml.HtmlUnescape(rawTxt);
+            // 折叠纯排版换行符（保留正常空格）
+            if (dec == "\r\n" || dec == "\n" || dec == "\r") {
+                i = segEnd;
+                continue;
+            }
+            dec = dec.Replace("\r\n", " ").Replace("\n", " ").Replace("\r", "");
+            if (dec != "") {
+                HtmlClipRun hr = new HtmlClipRun();
+                hr.text = dec;
+                hr.bold = bold;
+                hr.italic = italic;
+                hr.underline = under;
+                hr.strike = strike;
+                hr.colorArgb = curColor;
+                hr.szHalf = curSzHalf;
+                hr.hyperlinkUrl = curHref;
+                hr.newPara = pendingPara;
+                outRuns.Add(hr);
+                pendingPara = false;
+                hasContent = true;
+            }
+            i = segEnd;
+        }
+        return outRuns;
+    }
+}
+
+public static class ClipboardWin32 {
+    public static string lastHtml = "";
+    public static string lastPlainForHtml = "";
+
+    public static string EncodeUtf8Hex(string text) {
+        if (text == null || text == "") { return ""; }
+        byte[] raw = Encoding.UTF8.GetBytes(text);
+        string hex = "0123456789ABCDEF";
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < raw.Length; i = i + 1) {
+            int b = raw[i] & 255;
+            sb.Append(hex.Substring((b >> 4) & 15, 1));
+            sb.Append(hex.Substring(b & 15, 1));
+        }
+        return sb.ToString();
+    }
+
+    public static string DecodeUtf8Hex(string hexText) {
+        if (hexText == null || hexText.Length < 2) { return ""; }
+        byte[] buf = new byte[hexText.Length / 2];
+        int n = 0;
+        int hi = -1;
+        for (int i = 0; i < hexText.Length; i = i + 1) {
+            int ch = hexText[i] & 255;
+            int v = -1;
+            if (ch >= 48 && ch <= 57) { v = ch - 48; }
+            else if (ch >= 65 && ch <= 70) { v = ch - 55; }
+            else if (ch >= 97 && ch <= 102) { v = ch - 87; }
+            else { continue; }
+            if (hi < 0) {
+                hi = v;
+            } else {
+                buf[n] = (byte)((hi << 4) | v);
+                n = n + 1;
+                hi = -1;
+            }
+        }
+        if (n <= 0) { return ""; }
+        return buf.ToStr(0, n);
+    }
+
+    public static string JoinLines(List<string> lines) {
+        if (lines == null || lines.Count == 0) { return ""; }
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < lines.Count; i = i + 1) {
+            if (i > 0) { sb.Append("\n"); }
+            sb.Append(lines[i]);
+        }
+        return sb.ToString();
+    }
+
+    public static string ExtractAppleScriptHexHtml(string raw) {
+        if (raw == null || raw == "") { return ""; }
+        int s = raw.IndexOf("HTML");
+        if (s < 0) { return ""; }
+        int hexStart = s + 4;
+        int end = raw.IndexOf("»", hexStart);
+        if (end < 0) { end = raw.IndexOf(">", hexStart); }
+        string sub = end > hexStart ? raw.Substring(hexStart, end - hexStart) : raw.Substring(hexStart);
+        return ClipboardWin32.DecodeUtf8Hex(sub);
+    }
+
+    #if WINDOWS
+    [DllImport("user32", EntryPoint = "RegisterClipboardFormatA")]
+    private static extern int RegisterClipboardFormatA(nint name);
+    [DllImport("user32", EntryPoint = "OpenClipboard")]
+    private static extern int OpenClipboard(nint hwnd);
+    [DllImport("user32", EntryPoint = "CloseClipboard")]
+    private static extern int CloseClipboard();
+    [DllImport("user32", EntryPoint = "EmptyClipboard")]
+    private static extern int EmptyClipboard();
+    [DllImport("user32", EntryPoint = "SetClipboardData")]
+    private static extern nint SetClipboardData(int fmt, nint mem);
+    [DllImport("user32", EntryPoint = "GetClipboardData")]
+    private static extern nint GetClipboardData(int fmt);
+    [DllImport("user32", EntryPoint = "IsClipboardFormatAvailable")]
+    private static extern int IsClipboardFormatAvailable(int fmt);
+    [DllImport("kernel32", EntryPoint = "GlobalAlloc")]
+    private static extern nint GlobalAlloc(int flags, long bytes);
+    [DllImport("kernel32", EntryPoint = "GlobalLock")]
+    private static extern nint GlobalLock(nint mem);
+    [DllImport("kernel32", EntryPoint = "GlobalUnlock")]
+    private static extern int GlobalUnlock(nint mem);
+    [DllImport("kernel32", EntryPoint = "GlobalFree")]
+    private static extern nint GlobalFree(nint mem);
+    [DllImport("kernel32", EntryPoint = "GlobalSize")]
+    private static extern long GlobalSize(nint mem);
+    [DllImport("kernel32", EntryPoint = "Sleep")]
+    private static extern void SleepMs(int ms);
+
+    static int cfHtmlId = 0;
+
+    static int EnsureCfHtmlFormat() {
+        if (ClipboardWin32.cfHtmlId > 0) { return ClipboardWin32.cfHtmlId; }
+        nint p = NativeMemory.Alloc(16);
+        if (p == 0) { return 0; }
+        NativeMemory.PutString(p, 0, "HTML Format", 11);
+        NativeMemory.Fill(p + (nint)11, 0, 1);
+        int id = ClipboardWin32.RegisterClipboardFormatA(p);
+        NativeMemory.Free(p);
+        ClipboardWin32.cfHtmlId = id;
+        return id;
+    }
+
+    static bool OpenRetry() {
+        int tries = 0;
+        while (tries < 12) {
+            if (ClipboardWin32.OpenClipboard(0) != 0) { return true; }
+            ClipboardWin32.SleepMs(10);
+            tries = tries + 1;
+        }
+        return false;
+    }
+
+    static nint AllocUtf8Global(string s) {
+        string str = s == null ? "" : s;
+        int len = str.Length;
+        nint mem = ClipboardWin32.GlobalAlloc(2, (long)(len + 1));
+        if (mem == 0) { return 0; }
+        nint dst = ClipboardWin32.GlobalLock(mem);
+        if (dst == 0) {
+            ClipboardWin32.GlobalFree(mem);
+            return 0;
+        }
+        if (len > 0) { NativeMemory.PutString(dst, 0, str, len); }
+        NativeMemory.Fill(dst + (nint)len, 0, 1);
+        ClipboardWin32.GlobalUnlock(mem);
+        return mem;
+    }
+
+    static nint AllocWideGlobal(string s) {
+        nint wide = Wide.Of(s == null ? "" : s);
+        if (wide == 0) { return 0; }
+        int units = Wide.Length(wide);
+        int bytes = (units + 1) * 2;
+        nint mem = ClipboardWin32.GlobalAlloc(2, (long)bytes);
+        if (mem == 0) { Wide.Free(wide); return 0; }
+        nint dst = ClipboardWin32.GlobalLock(mem);
+        if (dst == 0) {
+            ClipboardWin32.GlobalFree(mem);
+            Wide.Free(wide);
+            return 0;
+        }
+        NativeMemory.Copy(dst, wide, bytes);
+        ClipboardWin32.GlobalUnlock(mem);
+        Wide.Free(wide);
+        return mem;
+    }
+    #endif
+
+    // 同时写入纯文本与 HTML（Win32 双格式 / macOS NSPasteboard / Linux 文本+本进程富文本缓存）。
+    public static bool SetTextAndHtml(string plainText, string htmlFragment) {
+        string plain = plainText == null ? "" : plainText;
+        string frag = htmlFragment == null ? "" : htmlFragment;
+        ClipboardWin32.lastHtml = frag;
+        ClipboardWin32.lastPlainForHtml = plain;
+        #if WINDOWS
+        if (frag == "") {
+            return Clipboard.SetText(plain);
+        }
+        string cfPayload = ClipboardHtml.BuildCfHtml(frag);
+        if (Clipboard.SetHtml(plain, cfPayload)) {
+            return true;
+        }
+        return Clipboard.SetText(plain);
+        #elif MACOS
+        bool plainOk = Clipboard.SetText(plain);
+        if (frag == "") { return plainOk; }
+        string htmlDoc = "<!DOCTYPE html><html><head><meta charset=\"utf-8\"></head><body>" + frag + "</body></html>";
+        string hex = ClipboardWin32.EncodeUtf8Hex(htmlDoc);
+        if (hex == "" || hex.Length > 2097152) { return plainOk; }
+        string script = "on run argv\nset the clipboard to {«class HTML»:«data HTML" + hex
+            + "», «class utf8»:(item 1 of argv)}\nend run";
+        List<string> args = new List<string>();
+        args.Add("-e");
+        args.Add(script);
+        args.Add(plain);
+        ProcessResult r = Process.CaptureSafe("osascript", args, 3000);
+        if (r != null && r.exitCode == 0) { return true; }
+        return plainOk;
+        #elif LINUX && !ANDROID && !OHOS
+        bool plainOk = Clipboard.SetText(plain);
+        if (frag == "") { return plainOk; }
+        string htmlDoc = "<!DOCTYPE html><html><head><meta charset=\"utf-8\"></head><body>" + frag + "</body></html>";
+        try {
+            string tmpHtml = "/tmp/zan_clip_" + Environment.ProcessId.ToString() + ".html";
+            File.WriteAllText(tmpHtml, htmlDoc);
+            List<string> shArgs = new List<string>();
+            shArgs.Add("-c");
+            shArgs.Add("(wl-copy --type text/html < '" + tmpHtml + "' 2>/dev/null || xclip -selection clipboard -t text/html -i '" + tmpHtml + "' 2>/dev/null); rm -f '" + tmpHtml + "'");
+            Process.CaptureSafe("sh", shArgs, 2000);
+        } catch (Exception) { }
+        return plainOk;
+        #else
+        return Clipboard.SetText(plain);
+        #endif
+    }
+
+    // 读取系统剪贴板中的 HTML 片段（Win32 CF_HTML / macOS osascript / Linux wl-paste·xclip / 本进程缓存回退）。
+    public static string GetHtml() {
+        #if WINDOWS
+        string raw = Clipboard.GetHtml();
+        if (raw == "") { return ""; }
+        return ClipboardHtml.ExtractHtmlFromCfHtml(raw);
+        #elif MACOS
+        List<string> args = new List<string>();
+        args.Add("-e");
+        args.Add("the clipboard as «class HTML»");
+        ProcessResult r = Process.CaptureSafe("osascript", args, 3000);
+        if (r != null && r.exitCode == 0 && r.lines != null && r.lines.Count > 0) {
+            string rawAs = ClipboardWin32.JoinLines(r.lines);
+            string html = ClipboardWin32.ExtractAppleScriptHexHtml(rawAs);
+            if (html != "") { return html; }
+        }
+        if (ClipboardWin32.lastHtml != "" && Clipboard.GetText() == ClipboardWin32.lastPlainForHtml) {
+            return ClipboardWin32.lastHtml;
+        }
+        return "";
+        #else
+        #if LINUX && !ANDROID && !OHOS
+        List<string> wlArgs = new List<string>();
+        wlArgs.Add("-n");
+        wlArgs.Add("-t");
+        wlArgs.Add("text/html");
+        ProcessResult wr = Process.CaptureSafe("wl-paste", wlArgs, 2000);
+        if (wr != null && wr.exitCode == 0 && wr.lines != null && wr.lines.Count > 0) {
+            string wOut = ClipboardWin32.JoinLines(wr.lines);
+            if (wOut != "") { return wOut; }
+        }
+        List<string> xcArgs = new List<string>();
+        xcArgs.Add("-selection");
+        xcArgs.Add("clipboard");
+        xcArgs.Add("-t");
+        xcArgs.Add("text/html");
+        xcArgs.Add("-o");
+        ProcessResult xr = Process.CaptureSafe("xclip", xcArgs, 2000);
+        if (xr != null && xr.exitCode == 0 && xr.lines != null && xr.lines.Count > 0) {
+            string xOut = ClipboardWin32.JoinLines(xr.lines);
+            if (xOut != "") { return xOut; }
+        }
+        #endif
+        if (ClipboardWin32.lastHtml != "" && Clipboard.GetText() == ClipboardWin32.lastPlainForHtml) {
+            return ClipboardWin32.lastHtml;
+        }
+        return "";
+        #endif
+    }
+}

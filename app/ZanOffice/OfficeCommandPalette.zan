@@ -1,0 +1,412 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using Zan.Gui;
+using Zan.Gui.Backend;
+using Office.UI;
+
+namespace Office.App;
+
+// 命令面板条目模型（标签页跳转 / 五大套件新建 / 全局命令 / 最近文档）。
+public class OfficeCmdEntry {
+    public string id;
+    public string group;
+    public string title;
+    public string subtitle;
+    public string shortcut;
+    public int argInt;
+    public string argStr;
+    public int accent;
+
+    public OfficeCmdEntry(string id, string group, string title, string subtitle,
+                          string shortcut, int argInt, string argStr, int accent) {
+        this.id = id;
+        this.group = group;
+        this.title = title;
+        this.subtitle = subtitle;
+        this.shortcut = shortcut;
+        this.argInt = argInt;
+        this.argStr = argStr;
+        this.accent = accent;
+    }
+}
+
+// 命令面板搜索框（↑↓ 移动选中、Enter 执行、Esc 关闭）。
+public class CmdPaletteInput : OfficeInput {
+    private weak OfficeCommandPalette owner;
+
+    public CmdPaletteInput(OfficeCommandPalette pal) : base("") {
+        this.owner = pal;
+    }
+
+    public override void OnKeyDown(RoutedEventArgs e) {
+        if (e != null && !e.handled) {
+            OfficeCommandPalette pal = this.owner;
+            if (pal != null && pal.open) {
+                int kc = e.keyCode;
+                if (kc == 27) { // Esc
+                    pal.Close();
+                    e.Handle();
+                    return;
+                }
+                if (kc == 38) { // Up
+                    pal.MoveSelection(-1);
+                    e.Handle();
+                    return;
+                }
+                if (kc == 40) { // Down
+                    pal.MoveSelection(1);
+                    e.Handle();
+                    return;
+                }
+                if (kc == 13) { // Enter
+                    pal.ExecuteSelected();
+                    e.Handle();
+                    return;
+                }
+            }
+        }
+        base.OnKeyDown(e);
+        OfficeCommandPalette pal2 = this.owner;
+        if (pal2 != null && pal2.open) {
+            pal2.RefreshFilter();
+        }
+    }
+}
+
+// 商业级全局命令面板（Ctrl+K）：支持一键切换标签页、新建五大套件、搜索最近文档与全局动作。
+public class OfficeCommandPalette {
+    private weak OfficeAppShell shell;
+    public bool open;
+    public bool needFocus;
+    public CmdPaletteInput input;
+    public List<OfficeCmdEntry> allItems;
+    public List<OfficeCmdEntry> filtered;
+    public int selectedIdx;
+    public int hoverIdx;
+
+    // 浮层几何缓存
+    public int boxX;
+    public int boxY;
+    public int boxW;
+    public int boxH;
+    public int listY;
+    public int itemH;
+    public int maxVisible;
+
+    public OfficeCommandPalette(OfficeAppShell sh) {
+        this.shell = sh;
+        this.open = false;
+        this.needFocus = false;
+        this.input = new CmdPaletteInput(this);
+        this.allItems = new List<OfficeCmdEntry>();
+        this.filtered = new List<OfficeCmdEntry>();
+        this.selectedIdx = 0;
+        this.hoverIdx = -1;
+        this.maxVisible = 9;
+    }
+
+    public void Open() {
+        this.open = true;
+        this.needFocus = true;
+        this.selectedIdx = 0;
+        this.hoverIdx = -1;
+        this.input.SetText("");
+        this.RebuildItems();
+        this.RefreshFilter();
+        OfficeAppShell sh = this.shell;
+        if (sh != null && sh.App != null) { sh.App.RequestRedraw(); }
+    }
+
+    public void Close() {
+        if (!this.open) { return; }
+        this.open = false;
+        this.needFocus = false;
+        this.hoverIdx = -1;
+        OfficeAppShell sh = this.shell;
+        if (sh != null && sh.App != null) { sh.App.RequestRedraw(); }
+    }
+
+    public void Toggle() {
+        if (this.open) { this.Close(); } else { this.Open(); }
+    }
+
+    public void MoveSelection(int delta) {
+        if (this.filtered.Count == 0) {
+            this.selectedIdx = 0;
+            return;
+        }
+        int next = this.selectedIdx + delta;
+        if (next < 0) { next = this.filtered.Count - 1; }
+        if (next >= this.filtered.Count) { next = 0; }
+        this.selectedIdx = next;
+        OfficeAppShell sh = this.shell;
+        if (sh != null && sh.App != null) { sh.App.RequestRedraw(); }
+    }
+
+    private void RebuildItems() {
+        this.allItems.Clear();
+        OfficeAppShell sh = this.shell;
+        if (sh == null) { return; }
+
+        // 1. 已打开标签页
+        int nTabs = sh.tabBar.TabCount();
+        for (int i = 0; i < nTabs; i = i + 1) {
+            OfficeTabItem item = sh.tabBar.TabAt(i);
+            if (item == null) { continue; }
+            int acc = UiTheme.AccentWord;
+            if (item.kind == OfficeTabItem.KindTable) { acc = UiTheme.AccentExcel; }
+            else if (item.kind == OfficeTabItem.KindPres) { acc = UiTheme.AccentPpt; }
+            else if (item.kind == OfficeTabItem.KindBitable) { acc = UiTheme.AccentBitable; }
+            else if (item.kind == OfficeTabItem.KindWorkflow) { acc = UiTheme.AccentWorkflow; }
+            string sc = i < 9 ? ("Ctrl+" + Convert.ToString(i + 1)) : "";
+            string sub = item.filePath != "" ? item.filePath : (i == 0 ? "开始页与工作台" : "已打开文档标签");
+            this.allItems.Add(new OfficeCmdEntry("tab", "标签页", "切换至：" + item.DisplayTitle(), sub, sc, i, "", acc));
+        }
+
+        this.allItems.Add(new OfficeCmdEntry("ai", "智能", "AI 助手", "分析摘录、生成多维表视图或工作流", "Ctrl+Shift+J", 0, "", UiTheme.AccentWorkflow));
+        // 2. 新建五大套件
+        this.allItems.Add(new OfficeCmdEntry("new", "新建", "新建电子表格 (.xlsx)", "数据透视、公式引擎与条件格式", "", OfficeTabItem.KindTable, "", UiTheme.AccentExcel));
+        this.allItems.Add(new OfficeCmdEntry("new", "新建", "新建文字文档 (.docx)", "专业分页排版、批注与目录", "", OfficeTabItem.KindDoc, "", UiTheme.AccentWord));
+        this.allItems.Add(new OfficeCmdEntry("new", "新建", "新建演示文稿 (.pptx)", "幻灯片动画、母版与放映模式", "", OfficeTabItem.KindPres, "", UiTheme.AccentPpt));
+        this.allItems.Add(new OfficeCmdEntry("new", "新建", "新建多维表格 (.zbit)", "表格/看板/画廊/表单/编排画布与 ER 关系图", "", OfficeTabItem.KindBitable, "", UiTheme.AccentBitable));
+        this.allItems.Add(new OfficeCmdEntry("new", "新建", "新建办公工作流 (.zanflow.json)", "无限画布可视化自动办公管道", "", OfficeTabItem.KindWorkflow, "", UiTheme.AccentWorkflow));
+
+        // 3. 高频命令
+        this.allItems.Add(new OfficeCmdEntry("open", "命令", "打开本地文档…", "支持 .xlsx / .docx / .pptx / .zbit / .zanflow.json", "Ctrl+O", 0, "", 0xFF0284C7));
+        if (sh.tabBar.activeIndex > 0) {
+            OfficeTabHost active = sh.ActiveHost();
+            if (active != null && (active.tableShell != null || active.bitableShell != null)) {
+                this.allItems.Add(new OfficeCmdEntry("report_design", "报表", "报表设计", "预览分类汇总，选择指标、图表和明细", "", 0, "", UiTheme.AccentWord));
+            }
+            if (active != null && active.reportLink != null) {
+                this.allItems.Add(new OfficeCmdEntry("report_refresh", "报表", "刷新报表", "从原范围或视图生成新副本", "", 0, "", UiTheme.AccentWord));
+            }
+            if (active != null && active.tableShell != null) {
+                this.allItems.Add(new OfficeCmdEntry("report_doc", "报表", "生成文字报表 (.docx)", "选区首列分类，其余数值列求和，首行为表头", "", 0, "", UiTheme.AccentWord));
+                this.allItems.Add(new OfficeCmdEntry("report_pres", "报表", "生成演示报表 (.pptx)", "按分类绘制图表，自动拆分明细页", "", 0, "", UiTheme.AccentPpt));
+            }
+            if (active != null && active.kind == OfficeTabItem.KindWorkflow) {
+                this.allItems.Add(new OfficeCmdEntry("wf_run", "工作流", "运行当前办公工作流", "执行 DAG 管道并缓存节点输出", "F5", 0, "", UiTheme.AccentWorkflow));
+                this.allItems.Add(new OfficeCmdEntry("wf_layout", "工作流", "自动 DAG 拓扑排版", "整理画布中所有节点与连线层级", "L", 0, "", UiTheme.AccentWorkflow));
+            }
+            this.allItems.Add(new OfficeCmdEntry("print", "命令", "打印当前文档", "系统打印预览与矢量输出", "Ctrl+P", 0, "", 0xFF475569));
+            this.allItems.Add(new OfficeCmdEntry("pdf", "命令", "导出为 PDF 文档", "无头矢量导出（支持中文 CJK）", "", 0, "", 0xFFDC2626));
+            this.allItems.Add(new OfficeCmdEntry("close", "命令", "关闭当前标签页", "未保存将弹出提醒", "Ctrl+W", 0, "", 0xFFEF4444));
+        }
+        this.allItems.Add(new OfficeCmdEntry("theme_toggle", "外观", "切换浅色 / 深色皮肤", "在瓷白 (porcelain) 与石墨深色 (graphite) 间一键切换", "", 0, "", 0xFF7C3AED));
+        this.allItems.Add(new OfficeCmdEntry("settings", "设置", "打开外观与偏好设置", "皮肤、密度、自动保存、默认作者与协同服务器", "Ctrl+,", 0, "", 0xFF475569));
+        this.allItems.Add(new OfficeCmdEntry("macro", "工具", "打开内置安全脚本 / 宏运行器", "在当前文档上下文中运行自动化指令", "F8", 0, "", 0xFF0F766E));
+        this.allItems.Add(new OfficeCmdEntry("help", "帮助", "快捷键速查与关于 Zan Office", "查看全部快捷键说明", "F1", 0, "", 0xFF2563EB));
+
+        // 4. 最近文档
+        if (sh.settings != null && sh.settings.recentFiles != null) {
+            int maxR = sh.settings.recentFiles.Count < 8 ? sh.settings.recentFiles.Count : 8;
+            for (int i = 0; i < maxR; i = i + 1) {
+                RecentFileEntry r = sh.settings.recentFiles[i];
+                if (r == null || r.path == "") { continue; }
+                string nm = r.name != null && r.name != "" ? r.name : Path.GetFileName(r.path);
+                this.allItems.Add(new OfficeCmdEntry("recent", "最近", nm != "" ? nm : r.path, r.path, "", 0, r.path, 0xFF64748B));
+            }
+        }
+    }
+
+    public void RefreshFilter() {
+        this.filtered.Clear();
+        string q = this.input.GetText().Trim().ToLower();
+        for (int i = 0; i < this.allItems.Count; i = i + 1) {
+            OfficeCmdEntry e = this.allItems[i];
+            if (q == ""
+                || e.title.ToLower().IndexOf(q) >= 0
+                || e.subtitle.ToLower().IndexOf(q) >= 0
+                || e.group.ToLower().IndexOf(q) >= 0
+                || e.shortcut.ToLower().IndexOf(q) >= 0) {
+                this.filtered.Add(e);
+            }
+        }
+        if (this.selectedIdx >= this.filtered.Count) { this.selectedIdx = 0; }
+        OfficeAppShell sh = this.shell;
+        if (sh != null && sh.App != null) { sh.App.RequestRedraw(); }
+    }
+
+    public void ExecuteSelected() {
+        if (this.selectedIdx < 0 || this.selectedIdx >= this.filtered.Count) {
+            this.Close();
+            return;
+        }
+        this.ExecuteEntry(this.filtered[this.selectedIdx]);
+    }
+
+    public void ExecuteEntry(OfficeCmdEntry e) {
+        this.Close();
+        OfficeAppShell sh = this.shell;
+        if (sh == null || e == null) { return; }
+        if (e.id == "ai") { sh.aiPanel.Open(); return; }
+        if (e.id == "report_design") { sh.DesignReport(); return; }
+        if (e.id == "report_refresh") { sh.RefreshReport(); return; }
+        if (e.id == "report_doc" || e.id == "report_pres") { sh.GenerateReport(e.id == "report_pres"); return; }
+        if (e.id == "tab") {
+            sh.SelectTab(e.argInt);
+        } else if (e.id == "new") {
+            sh.NewDocumentTab(e.argInt);
+        } else if (e.id == "open") {
+            sh.ShowStartFilePicker();
+        } else if (e.id == "wf_run") {
+            OfficeTabHost h = sh.ActiveHost();
+            if (h != null && h.workflowShell != null) { h.workflowShell.RunWorkflow(); }
+        } else if (e.id == "wf_layout") {
+            OfficeTabHost h = sh.ActiveHost();
+            if (h != null && h.workflowShell != null) { h.workflowShell.DispatchToolbarCommand("layout"); }
+        } else if (e.id == "print") {
+            sh.PrintActiveTab();
+        } else if (e.id == "pdf") {
+            sh.ExportPdfTab(sh.tabBar.activeIndex);
+        } else if (e.id == "close") {
+            sh.TryCloseTab(sh.tabBar.activeIndex);
+        } else if (e.id == "theme_toggle") {
+            App app = sh.App;
+            if (app != null && app.theme != null) {
+                bool isDark = UiTheme.IsDark(app.theme.bgPrimary);
+                sh.settings.skinName = isDark ? "porcelain" : "graphite";
+                sh.settings.themeMode = isDark ? 0 : 1;
+                sh.ApplyConfiguredSkin(app);
+                sh.settings.Save(sh.configPath);
+                sh.ShowToast(isDark ? "已切换至瓷白浅色皮肤" : "已切换至石墨深色皮肤", OfficeToast.KindSuccess);
+            }
+        } else if (e.id == "settings") {
+            sh.OpenSettingsModal();
+        } else if (e.id == "macro") {
+            sh.OpenMacroModal();
+        } else if (e.id == "help") {
+            sh.OpenHelpModal();
+        } else if (e.id == "recent" && e.argStr != "") {
+            sh.OpenFileTab(e.argStr);
+        }
+        if (sh.App != null) { sh.App.RequestRedraw(); }
+    }
+
+    public bool HandlePointerMove(int x, int y) {
+        if (!this.open) { return false; }
+        int next = -1;
+        int vis = this.filtered.Count < this.maxVisible ? this.filtered.Count : this.maxVisible;
+        if (x >= this.boxX && x < this.boxX + this.boxW && y >= this.listY && y < this.listY + vis * this.itemH) {
+            int idx = (y - this.listY) / this.itemH;
+            if (idx >= 0 && idx < vis) { next = idx; }
+        }
+        if (next != this.hoverIdx) {
+            this.hoverIdx = next;
+            if (next >= 0) { this.selectedIdx = next; }
+            OfficeAppShell sh = this.shell;
+            if (sh != null && sh.App != null) { sh.App.RequestRedraw(); }
+        }
+        return true;
+    }
+
+    public bool HandlePointerDown(int x, int y) {
+        if (!this.open) { return false; }
+        if (x < this.boxX || x >= this.boxX + this.boxW || y < this.boxY || y >= this.boxY + this.boxH) {
+            this.Close();
+            return true;
+        }
+        int vis = this.filtered.Count < this.maxVisible ? this.filtered.Count : this.maxVisible;
+        if (y >= this.listY && y < this.listY + vis * this.itemH) {
+            int idx = (y - this.listY) / this.itemH;
+            if (idx >= 0 && idx < vis) {
+                this.ExecuteEntry(this.filtered[idx]);
+                return true;
+            }
+        }
+        return true;
+    }
+
+    public void Render(App app, int W, int H) {
+        if (!this.open || app == null || app.canvas == null) { return; }
+        Canvas c = app.canvas;
+        Theme t = app.theme;
+        bool dark = UiTheme.IsDark(t.bgPrimary);
+        int fs = app.Scale(13);
+        int fSm = app.Scale(12);
+        int fXs = app.Scale(11);
+        int pad = app.Scale(12);
+        int rad10 = app.Scale(10);
+        int rad6 = app.Scale(6);
+
+        // 半透明柔和遮罩
+        c.FillRect(0, 0, W, H, UiTheme.WithAlpha(0xFF000000, dark ? 115 : 64));
+
+        int vis = this.filtered.Count < this.maxVisible ? this.filtered.Count : this.maxVisible;
+        int showRows = vis > 0 ? vis : 1;
+        this.itemH = app.Scale(42);
+        int inpH = app.Scale(36);
+        int footH = app.Scale(28);
+        this.boxW = app.Scale(540);
+        if (this.boxW > W - app.Scale(32)) { this.boxW = W - app.Scale(32); }
+        this.boxH = pad + inpH + app.Scale(8) + showRows * this.itemH + footH + app.Scale(6);
+        this.boxX = (W - this.boxW) / 2;
+        this.boxY = app.Scale(68);
+        if (this.boxY + this.boxH > H - app.Scale(24)) { this.boxY = (H - this.boxH) / 2; }
+        if (this.boxY < app.Scale(16)) { this.boxY = app.Scale(16); }
+
+        c.ShadowRoundRect(this.boxX, this.boxY + app.Scale(6), this.boxW, this.boxH, rad10,
+            app.Scale(22), UiTheme.WithAlpha(0xFF000000, dark ? 140 : 72));
+        c.SurfaceRoundRect(this.boxX, this.boxY, this.boxW, this.boxH, rad10, t.bgPrimary, t.borderSecondary, 1);
+
+        int inX = this.boxX + pad;
+        int inY = this.boxY + pad;
+        int inW = this.boxW - pad * 2;
+        this.input.Render(app, inX, inY, inW, inpH);
+        if (this.input.GetText() == "" && !this.input.IsFocused(app)) {
+            c.DrawText(inX + app.Scale(10), Canvas.CenterTextY(inY, inpH, fs),
+                "搜索标签页、新建套件、最近文档或全局命令…", t.textSecondary, fs);
+        }
+        if (this.needFocus) {
+            this.needFocus = false;
+            this.input.Focus();
+        }
+
+        this.listY = inY + inpH + app.Scale(8);
+        c.DrawLine(this.boxX + 1, this.listY - app.Scale(4), this.boxX + this.boxW - 1, this.listY - app.Scale(4), t.divider, 1);
+
+        if (vis == 0) {
+            c.DrawTextCentered(this.boxX, this.listY, this.boxW, this.itemH, "无匹配命令或文档", t.textSecondary, fSm);
+        } else {
+            for (int i = 0; i < vis; i = i + 1) {
+                OfficeCmdEntry item = this.filtered[i];
+                int ry = this.listY + i * this.itemH;
+                bool isSel = i == this.selectedIdx;
+                if (isSel) {
+                    c.FillRoundRect(this.boxX + app.Scale(8), ry + app.Scale(2),
+                        this.boxW - app.Scale(16), this.itemH - app.Scale(4), rad6,
+                        UiTheme.WithAlpha(item.accent, dark ? 54 : 22));
+                    c.FillRoundRect(this.boxX + app.Scale(8), ry + app.Scale(8),
+                        app.Scale(3), this.itemH - app.Scale(16), 2, item.accent);
+                }
+                int grpW = Canvas.MeasureText(item.group, fXs) + app.Scale(12);
+                int grpX = this.boxX + app.Scale(18);
+                int grpY = ry + (this.itemH - app.Scale(18)) / 2;
+                c.FillRoundRect(grpX, grpY, grpW, app.Scale(18), app.Scale(4),
+                    UiTheme.WithAlpha(item.accent, dark ? 52 : 26));
+                c.DrawTextCentered(grpX, grpY, grpW, app.Scale(18), item.group, item.accent, fXs);
+
+                int scW = item.shortcut != "" ? (Canvas.MeasureText(item.shortcut, fXs) + app.Scale(14)) : 0;
+                int tx = grpX + grpW + app.Scale(10);
+                int maxTw = this.boxX + this.boxW - tx - scW - app.Scale(18);
+                c.DrawTextBold(tx, ry + app.Scale(5), UiText.Ellipsize(item.title, maxTw, fSm), t.textPrimary, fSm);
+                c.DrawText(tx, ry + app.Scale(23), UiText.Ellipsize(item.subtitle, maxTw, fXs), t.textSecondary, fXs);
+
+                if (scW > 0) {
+                    int sx = this.boxX + this.boxW - scW - app.Scale(14);
+                    int sy = ry + (this.itemH - app.Scale(20)) / 2;
+                    c.SurfaceRoundRect(sx, sy, scW, app.Scale(20), app.Scale(4), t.bgSecondary, t.borderSecondary, 1);
+                    c.DrawTextCentered(sx, sy, scW, app.Scale(20), item.shortcut, t.textSecondary, fXs);
+                }
+            }
+        }
+
+        int fy = this.boxY + this.boxH - footH;
+        c.DrawLine(this.boxX + 1, fy, this.boxX + this.boxW - 1, fy, t.divider, 1);
+        c.DrawText(this.boxX + pad, Canvas.CenterTextY(fy, footH, fXs),
+            "↑↓ 选择  ·  Enter 执行  ·  Esc 关闭  ·  共 " + Convert.ToString(this.filtered.Count) + " 项",
+            t.textSecondary, fXs);
+    }
+}

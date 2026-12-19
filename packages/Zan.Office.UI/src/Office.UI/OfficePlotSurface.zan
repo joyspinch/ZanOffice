@@ -1,0 +1,141 @@
+using System;
+using System.Collections.Generic;
+using Zan.Gui;
+using Zan.Office.Core;
+using Zan.Pptx;
+
+namespace Office.UI;
+
+// 同一份图表排版可直接画到桌面，也可在临时幻灯片上生成 PDF 矢量图元。
+// 坐标统一为每磅两像素。临时形状不写回演示文稿或嵌入工作簿。
+public class OfficePlotSurface {
+    public Canvas canvas;
+    private Slide page;
+    private PptXfrm frame;
+    private const int Unit = 6350;
+
+    public OfficePlotSurface(Canvas target) { this.canvas = target; }
+
+    public static Presentation ForPrint(PresDocState state) {
+        Presentation src = state.pres;
+        if (src == null) { return src; }
+        Presentation result = new Presentation();
+        result.slideW = src.slideW; result.slideH = src.slideH;
+        result.masters = src.masters; result.layouts = src.layouts; result.images = src.images;
+        result.themeColors = src.themeColors; result.masterClrMap = src.masterClrMap;
+        for (int i = 0; i < src.slides.Count; i++) {
+            Slide original = src.slides[i];
+            Slide copy = null;
+            for (int j = 0; j < original.shapes.Count; j++) {
+                PptShape shape = original.shapes[j];
+                PptChart chart = shape as PptChart;
+                if (chart != null && CanProject(chart)) {
+                    if (copy == null) {
+                        copy = new Slide();
+                        copy.id = original.id; copy.name = original.name; copy.layoutId = original.layoutId;
+                        copy.notesText = original.notesText; copy.resolvedBgColor = original.resolvedBgColor;
+                        copy.clrMapOvr = original.clrMapOvr; copy.clrMapResetToMaster = original.clrMapResetToMaster;
+                        copy.showMasterSp = original.showMasterSp;
+                        for (int k = 0; k < j; k++) { copy.shapes.Add(original.shapes[k]); }
+                    }
+                    OfficePlotSurface surface = new OfficePlotSurface(null);
+                    surface.page = copy;
+                    surface.frame = chart.xfrm;
+                    PresShapeView v = new PresShapeView();
+                    v.w = chart.xfrm.cx / Unit; v.h = chart.xfrm.cy / Unit;
+                    v.chartPxPerPt = 2.0; v.chartKind = chart.chartKind; v.chartTitle = chart.title;
+                    v.chartStyle = new OfficeChartStyle(); v.chartSeries = chart.EffectiveSeries();
+                    v.chartCats = chart.categories;
+                    if (!chart.dirty) { v.chartPart = chart.chartPartPath; }
+                    PresShell.ReadPlotStyle(state, original, v);
+                    PresThemeSpec theme = PresThemeSpec.Of(0);
+                    theme.accent = src.themeColors.ContainsKey("accent1") ? src.themeColors["accent1"] : 0xFF4472C4;
+                    PresShell.RenderPlot(surface, v, 0, 0, theme, false);
+                } else if (copy != null) { copy.shapes.Add(shape); }
+            }
+            result.slides.Add(copy == null ? original : copy);
+        }
+        return result;
+    }
+
+    // 限制临时形状数量；其余类型继续走 SDK 自带的 PDF 导出器。
+    private static bool CanProject(PptChart chart) {
+        if (chart.is3D || (chart.chartKind != PptChartKind.Bar && chart.chartKind != PptChartKind.Line &&
+            chart.chartKind != PptChartKind.Combo && chart.chartKind != PptChartKind.Scatter)) { return false; }
+        PptXfrm f = chart.xfrm;
+        if (f == null || f.attrs != "" || f.cx < 240 * Unit || f.cy < 180 * Unit || f.cx > 100000000 || f.cy > 100000000 ||
+            f.x > 100000000 || f.y > 100000000 || f.x < -100000000 || f.y < -100000000) { return false; }
+        List<PptChartSeries> series = chart.EffectiveSeries();
+        if (series.Count == 0 || series.Count > 32) { return false; }
+        int longest = 0;
+        for (int i = 0; i < series.Count; i++) {
+            if (series[i].values == null) { return false; }
+            longest = Math.Max(longest, series[i].values.Count);
+        }
+        return longest > 0 && longest <= 1024 / series.Count;
+    }
+
+    public void PushClip(int x, int y, int w, int h) { if (canvas != null) { canvas.PushClip(x, y, w, h); } }
+    public void PopClip() { if (canvas != null) { canvas.PopClip(); } }
+
+    public void Shape(string kind, int x, int y, int w, int h, int color) {
+        int left = Math.Max(0, x); int top = Math.Max(0, y);
+        int right = Math.Min(frame.cx / Unit, x + w); int bottom = Math.Min(frame.cy / Unit, y + h);
+        if (right <= left || bottom <= top) { return; }
+        PptShape sp = page.AddShape(kind, frame.x + left * Unit, frame.y + top * Unit, (right - left) * Unit, (bottom - top) * Unit);
+        sp.resolvedFillColor = new Argb(color);
+        sp.spPrExtra = "<a:ln><a:noFill/></a:ln>";
+    }
+
+    public void FillRect(int x, int y, int w, int h, int color) {
+        if (canvas != null) { canvas.FillRect(x, y, w, h, color); }
+        else { Shape("rect", x, y, w, h, color); }
+    }
+    public void FillRoundRectIn(int x, int y, int w, int h, int r, int corners, int color) {
+        if (canvas != null) { canvas.FillRoundRectIn(x, y, w, h, r, corners, color); }
+        else { Shape("rect", x, y, w, h, color); }
+    }
+    public void FillRoundRect(int x, int y, int w, int h, int r, int color) {
+        if (canvas != null) { canvas.FillRoundRect(x, y, w, h, r, color); }
+        else { Shape(r > 4 ? "roundRect" : "rect", x, y, w, h, color); }
+    }
+    public void DrawRoundRect(int x, int y, int w, int h, int r, int color, int width) {
+        if (canvas != null) { canvas.DrawRoundRect(x, y, w, h, r, color, width); return; }
+        PptShape outline = page.shapes[page.shapes.Count - 1];
+        outline.spPrExtra = ""; outline.resolvedLineColor = new Argb(color); outline.lineWidthPt = width * 0.5;
+    }
+    public void FillCircle(int x, int y, int r, int color) {
+        if (canvas != null) { canvas.FillCircle(x, y, r, color); }
+        else { Shape("ellipse", x - r, y - r, r * 2, r * 2, color); }
+    }
+    public void DrawLine(int x, int y, int x2, int y2, int color, int width) {
+        if (canvas != null) { canvas.DrawLine(x, y, x2, y2, color, width); return; }
+        if (x == x2 && y == y2) { return; }
+        PptShape line = page.AddShape("line", frame.x + Math.Min(x, x2) * Unit, frame.y + Math.Min(y, y2) * Unit,
+            Math.Abs(x2 - x) * Unit, Math.Abs(y2 - y) * Unit);
+        if ((x > x2) != (y > y2)) { line.xfrm.attrs = " flipV=\"1\""; }
+        line.resolvedLineColor = new Argb(color); line.lineWidthPt = width * 0.5;
+    }
+    public void DrawPolyline(List<int> xs, List<int> ys, int color, int width) {
+        if (canvas != null) { canvas.DrawPolyline(xs, ys, color, width); return; }
+        for (int i = 1; i < xs.Count; i++) { DrawLine(xs[i-1], ys[i-1], xs[i], ys[i], color, width); }
+    }
+    public void DrawText(int x, int y, string text, int color, int font) {
+        if (canvas != null) { canvas.DrawText(x, y, text, color, font); return; }
+        DrawTextCentered(x, y, Canvas.MeasureText(text, font), Canvas.FontHeight(font), text, color, font);
+    }
+    public void DrawTextCentered(int x, int y, int w, int h, string text, int color, int font) {
+        if (canvas != null) { canvas.DrawTextCentered(x, y, w, h, text, color, font); return; }
+        if (text == null || text == "") { return; }
+        int cx = x + w / 2; int cy = y + h / 2;
+        int halfW = Math.Min(Math.Min(cx, frame.cx / Unit - cx), Math.Max(16, w / 2 + font));
+        int halfH = Math.Min(Math.Min(cy, frame.cy / Unit - cy), font);
+        if (halfW < 5 || halfH < 5) { return; }
+        PptShape box = page.AddTextBox(frame.x + (cx - halfW) * Unit, frame.y + (cy - halfH) * Unit,
+            2 * halfW * Unit, 2 * halfH * Unit, text);
+        box.txBody.anchor = "ctr";
+        box.txBody.bodyPrAttrs = " wrap=\"none\" lIns=\"0\" rIns=\"0\" tIns=\"0\" bIns=\"0\"";
+        box.txBody.paras[0].paraFormat.algn = "ctr";
+        box.txBody.paras[0].runs[0].runFormat.SetSz(font * 50).SetColor(new Argb(color));
+    }
+}

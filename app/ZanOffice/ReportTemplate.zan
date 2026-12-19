@@ -1,0 +1,214 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Text;
+using Zan.Json;
+using Zan.Office.Core;
+using Zan.Pptx;
+
+namespace Office.App;
+
+// 模板只保存角色和输出设置。字段 ID、标签、路径、记录、权限均由每次绑定重新取得。
+public class ReportMeasure {
+    public string heading;
+    public int mode;
+    public ReportMeasure(string label, int aggregate) { this.heading = label; this.mode = aggregate; }
+}
+
+public class ReportTemplate {
+    public string name = "";
+    public string category = "";
+    public List<ReportMeasure> measures = new List<ReportMeasure>();
+    public int metric;
+    public int kind = PptChartKind.Bar;
+    public int layout = 1; // 0 仅汇总，1 来源顺序，2 分组与小计
+
+    public static bool Label(string value) {
+        if (value == null || value == "" || value.Length > 30 || value != value.Trim()) { return false; }
+        for (int i = 0; i < value.Length; i++) { if ((value[i] & 255) < 32) { return false; } }
+        return true;
+    }
+
+    public string Heading(int slot) {
+        if (slot == 0) { return this.category; }
+        return slot <= this.measures.Count ? this.measures[slot - 1].heading : "";
+    }
+
+    public string Validate() {
+        if (!Label(this.category)) { return "请选择分类字段"; }
+        if (this.measures.Count < 1 || this.measures.Count > 4) { return "请选择 1～4 个数值指标"; }
+        if (this.metric < 0 || this.metric >= this.measures.Count || this.layout < 0 || this.layout > 2 ||
+            (this.kind != PptChartKind.Bar && this.kind != PptChartKind.Line)) { return "报表配置无效"; }
+        for (int i = 0; i < this.measures.Count; i++) {
+            ReportMeasure m = this.measures[i];
+            if (!Label(m.heading) || m.mode < 0 || m.mode > 3) { return "指标配置无效"; }
+            for (int j = 0; j <= i; j++) { if (this.Heading(j) == m.heading) { return "分类和各指标不能重复"; } }
+        }
+        return "";
+    }
+
+    // 交换两个已选指标时，汇总方式和图表目标随字段移动。替换名称时沿用该角色的计算方式。
+    public string Assign(int slot, string field) {
+        if (slot < 0 || slot > 4 || slot > this.measures.Count + 1 || !Label(field)) { return "请依次选择字段"; }
+        if (slot == 0) {
+            for (int i = 0; i < this.measures.Count; i++) {
+                if (this.measures[i].heading == field) { return "请先移除同名指标"; }
+            }
+            this.category = field;
+            return "";
+        }
+        if (field == this.category) { return "该字段已用于分类"; }
+        int pos = slot - 1;
+        for (int i = 0; i < this.measures.Count; i++) {
+            if (this.measures[i].heading != field) { continue; }
+            if (pos == this.measures.Count) { return "该指标已选中"; }
+            ReportMeasure swap = this.measures[pos];
+            this.measures[pos] = this.measures[i];
+            this.measures[i] = swap;
+            if (this.metric == i) { this.metric = pos; }
+            else if (this.metric == pos) { this.metric = i; }
+            return "";
+        }
+        if (pos == this.measures.Count) { this.measures.Add(new ReportMeasure(field, 0)); }
+        else { this.measures[pos].heading = field; }
+        return "";
+    }
+
+    public void Drop(int slot) {
+        if (slot <= 0 || slot > this.measures.Count) { return; }
+        this.measures.RemoveAt(slot - 1);
+        if (this.metric == slot - 1) { this.metric = 0; }
+        else if (this.metric > slot - 1) { this.metric--; }
+    }
+
+    public JsonValue Encode() {
+        JsonValue obj = JsonValue.NewObject();
+        obj.PutStr("name", this.name);
+        obj.PutStr("category", this.category);
+        obj.PutInt("chart", this.kind);
+        obj.PutInt("metric", this.metric);
+        obj.PutInt("layout", this.layout);
+        JsonValue fields = JsonValue.NewArray();
+        for (int i = 0; i < this.measures.Count; i++) {
+            JsonValue field = JsonValue.NewObject();
+            field.PutStr("heading", this.measures[i].heading);
+            field.PutInt("mode", this.measures[i].mode);
+            fields.Append(field);
+        }
+        obj.Put("measures", fields);
+        return obj;
+    }
+
+    public static int Option(JsonValue obj, string key) {
+        JsonValue val = obj.Get(key);
+        if (val == null || !val.IsInt()) { return -1; }
+        long n = val.AsLong(-1L);
+        return n >= 0L && n <= 3L ? (int)n : -1;
+    }
+
+    private static string Text(JsonValue obj, string key) {
+        JsonValue val = obj.Get(key);
+        if (val == null || !val.IsString()) { return ""; }
+        return val.AsString("");
+    }
+
+    public static ReportTemplate Decode(JsonValue obj) {
+        if (obj == null || !obj.IsObject() || obj.Count() != 6) { return null; }
+        ReportTemplate item = new ReportTemplate();
+        item.name = Text(obj, "name");
+        item.category = Text(obj, "category");
+        item.kind = Option(obj, "chart");
+        item.metric = Option(obj, "metric");
+        item.layout = Option(obj, "layout");
+        JsonValue fields = obj.Get("measures");
+        if (!Label(item.name) || fields == null || !fields.IsArray() || fields.Count() > 4) { return null; }
+        for (int i = 0; i < fields.Count(); i++) {
+            JsonValue field = fields.At(i);
+            if (field == null || !field.IsObject() || field.Count() != 2) { return null; }
+            item.measures.Add(new ReportMeasure(Text(field, "heading"), Option(field, "mode")));
+        }
+        if (item.Validate() != "") { return null; }
+        return item;
+    }
+}
+
+public class ReportLibrary {
+    public List<ReportTemplate> items = new List<ReportTemplate>();
+    private string path;
+    private bool ready;
+    private bool existed;
+    private OfficeFileVersion version = new OfficeFileVersion();
+
+    public int Find(string name) {
+        for (int i = 0; i < this.items.Count; i++) { if (this.items[i].name == name) { return i; } }
+        return -1;
+    }
+
+    public string Open(string file) {
+        this.path = file;
+        this.ready = false;
+        this.items.Clear();
+        this.existed = File.Exists(file);
+        if (!this.existed) { this.ready = true; return ""; }
+        string error = "模板库损坏或版本不支持，已停止写入";
+        try {
+            if (File.GetSize64(file) > 65536L) { return error; }
+            byte[] bytes = File.ReadAllBytes(file);
+            JsonValue root = JsonValue.Parse(OfficeFileSave.DecodeText(bytes));
+            if (root == null || !root.IsObject() || root.Count() != 2 || ReportTemplate.Option(root, "version") != 1) { return error; }
+            JsonValue list = root.Get("templates");
+            if (list == null || !list.IsArray() || list.Count() > 32) { return error; }
+            for (int i = 0; i < list.Count(); i++) {
+                ReportTemplate item = ReportTemplate.Decode(list.At(i));
+                if (item == null || this.Find(item.name) >= 0) { this.items.Clear(); return error; }
+                this.items.Add(item);
+            }
+            this.version.Capture(file, bytes);
+            this.ready = true;
+            return "";
+        } catch (Exception) { this.items.Clear(); return error; }
+    }
+
+    public string Store(string name, ReportTemplate draft) {
+        if (!this.ready) { return "模板库不可写，请检查配置文件"; }
+        if (!ReportTemplate.Label(name)) { return "请输入简短模板名（最多 30 字节）"; }
+        int at = this.Find(name);
+        if (at < 0 && draft == null) { return "请选择要删除的模板"; }
+        ReportTemplate copy = null;
+        if (draft != null) {
+            if (draft.Validate() != "") { return draft.Validate(); }
+            if (at < 0 && this.items.Count >= 32) { return "最多保存 32 个模板"; }
+            JsonValue obj = draft.Encode();
+            obj.Set("name", JsonValue.NewStr(name));
+            copy = ReportTemplate.Decode(obj);
+            if (copy == null) { return "模板配置无效"; }
+        }
+        List<ReportTemplate> next = new List<ReportTemplate>();
+        for (int i = 0; i < this.items.Count; i++) {
+            if (i != at) { next.Add(this.items[i]); }
+            else if (copy != null) { next.Add(copy); }
+        }
+        if (at < 0) { next.Add(copy); }
+        JsonValue root = JsonValue.NewObject();
+        root.PutInt("version", 1);
+        JsonValue list = JsonValue.NewArray();
+        for (int i = 0; i < next.Count; i++) { list.Append(next[i].Encode()); }
+        root.Put("templates", list);
+        string error = "";
+        // 串行检查首次创建。已有文件由 OfficeFileSave 在发布锁内再核对原始字节。
+        string lockPath = "";
+        long handle = 0L;
+        try {
+            Directory.CreateDirectoryRecursive(Path.GetDirectoryName(this.path));
+            handle = OfficeFileSave.AcquireSaveLock(this.path + ".library", out lockPath);
+            if (handle == 0L) { return "模板库正忙，请重试"; }
+            if (!this.existed && File.Exists(this.path)) { return "模板库已变化，请重新打开报表设计"; }
+            byte[] bytes = Encoding.GetBytes(root.ToJson());
+            if (!OfficeFileSave.Write(this.path, bytes, this.version, out error)) { return error; }
+            this.existed = true;
+            this.items = next;
+            return "";
+        } catch (Exception) { return "写入模板库失败"; }
+        finally { if (handle != 0L) { OfficeFileSave.ReleaseSaveLock(handle, lockPath); } }
+    }
+}

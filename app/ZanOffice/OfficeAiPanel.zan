@@ -1,0 +1,1347 @@
+using System;
+using System.IO;
+using System.Collections.Generic;
+using Zan.Gui;
+using Zan.Gui.Backend;
+using Zan.Gui.Widget;
+using Zan.Gui.Workflow;
+using Zan.Office.Core;
+using Zan.Pptx;
+using Zan.Docx;
+using Zan.Bitable.Core;
+using Office.Bitable.UI;
+using Office.Workflow.UI;
+using Office.UI;
+
+namespace Office.App;
+
+public class OfficeAiInput : OfficeInput {
+    private weak OfficeAiPanel owner;
+    public OfficeAiInput(OfficeAiPanel panel) : base("输入要求，按 Ctrl+Enter 发送") { this.owner = panel; }
+    public override void OnKeyDown(RoutedEventArgs e) {
+        OfficeAiPanel p = this.owner;
+        if (p != null && p.open && e != null && !e.handled) {
+            if (e.keyCode == 27) { p.Close(); e.Handle(); return; }
+            if (e.keyCode == 13) {
+                if (Modifiers.HasCtrl(e.modifiers)) { p.Send(); }
+                e.Handle();
+                return;
+            }
+        }
+        base.OnKeyDown(e);
+    }
+}
+
+public class OfficeAiPanel {
+    private weak OfficeAppShell shell;
+    public OfficeAiInput input;
+    public TextArea body;
+    public bool configuring;
+    public OfficeInput address = new OfficeInput("http://127.0.0.1:11434/v1");
+    public OfficeInput modelName = new OfficeInput("输入模型服务提供的模型 ID");
+    private bool showingSample;
+    public bool open;
+    private bool needFocus;
+    private bool busy;
+    private bool includeSample;
+    private bool canView;
+    private int serial;
+    private int mode;
+    private int tabId;
+    private int revision;
+    private string sample = "";
+    private string answer = "";
+    private string rowsReply = "";
+    private string status = "";
+    private string url = "";
+    private string model = "";
+    private string endpoint = "";
+    private OfficeAiDraft draft;
+    private OfficeAiRows rows;
+    private OfficeAiRows batchRows;
+    private string batchQuestion = "";
+    private int fieldChoice;
+    private OfficeAiRuleEdit ruleEdit;
+    private int rulePage;
+    private string ruleInput = "";
+    private string ruleError = "";
+
+    private OfficeAiUpdateQueue job;
+    private int jobPage;
+    private bool pauseAfterBatch;
+    private bool jobFailed;
+    private OfficeReport report;
+    public OfficeInput templateName = new OfficeInput("输入模板名");
+    private ReportLibrary library;
+    private ReportTemplate mapping;
+    private int role;
+    private int page;
+    private int templateIndex;
+    private string confirmation = "";
+    public bool Mapping() { return this.report != null && this.mapping != null; }
+    private ReportBinding reportSource;
+    public bool Designing() { return this.report != null; }
+    public bool UsesPrompt() { return this.job == null && this.mode != 9 && this.report == null; }
+    public bool EditingRule() { return this.ruleEdit != null; }
+    private List<string> fieldChoices = new List<string>();
+    private string updateName = "";
+    private OfficeAiBatch batch;
+    private OfficeAiSchema schema;
+    private OfficeBriefing briefing;
+    private int localTarget;
+    private bool localNotes;
+    private int localChart = -1;
+    private WorkflowAiReview review;
+    private string contextSample = "";
+    private int x;
+    private int y;
+    private int w;
+    private int h;
+    private int hover = -1;
+    private int[] bx = new int[75];
+    private int[] by = new int[75];
+    private int[] bw = new int[75];
+    private int bh;
+
+    public OfficeAiPanel(OfficeAppShell parent) {
+        this.shell = parent;
+        this.input = new OfficeAiInput(this);
+        this.body = new TextArea();
+        this.body.ReadOnly(true);
+    }
+
+    private static string CanvasSample(WorkflowGraph graph) {
+        if (graph == null) { return ""; }
+        string text = "画布 · " + graph.Nodes.Count.ToString() + " 个节点 / " + graph.Edges.Count.ToString() + " 条连线。仅含节点标题、类型和拓扑。";
+        if (graph.Nodes.Count > 36 || graph.Edges.Count > 64) { text += "\n仅展示前 36 个节点和前 64 条连线中两端均可见的部分，无法据此判断完整连通性。"; }
+        Dictionary<string, string> ids = new Dictionary<string, string>();
+        for (int i = 0; i < graph.Nodes.Count && i < 36; i++) {
+            WorkflowNode n = graph.Nodes[i];
+            string key = "N" + (i + 1).ToString();
+            ids[n.Id] = key;
+            text += "\n" + key + "  " + OfficeAi.Clip(n.Title, 96) + " (" + OfficeAi.Clip(n.Kind, 48) + ")";
+        }
+        for (int i = 0; i < graph.Edges.Count && i < 64; i++) {
+            WorkflowEdge edge = graph.Edges[i];
+            string src = "";
+            string dst = "";
+            if (ids.TryGetValue(edge.FromNode, out src) && ids.TryGetValue(edge.ToNode, out dst)) { text += "\n" + src + " → " + dst; }
+        }
+        return text;
+    }
+
+    private static bool AllowSample(OfficeTabHost host) {
+        if (host == null || host.DocumentPassword() != "" || OfficeCloudBridge.IsCloudFile(host.CurrentPath())) { return false; }
+        CollabUiState c = host.ActiveCollabState();
+        string reason = "";
+        return (c == null || !c.enabled) && host.CanExportDocument(false, out reason);
+    }
+
+    private string Extract(OfficeTabHost host) {
+        if (!OfficeAiPanel.AllowSample(host)) { return ""; }
+        if (host.workflowShell != null) { return OfficeAiPanel.CanvasSample(host.workflowShell.canvas.Graph()); }
+        if (host.bitableShell != null) {
+            BitableShell sh = host.bitableShell;
+            if (sh.workflowView != null && sh.workflowView.mode != 0) { return OfficeAiPanel.CanvasSample(sh.workflowView.canvas.Graph()); }
+            BitableTable tbl = sh.model.ActiveTable();
+            if (tbl == null) { return ""; }
+            this.canView = host.CurrentPath() == "" || host.editLock != null;
+            BitableView active = tbl.ActiveView();
+            if (active == null) { return ""; }
+            this.rows = OfficeAiRows.Capture(tbl, active, sh.CurrentQueryResult());
+            for (int i = 0; i < tbl.fields.Count; i++) {
+                FieldDef f = tbl.fields[i];
+                if (f.aiRule != null && !f.hidden && !active.IsFieldHidden(f.id)) { this.fieldChoices.Add(f.id); }
+            }
+            return this.rows.text;
+        }
+        if (host.tableShell != null) {
+            EditorShell grid = host.tableShell;
+            Sheet sheet = grid.doc.ActiveSheet();
+            if (sheet == null) { return ""; }
+            RangeRef area = grid.model.Selection().Normalized();
+            string rows = "表格选区 · 最多 20 行 × 12 列，跳过隐藏行列";
+            for (int r = area.minRow; r <= area.maxRow && r < area.minRow + 20; r++) {
+                if (grid.model.IsRowHidden(sheet, r)) { continue; }
+                string line = "\n第 " + (r + 1).ToString() + " 行";
+                for (int c = area.minCol; c <= area.maxCol && c < area.minCol + 12; c++) {
+                    Zan.Office.Core.Column col = sheet.GetColumn(c);
+                    if (col != null && col.hidden) { continue; }
+                    line += " | " + OfficeAi.Clip(sheet.GetText(r, c), 120);
+                }
+                if (rows.Length + line.Length > 8000) { return rows + "\n…"; }
+                rows += line;
+            }
+            return rows;
+        }
+        if (host.docShell != null && host.docShell.edit != null) {
+            DocEditModel doc = host.docShell.edit;
+            string text = doc.SelectedText();
+            if (text != null && text != "") { return "所选文字\n" + OfficeAi.Clip(text, 8000); }
+            return "当前段落\n" + OfficeAi.Clip(doc.ParaText(doc.caretPara), 8000);
+        }
+        if (host.presShell != null && host.presShell.edit != null) {
+            PresEditModel pres = host.presShell.edit;
+            Slide slide = pres.SlideAt(pres.slideIndex);
+            if (slide == null) { return ""; }
+            string page = "当前幻灯片 · 第 " + (pres.slideIndex + 1).ToString() + " 页";
+            for (int i = 0; i < slide.shapes.Count && page.Length < 7900; i++) {
+                PptShape shape = slide.shapes[i];
+                if (shape == null || shape.txBody == null) { continue; }
+                for (int j = 0; j < shape.txBody.paras.Count && page.Length < 7900; j++) {
+                    page += "\n" + OfficeAi.Clip(shape.txBody.paras[j].PlainText(), 1000);
+                }
+            }
+            return OfficeAi.Clip(page, 8000);
+        }
+        return "";
+    }
+
+    public void Open() {
+        this.Start(null);
+    }
+
+    private void Start(OfficeReport summary) {
+        OfficeAppShell sh = this.shell;
+        if (sh == null || sh.App == null) { return; }
+        OfficeTabHost host = sh.ActiveHost();
+        this.serial++;
+        this.busy = false;
+        this.tabId = host == null ? 0 : host.tabId;
+        this.canView = false;
+        this.rows = null;
+        this.batchRows = null;
+        this.job = null;
+        this.ruleEdit = null;
+        this.ruleInput = "";
+        this.fieldChoices.Clear();
+        this.fieldChoice = 0;
+        this.batchQuestion = "";
+        this.updateName = "";
+        this.review = null;
+        this.localTarget = 0;
+        if (host != null && OfficeAiPanel.AllowSample(host)) {
+            if (host.docShell != null) { this.localTarget = OfficeTabItem.KindPres; }
+            if (host.presShell != null) { this.localTarget = OfficeTabItem.KindDoc; }
+        }
+        this.report = null;
+        this.reportSource = summary == null ? null : summary.link;
+        this.contextSample = summary == null ? this.Extract(host) : summary.Summary();
+        if (host != null && host.workflowShell != null && this.contextSample != "") { this.review = host.workflowShell.PendingReview(); }
+        this.sample = this.contextSample;
+        this.revision = host == null ? 0 : host.ComputeRecoverySig();
+        this.includeSample = this.sample != "";
+        this.url = OfficeAi.Env("ZAN_OFFICE_AI_URL");
+        this.model = OfficeAi.Env("ZAN_OFFICE_AI_MODEL");
+        if (this.url == "") { this.url = sh.settings.aiServiceUrl; }
+        if (this.model == "") { this.model = sh.settings.aiModel; }
+        this.configuring = false;
+        this.UpdateEndpoint();
+        this.open = true;
+        this.hover = -1;
+        this.Choose(this.review == null ? 0 : 4);
+        if (summary != null) { this.input.SetText("根据分类" + OfficeReport.AggregateLabel(summary.link.aggregate) + "比较各组差异，引用具体数字，列出需要核实的问题。不要推断未提供的原因。"); }
+    }
+
+    private void UpdateEndpoint() {
+        this.endpoint = OfficeAi.CheckConfig(this.url, this.model) == "" ? OfficeAi.Clip(this.model, 40) + "  ·  " + OfficeAi.Clip(this.url, 78) : "尚未配置模型";
+    }
+
+    public void Configure(bool isOpen) {
+        this.configuring = isOpen;
+        if (isOpen) {
+            this.address.SetText(this.url);
+            this.modelName.SetText(this.model);
+            this.status = "";
+        } else {
+            this.status = OfficeAi.CheckConfig(this.url, this.model);
+        }
+        this.needFocus = true;
+        this.Redraw();
+    }
+
+    private void SaveConfig() {
+        OfficeAppShell sh = this.shell;
+        if (sh == null) { return; }
+        string nextUrl = this.address.GetText().Trim();
+        string nextModel = this.modelName.GetText().Trim();
+        this.status = OfficeAi.CheckConfig(nextUrl, nextModel);
+        if (this.status != "") { this.Redraw(); return; }
+        string fixedUrl = OfficeAi.Env("ZAN_OFFICE_AI_URL");
+        string fixedModel = OfficeAi.Env("ZAN_OFFICE_AI_MODEL");
+        if ((fixedUrl != "" && fixedUrl != nextUrl) || (fixedModel != "" && fixedModel != nextModel)) {
+            this.status = "环境变量已指定服务或模型，请在进程环境中修改对应项。";
+            this.Redraw();
+            return;
+        }
+        this.url = nextUrl;
+        this.model = nextModel;
+        if (fixedUrl == "") { sh.settings.aiServiceUrl = nextUrl; }
+        if (fixedModel == "") { sh.settings.aiModel = nextModel; }
+        bool saved = (fixedUrl != "" && fixedModel != "") || sh.settings.Save(sh.configPath);
+        this.UpdateEndpoint();
+        this.Configure(false);
+        this.status = saved ? "模型设置已更新，发送前请核对摘录。" : "设置文件写入失败，仅在本次会话生效。";
+    }
+
+    public void Close() {
+        this.report = null;
+        this.reportSource = null;
+        this.open = false;
+        this.configuring = false;
+        this.serial++;
+        this.busy = false;
+        this.sample = "";
+        this.rows = null;
+        this.batchRows = null;
+        this.job = null;
+        this.ruleEdit = null;
+        this.ruleInput = "";
+        this.fieldChoices.Clear();
+        this.fieldChoice = 0;
+        this.batchQuestion = "";
+        this.updateName = "";
+        this.review = null;
+        this.contextSample = "";
+        this.answer = "";
+        this.rowsReply = "";
+        this.draft = null;
+        this.batch = null;
+        this.schema = null;
+        this.briefing = null;
+        this.input.SetText("");
+        this.body.SetText("");
+        OfficeAppShell sh = this.shell;
+        if (sh != null && sh.App != null) {
+            OfficeTabHost host = sh.ActiveHost();
+            if (host == null || host.kind == OfficeTabItem.KindStart) { sh.Focus(sh.App); } else { host.FocusShell(sh.App); }
+            sh.App.RequestRedraw();
+        }
+    }
+
+    // 0 单次，1 保存规则，2 起按字段 ID 切换已有规则。切换只更新本地预览。
+    private void SelectField(int choice) {
+        OfficeAppShell sh = this.shell;
+        OfficeTabHost host = sh == null ? null : sh.ActiveHost();
+        if (!this.canView || host == null || !this.SameSource(host) || host.bitableShell == null || choice < 0 || choice > this.fieldChoices.Count + 1) { return; }
+        BitableShell bs = host.bitableShell;
+        BitableTable table = bs.model.ActiveTable();
+        if (table == null) { return; }
+        string targetId = choice < 2 ? "" : this.fieldChoices[choice - 2];
+        FieldDef field = table.GetField(targetId);
+        this.updateName = field == null ? "" : field.name;
+        this.batchRows = OfficeAiRows.Collect(table, table.ActiveView(), bs.CurrentQueryResult(), choice > 0, targetId);
+        this.sample = this.batchRows.text;
+        if (choice >= 2) { this.input.SetText(this.batchRows.prompt); }
+        else if (this.fieldChoice >= 2) { this.input.SetText("按任务内容和状态逐行评估风险，新增风险等级单选字段，分为高、中、低"); }
+        this.fieldChoice = choice;
+        this.Preview();
+    }
+
+    private void StartRuleEdit() {
+        OfficeAppShell sh = this.shell;
+        OfficeTabHost host = sh == null ? null : sh.ActiveHost();
+        if (host == null || !this.SameSource(host) || host.bitableShell == null || !this.canView) { return; }
+        this.ruleEdit = OfficeAiRuleEdit.Begin(host.bitableShell.model.ActiveTable(), this.batchRows);
+        if (this.ruleEdit == null) { this.status = "字段已变化，请重新打开助手"; }
+        else {
+            this.rulePage = 0;
+            this.ruleInput = this.input.GetText();
+            this.ruleError = "";
+            this.needFocus = true;
+        }
+        this.Redraw();
+    }
+
+    private void FinishRuleEdit() {
+        OfficeAppShell sh = this.shell;
+        OfficeTabHost host = sh == null ? null : sh.ActiveHost();
+        if (this.ruleEdit == null || host == null || !this.SameSource(host) || host.bitableShell == null
+            || (host.CurrentPath() != "" && host.editLock == null)) { this.ruleError = "文档或权限已变化，请重新打开助手"; return; }
+        BitableShell bs = host.bitableShell;
+        BitableTable table = bs.model.ActiveTable();
+        if (table == null || this.ruleEdit.selected.Count == 0) { this.ruleError = "请至少选择一个可用的来源字段"; return; }
+        string question = this.input.GetText().Trim();
+        if (!BitableAiRule.ValidPrompt(question)) { this.ruleError = "请填写单行要求，最多 600 个 UTF-8 字节"; return; }
+        if (this.fieldChoice == 1) {
+            OfficeAiRows next = OfficeAiRows.CollectFields(table, table.ActiveView(), bs.CurrentQueryResult(), true, "", this.ruleEdit.selected);
+            if (next.problem != "") { this.ruleError = next.problem; return; }
+            this.batchRows = next;
+            this.sample = next.text;
+            this.Preview();
+        } else {
+            if (!this.ruleEdit.Save(bs.model, question)) { this.ruleError = "规则或可见字段已变化，请重新打开助手"; return; }
+            bs.InvalidateQuery();
+            this.revision = host.ComputeRecoverySig();
+            this.SelectField(this.fieldChoice);
+            bs.statusText = "AI 规则已应用到当前表，Ctrl+S 保存文档";
+        }
+        this.ruleEdit = null;
+        this.ruleInput = "";
+        this.needFocus = true;
+    }
+
+    private void RuleClick(int id) {
+        if (this.ruleEdit == null) { return; }
+        this.ruleError = "";
+        if (id == 20) {
+            this.ruleEdit = null;
+            this.input.SetText(this.ruleInput);
+            this.ruleInput = "";
+            this.needFocus = true;
+        } else if (id == 21) { this.FinishRuleEdit(); }
+        else if (id == 22 && this.rulePage > 0) { this.rulePage--; }
+        else if (id == 23 && (this.rulePage + 1) * 10 < this.ruleEdit.available.Count) { this.rulePage++; }
+        else if (id == 24) { this.ruleEdit.selected.Clear(); }
+        else if (id >= 25 && !this.ruleEdit.Toggle(this.rulePage * 10 + id - 25)) { this.ruleError = "最多选择 12 个字段，请先取消一项"; }
+        this.Redraw();
+    }
+
+    private void Choose(int next) {
+        this.mode = next;
+        this.fieldChoice = 0;
+        this.batchRows = next == 3 ? this.rows : null;
+        this.sample = next == 4 && this.review != null ? this.review.sample : this.contextSample;
+        if (next == 5) { this.sample = ""; }
+        string prompt = "";
+        if (next == 1) { prompt = "为我创建一个聚焦待处理记录的视图，按重要性排序"; }
+        else if (next == 2) { prompt = "从多维表读取任务，用任务、说明生成 Word 风险摘要，用任务、进度提取行动清单并导出 CSV"; }
+        else if (next == 8) { prompt = "按主题整理汇报大纲，每节给出结论、关键要点和讲稿，缺失的信息标为待确认"; }
+        else if (next == 5) { prompt = "设计项目跟踪表，包含任务、状态、负责人、工时、截止日期和验收标记"; }
+        else if (next == 3) { prompt = "按任务内容和状态逐行评估风险，新增风险等级单选字段，分为高、中、低"; }
+        else if (next == 4 && this.review != null) { prompt = this.review.prompt; }
+        else if (this.includeSample) {
+            prompt = "概括重点，标明依据并列出下一步建议";
+            if (this.sample.StartsWith("画布")) { prompt = "检查孤立节点、断开的链路、循环依赖，逐项给出调整方案"; }
+            if (this.sample.StartsWith("当前幻灯片")) { prompt = "为这一页拟一个结论型标题和简短讲稿"; }
+            if (this.sample.StartsWith("所选文字") || this.sample.StartsWith("当前段落")) { prompt = "保留事实和数字，润色文字并使表达更简洁"; }
+        }
+        this.input.SetText(prompt);
+        this.needFocus = true;
+        this.Preview();
+    }
+
+    private void Preview() {
+        this.answer = "";
+        this.rowsReply = "";
+        this.draft = null;
+        this.batch = null;
+        this.schema = null;
+        this.briefing = null;
+        this.status = OfficeAi.CheckConfig(this.url, this.model);
+        if (this.status == "") {
+            this.status = this.includeSample ? "发送前请核对下方摘录。仅发送输入的问题与已勾选的摘录。" : "只发送输入的问题，不附带摘录。";
+            if (this.mode == 8) { this.status = "核对摘录后发送。预览大纲，再选择创建 Word 简报或 PPT 演示。"; }
+            if (this.mode == 5) { this.status = "仅发送建表要求。先预览字段和视图，再在新标签页创建空表。"; }
+            if (this.mode == 4 && this.review != null) { this.status = OfficeAi.Clip(this.review.title, 54) + "　请核对任务和摘录，注意源文件中的隐藏字段。"; }
+            if (this.mode == 3) {
+                this.status = "仅处理下方带行号的记录。分类生成单选字段，摘要生成文本字段。";
+                if (this.fieldChoice == 1) { this.status = "生成要求会随 .zbit 保存，请勿填写密钥。下次只更新空白和来源变化的行。"; }
+                if (this.fieldChoice >= 2) { this.status = "仅发送下列待更新行。保留人工填写的值，更新前可预览差异。"; }
+            }
+        }
+        if (this.mode == 3 && this.batchRows != null && this.batchRows.problem != "") { this.status = this.batchRows.problem; }
+        this.showingSample = true;
+        string empty = "只发送输入的问题。协作、云端和加密文档不自动提取内容。";
+        if (this.mode == 5) { empty = "请描述要管理的业务、需要的字段和选项。支持文本、人员、日期、数字、复选框、单选和多选。\n\n自动生成表格和表单视图。首个单选字段也会用于创建看板。"; }
+        if (this.mode == 3 && this.batchRows != null && this.batchRows.problem != "") {
+            this.body.SetText(this.batchRows.problem + "。可切换字段或返回表格。无需发送请求。");
+        } else { this.body.SetText(this.includeSample && this.sample != "" ? this.sample : empty); }
+        this.Redraw();
+    }
+
+    private void Redraw() {
+        OfficeAppShell sh = this.shell;
+        if (sh != null && sh.App != null) { sh.App.RequestRedraw(); }
+    }
+
+    private bool SameSource(OfficeTabHost current) {
+        return current != null && current.tabId == this.tabId && OfficeAiPanel.AllowSample(current)
+            && current.ComputeRecoverySig() == this.revision;
+    }
+
+    public void Send() {
+        OfficeAppShell sh = this.shell;
+        if (this.report != null || this.mode == 9 || !this.open || this.busy || this.configuring || this.ruleEdit != null || this.job != null || sh == null) { return; }
+        string problem = OfficeAi.CheckConfig(this.url, this.model);
+        string question = this.input.GetText().Trim();
+        if (problem == "" && (question == "" || question.Length > 3000)) { problem = "请输入问题，长度不超过 3000 个 UTF-8 字节"; }
+        if (problem == "" && this.includeSample && this.sample != "" && !this.SameSource(sh.ActiveHost())) { problem = "文档或权限已变化，请重新打开助手"; }
+        if (problem == "" && this.reportSource != null && this.includeSample && this.sample != "") {
+            OfficeReport current = new OfficeReport();
+            if (current.Read(sh.ActiveHost(), this.reportSource) != "" || current.Summary() != this.sample) { problem = "汇总已变化，请重新预览报表"; }
+        }
+        if (problem == "" && this.mode == 4 && (this.review == null || question != this.review.prompt)) { problem = "如需修改任务，请返回画布编辑节点的任务要求后重新运行"; }
+        if (this.mode == 3) {
+            OfficeTabHost host = sh.ActiveHost();
+            if (host == null || !this.SameSource(host) || host.bitableShell == null || !this.includeSample || this.batchRows == null) { problem = "请重新打开助手"; }
+            else if (this.batchRows.problem != "") { problem = this.batchRows.problem; }
+            else if (this.fieldChoice >= 2 && question != this.batchRows.prompt) { problem = "要求已修改，请先点击「编辑规则」确认。"; }
+            else if (this.fieldChoice == 1 && !BitableAiRule.ValidPrompt(question)) { problem = "请填写单行生成要求，最多 600 个 UTF-8 字节"; }
+            else {
+                BitableTable table = host.bitableShell.model.ActiveTable();
+                if (table == null || !this.batchRows.StillCurrent(table, host.bitableShell.CurrentQueryResult())) { problem = "待处理记录已变化，请重新打开助手"; }
+            }
+        }
+        if (problem != "") { this.status = problem; this.Redraw(); return; }
+        this.batchQuestion = question;
+        this.busy = true;
+        this.serial++;
+        this.draft = null;
+        this.batch = null;
+        this.schema = null;
+        this.briefing = null;
+        this.answer = "";
+        this.rowsReply = "";
+        this.showingSample = true;
+        this.body.SetText(this.includeSample && this.sample != "" ? this.sample : "本次不附带摘录");
+        this.status = "正在生成。关闭面板会忽略本次回复。";
+        this.Redraw();
+        int requestMode = this.mode == 4 && this.review != null && this.review.columns != "" ? 6 : this.mode;
+        if (this.mode == 3 && this.fieldChoice >= 2) { requestMode = 7; }
+        Task.Spawn(this.Request(this.serial, this.url, this.model, question, this.includeSample ? this.sample : "", requestMode, sh.App));
+    }
+
+    private async void Request(int ticket, string url, string model, string question, string excerpt, int kind, App app) {
+        string result = await OfficeAi.Ask(url, model, question, excerpt, kind);
+        app.Post(() => { this.Receive(ticket, result); });
+    }
+
+    public void Receive(int ticket, string result) {
+        if (!this.open || ticket != this.serial) { return; }
+        this.busy = false;
+        if (this.job != null) { this.ReceivePage(result); return; }
+        this.showingSample = false;
+        this.status = "生成完成，请核对内容。";
+        OfficeAppShell sh = this.shell;
+        if (result == null || result == "") {
+            this.showingSample = true;
+            this.status = "请求失败，请检查模型地址、模型名、密钥和服务状态后重试";
+        } else if (this.mode == 8) {
+            this.briefing = OfficeBriefing.Parse(result);
+            if (this.briefing == null) {
+                this.status = "大纲格式或长度不合规，请要求模型精简为 1 至 12 节，每节 1 至 4 条要点。";
+                this.body.SetText(OfficeAi.Clip(result, 4000));
+            } else {
+                this.answer = this.briefing.preview;
+                this.body.SetText(this.answer);
+                this.status = "请核对 " + this.briefing.sections.Count.ToString() + " 节内容。讲稿将作为 Word 正文或 PPT 演讲者备注。";
+            }
+        } else if (this.mode == 5) {
+            this.schema = OfficeAiSchema.Parse(result);
+            if (this.schema == null) {
+                this.status = "字段类型、名称或选项不合规，请简化要求后重试。";
+                this.body.SetText(OfficeAi.Clip(result, 4000));
+            } else {
+                this.answer = this.schema.preview;
+                this.body.SetText(this.answer);
+                this.status = "请确认字段与选项。仅创建空表，不导入记录。";
+            }
+        } else if (this.mode == 4 && result.Length > 24000) {
+            this.status = "节点回复超过 24000 字节，请缩短任务要求后重试";
+            this.showingSample = true;
+        } else if (this.mode == 4 && this.review != null && this.review.columns != "") {
+            WorkflowAiRows rows = WorkflowAiRows.Parse(result, this.review.columns);
+            if (rows == null) {
+                this.status = "未通过校验。请检查列名、行数、空值和公式后重试。";
+                this.body.SetText(OfficeAi.Clip(result, 4000));
+            } else {
+                this.status = "请逐行核对。确认后再按 F5 执行下游操作，追加到多维表会新增记录。";
+                this.rowsReply = result;
+                this.answer = rows.preview;
+                this.body.SetText(this.answer);
+            }
+        } else if (this.mode == 0 || this.mode == 4) {
+            if (this.mode == 4) { this.status = "确认后仅在本次会话中供下游读取。再次运行前请检查下游操作。"; }
+            this.answer = OfficeAi.Clip(result, 24000);
+            this.body.SetText(this.answer);
+        } else {
+            if (this.mode == 2) { this.draft = OfficeAiDraft.MakeFlow(result); }
+            if (this.mode == 1 && sh != null) {
+                OfficeTabHost host = sh.ActiveHost();
+                if (host != null && this.SameSource(host) && host.bitableShell != null) { this.draft = OfficeAiDraft.MakeView(result, host.bitableShell.model.ActiveTable()); }
+            }
+            if (this.mode == 3 && sh != null) {
+                OfficeTabHost host = sh.ActiveHost();
+                if (host != null && this.SameSource(host) && host.bitableShell != null) {
+                    this.batch = OfficeAiBatch.ParseForField(result, this.batchRows, host.bitableShell.model.ActiveTable(), this.batchQuestion);
+                }
+            }
+            if (this.batch != null) {
+                this.answer = this.batch.preview;
+                this.body.SetText(this.answer);
+                this.status = this.fieldChoice >= 2 ? "请逐行核对。确认后更新原列，Ctrl+Z 可整批撤销。" : "请逐行核对。确认后新建字段，可用 Ctrl+Z 整批撤销。";
+                if (this.fieldChoice >= 2 && this.batchRows.more) { this.status = "仅更新当前批，确认后可继续更新其他记录。Ctrl+Z 可整批撤销。"; }
+            } else if (this.mode == 3) {
+                this.status = this.fieldChoice >= 2 ? "回复与待更新行不匹配或值不合规，请重试。" : "行号不完整、字段重名或值不合规。请指定新字段名并重试。";
+                this.body.SetText(OfficeAi.Clip(result, 4000));
+            } else if (this.draft == null) {
+                this.status = "草稿不符合当前字段或流程规则，未应用。请调整要求后重试。";
+                this.body.SetText(OfficeAi.Clip(result, 4000));
+            } else {
+                this.answer = this.draft.preview;
+                this.body.SetText(this.answer);
+                this.status = "草稿待确认，尚未修改文档。";
+            }
+        }
+        this.Redraw();
+    }
+
+    private void LocalPreview(bool includeNotes) {
+        OfficeAppShell sh = this.shell;
+        if (sh == null || this.localTarget == 0) { return; }
+        OfficeTabHost host = sh.ActiveHost();
+        if (host == null || !this.SameSource(host)) { this.status = "文档或权限已变化，请重新打开助手"; this.Redraw(); return; }
+        this.Choose(9);
+        this.localNotes = includeNotes;
+        this.needFocus = false;
+        this.showingSample = false;
+        if (this.localTarget == OfficeTabItem.KindPres) {
+            this.briefing = OfficeBriefing.WordPackage(host.docShell.state.doc, this.localChart, host.docShell.state.package, host.docShell.edit.chartEdits);
+            this.status = this.localChart < 0 ? "本地转换 · 左下角可为数值表另附图表页。" : "保留原表，首行作为系列名，首列作为分类。";
+        } else {
+            this.briefing = OfficeBriefing.SlideHandout(host.presShell.state.pres, includeNotes, host.presShell.state.package);
+            this.status = includeNotes ? "本地转换 · 已包含演讲者备注，请核对后再分享。" : "本地转换 · 文字、图片、表格与图表数据，不含备注。";
+        }
+        this.body.SetText(this.briefing.problem == "" ? this.briefing.preview : this.briefing.problem);
+        this.Redraw();
+    }
+
+    private void CreateBriefing(int kind) {
+        OfficeAppShell sh = this.shell;
+        OfficeBriefing plan = this.briefing;
+        if (sh == null || plan == null || plan.problem != "" || this.showingSample || this.busy) { return; }
+        if ((this.mode == 9 || (this.includeSample && this.sample != "")) && !this.SameSource(sh.ActiveHost())) {
+            this.status = "文档或权限已变化，请重新打开助手"; this.Redraw(); return;
+        }
+        DocDocument document = null;
+        DocxPackage package = null;
+        if (kind == OfficeTabItem.KindDoc) {
+            document = plan.WordDocument(out package);
+            if (document == null) { this.status = "图表工作簿生成失败，请检查源数据"; this.Redraw(); return; }
+        }
+        this.Close();
+        sh.NewDocumentTab(kind);
+        OfficeTabHost target = sh.ActiveHost();
+        if (target == null) { return; }
+        if (kind == OfficeTabItem.KindPres && target.presShell != null) {
+            PresShell pres = target.presShell;
+            pres.state.pres = plan.Deck();
+            pres.BindEditModel();
+            pres.edit.dirty = true;
+            pres.RefreshViews();
+            pres.statusText = "已创建演示草稿 · 请核对内容和备注后保存";
+        } else if (kind == OfficeTabItem.KindDoc && target.docShell != null) {
+            DocShell doc = target.docShell;
+            doc.state.doc = document;
+            doc.state.package = package;
+            doc.RebindDocument();
+            doc.edit.dirty = true;
+            doc.statusText = "已创建文字草稿 · 请核对后保存";
+        }
+    }
+
+    private void Apply() {
+        OfficeAppShell sh = this.shell;
+        if (sh == null || this.busy || this.answer == "") { return; }
+        if (this.mode == 5 && this.schema != null) {
+            BitableBase created = this.schema.model;
+            this.Close();
+            sh.NewDocumentTab(OfficeTabItem.KindBitable);
+            OfficeTabHost dest = sh.ActiveHost();
+            if (dest != null && dest.tabId != this.tabId && dest.bitableShell != null) {
+                dest.bitableShell.model = created;
+                dest.bitableShell.InvalidateQuery();
+                dest.bitableShell.statusText = "已创建 AI 多维表 · 可添加记录并另存为 .zbit";
+            }
+        } else if (this.mode == 4) {
+            OfficeTabHost flow = sh.ActiveHost();
+            if (flow == null || !this.SameSource(flow) || flow.workflowShell == null || !flow.workflowShell.ApproveReply(this.review, this.rowsReply == "" ? this.answer : this.rowsReply)) {
+                this.status = "节点或权限已变化，请返回画布重新运行";
+                this.Redraw();
+                return;
+            }
+            this.Close();
+        } else if ((this.mode == 1 && this.draft != null) || (this.mode == 3 && this.batch != null)) {
+            OfficeTabHost host = sh.ActiveHost();
+            if (host == null || !this.SameSource(host) || host.bitableShell == null || (host.CurrentPath() != "" && host.editLock == null)) {
+                this.status = "原表或权限已变化，未写入。请重新打开助手。";
+                this.Redraw();
+                return;
+            }
+            BitableShell bs = host.bitableShell;
+            if (this.mode == 3) {
+                if (this.batchRows == null || this.input.GetText().Trim() != this.batchQuestion) {
+                    this.status = "生成要求已修改，请重新发送后再确认";
+                    this.Redraw();
+                    return;
+                }
+                if (!this.batch.Apply(bs.model, bs.CurrentQueryResult())) {
+                    this.status = "记录、查询或字段已发生变化，请重新打开助手";
+                    this.Redraw();
+                    return;
+                }
+                bs.InvalidateQuery();
+                bs.statusText = (this.fieldChoice >= 2 ? "已更新「" : "已新增「") + this.batch.name + "」，填充 " + this.batchRows.ids.Count.ToString() + " 条记录，可按 Ctrl+Z 撤销";
+                this.Close();
+                return;
+            }
+            if (!this.draft.AddView(bs.model)) {
+                this.status = "数据表或视图已切换，请重新打开助手。";
+                this.Redraw();
+                return;
+            }
+            bs.searchInput.SetText("");
+            bs.searchQuery = "";
+            bs.InvalidateQuery();
+            bs.statusText = "已创建 AI 视图，可按 Ctrl+Z 撤销";
+            this.Close();
+        } else if (this.mode == 2 && this.draft != null) {
+            string graph = this.draft.graph;
+            this.Close();
+            sh.NewDocumentTab(OfficeTabItem.KindWorkflow);
+            OfficeTabHost target = sh.ActiveHost();
+            if (target != null && target.workflowShell != null) {
+                target.workflowShell.LoadWorkflowJson(graph, true);
+                target.workflowShell.statusText = "AI 流程草稿 · 请先填写路径，再手动运行";
+            }
+        } else if (this.mode == 0) {
+            string text = this.answer;
+            this.Close();
+            sh.NewDocumentTab(OfficeTabItem.KindDoc);
+            OfficeTabHost target = sh.ActiveHost();
+            if (target != null && target.docShell != null && target.docShell.edit != null) {
+                target.docShell.edit.InsertText(text);
+                target.docShell.RecomputeLayout(DocShell.BASE_FONT);
+                target.docShell.statusText = "AI 文字草稿 · 请核对后保存";
+            }
+        }
+    }
+
+    private int Hit(int px, int py) {
+        for (int i = 0; i < this.bw.Length; i++) {
+            if (this.bw[i] > 0 && px >= this.bx[i] && px < this.bx[i] + this.bw[i] && py >= this.by[i] && py < this.by[i] + this.bh) { return i; }
+        }
+        return -1;
+    }
+
+    public void Move(int px, int py) {
+        int next = this.Hit(px, py);
+        if (next != this.hover) { this.hover = next; this.Redraw(); }
+    }
+
+    public void Click(int px, int py) {
+        int id = this.Hit(px, py);
+        if (id == 8) { this.Close(); return; }
+        if (this.report != null) { this.ReportClick(id); return; }
+        if (this.job != null) { this.QueueClick(id); return; }
+        if (!this.busy && id == 35) { this.PlanUpdates(); return; }
+        if (this.busy) { return; }
+        if (this.ruleEdit != null) { this.RuleClick(id); return; }
+        if (id == 19 && this.mode == 3 && this.fieldChoice > 0) { this.StartRuleEdit(); return; }
+        if (id == 9) { this.Configure(true); return; }
+        if (this.configuring) {
+            if (id == 10) { this.SaveConfig(); }
+            if (id == 11) { this.Configure(false); }
+            return;
+        }
+        if (id == 42) { this.Choose(8); return; }
+        if (id == 43) { this.localChart = -1; this.LocalPreview(false); return; }
+        if (id == 46 && this.mode == 9 && this.localTarget == OfficeTabItem.KindPres) {
+            this.localChart = this.localChart >= PptChartKind.Pie ? -1 : this.localChart + 1;
+            this.LocalPreview(false); return;
+        }
+        if (id == 46 && this.mode == 9 && this.localTarget == OfficeTabItem.KindDoc) { this.LocalPreview(!this.localNotes); return; }
+        if (id == 44) { this.CreateBriefing(OfficeTabItem.KindDoc); return; }
+        if (id == 45) { this.CreateBriefing(OfficeTabItem.KindPres); return; }
+        if (id >= 0 && id <= 2) { this.Choose(id); }
+        if (id == 14) { this.Choose(5); }
+        if (this.mode == 3 && id == 15) { this.SelectField(0); }
+        if (this.mode == 3 && id == 16) { this.SelectField(1); }
+        if (this.mode == 3 && id == 17 && this.fieldChoices.Count > 0) {
+            this.SelectField(this.fieldChoice < 2 || this.fieldChoice >= this.fieldChoices.Count + 1 ? 2 : this.fieldChoice + 1);
+        }
+        if (this.mode == 3 && id == 18 && this.fieldChoice >= 2) { this.SelectField(this.fieldChoice <= 2 ? this.fieldChoices.Count + 1 : this.fieldChoice - 1); }
+        if (id == 12 && this.canView && this.includeSample) { this.Choose(3); }
+        if (id == 13 && this.review != null && this.includeSample) { this.Choose(4); }
+        if (id == 3 && this.sample != "") {
+            this.includeSample = !this.includeSample;
+            if (!this.includeSample && (this.mode == 1 || this.mode == 3 || this.mode == 4)) { this.Choose(0); } else { this.Preview(); }
+        }
+        if (id == 4) { this.Send(); }
+        if (id == 5) {
+            if (this.answer == "") { this.Preview(); }
+            else {
+                this.showingSample = !this.showingSample;
+                this.body.SetText(this.showingSample ? (this.includeSample && this.sample != "" ? this.sample : "本次不附带摘录") : this.answer);
+                this.Redraw();
+            }
+        }
+        if (id == 6 && this.answer != "") { this.status = Clipboard.SetText(this.answer) ? "已复制到剪贴板" : "剪贴板不可用"; this.Redraw(); }
+        if (id == 7) { this.Apply(); }
+    }
+
+    private void Button(App app, int id, int px, int py, int width, string label, bool primary) {
+        this.bx[id] = px;
+        this.by[id] = py;
+        this.bw[id] = width;
+        Theme t = app.theme;
+        int bg = primary ? t.primary : (this.hover == id ? t.bgHover : t.bgSecondary);
+        app.canvas.SurfaceRoundRect(px, py, width, this.bh, app.Scale(6), bg, primary ? t.primary : t.borderSecondary, 1);
+        app.canvas.DrawTextCentered(px, py, width, this.bh, UiText.Ellipsize(label, width - app.Scale(8), app.Scale(12)), primary ? 0xFFFFFFFF : t.textPrimary, app.Scale(12));
+    }
+
+    // 复用现有模态窗口的键鼠路由，本地设计阶段不采集助手摘录、不启动模型请求。
+    public void Design(OfficeReport data, OfficeTabHost host, string problem) {
+        this.serial++;
+        this.report = data;
+        this.templateName.SetText("");
+        this.templateIndex = -1;
+        this.mapping = null;
+        this.reportSource = null;
+        this.open = true;
+        this.busy = false;
+        this.configuring = false;
+        this.hover = -1;
+        this.revision = host.ComputeRecoverySig();
+        this.status = "";
+        if (problem != "") { this.BeginMapping(problem); }
+        this.Redraw();
+    }
+
+    private void BeginMapping(string problem) {
+        this.mapping = this.report.Template();
+        this.library = new ReportLibrary();
+        this.status = this.library.Open(Path.Combine(OfficeSettings.UserDataDir(), "report-templates.json"));
+        if (this.status == "") { this.status = problem; }
+        this.templateIndex = this.library.Find(this.templateName.GetText().Trim());
+        this.role = 0;
+        this.page = 0;
+        this.confirmation = "";
+    }
+
+    private string MapClick(int id) {
+        OfficeReport data = this.report;
+        ReportTemplate draft = this.mapping;
+        string name = this.templateName.GetText().Trim();
+        string confirmed = this.confirmation;
+        this.confirmation = "";
+        if (id == 56 && this.library.items.Count > 0) {
+            this.templateIndex = (this.templateIndex + 1) % this.library.items.Count;
+            this.mapping = ReportTemplate.Decode(this.library.items[this.templateIndex].Encode());
+            this.templateName.SetText(this.mapping.name);
+            this.role = 0;
+            return data.Match(this.mapping);
+        }
+        if (id >= 59 && id <= 63) { this.role = id - 59; return ""; }
+        if (id >= 64 && id <= 68) {
+            int index = this.page * 5 + id - 64;
+            if (index >= data.columns.Count) { return ""; }
+            ReportColumn col = data.columns[index];
+            if (this.role == 0 && !col.category) { return "分类需要文本或单选字段"; }
+            if (this.role != 0 && !col.measure) { return "指标需要可汇总的数字字段"; }
+            string issue = draft.Assign(this.role, col.heading);
+            if (issue == "" && this.role < 4) { this.role++; }
+            return issue;
+        }
+        if (id == 69 || id == 70) {
+            int pages = (data.columns.Count + 4) / 5;
+            this.page = (this.page + pages + (id == 69 ? -1 : 1)) % pages;
+            return "";
+        }
+        if (id == 71) { draft.Drop(this.role); return ""; }
+        if (id == 72) {
+            if (data.total == null) { this.Close(); }
+            else { this.mapping = null; this.shell.Focus(this.shell.App); }
+            return "";
+        }
+        if (id != 57 && id != 58 && id != 73) { return this.status; }
+        int index = this.library.Find(name);
+        if (id == 58 && index < 0) { return "请选择要删除的模板"; }
+        if (id != 58) {
+            OfficeTabHost host = this.shell.ActiveHost();
+            if (host == null || host.tabId != data.link.tabId || host.ComputeRecoverySig() != this.revision) { return "来源已变化，请重新打开报表设计"; }
+            OfficeReport next = new OfficeReport();
+            string error = next.Bind(host, null, draft);
+            if (error != "") { return error; }
+            if (id == 73) {
+                this.report = next;
+                this.mapping = null;
+                this.shell.Focus(this.shell.App);
+                return "";
+            }
+        }
+        string action = id == 58 ? "删除" : "覆盖";
+        if (index >= 0 && confirmed != action + name) {
+            this.confirmation = action + name;
+            return "再次点击确认" + action + "「" + name + "」";
+        }
+        string error = this.library.Store(name, id == 58 ? null : draft);
+        if (error != "") { return error; }
+        this.templateIndex = this.library.Find(name);
+        if (id == 58) { this.templateName.SetText(""); return "已删除模板，当前编辑内容保留"; }
+        return "已保存「" + name + "」，换来源后可在此载入";
+    }
+
+    private void RenderMapping(App app, int left, int right, int top, int bottom) {
+        Canvas canvas = app.canvas;
+        Theme theme = app.theme;
+        int font = app.Scale(12);
+        int gap = app.Scale(8);
+        int half = (right - left - gap) / 2;
+        int mid = right - half;
+        int small = app.Scale(68);
+        int line = app.Scale(39);
+        canvas.DrawText(left, Canvas.CenterTextY(top, this.bh, app.Scale(17)), "字段与模板", theme.textPrimary, app.Scale(17));
+        this.Button(app, 8, right - app.Scale(46), top, app.Scale(46), "关闭", false);
+        top += app.Scale(42);
+        this.templateName.Render(app, left, top, half, this.bh);
+        int count = this.library.items.Count;
+        string pick = count == 0 ? "暂无模板" : "载入模板  " + (this.templateIndex + 1).ToString() + " / " + count.ToString() + "   ›";
+        this.Button(app, 56, mid, top, half - 2 * (small + gap), pick, false);
+        this.Button(app, 57, right - 2 * small - gap, top, small, "保存", false);
+        this.Button(app, 58, right - small, top, small, "删除", false);
+        top += line + gap;
+        canvas.DrawText(left, Canvas.CenterTextY(top, this.bh, font), "1   选择报表字段", theme.textSecondary, font);
+        canvas.DrawText(mid, Canvas.CenterTextY(top, this.bh, font), "2   指定可见来源列", theme.textSecondary, font);
+        top += line;
+        for (int i = 0; i < 5; i++) {
+            int y = top + i * line;
+            if (i <= this.mapping.measures.Count + 1) {
+                string roleName = i == 0 ? "分类" : "指标 " + i.ToString();
+                string heading = this.mapping.Heading(i);
+                if (heading != "" && i > 0) { heading += "  ·  " + OfficeReport.AggregateLabel(this.mapping.measures[i - 1].mode); }
+                this.Button(app, 59 + i, left, y, half, roleName + "     " + (heading == "" ? "选择字段" : heading), this.role == i);
+            }
+            int index = this.page * 5 + i;
+            if (index < this.report.columns.Count) {
+                ReportColumn col = this.report.columns[index];
+                string hint = col.category && col.measure ? "" : (col.category ? "  ·  分类" : (col.measure ? "  ·  数值" : "  ·  不可汇总"));
+                this.Button(app, 64 + i, mid, y, half, col.heading + hint, false);
+            }
+        }
+        top += line * 5;
+        if (this.role > 0 && this.role <= this.mapping.measures.Count) { this.Button(app, 71, left, top, half, "移除所选指标", false); }
+        int pages = (this.report.columns.Count + 4) / 5;
+        if (pages > 1) {
+            this.Button(app, 69, mid, top, small, "上一页", false);
+            canvas.DrawTextCentered(mid + small, top, half - 2 * small, this.bh, (this.page + 1).ToString() + " / " + pages.ToString(), theme.textSecondary, font);
+            this.Button(app, 70, right - small, top, small, "下一页", false);
+        }
+        string hint = "选择已用指标可交换顺序。模板仅在本机保存字段名、计算方式和图表、明细设置。";
+        canvas.DrawTextBox(left, bottom - app.Scale(44), right - left, app.Scale(40), this.status == "" ? hint : this.status, theme.textPrimary, font, 2, false);
+        this.Button(app, 72, left, bottom, half, "取消", false);
+        this.Button(app, 73, mid, bottom, half, "应用并预览", true);
+    }
+
+    private void ReportClick(int id) {
+        OfficeAppShell sh = this.shell;
+        OfficeReport data = this.report;
+        if (sh == null || data == null || id < 47) { return; }
+        if (this.Mapping()) { this.status = this.MapClick(id); this.Redraw(); return; }
+        if (id == 55) { this.BeginMapping(""); this.Redraw(); return; }
+        if (id > 54 && id != 74) { return; }
+        ReportBinding link = data.link;
+        if (id == 49) { data.NextDetailMode(); this.Redraw(); return; }
+        if (id <= 48 || id == 53 || id == 54) {
+            int metric = id == 47 ? (link.metric + 1) % (data.headings.Count - 1) : link.metric;
+            int kind = id == 48 ? (link.kind == PptChartKind.Bar ? PptChartKind.Line : PptChartKind.Bar) : link.kind;
+            int action = id == 53 ? 1 : (id == 54 ? 2 : 0);
+            this.status = data.Configure(metric, kind, link.details, action);
+            this.Redraw();
+            return;
+        }
+        OfficeTabHost host = sh.ActiveHost();
+        if (host == null || host.tabId != link.tabId || host.ComputeRecoverySig() != this.revision) {
+            this.status = "来源已变化，请重新预览报表"; this.Redraw(); return;
+        }
+        OfficeReport latest = new OfficeReport();
+        this.status = latest.Read(host, link);
+        if (this.status != "") { this.Redraw(); return; }
+        if (!latest.SameRecords(data)) { this.status = "数据已变化，请重新预览报表"; this.Redraw(); return; }
+        if (id == 50) {
+            if (!OfficeAiPanel.AllowSample(host)) { this.status = "协同、云端及加密来源不支持发送汇总"; this.Redraw(); return; }
+            this.Start(latest);
+            return;
+        }
+        this.Close();
+        sh.CreateReport(host, latest, id == 52);
+        OfficeTabHost created = sh.ActiveHost();
+        if (id == 74 && created != null && created.reportLink == latest.link) { sh.PrintActiveTab(); }
+    }
+
+    private void RenderReport(App app, int left, int right, int top, int bottom) {
+        Canvas c = app.canvas;
+        Theme t = app.theme;
+        OfficeReport data = this.report;
+        ReportBinding link = data.link;
+        int metric = link.metric;
+        int font = app.Scale(12);
+        int width = right - left;
+        int gap = app.Scale(8);
+        int unit = (width - gap * 2) / 3;
+        c.DrawText(left, Canvas.CenterTextY(top, this.bh, app.Scale(17)), "报表设计", t.textPrimary, app.Scale(17));
+        c.DrawText(left + app.Scale(92), Canvas.CenterTextY(top, this.bh, font), UiText.Ellipsize(data.source, width - app.Scale(391), font), t.textSecondary, font);
+        this.Button(app, 74, right - app.Scale(286), top, app.Scale(120), "生成并预览打印", false);
+        this.Button(app, 55, right - app.Scale(158), top, app.Scale(104), "字段与模板", false);
+        this.Button(app, 8, right - app.Scale(46), top, app.Scale(46), "关闭", false);
+        top += app.Scale(42);
+        string name = data.headings[metric + 1];
+        int fieldWidth = width * 26 / 100;
+        int optionWidth = (width - fieldWidth - unit - gap * 3) / 2;
+        string selector = "指标   " + UiText.Ellipsize(name, fieldWidth - app.Scale(64), font);
+        if (data.headings.Count > 2) { selector += "   ›"; }
+        this.Button(app, 47, left, top, fieldWidth, selector, false);
+        this.Button(app, 53, left + fieldWidth + gap, top, optionWidth, (data.Mixed() ? "统一设置" : "全部" + data.total.label) + " ›", false);
+        this.Button(app, 48, right - unit - gap - optionWidth, top, optionWidth, link.kind == PptChartKind.Bar ? "柱形图   ›" : "折线图   ›", false);
+        this.Button(app, 49, right - unit, top, unit, data.DetailLabel(), false);
+        top += app.Scale(44);
+        data.PaintPreview(app, left, top, width, bottom - top - app.Scale(48));
+        string hint = link.aggregate == OfficeReport.Average ? "按可见明细求平均，计入零值，保留两位小数。" : "切换指标可分别设置汇总方式。";
+        hint += "AI 只发送所选指标的汇总，发送前需确认。";
+        if (this.status != "") { hint = this.status; }
+        int actionWidth = data.headings.Count > 2 ? app.Scale(136) : 0;
+        if (actionWidth > 0) {
+            this.Button(app, 54, right - actionWidth, bottom - app.Scale(41), actionWidth,
+                "本指标 · " + OfficeReport.AggregateLabel(link.aggregate) + " ›", false);
+        }
+        c.DrawTextBox(left, bottom - app.Scale(44), width - actionWidth - gap, app.Scale(40), hint, t.textSecondary, font, 2, false);
+        this.Button(app, 50, left, bottom, unit, "AI 分析汇总", false);
+        this.Button(app, 51, left + unit + gap, bottom, unit, "生成 Word", true);
+        this.Button(app, 52, right - unit, bottom, unit, "生成 PPT", true);
+    }
+
+    public void Render(App app, int W, int H) {
+        Canvas c = app.canvas;
+        Theme t = app.theme;
+        int pad = app.Scale(20);
+        this.w = app.Scale(740);
+        this.h = app.Scale(506);
+        if (this.w > W - pad) { this.w = W - pad; }
+        if (this.h > H - pad) { this.h = H - pad; }
+        this.x = (W - this.w) / 2;
+        this.y = (H - this.h) / 2;
+        this.bh = app.Scale(30);
+        int left = this.x + pad;
+        int right = this.x + this.w - pad;
+        int top = this.y + app.Scale(15);
+        int bottom = this.y + this.h - pad - this.bh;
+        for (int i = 0; i < this.bw.Length; i++) { this.bw[i] = 0; }
+        c.FillRect(0, 0, W, H, UiTheme.WithAlpha(0xFF000000, 100));
+        c.ShadowRoundRect(this.x, this.y + app.Scale(5), this.w, this.h, app.Scale(12), pad, UiTheme.WithAlpha(0xFF000000, 75));
+        c.SurfaceRoundRect(this.x, this.y, this.w, this.h, app.Scale(12), t.bgPrimary, t.borderSecondary, 1);
+        if (this.Mapping()) { this.RenderMapping(app, left, right, top, bottom); return; }
+        if (this.report != null) { this.RenderReport(app, left, right, top, bottom); return; }
+        c.DrawText(left, Canvas.CenterTextY(top, this.bh, app.Scale(17)), "AI 助手", t.textPrimary, app.Scale(17));
+        c.PushClip(left + app.Scale(86), top, this.w - app.Scale(224), this.bh);
+        c.DrawText(left + app.Scale(86), Canvas.CenterTextY(top, this.bh, app.Scale(12)), this.endpoint, t.textSecondary, app.Scale(12));
+        c.PopClip();
+        this.Button(app, 8, right - app.Scale(46), top, app.Scale(46), "关闭", false);
+        top += app.Scale(42);
+        if (this.configuring) {
+            this.RenderConfig(app, left, right, top, bottom);
+            return;
+        }
+        if (this.job != null) { this.RenderUpdates(app, left, right, top, bottom); return; }
+        if (this.ruleEdit != null) { this.RenderRule(app, left, right, top, bottom); return; }
+        this.Button(app, 9, right - app.Scale(100), top - app.Scale(42), app.Scale(46), "模型", false);
+        this.Button(app, 0, left, top, app.Scale(84), "分析与写作", this.mode == 0);
+        int cursor = left + app.Scale(92);
+        if (this.canView && this.includeSample) { this.Button(app, 1, cursor, top, app.Scale(84), "生成视图", this.mode == 1); cursor += app.Scale(92); }
+        this.Button(app, 2, cursor, top, app.Scale(94), "生成工作流", this.mode == 2);
+        cursor += app.Scale(102);
+        if (this.canView && this.includeSample && this.rows != null && (this.rows.ids.Count > 0 || this.fieldChoices.Count > 0)) {
+            this.Button(app, 12, cursor, top, app.Scale(88), "批量填充", this.mode == 3);
+            cursor += app.Scale(96);
+        }
+        if (this.review != null && this.includeSample) {
+            this.Button(app, 13, cursor, top, app.Scale(88), "节点任务", this.mode == 4);
+            cursor += app.Scale(96);
+        }
+        this.Button(app, 14, cursor, top, app.Scale(88), "智能建表", this.mode == 5);
+        cursor += app.Scale(96);
+        this.Button(app, 42, cursor, top, app.Scale(80), "汇报大纲", this.mode == 8);
+        if (this.localTarget != 0) {
+            this.Button(app, 43, cursor + app.Scale(88), top, app.Scale(104), this.localTarget == OfficeTabItem.KindPres ? "本地转 PPT" : "本地转 Word", this.mode == 9);
+        }
+        if (this.mode != 9 && this.sample != "") { this.Button(app, 3, right - app.Scale(126), top, app.Scale(126), this.includeSample ? "✓ 附带当前摘录" : "不附带摘录", false); }
+        top += app.Scale(42);
+        if (this.mode == 3) {
+            this.Button(app, 15, left, top, app.Scale(88), "单次填充", this.fieldChoice == 0);
+            this.Button(app, 16, left + app.Scale(96), top, app.Scale(114), "保存为 AI 字段", this.fieldChoice == 1);
+            if (this.fieldChoices.Count > 0) {
+                int sx = left + app.Scale(218);
+                if (this.fieldChoice >= 2 && this.fieldChoices.Count > 1) {
+                    this.Button(app, 18, sx, top, app.Scale(66), "上一列", false);
+                    sx += app.Scale(74);
+                }
+                string label = "更新 AI 字段（" + this.fieldChoices.Count.ToString() + "）";
+                if (this.fieldChoice >= 2) {
+                    label = "更新「" + OfficeAi.Clip(this.updateName, 36) + "」";
+                    if (this.fieldChoices.Count > 1) { label += "  " + (this.fieldChoice - 1).ToString() + "/" + this.fieldChoices.Count.ToString() + "  下一列 ›"; }
+                }
+                int width = right - sx - (this.fieldChoice > 0 ? app.Scale(110) : 0);
+                if (width > app.Scale(350)) { width = app.Scale(350); }
+                if (width > app.Scale(50)) { this.Button(app, 17, sx, top, width, UiText.Ellipsize(label, width - app.Scale(12), app.Scale(12)), this.fieldChoice >= 2); }
+            }
+            if (this.fieldChoice > 0) {
+                this.Button(app, 19, right - app.Scale(102), top, app.Scale(102), this.fieldChoice == 1 ? "选择来源" : "编辑规则", false);
+            }
+            top += app.Scale(38);
+        }
+        if (this.mode == 9) {
+            if (this.localTarget == OfficeTabItem.KindDoc) {
+                this.Button(app, 46, left, bottom, app.Scale(142), this.localNotes ? "✓ 包含演讲者备注" : "包含演讲者备注", this.localNotes);
+            } else {
+                string option = this.localChart < 0 ? "仅保留表格　›" : "另附" + PptChartKind.Label(this.localChart) + "　›";
+                this.Button(app, 46, left, bottom, app.Scale(142), option, this.localChart >= 0);
+            }
+            c.DrawText(left, top, this.status, t.textSecondary, app.Scale(12));
+            top += app.Scale(32);
+            this.body.UseApp(app);
+            this.body.MeasureTree(app);
+            this.body.Arrange(left, top, right - left, bottom - top - app.Scale(14));
+            this.body.RenderTree(app);
+            if (this.briefing != null && this.briefing.problem == "") {
+                bool slides = this.localTarget == OfficeTabItem.KindPres;
+                string label = slides ? "新建 PPT（" + (this.briefing.sections.Count + 1).ToString() + " 页）" : "新建 Word 讲义";
+                this.Button(app, slides ? 45 : 44, right - app.Scale(150), bottom, app.Scale(150), label, true);
+            }
+            return;
+        }
+        this.input.Render(app, left, top, right - left - app.Scale(92), this.bh);
+        bool noRows = this.mode == 3 && this.batchRows != null && this.batchRows.problem != "";
+        if (!noRows) { this.Button(app, 4, right - app.Scale(84), top, app.Scale(84), this.busy ? "生成中…" : "发送", !this.busy); }
+        if (this.needFocus) { this.needFocus = false; this.input.Focus(); }
+        top += app.Scale(38);
+        c.PushClip(left, top, right - left, this.bh);
+        c.DrawText(left, Canvas.CenterTextY(top, this.bh, app.Scale(12)), this.status, t.textSecondary, app.Scale(12));
+        c.PopClip();
+        top += this.bh;
+        this.body.UseApp(app);
+        this.body.MeasureTree(app);
+        this.body.Arrange(left, top, right - left, bottom - top - app.Scale(14));
+        this.body.RenderTree(app);
+        if (this.mode == 3 && this.fieldChoice >= 2 && !this.busy && this.answer == "" && !noRows && this.batchRows != null && this.batchRows.more) {
+            this.Button(app, 35, left + app.Scale(112), bottom, app.Scale(132), "预览分批更新", false);
+        }
+        if (this.answer != "" || !this.showingSample) {
+            this.Button(app, 5, left, bottom, app.Scale(98), this.showingSample ? "返回回复" : "查看摘录", false);
+        }
+        if (this.answer != "" && !this.showingSample) {
+            if (this.mode == 8) {
+                this.Button(app, 6, left + app.Scale(106), bottom, app.Scale(78), "复制大纲", false);
+                this.Button(app, 44, right - app.Scale(246), bottom, app.Scale(118), "新建 Word 简报", false);
+                this.Button(app, 45, right - app.Scale(120), bottom, app.Scale(120), "新建 PPT 演示", true);
+                return;
+            }
+            this.Button(app, 6, right - app.Scale(194), bottom, app.Scale(72), "复制", false);
+            string action = this.mode == 1 ? "创建视图" : (this.mode == 2 ? "新建工作流" : "新建文字草稿");
+            if (this.mode == 3) { action = this.fieldChoice >= 2 ? "确认更新" : (this.fieldChoice == 1 ? "创建 AI 字段" : "新建并填充"); }
+            if (this.mode == 4) { action = "确认节点回复"; }
+            if (this.mode == 5) { action = "新建多维表"; }
+            this.Button(app, 7, right - app.Scale(112), bottom, app.Scale(112), action, true);
+        }
+        if (this.busy) { app.RequestAnimationFrame(120); }
+    }
+
+    private BitableShell UpdateSource() {
+        OfficeAppShell sh = this.shell;
+        OfficeTabHost host = sh == null ? null : sh.ActiveHost();
+        if (!this.SameSource(host) || (host.CurrentPath() != "" && host.editLock == null)) { return null; }
+        return host.bitableShell;
+    }
+
+    private void PlanUpdates() {
+        if (this.mode != 3 || this.fieldChoice < 2 || this.batchRows == null || !this.batchRows.more) { return; }
+        BitableShell bs = this.UpdateSource();
+        if (this.input.GetText().Trim() != this.batchRows.prompt) {
+            this.status = "要求已修改，请先点击「编辑规则」确认。";
+        } else {
+            if (bs != null) { this.job = OfficeAiUpdateQueue.Plan(bs.model.ActiveTable(), bs.CurrentQueryResult(), this.batchRows); }
+            if (this.job == null) { this.status = "数据或权限已变化，请重新打开助手"; }
+            else {
+                this.jobPage = 0;
+                this.jobFailed = false;
+                this.pauseAfterBatch = false;
+                this.showingSample = true;
+                this.status = "请逐批核对。开始后按顺序请求模型，所有结果确认后一起写入。";
+                this.ShowPage();
+            }
+        }
+        this.Redraw();
+    }
+
+    private void ShowPage() {
+        if (this.jobPage >= this.job.Done()) { this.showingSample = true; }
+        this.body.SetText(this.showingSample ? this.job.pages[this.jobPage].text : this.job.Preview(this.jobPage));
+        this.Redraw();
+    }
+
+    private void SendPage() {
+        if (this.busy || this.job == null || this.job.Complete()) { return; }
+        OfficeAppShell sh = this.shell;
+        BitableShell bs = this.UpdateSource();
+        int index = this.job.Done();
+        OfficeAiRows page = this.job.pages[index];
+        this.status = OfficeAi.CheckConfig(this.url, this.model);
+        if (sh == null || bs == null || !page.StillCurrent(bs.model.ActiveTable(), bs.CurrentQueryResult())) {
+            this.status = "原表、查询或权限已变化。已停止，未写入，请重新打开助手。";
+        }
+        if (this.status != "") { this.Redraw(); return; }
+        this.jobPage = index;
+        this.jobFailed = false;
+        this.pauseAfterBatch = false;
+        this.showingSample = true;
+        this.busy = true;
+        this.serial++;
+        this.status = "正在生成第 " + (index + 1).ToString() + " 批。取消会丢弃所有结果，已发送的请求无法撤回。";
+        this.ShowPage();
+        Task.Spawn(this.Request(this.serial, this.url, this.model, page.prompt, page.text, 7, sh.App));
+    }
+
+    private void ReceivePage(string result) {
+        BitableShell bs = this.UpdateSource();
+        if (bs == null) { this.status = "原表或权限已变化，请关闭后重新打开助手"; this.Redraw(); return; }
+        if (result == null || result == "" || !this.job.Accept(result, bs.model.ActiveTable())) {
+            this.jobFailed = true;
+            this.status = (result == null || result == "" ? "请求失败" : "回复行号或值不合规") + "，已保留之前的结果。重试将从当前批继续。";
+        } else if (this.job.Complete()) {
+            this.jobPage = 0;
+            this.showingSample = false;
+            this.status = "已生成全部结果，请逐批核对。确认后统一写入，可用 Ctrl+Z 一次撤销。";
+        } else if (this.pauseAfterBatch) {
+            this.showingSample = false;
+            this.status = "已暂停，尚未写入。点击继续发送剩余批次。";
+        } else { this.SendPage(); return; }
+        this.ShowPage();
+    }
+
+    private void QueueClick(int id) {
+        if (id == 39) {
+            this.serial++;
+            this.busy = false;
+            this.job = null;
+            this.needFocus = true;
+            this.Preview();
+            this.status = "已退出分批更新，未写入。已发送的请求无法撤回。";
+            return;
+        }
+        if (this.busy) {
+            if (id == 41) { this.pauseAfterBatch = true; this.status = "本批完成后暂停，尚未发送的批次将等待继续。"; this.Redraw(); }
+            return;
+        }
+        if (id == 36 && this.jobPage > 0) { this.jobPage--; this.ShowPage(); }
+        if (id == 37 && this.jobPage + 1 < this.job.pages.Count) { this.jobPage++; this.ShowPage(); }
+        if (id == 38 && this.jobPage < this.job.Done()) { this.showingSample = !this.showingSample; this.ShowPage(); }
+        if (id == 40) {
+            if (!this.job.Complete()) { this.SendPage(); return; }
+            BitableShell bs = this.UpdateSource();
+            if (bs == null || !this.job.Apply(bs.model, bs.CurrentQueryResult())) {
+                this.status = "记录、规则或权限已变化。未写入，请重新打开助手。";
+                this.Redraw();
+                return;
+            }
+            bs.InvalidateQuery();
+            bs.statusText = "已更新「" + this.updateName + "」" + this.job.total.ToString() + " 条，可按 Ctrl+Z 一次撤销";
+            this.Close();
+        }
+    }
+
+    private void RenderUpdates(App app, int left, int right, int top, int bottom) {
+        int count = this.job.pages.Count;
+        int done = this.job.Done();
+        Canvas c = app.canvas;
+        int font = app.Scale(13);
+        string header = "分批更新「" + this.updateName + "」    已生成 " + this.job.completedRows.ToString() + " / " + this.job.total.ToString() + " 条    ·    " + done.ToString() + " / " + count.ToString() + " 批";
+        if (this.job.pages[count - 1].more) { header += "    ·    本次仅处理前 10 批"; }
+        c.DrawText(left, Canvas.CenterTextY(top, this.bh, font), UiText.Ellipsize(header, right - left, font), app.theme.textPrimary, font);
+        top += this.bh;
+        c.FillRect(left, top, right - left, app.Scale(4), app.theme.borderSecondary);
+        if (done > 0) { c.FillRect(left, top, (right - left) * this.job.completedRows / this.job.total, app.Scale(4), app.theme.primary); }
+        top += app.Scale(12);
+        string detail = "第 " + (this.jobPage + 1).ToString() + " 批 · " + (this.showingSample ? "发送摘录" : "结果预览") + "    " + this.batchRows.prompt;
+        c.DrawText(left, Canvas.CenterTextY(top, this.bh, font), UiText.Ellipsize(detail, right - left, font), app.theme.textPrimary, font);
+        top += this.bh;
+        c.DrawText(left, Canvas.CenterTextY(top, this.bh, font), UiText.Ellipsize(this.status, right - left, font), app.theme.textSecondary, font);
+        top += this.bh;
+        this.body.UseApp(app);
+        this.body.MeasureTree(app);
+        this.body.Arrange(left, top, right - left, bottom - top - app.Scale(14));
+        this.body.RenderTree(app);
+        this.Button(app, 39, right - app.Scale(222), bottom, app.Scale(82), "取消任务", false);
+        if (this.busy) {
+            if (!this.pauseAfterBatch && done + 1 < count) { this.Button(app, 41, left, bottom, app.Scale(124), "本批后暂停", false); }
+            app.RequestAnimationFrame(120);
+            return;
+        }
+        if (this.jobPage > 0) { this.Button(app, 36, left, bottom, app.Scale(78), "上一批", false); }
+        if (this.jobPage + 1 < count) { this.Button(app, 37, left + app.Scale(86), bottom, app.Scale(78), "下一批", false); }
+        if (this.jobPage < done) { this.Button(app, 38, left + app.Scale(172), bottom, app.Scale(92), this.showingSample ? "查看结果" : "查看摘录", false); }
+        string action = this.job.Complete() ? "确认全部更新" : (this.jobFailed ? "重试并继续" : (done == 0 ? "发送 " + count.ToString() + " 批" : "继续发送"));
+        this.Button(app, 40, right - app.Scale(132), bottom, app.Scale(132), action, true);
+    }
+
+    private void RenderRule(App app, int left, int right, int top, int bottom) {
+        OfficeAiRuleEdit edit = this.ruleEdit;
+        if (edit == null) { return; }
+        Canvas c = app.canvas;
+        Theme t = app.theme;
+        int font = app.Scale(13);
+        bool existing = this.fieldChoice >= 2;
+        string title = existing ? "编辑「" + this.updateName + "」的生成规则" : "设置新 AI 字段的生成规则";
+        c.DrawText(left, Canvas.CenterTextY(top, this.bh, font), UiText.Ellipsize(title, right - left, font), t.textPrimary, font);
+        top += app.Scale(34);
+        this.input.Render(app, left, top, right - left, this.bh);
+        if (this.needFocus) { this.needFocus = false; this.input.Focus(); }
+        top += app.Scale(42);
+        string info = "来源字段   " + edit.selected.Count.ToString() + " / 12    ·    按选择顺序发送";
+        c.DrawText(left, Canvas.CenterTextY(top, this.bh, font), info, t.textPrimary, font);
+        this.Button(app, 24, right - app.Scale(86), top, app.Scale(86), "清空选择", false);
+        if (edit.available.Count > 10) {
+            if (this.rulePage > 0) { this.Button(app, 22, right - app.Scale(298), top, app.Scale(66), "上一页", false); }
+            string page = (this.rulePage + 1).ToString() + " / " + ((edit.available.Count + 9) / 10).ToString();
+            c.DrawTextCentered(right - app.Scale(232), top, app.Scale(70), this.bh, page, t.textSecondary, font);
+            if ((this.rulePage + 1) * 10 < edit.available.Count) { this.Button(app, 23, right - app.Scale(162), top, app.Scale(66), "下一页", false); }
+        }
+        top += app.Scale(40);
+        int width = (right - left - app.Scale(10)) / 2;
+        for (int i = 0; i < 10 && this.rulePage * 10 + i < edit.available.Count; i++) {
+            int index = this.rulePage * 10 + i;
+            int pos = edit.Position(edit.available[index]);
+            string label = (pos == 0 ? "＋  " : "✓  " + pos.ToString() + "    ") + edit.labels[index];
+            this.Button(app, 25 + i, left + (i % 2) * (width + app.Scale(10)), top + (i / 2) * app.Scale(38), width,
+                UiText.Ellipsize(label, width - app.Scale(18), app.Scale(12)), pos > 0);
+        }
+        string note = existing ? "保存只修改本表规则，保留当前值。核对待更新记录后再发送。" : "仅预览所选列。确认创建字段后，规则随 .zbit 保存。";
+        if (edit.unavailable > 0) { note = edit.unavailable.ToString() + " 个原来源已不可用。保存将移除这些来源，请确认所选列。"; }
+        if (edit.available.Count == 0) { note = "当前没有可选字段，请返回表格检查字段显隐。"; }
+        if (this.ruleError != "") { note = this.ruleError; }
+        c.DrawText(left, bottom - app.Scale(36), UiText.Ellipsize(note, right - left, font), t.textSecondary, font);
+        this.Button(app, 20, right - app.Scale(208), bottom, app.Scale(84), "取消", false);
+        this.Button(app, 21, right - app.Scale(116), bottom, app.Scale(116), existing ? "保存规则" : "预览摘录", true);
+    }
+
+    private void RenderConfig(App app, int left, int right, int top, int bottom) {
+        Canvas c = app.canvas;
+        Theme t = app.theme;
+        int font = app.Scale(13);
+        c.DrawText(left, top, "模型服务 · OpenAI 兼容的 Chat Completions", t.textPrimary, app.Scale(15));
+        top += app.Scale(38);
+        c.DrawText(left, top, "服务根地址（通常以 /v1 结尾）", t.textSecondary, font);
+        this.address.Render(app, left, top + app.Scale(22), right - left, this.bh);
+        top += app.Scale(70);
+        c.DrawText(left, top, "模型 ID", t.textSecondary, font);
+        this.modelName.Render(app, left, top + app.Scale(22), right - left, this.bh);
+        if (this.needFocus) { this.needFocus = false; this.address.Focus(); }
+        top += app.Scale(72);
+        string help = "本机服务可直接连接。云端需 HTTPS，密钥不会写入设置文件。\n"
+            + "如需密钥，请同时设置 ZAN_OFFICE_AI_URL 和 ZAN_OFFICE_AI_KEY 并重启。\n"
+            + "环境变量优先于此处的设置。保存不会发送文档。";
+        int helpH = Math.Min(app.Scale(96), bottom - top - app.Scale(42));
+        c.DrawTextBox(left, top, right - left, helpH, help, t.textSecondary, font, 6, false);
+        if (this.status != "") { c.DrawTextBox(left, bottom - app.Scale(40), right - left, app.Scale(38), this.status, t.textPrimary, font, 2, false); }
+        this.Button(app, 11, right - app.Scale(180), bottom, app.Scale(70), "返回", false);
+        this.Button(app, 10, right - app.Scale(100), bottom, app.Scale(100), "保存设置", true);
+    }
+}

@@ -1,0 +1,355 @@
+using System;
+using System.IO;
+using System.Collections.Generic;
+using Zan.Json;
+using Zan.Office.Workflow;
+using Zan.Workflow;
+
+namespace Office.Workflow.UI;
+
+// 输出顺序只由画布的 columns 决定。模型回复和传给写入节点的数组分开处理。
+public class WorkflowAiRows {
+    public string rows;
+    public string preview;
+    public int count;
+
+    public static bool SafeText(string value, int limit) {
+        if (value == null || value == "" || value.Length > limit || value.StartsWith("=") || value.StartsWith("+")
+            || value.StartsWith("-") || value.StartsWith("@")) { return false; }
+        for (int i = 0; i < value.Length; i++) { if (value[i] < 32 || value[i] == 127) { return false; } }
+        return true;
+    }
+
+    public static string Columns(string raw) {
+        if (raw == null || raw.Length > 960) { return ""; }
+        string text = raw.Replace("，", ",");
+        if (text.StartsWith(",") || text.EndsWith(",") || text.Contains(",,")) { return ""; }
+        List<string> names = text.Split(",");
+        if (names.Count < 1 || names.Count > 12) { return ""; }
+        string columns = "";
+        for (int i = 0; i < names.Count; i++) {
+            string name = names[i].Trim();
+            if (name == "_recordId" || !WorkflowAiRows.SafeText(name, 72)) { return ""; }
+            for (int k = 0; k < i; k++) { if (names[k].Trim() == name) { return ""; } }
+            columns += (i == 0 ? "" : ",") + name;
+        }
+        return columns;
+    }
+
+    public static WorkflowAiRows Parse(string raw, string columns) {
+        if (raw == null || raw.Length > 24000 || columns == "" || WorkflowAiRows.Columns(columns) != columns) { return null; }
+        string text = raw.Trim();
+        if (text.StartsWith("```") && text.EndsWith("```")) {
+            int line = text.IndexOf("\n");
+            if (line < 0 || line + 4 >= text.Length) { return null; }
+            text = text.Substring(line + 1, text.Length - line - 4).Trim();
+        }
+        JsonValue root = null;
+        try { root = JsonValue.Parse(text); } catch (Exception) { return null; }
+        if (root == null || !root.IsObject() || root.Count() != 1) { return null; }
+        JsonValue items = root.Get("rows");
+        if (items == null || !items.IsArray() || items.Count() < 1 || items.Count() > 50) { return null; }
+        List<string> names = columns.Split(",");
+        JsonValue ordered = JsonValue.NewArray();
+        StringBuilder display = new StringBuilder();
+        for (int i = 0; i < items.Count(); i++) {
+            JsonValue row = items.At(i);
+            if (row == null || !row.IsObject() || row.Count() != names.Count) { return null; }
+            JsonValue clean = JsonValue.NewObject();
+            display.Append("第 " + (i + 1).ToString() + " 行\n");
+            for (int k = 0; k < names.Count; k++) {
+                string name = names[k];
+                JsonValue cell = row.Get(name);
+                if (cell == null || !cell.IsString()) { return null; }
+                string original = cell.AsString("");
+                string value = original.Trim();
+                if (!WorkflowAiRows.SafeText(original, 512) || !WorkflowAiRows.SafeText(value, 512)) { return null; }
+                clean.PutStr(name, value);
+                display.Append(name + "   " + value + "\n");
+            }
+            display.Append("\n");
+            ordered.Append(clean);
+        }
+        WorkflowAiRows result = new WorkflowAiRows();
+        result.rows = ordered.ToJson();
+        result.count = ordered.Count();
+        result.preview = result.count.ToString() + " 行 · " + names.Count.ToString() + " 列\n\n" + display.ToString();
+        return result;
+    }
+}
+
+// 输入与确认结果只保留在本次画布会话，不从工作流文件读取审批状态。
+public class WorkflowAiReview {
+    public string nodeId;
+    public string title = "";
+    public string prompt;
+    public string sample;
+    public string columns = "";
+    public string answer = "";
+
+    public WorkflowAiReview(string id, string prompt, string sample) {
+        this.nodeId = id;
+        this.prompt = prompt;
+        this.sample = sample;
+    }
+}
+
+public class WorkflowAiRunner : IWorkflowNodeRunner {
+    private Dictionary<string, WorkflowAiReview> reviewed = new Dictionary<string, WorkflowAiReview>();
+    public WorkflowAiReview pending;
+
+    public static OfficeNodeDef Definition() {
+        return new OfficeNodeDef("office_ai_text", "ai", "AI 文本处理", "运行后打开 AI 助手核对输入", "智能")
+            .In("data", "记录", "json").In("input", "文本", "text").Out("text", "确认的回复", "text")
+            .Param("prompt", "概括重点并列出下一步建议", "模型任务")
+            .Param("inputColumns", "", "输入列名，用逗号分隔，多维表必填")
+            .Param("source", "", "无连线时的输入文本");
+    }
+
+    public static OfficeNodeDef RowsDefinition() {
+        return new OfficeNodeDef("office_ai_rows", "ai", "AI 提取记录", "按指定列提取记录，确认后输出", "智能")
+            .In("data", "记录", "json").In("input", "文本", "text").Out("rows", "确认的记录", "json")
+            .Param("prompt", "逐项提取任务和负责人，未知项写待确认", "模型任务")
+            .Param("columns", "任务,负责人", "输出列名，用逗号分隔")
+            .Param("inputColumns", "", "输入列名，用逗号分隔，多维表必填")
+            .Param("source", "", "无连线时的输入文本");
+    }
+
+    public static bool IsAiKind(string kind) { return kind == "office_ai_text" || kind == "office_ai_rows"; }
+
+    public void Register(WorkflowRunner runner) {
+        runner.RegisterRunner("office_ai_text", this);
+        runner.RegisterRunner("office_ai_rows", this);
+    }
+
+    public int ApprovedCount() { return this.reviewed.Count; }
+
+    public void Clear() {
+        this.pending = null;
+        this.reviewed.Clear();
+    }
+
+    public bool Approve(WorkflowAiReview request, string answer) {
+        if (request == null || request != this.pending || answer == null || answer.Trim() == "" || answer.Length > 24000) { return false; }
+        if (request.columns != "") {
+            WorkflowAiRows result = WorkflowAiRows.Parse(answer, request.columns);
+            if (result == null) { return false; }
+            request.answer = result.rows;
+        } else { request.answer = answer; }
+        this.reviewed[request.nodeId] = request;
+        this.pending = null;
+        return true;
+    }
+
+    // 预跑与正式运行共享这一步。只对实际选取的记录计入字节上限，原始行不进入确认缓存。
+    private static string SelectRecords(string data, string columns, out string error) {
+        error = "AI 记录输入必须是由对象组成的 JSON 数组";
+        JsonValue records = null;
+        try { records = JsonValue.Parse(data); } catch (Exception) { return ""; }
+        if (records == null || !records.IsArray()) { return ""; }
+        List<string> names = columns.Split(",");
+        StringBuilder result = new StringBuilder();
+        result.Append("[");
+        int size = 2;
+        for (int i = 0; i < records.Count(); i++) {
+            JsonValue row = records.At(i);
+            if (row == null || !row.IsObject()) { return ""; }
+            if (columns == "") {
+                if (row.Has("_recordId")) {
+                    error = "多维表记录需要指定输入列，请在 AI 节点填写列名，使用逗号分隔";
+                    return "";
+                }
+                continue;
+            }
+            JsonValue selected = JsonValue.NewObject();
+            for (int k = 0; k < names.Count; k++) {
+                string name = names[k];
+                JsonValue value = row.Get(name);
+                if (value == null || value.IsArray() || value.IsObject()) {
+                    error = "第 " + (i + 1).ToString() + " 行缺少输入列「" + name + "」或该值不是单个值";
+                    return "";
+                }
+                selected.Put(name, value);
+            }
+            // JsonValue.Get 遇到重名键只返回第一项，不能替用户猜测同名列。
+            int matches = 0;
+            for (int j = 0; j < row.Count(); j++) {
+                if (names.Contains(row.KeyAt(j))) { matches++; }
+            }
+            if (matches != names.Count) { error = "输入列存在同名字段，请先在源表中改名"; return ""; }
+            string line = selected.ToJson();
+            size += line.Length + (i == 0 ? 0 : 2);
+            if (size > 8000) { error = "所选列仍超过 8000 字节，请先筛选记录或减少输入列"; return ""; }
+            if (i > 0) { result.Append(",\n"); }
+            result.Append(line);
+        }
+        error = "";
+        result.Append("]");
+        return columns == "" ? data : result.ToString();
+    }
+
+    public WorkflowNodeResult Execute(WorkflowRunContext ctx) {
+        string prompt = ctx.GetParam("prompt", "").Trim();
+        string input = ctx.GetInput("input", "");
+        string data = ctx.GetInput("data", "");
+        if (!ctx.Inputs.ContainsKey("input") && !ctx.Inputs.ContainsKey("data")) { input = ctx.GetParam("source", ""); }
+        if (prompt == "" || prompt.Length > 600 || prompt.Contains("\n") || prompt.Contains("\r")) { return WorkflowNodeResult.Fail("请填写单行 AI 任务，最多 600 字节"); }
+        if (input.Trim() == "" && data.Trim() == "") { return WorkflowNodeResult.Fail("请连接上游文本、记录，或填写 source"); }
+        string rawColumns = ctx.GetParam("inputColumns", "");
+        string inputColumns = WorkflowAiRows.Columns(rawColumns);
+        if (rawColumns != "" && inputColumns == "") { return WorkflowNodeResult.Fail("请用逗号分隔 1 至 12 个不重复的输入列名，不能包含 _recordId"); }
+        if (inputColumns != "" && (data == "" || ctx.Inputs.ContainsKey("input"))) {
+            return WorkflowNodeResult.Fail("指定输入列时请仅连接记录端口，移除文本连线");
+        }
+        if (data != "") {
+            string error = "";
+            data = WorkflowAiRunner.SelectRecords(data, inputColumns, out error);
+            if (error != "") { return WorkflowNodeResult.Fail(error); }
+        }
+        if (input.Length + data.Length > 8000) { return WorkflowNodeResult.Fail("AI 输入超过 8000 字节，请先筛选或精简上游数据"); }
+        string sample = (input == "" ? "" : "输入文本\n" + input) + (data == "" ? "" : "\n输入记录\n" + data);
+        if (inputColumns != "") { sample = "输入列（按顺序）\n" + inputColumns + "\n" + sample; }
+        string columns = "";
+        if (ctx.Kind == "office_ai_rows") {
+            columns = WorkflowAiRows.Columns(ctx.GetParam("columns", ""));
+            if (columns == "") { return WorkflowNodeResult.Fail("请用逗号分隔 1 至 12 个不重复的输出列名，每列最多 72 字节"); }
+            sample = "输出列名（按顺序）\n" + columns + "\n\n" + sample;
+        }
+        WorkflowAiReview ready = null;
+        if (this.reviewed.TryGetValue(ctx.NodeId, out ready) && ready.columns == columns && ready.prompt == prompt && ready.sample == sample) {
+            if (columns != "") {
+                return WorkflowNodeResult.Success("已使用人工确认的记录").SetOutput("rows", ready.answer).SetOutput("default", ready.answer);
+            }
+            return WorkflowNodeResult.Success("已使用人工确认的回复").SetOutput("text", ready.answer).SetOutput("default", ready.answer);
+        }
+        this.reviewed.Remove(ctx.NodeId);
+        this.pending = new WorkflowAiReview(ctx.NodeId, prompt, sample);
+        this.pending.title = ctx.Title;
+        this.pending.columns = columns;
+        return WorkflowNodeResult.Fail("请打开 AI 助手，核对节点输入与回复");
+    }
+
+    private static string PathKey(string path) {
+        string key = Path.GetFullPath(path.Trim());
+        #if WINDOWS
+        key = key.Replace("/", "\\").ToLower();
+        #endif
+        return key;
+    }
+
+    // 所有回复确认后、开始执行前核对多文件目标，避免写完第一份才发现另一份未配置。
+    private static string CheckOutputs(JsonValue nodes, Dictionary<string, JsonValue> byId, Dictionary<string, List<JsonValue>> incoming) {
+        List<JsonValue> writers = new List<JsonValue>();
+        Dictionary<string, bool> paths = new Dictionary<string, bool>();
+        for (int i = 0; i < nodes.Count(); i++) {
+            JsonValue node = nodes.At(i);
+            string kind = node.Str("kind", "");
+            if (kind == "office_docx_template" || kind == "office_write_csv" || kind == "office_write_xlsx"
+                || kind == "office_bitable_append" || kind == "office_export_pdf") { writers.Add(node); }
+        }
+        if (writers.Count < 2) { return ""; }
+        try {
+            for (int i = 0; i < nodes.Count(); i++) {
+                JsonValue node = nodes.At(i);
+                string kind = node.Str("kind", "");
+                string id = node.Str("id", "");
+                JsonValue args = node.Get("params");
+                if (args == null) { continue; }
+                string src = "";
+                if (kind == "office_read_xlsx" || kind == "office_read_csv" || kind == "office_bitable_read") { src = args.Str("path", "").Trim(); }
+                if (kind == "office_docx_template") { src = args.Str("templatePath", "").Trim(); }
+                if (kind == "office_export_pdf") {
+                    src = args.Str("sourcePath", "").Trim();
+                    List<JsonValue> links = incoming[id];
+                    for (int j = 0; j < links.Count; j++) {
+                        if (links[j].Str("toPort", "") == "path") { src = ""; break; }
+                    }
+                }
+                if (src != "") { paths[WorkflowAiRunner.PathKey(src)] = true; }
+            }
+            for (int i = 0; i < writers.Count; i++) {
+                JsonValue node = writers[i];
+                string kind = node.Str("kind", "");
+                JsonValue args = node.Get("params");
+                string key = kind == "office_bitable_append" ? "path" : "outPath";
+                string target = args == null ? "" : args.Str(key, "").Trim();
+                if (kind == "office_export_pdf" && target == "") {
+                    string src = args == null ? "" : args.Str("sourcePath", "").Trim();
+                    List<JsonValue> links = incoming[node.Str("id", "")];
+                    for (int j = 0; j < links.Count; j++) {
+                        if (links[j].Str("toPort", "") != "path") { continue; }
+                        JsonValue upstream = byId[links[j].Str("fromNode", "")].Get("params");
+                        src = upstream == null ? "" : upstream.Str("outPath", "").Trim();
+                    }
+                    if (src != "") { target = src + ".pdf"; }
+                }
+                string title = node.Str("title", kind);
+                if (target == "") { return "请先填写「" + title + "」的输出路径，再重新运行"; }
+                string full = WorkflowAiRunner.PathKey(target);
+                if (paths.ContainsKey(full)) { return "「" + title + "」的输出路径与源文件或其他输出重复，请更换路径"; }
+                paths[full] = true;
+            }
+        } catch (Exception) { return "请检查工作流中的文件路径"; }
+        return "";
+    }
+
+    // 仅预跑 AI 节点和它们的只读上游。写文件、通知等动作只在所有回复确认后由用户再次运行。
+    public string Prepare(string json) {
+        this.pending = null;
+        JsonValue graph = null;
+        try { graph = JsonValue.Parse(json); } catch (Exception) { return "无法读取工作流"; }
+        if (graph == null) { return "无法读取工作流"; }
+        JsonValue nodes = graph.Get("nodes");
+        JsonValue edges = graph.Get("edges");
+        if (nodes == null || edges == null || !nodes.IsArray() || !edges.IsArray()) { return "缺少节点或连线"; }
+        Dictionary<string, JsonValue> byId = new Dictionary<string, JsonValue>();
+        Dictionary<string, List<JsonValue>> incoming = new Dictionary<string, List<JsonValue>>();
+        List<string> needed = new List<string>();
+        for (int i = 0; i < nodes.Count(); i++) {
+            JsonValue n = nodes.At(i);
+            string id = n.Str("id", "");
+            if (id == "" || byId.ContainsKey(id)) { return "节点标识无效或重复"; }
+            byId[id] = n;
+            incoming[id] = new List<JsonValue>();
+            if (WorkflowAiRunner.IsAiKind(n.Str("kind", ""))) { needed.Add(id); }
+        }
+        for (int i = 0; i < edges.Count(); i++) {
+            JsonValue edge = edges.At(i);
+            string to = edge.Str("toNode", "");
+            if (!incoming.ContainsKey(to) || !byId.ContainsKey(edge.Str("fromNode", ""))) { return "连线端点缺失"; }
+            incoming[to].Add(edge);
+        }
+        JsonValue subset = JsonValue.NewObject();
+        JsonValue reads = JsonValue.NewArray();
+        JsonValue links = JsonValue.NewArray();
+        Dictionary<string, bool> seen = new Dictionary<string, bool>();
+        for (int i = 0; i < needed.Count; i++) {
+            string key = needed[i];
+            if (seen.ContainsKey(key)) { continue; }
+            seen[key] = true;
+            JsonValue node = byId[key];
+            string kind = node.Str("kind", "");
+            if (!WorkflowAiRunner.IsAiKind(kind) && kind != "office_text_template" && kind != "office_filter_rows"
+                && kind != "office_read_csv" && kind != "office_read_xlsx" && kind != "office_bitable_read") {
+                return "AI 节点上游仅支持读取、筛选、文本模板和已确认的 AI 节点";
+            }
+            reads.Append(node);
+            List<JsonValue> feeders = incoming[key];
+            for (int j = 0; j < feeders.Count; j++) {
+                links.Append(feeders[j]);
+                needed.Add(feeders[j].Str("fromNode", ""));
+            }
+        }
+        subset.Put("nodes", reads);
+        subset.Put("edges", links);
+        WorkflowRunner preview = OfficeWorkflowEngine.CreateRunner();
+        this.Register(preview);
+        preview.EnableCache = false;
+        List<WorkflowRunEvent> events = preview.RunJson(subset.ToJson(), null);
+        for (int i = 0; i < events.Count; i++) {
+            if (events[i].Error != "" && events[i].Error != null) { return events[i].Error; }
+        }
+        if (this.pending != null) { return "等待确认 AI 节点"; }
+        return WorkflowAiRunner.CheckOutputs(nodes, byId, incoming);
+    }
+}

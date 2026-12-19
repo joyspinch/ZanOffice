@@ -1,0 +1,119 @@
+using System;
+using Zan.Office.Core;
+using Zan.Office.Core.Commands;
+
+namespace Office.UI;
+
+// Recalculation writes both cached cells and spill ownership. Replay both together.
+internal class MacroRecalcCommand : DocumentCommand {
+    private List<MacroCacheWrite> writes;
+    private List<MacroSpillState> before;
+    private List<MacroSpillState> after;
+
+    public MacroRecalcCommand(Workbook book) : base("宏重算", -1) {
+        this.writes = new List<MacroCacheWrite>();
+        this.before = MacroRecalcCommand.CaptureSpills(book);
+        this.succeeded = true;
+    }
+
+    public void Write(Workbook book, int sheetId, int row, int col, CellValue value) {
+        Sheet sheet = book.GetSheet(sheetId);
+        if (sheet == null) { return; }
+        MacroCacheWrite change = new MacroCacheWrite();
+        change.sheetId = sheetId;
+        change.row = row;
+        change.col = col;
+        change.before = sheet.GetCellValue(row, col);
+        change.after = value;
+        change.formula = sheet.GetFormula(row, col);
+        this.writes.Add(change);
+        sheet.SetSpillChildValue(row, col, value);
+    }
+
+    public void Finish(Workbook book) {
+        this.after = MacroRecalcCommand.CaptureSpills(book);
+    }
+
+    public override bool Execute(Workbook book) {
+        if (this.after == null) { return this.FailWith("重算未完成"); }
+        for (int i = 0; i < this.writes.Count; i = i + 1) {
+            MacroCacheWrite change = this.writes[i];
+            Sheet sheet = book.GetSheet(change.sheetId);
+            if (sheet == null) { return this.FailWith("工作表已移除"); }
+            sheet.SetSpillChildValue(change.row, change.col, change.after);
+        }
+        MacroRecalcCommand.RestoreSpills(book, this.after);
+        this.succeeded = true;
+        return true;
+    }
+
+    public override void Undo(Workbook book) {
+        for (int i = this.writes.Count - 1; i >= 0; i = i - 1) {
+            MacroCacheWrite change = this.writes[i];
+            Sheet sheet = book.GetSheet(change.sheetId);
+            if (sheet == null) { continue; }
+            sheet.SetSpillChildValue(change.row, change.col, change.before);
+            if (change.before.kind == CellValueKind.Blank && change.formula != null) {
+                sheet.SetFormulaCore(change.row, change.col, change.formula);
+            }
+        }
+        MacroRecalcCommand.RestoreSpills(book, this.before);
+    }
+
+    private static List<MacroSpillState> CaptureSpills(Workbook book) {
+        List<MacroSpillState> states = new List<MacroSpillState>();
+        for (int i = 0; i < book.SheetCount; i = i + 1) {
+            Sheet sheet = book.SheetAt(i);
+            if (sheet == null) { continue; }
+            if (sheet.spillRanges.Count == 0 && sheet.spillOwners.Count == 0) { continue; }
+            MacroSpillState state = new MacroSpillState();
+            state.sheetId = sheet.id;
+            List<long> origins = sheet.spillRanges.Keys;
+            for (int j = 0; j < origins.Count; j = j + 1) {
+                long key = origins[j];
+                state.ranges.Add(key, sheet.spillRanges[key]);
+            }
+            List<long> children = sheet.spillOwners.Keys;
+            for (int j = 0; j < children.Count; j = j + 1) {
+                long key = children[j];
+                state.owners.Add(key, sheet.spillOwners[key]);
+            }
+            states.Add(state);
+        }
+        return states;
+    }
+
+    private static void RestoreSpills(Workbook book, List<MacroSpillState> states) {
+        for (int i = 0; i < book.SheetCount; i = i + 1) { book.SheetAt(i)?.ClearAllSpills(); }
+        for (int i = 0; i < states.Count; i = i + 1) {
+            MacroSpillState state = states[i];
+            Sheet sheet = book.GetSheet(state.sheetId);
+            if (sheet == null) { continue; }
+            List<long> origins = state.ranges.Keys;
+            for (int j = 0; j < origins.Count; j = j + 1) {
+                long key = origins[j];
+                sheet.spillRanges.Add(key, state.ranges[key]);
+            }
+            List<long> children = state.owners.Keys;
+            for (int j = 0; j < children.Count; j = j + 1) {
+                long key = children[j];
+                sheet.spillOwners.Add(key, state.owners[key]);
+            }
+        }
+    }
+}
+
+internal class MacroCacheWrite {
+    public int sheetId;
+    public int row;
+    public int col;
+    public CellValue before;
+    public CellValue after;
+    public string formula;
+}
+
+internal class MacroSpillState {
+    public int sheetId;
+    public Dictionary<long, RangeRef> ranges = new Dictionary<long, RangeRef>();
+    public Dictionary<long, long> owners = new Dictionary<long, long>();
+}

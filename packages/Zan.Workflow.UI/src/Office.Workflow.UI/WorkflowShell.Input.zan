@@ -1,0 +1,486 @@
+using System;
+using Zan.Gui;
+using Zan.Gui.Backend;
+using Zan.Gui.Workflow;
+using Office.UI;
+using Zan.Office.Workflow;
+
+namespace Office.Workflow.UI;
+
+// WorkflowShell 输入与命中分发层（工具栏、节点库搜索与拖拽投放、左右侧栏拖拽调宽、
+// 属性检视器与文件浏览、画布右键菜单、文件选择器与快捷键）。
+public partial class WorkflowShell {
+    public override Control HitTest(int x, int y, int pointerType) {
+        if (this.filePicker != null && this.filePicker.visible) {
+            Control fpHit = this.filePicker.HitTest(x, y, pointerType);
+            return fpHit != null ? fpHit : this;
+        }
+        if (this.ctxOpen || this.dragSplit != 0 || (this.dragCatalogIdx >= 0 && this.dragCatMoved)) {
+            return this;
+        }
+        App app = this.App;
+        int spHit = app != null ? app.Scale(4) : 4;
+        if (this.paletteW > 0 && Math.Abs(x - this.paletteW) <= spHit && y >= this.bodyTop && y < this.bodyTop + this.bodyH) {
+            return this;
+        }
+        if (this.inspectorW > 0 && app != null && app.canvas != null) {
+            int ix = app.canvas.Width() - this.inspectorW;
+            if (Math.Abs(x - ix) <= spHit && y >= this.bodyTop && y < this.bodyTop + this.bodyH) {
+                return this;
+            }
+        }
+        if (this.paletteW > 0 && this.searchInput != null
+            && x >= this.searchBoxX && x < this.searchBoxX + this.searchBoxW
+            && y >= this.searchBoxY && y < this.searchBoxY + this.searchBoxH) {
+            if (this.searchInput.GetText() != "" && x >= this.searchClearX) {
+                return this;
+            }
+            return this.searchInput;
+        }
+        if (this.editingParamKey != "" && this.paramInput != null) {
+            if (x >= this.paramInput.bx && x < this.paramInput.bx + this.paramInput.bw
+                && y >= this.paramInput.by && y < this.paramInput.by + this.paramInput.bh) {
+                return this.paramInput;
+            }
+        }
+        if (this.canvas != null && x >= this.canvasX && x < this.canvasX + this.canvasW
+            && y >= this.canvasY && y < this.canvasY + this.canvasH) {
+            return this.canvas;
+        }
+        return this;
+    }
+
+    public override Control FindInputFocus(App app) {
+        if (app == null) { return null; }
+        if (this.filePicker != null && this.filePicker.visible) {
+            return this.filePicker.nameInput;
+        }
+        if (this.searchInput != null && this.searchInput.IsFocused(app)) {
+            return this.searchInput;
+        }
+        if (this.editingParamKey != "" && this.paramInput != null && this.paramInput.IsFocused(app)) {
+            return this.paramInput;
+        }
+        if (this.canvas != null) { return this.canvas; }
+        return this;
+    }
+
+    public override bool ContainsInputControl(Control control) {
+        if (control == null) { return false; }
+        if (control == this || control == this.canvas || control == this.paramInput || control == this.searchInput) {
+            return true;
+        }
+        if (this.filePicker != null && this.filePicker.visible
+            && (control == this.filePicker || control == this.filePicker.nameInput)) {
+            return true;
+        }
+        return false;
+    }
+
+    public override void OnPointerMove(RoutedEventArgs e) {
+        if (e == null) { return; }
+        App app = this.App;
+        if (app == null || app.canvas == null) { return; }
+        int mx = e.x;
+        int my = e.y;
+        int W = app.canvas.Width();
+
+        // 1. 分隔线拖拽调宽
+        if (this.dragSplit != 0) {
+            int dxPx = mx - this.splitStartX;
+            int sc = app.Scale(100);
+            int dxDip = sc > 0 ? (dxPx * 100 / sc) : dxPx;
+            if (this.dragSplit == 1) {
+                int nextDip = this.splitStartDip + dxDip;
+                if (nextDip < 176) { nextDip = 176; }
+                if (nextDip > 360) { nextDip = 360; }
+                this.palettePrefDip = nextDip;
+            } else if (this.dragSplit == 2) {
+                int nextDip = this.splitStartDip - dxDip;
+                if (nextDip < 220) { nextDip = 220; }
+                if (nextDip > 420) { nextDip = 420; }
+                this.inspectorPrefDip = nextDip;
+            }
+            this.RequestShellRedraw();
+            e.Handle();
+            return;
+        }
+
+        // 2. 从节点库拖动卡片到画布
+        if (this.dragCatalogIdx >= 0) {
+            this.dragCatCurX = mx;
+            this.dragCatCurY = my;
+            if (!this.dragCatMoved && (Math.Abs(mx - this.dragCatStartX) > 6 || Math.Abs(my - this.dragCatStartY) > 6)) {
+                this.dragCatMoved = true;
+            }
+            this.RequestShellRedraw();
+            e.Handle();
+            return;
+        }
+
+        // 3. 右键菜单悬停
+        if (this.ctxOpen) {
+            int nextCtx = -1;
+            int pad = app.Scale(5);
+            int itemH = app.Scale(28);
+            if (mx >= this.ctxX && mx < this.ctxX + this.ctxW && my >= this.ctxY + pad && my < this.ctxY + this.ctxH - pad) {
+                int idx = (my - this.ctxY - pad) / itemH;
+                if (idx >= 0 && idx < this.ctxIds.Count) { nextCtx = idx; }
+            }
+            if (nextCtx != this.ctxHoverIdx) {
+                this.ctxHoverIdx = nextCtx;
+                this.RequestShellRedraw();
+            }
+            e.Handle();
+            return;
+        }
+
+        // 4. 常规悬停计算（工具栏、分隔线、节点库、属性栏）
+        int nextTool = -1;
+        if (my >= this.toolBtnY && my < this.toolBtnY + this.toolBtnH) {
+            for (int i = 0; i < this.toolBtnX.Count; i = i + 1) {
+                if (mx >= this.toolBtnX[i] && mx < this.toolBtnX[i] + this.toolBtnW[i]) {
+                    nextTool = i;
+                    break;
+                }
+            }
+        }
+
+        int spHit = app.Scale(4);
+        bool nextSplitL = this.paletteW > 0 && Math.Abs(mx - this.paletteW) <= spHit
+            && my >= this.bodyTop && my < this.bodyTop + this.bodyH;
+        bool nextSplitR = this.inspectorW > 0 && Math.Abs(mx - (W - this.inspectorW)) <= spHit
+            && my >= this.bodyTop && my < this.bodyTop + this.bodyH;
+
+        bool nextClr = this.paletteW > 0 && this.searchInput != null && this.searchInput.GetText() != ""
+            && mx >= this.searchClearX && mx < this.searchClearX + this.searchClearSz
+            && my >= this.searchClearY && my < this.searchClearY + this.searchClearSz;
+
+        int nextCat = -1;
+        if (this.paletteW > 0 && !nextSplitL && !nextClr && mx >= 0 && mx < this.paletteW) {
+            int listTop = this.searchBoxY + this.searchBoxH + app.Scale(8);
+            if (my >= listTop && my < this.bodyTop + this.bodyH) {
+                int cardH = app.Scale(48);
+                int gap = app.Scale(7);
+                int y = listTop - this.paletteScrollY;
+                for (int fi = 0; fi < this.filteredCatIdx.Count; fi = fi + 1) {
+                    if (my >= y && my < y + cardH) { nextCat = fi; break; }
+                    y = y + cardH + gap;
+                }
+            }
+        }
+
+        int nextInspBtn = -1;
+        int nextParam = -1;
+        int nextBrowse = -1;
+        if (this.inspectorW > 0 && !nextSplitR && mx >= W - this.inspectorW && my >= this.bodyTop && my < this.bodyTop + this.bodyH) {
+            if (this.inspDupBtnW > 0 && mx >= this.inspDupBtnX && mx < this.inspDupBtnX + this.inspDupBtnW
+                && my >= this.inspDupBtnY && my < this.inspDupBtnY + this.inspActBtnH) {
+                nextInspBtn = 0;
+            } else if (this.inspDelBtnW > 0 && mx >= this.inspDelBtnX && mx < this.inspDelBtnX + this.inspDelBtnW
+                && my >= this.inspDelBtnY && my < this.inspDelBtnY + this.inspActBtnH) {
+                nextInspBtn = 1;
+            } else {
+                for (int i = 0; i < this.inspParamKeys.Count; i = i + 1) {
+                    int boxY = this.inspRowY[i] + app.Scale(16);
+                    int boxH = app.Scale(26);
+                    if (my >= boxY && my < boxY + boxH) {
+                        if (i < this.inspBrowseW.Count && this.inspBrowseW[i] > 0
+                            && mx >= this.inspBrowseX[i] && mx < this.inspBrowseX[i] + this.inspBrowseW[i]) {
+                            nextBrowse = i;
+                        } else {
+                            nextParam = i;
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+
+        if (nextTool != this.hoverToolIdx || nextCat != this.hoverCatIdx
+            || nextInspBtn != this.hoverInspBtn || nextParam != this.hoverParamIdx
+            || nextBrowse != this.hoverBrowseIdx || nextClr != this.hoverSearchClear
+            || nextSplitL != this.hoverSplitLeft || nextSplitR != this.hoverSplitRight) {
+            this.hoverToolIdx = nextTool;
+            this.hoverCatIdx = nextCat;
+            this.hoverInspBtn = nextInspBtn;
+            this.hoverParamIdx = nextParam;
+            this.hoverBrowseIdx = nextBrowse;
+            this.hoverSearchClear = nextClr;
+            this.hoverSplitLeft = nextSplitL;
+            this.hoverSplitRight = nextSplitR;
+            this.RequestShellRedraw();
+        }
+    }
+
+    public override void OnPointerLeave(RoutedEventArgs e) {
+        if (this.hoverToolIdx >= 0 || this.hoverCatIdx >= 0 || this.hoverInspBtn >= 0
+            || this.hoverParamIdx >= 0 || this.hoverBrowseIdx >= 0 || this.hoverSearchClear
+            || this.hoverSplitLeft || this.hoverSplitRight) {
+            this.hoverToolIdx = -1;
+            this.hoverCatIdx = -1;
+            this.hoverInspBtn = -1;
+            this.hoverParamIdx = -1;
+            this.hoverBrowseIdx = -1;
+            this.hoverSearchClear = false;
+            this.hoverSplitLeft = false;
+            this.hoverSplitRight = false;
+            this.RequestShellRedraw();
+        }
+        base.OnPointerLeave(e);
+    }
+
+    public override void OnPointerDown(RoutedEventArgs e) {
+        base.OnPointerDown(e);
+        if (e == null) { return; }
+        App app = this.App;
+        if (app == null || app.canvas == null) { return; }
+
+        if (this.filePicker != null && this.filePicker.visible) {
+            this.filePicker.OnPointerDown(e);
+            return;
+        }
+
+        int mx = e.x;
+        int my = e.y;
+        int W = app.canvas.Width();
+
+        // 0. 右键上下文菜单命中或外部点击关闭
+        if (this.ctxOpen) {
+            int pad = app.Scale(5);
+            int itemH = app.Scale(28);
+            if (mx >= this.ctxX && mx < this.ctxX + this.ctxW && my >= this.ctxY + pad && my < this.ctxY + this.ctxH - pad) {
+                int idx = (my - this.ctxY - pad) / itemH;
+                if (idx >= 0 && idx < this.ctxIds.Count) {
+                    this.ExecuteContextCommand(this.ctxIds[idx]);
+                    e.Handle();
+                    return;
+                }
+            }
+            this.ctxOpen = false;
+            this.RequestShellRedraw();
+            e.Handle();
+            return;
+        }
+
+        // 0b. 左右分隔线拖拽（双击恢复默认宽度）
+        int spHit = app.Scale(4);
+        if (this.paletteW > 0 && Math.Abs(mx - this.paletteW) <= spHit && my >= this.bodyTop && my < this.bodyTop + this.bodyH) {
+            if (e.isDoubleClick) {
+                this.palettePrefDip = 228;
+            } else {
+                this.dragSplit = 1;
+                this.splitStartX = mx;
+                this.splitStartDip = this.palettePrefDip;
+                app.CapturePointer(this, true);
+            }
+            this.RequestShellRedraw();
+            e.Handle();
+            return;
+        }
+        if (this.inspectorW > 0 && Math.Abs(mx - (W - this.inspectorW)) <= spHit && my >= this.bodyTop && my < this.bodyTop + this.bodyH) {
+            if (e.isDoubleClick) {
+                this.inspectorPrefDip = 276;
+            } else {
+                this.dragSplit = 2;
+                this.splitStartX = mx;
+                this.splitStartDip = this.inspectorPrefDip;
+                app.CapturePointer(this, true);
+            }
+            this.RequestShellRedraw();
+            e.Handle();
+            return;
+        }
+
+        // 1. 顶部工具栏按钮（带按下视觉反馈）
+        if (my >= this.by && my < this.by + this.topBarH) {
+            for (int i = 0; i < this.toolCmds.Count; i = i + 1) {
+                int bx = this.toolBtnX[i];
+                int bw = this.toolBtnW[i];
+                if (mx >= bx && mx < bx + bw && my >= this.toolBtnY && my < this.toolBtnY + this.toolBtnH) {
+                    this.pressedToolIdx = i;
+                    this.RequestShellRedraw();
+                    this.DispatchToolbarCommand(this.toolCmds[i]);
+                    this.pressedToolIdx = -1;
+                    e.Handle();
+                    return;
+                }
+            }
+            return;
+        }
+
+        // 2. 左侧节点库：搜索清空按钮 或 启动拖拽/点击添加
+        if (this.paletteW > 0 && mx >= 0 && mx < this.paletteW && my >= this.bodyTop && my < this.bodyTop + this.bodyH) {
+            if (this.searchInput != null && this.searchInput.GetText() != ""
+                && mx >= this.searchClearX && mx < this.searchClearX + this.searchClearSz
+                && my >= this.searchClearY && my < this.searchClearY + this.searchClearSz) {
+                this.searchInput.SetText("");
+                this.paletteScrollY = 0;
+                this.RebuildFilteredCatalog();
+                this.RequestShellRedraw();
+                e.Handle();
+                return;
+            }
+            int listTop = this.searchBoxY + this.searchBoxH + app.Scale(8);
+            int cardH = app.Scale(48);
+            int gap = app.Scale(7);
+            int y = listTop - this.paletteScrollY;
+            for (int fi = 0; fi < this.filteredCatIdx.Count; fi = fi + 1) {
+                if (my >= y && my < y + cardH) {
+                    this.dragCatalogIdx = this.filteredCatIdx[fi];
+                    this.dragCatStartX = mx;
+                    this.dragCatStartY = my;
+                    this.dragCatCurX = mx;
+                    this.dragCatCurY = my;
+                    this.dragCatMoved = false;
+                    app.CapturePointer(this, true);
+                    e.Handle();
+                    return;
+                }
+                y = y + cardH + gap;
+            }
+            return;
+        }
+
+        // 3. 右侧属性检视器点击（复制 / 删除 / 浏览文件 / 编辑参数）
+        if (this.inspectorW > 0 && mx >= W - this.inspectorW && my >= this.bodyTop && my < this.bodyTop + this.bodyH) {
+            bool right = mx >= W - this.inspectorW + this.inspectorW / 2;
+            int relative = my - this.bodyTop;
+            if (relative < app.Scale(32) || this.showHistory) {
+                this.CommitParamEdit();
+                if (relative < app.Scale(32)) { this.showHistory = right; }
+                else if (relative >= app.Scale(40) && relative < app.Scale(68)) {
+                    if (right) { this.history.Clear(); }
+                    else if (this.aiRunner.ApprovedCount() > 0) { this.RevokeApprovals(); }
+                } else if (relative >= this.bodyH - app.Scale(28)) {
+                    int size = this.HistoryPageSize(app);
+                    this.history.Page(right ? size : -size);
+                }
+                this.RequestShellRedraw();
+                e.Handle();
+                return;
+            }
+            if (this.inspDupBtnW > 0 && mx >= this.inspDupBtnX && mx < this.inspDupBtnX + this.inspDupBtnW
+                && my >= this.inspDupBtnY && my < this.inspDupBtnY + this.inspActBtnH) {
+                this.CommitParamEdit();
+                this.canvas.DuplicateSelected();
+                this.toast.Show("已复制节点", OfficeToast.KindInfo, 1500L);
+                e.Handle();
+                return;
+            }
+            if (this.inspDelBtnW > 0 && mx >= this.inspDelBtnX && mx < this.inspDelBtnX + this.inspDelBtnW
+                && my >= this.inspDelBtnY && my < this.inspDelBtnY + this.inspActBtnH) {
+                this.CancelParamEdit();
+                this.canvas.DeleteSelection();
+                this.toast.Show("已删除节点", OfficeToast.KindInfo, 1500L);
+                e.Handle();
+                return;
+            }
+            string selId = this.canvas != null ? this.canvas.SelectedNodeId() : "";
+            if (selId != "") {
+                for (int i = 0; i < this.inspParamKeys.Count; i = i + 1) {
+                    int ry = this.inspRowY[i];
+                    if (my >= ry && my < ry + this.inspRowH) {
+                        if (i < this.inspBrowseW.Count && this.inspBrowseW[i] > 0
+                            && mx >= this.inspBrowseX[i] && mx < this.inspBrowseX[i] + this.inspBrowseW[i]) {
+                            this.BrowseParamFile(selId, this.inspParamKeys[i]);
+                            e.Handle();
+                            return;
+                        }
+                        this.CommitParamEdit();
+                        this.BeginParamEdit(selId, this.inspParamKeys[i]);
+                        e.Handle();
+                        return;
+                    }
+                }
+            }
+            this.CommitParamEdit();
+            return;
+        }
+
+        this.CommitParamEdit();
+    }
+
+    public override void OnPointerUp(RoutedEventArgs e) {
+        base.OnPointerUp(e);
+        App app = this.App;
+        if (this.dragSplit != 0) {
+            this.dragSplit = 0;
+            if (app != null && app.GetCapturedPointer() == this) { app.ReleasePointerCapture(); }
+            this.RequestShellRedraw();
+            if (e != null) { e.Handle(); }
+            return;
+        }
+        if (this.dragCatalogIdx >= 0) {
+            int rawIdx = this.dragCatalogIdx;
+            bool moved = this.dragCatMoved;
+            int dropX = e != null ? e.x : this.dragCatCurX;
+            int dropY = e != null ? e.y : this.dragCatCurY;
+            this.dragCatalogIdx = -1;
+            this.dragCatMoved = false;
+            if (app != null && app.GetCapturedPointer() == this) { app.ReleasePointerCapture(); }
+            if (rawIdx >= 0 && rawIdx < this.catalog.Count) {
+                if (!moved) {
+                    this.SpawnCatalogNode(this.catalog[rawIdx]);
+                } else if (this.canvas != null && dropX >= this.canvasX && dropX < this.canvasX + this.canvasW
+                    && dropY >= this.canvasY && dropY < this.canvasY + this.canvasH) {
+                    double wx = this.canvas.ScreenToWorldX(dropX) - 128.0;
+                    double wy = this.canvas.ScreenToWorldY(dropY) - 42.0;
+                    this.SpawnCatalogNodeAtWorld(this.catalog[rawIdx], wx, wy);
+                }
+            }
+            this.RequestShellRedraw();
+            if (e != null) { e.Handle(); }
+            return;
+        }
+    }
+
+    public override void OnWheel(RoutedEventArgs e) {
+        if (e == null) { return; }
+        App app = this.App;
+        if (app == null) { return; }
+        if (this.paletteW > 0 && e.x >= 0 && e.x < this.paletteW && e.y >= this.bodyTop && e.y < this.bodyTop + this.bodyH) {
+            int step = app.Scale(36);
+            this.paletteScrollY = this.paletteScrollY - (e.delta > 0 ? step : (0 - step));
+            int maxScroll = this.filteredCatIdx.Count * app.Scale(55) - this.bodyH + app.Scale(96);
+            if (maxScroll < 0) { maxScroll = 0; }
+            if (this.paletteScrollY < 0) { this.paletteScrollY = 0; }
+            if (this.paletteScrollY > maxScroll) { this.paletteScrollY = maxScroll; }
+            this.RequestShellRedraw();
+            e.Handle();
+            return;
+        }
+        base.OnWheel(e);
+    }
+
+    public override void OnKeyDown(RoutedEventArgs e) {
+        if (e == null || e.handled) { return; }
+        bool ctrl = Modifiers.HasCtrl(e.modifiers);
+        bool shift = Modifiers.HasShift(e.modifiers);
+        int kc = e.keyCode;
+        if (kc == 27 && this.ctxOpen) {
+            this.ctxOpen = false;
+            this.RequestShellRedraw();
+            e.Handle();
+            return;
+        }
+        if (kc == 116 || (ctrl && kc == 13)) { // F5 / Ctrl+Enter 运行
+            this.RunWorkflow();
+            e.Handle();
+            return;
+        }
+        if (ctrl && (kc == 83 || kc == 115)) { // Ctrl+S / Ctrl+Shift+S
+            this.SaveAction(shift);
+            e.Handle();
+            return;
+        }
+        if (ctrl && (kc == 79 || kc == 111)) { // Ctrl+O
+            this.OpenAction();
+            e.Handle();
+            return;
+        }
+        if (this.canvas != null) {
+            this.canvas.OnKeyDown(e);
+        }
+    }
+}

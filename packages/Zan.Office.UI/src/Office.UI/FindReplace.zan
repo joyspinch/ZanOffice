@@ -1,8 +1,9 @@
 using System;
 using System.Collections.Generic;
-using Office;
-using Office.Commands;
-using Office.Formula;
+using Zan.Office.Core;
+using Zan.Office.Core.Commands;
+using Zan.Office.Format;
+using Zan.Xlsx.Formula;
 
 namespace Office.UI;
 
@@ -33,24 +34,27 @@ public class FindQuery {
 // 公式口径命中 → 替换 "=原文" 后仍以 '=' 开头则更新公式文本（重算刷新缓存），
 // 否则整个内容变成普通输入（Office 替换可把公式改写为字面值）。
 public class FindReplace {
-    // 行主序收集 sheet 全部既有格（自包装 PackRC 键，升序）。keys 先 Clear。
+    // Keys 是字典内部表。只读时复用有序键，遇到逆序才复制并排序。
+    static List<int> OrderedKeys(List<int> keys) {
+        for (int i = 1; i < keys.Count; i++) {
+            if (keys[i] < keys[i - 1]) {
+                List<int> copy = keys.GetRange(0, keys.Count);
+                copy.Sort();
+                return copy;
+            }
+        }
+        return keys;
+    }
+
+    // 保留显式快照接口。查找和替换只遍历当前行，不创建整表坐标快照。
     public static void CollectCells(Sheet sheet, List<long> keys) {
         keys.Clear();
-        List<int> rowKeys = sheet.rows.Keys;
-        List<int> sortedRows = new List<int>();
-        for (int i = 0; i < rowKeys.Count; i = i + 1) { sortedRows.Add(rowKeys[i]); }
-        FindReplace.SortInts(sortedRows);
-        List<int> sortedCols = new List<int>();
-        for (int i = 0; i < sortedRows.Count; i = i + 1) {
-            Row row = sheet.GetRow(sortedRows[i]);
+        List<int> rows = OrderedKeys(sheet.rows.Keys);
+        for (int i = 0; i < rows.Count; i++) {
+            Row row = sheet.GetRow(rows[i]);
             if (row == null) { continue; }
-            List<int> colKeys = row.cells.Keys;
-            sortedCols.Clear();
-            for (int j = 0; j < colKeys.Count; j = j + 1) { sortedCols.Add(colKeys[j]); }
-            FindReplace.SortInts(sortedCols);
-            for (int j = 0; j < sortedCols.Count; j = j + 1) {
-                keys.Add(FindReplace.KeyOf(sortedRows[i], sortedCols[j]));
-            }
+            List<int> cols = OrderedKeys(row.cells.Keys);
+            for (int j = 0; j < cols.Count; j++) { keys.Add(KeyOf(rows[i], cols[j])); }
         }
     }
 
@@ -62,47 +66,54 @@ public class FindReplace {
     // 该格是否命中（wb 供值口径渲染 numberFormat）。
     public static bool Matches(Workbook wb, Sheet sheet, int row, int col, FindQuery q) {
         if (q == null || q.text == null || q.text == "") { return false; }
-        Cell cell = sheet.GetCell(row, col);
-        if (cell == null) { return false; }
-        if (cell.HasFormula && q.matchFormula) {
-            if (FindReplace.ContainsMatch("=" + cell.formula, q.text, q.matchCase)) {
-                return true;
-            }
-        }
-        return FindReplace.ContainsMatch(GridMetrics.CellDisplay(wb, sheet, row, col),
-            q.text, q.matchCase);
+        string upN = q.matchCase ? "" : q.text.ToUpper();
+        return MatchesCore(wb, sheet, sheet.GetCell(row, col), q, upN, null);
     }
 
-    // 从 (fromRow, fromCol) 之后行主序找下一个命中，找不到回绕（含起点本身）。
-    // 找到 true + outRow/outCol；全表无命中 false（out -1）。
+    static bool MatchesCore(Workbook wb, Sheet sheet, Cell cell, FindQuery q, string upNeedle, FormatCodeCache cache) {
+        if (cell == null) { return false; }
+        if (cell.HasFormula && q.matchFormula && ContainsMatchPre("=" + cell.formula, q.text, upNeedle, q.matchCase)) {
+            return true;
+        }
+        return ContainsMatchPre(GridMetrics.CellDisplayCached(wb, sheet, cell, cache), q.text, upNeedle, q.matchCase);
+    }
+
+    static int FindInRow(Workbook wb, Sheet sheet, Row row, int after, int through,
+        FindQuery q, string upNeedle, FormatCodeCache cache) {
+        if (row == null) { return -1; }
+        List<int> cols = OrderedKeys(row.cells.Keys);
+        for (int i = 0; i < cols.Count; i++) {
+            int col = cols[i];
+            if (col <= after) { continue; }
+            if (col > through) { break; }
+            if (MatchesCore(wb, sheet, row.GetCell(col), q, upNeedle, cache)) { return col; }
+        }
+        return -1;
+    }
+
+    // 从起点右侧开始，再按行主序回绕。起点自身是最后一个候选。
     public static bool FindNext(Workbook wb, Sheet sheet, FindQuery q,
         int fromRow, int fromCol, out int outRow, out int outCol) {
         outRow = -1;
         outCol = -1;
         if (sheet == null || q == null || q.text == null || q.text == "") { return false; }
-        List<long> keys = new List<long>();
-        FindReplace.CollectCells(sheet, keys);
-        if (keys.Count == 0) { return false; }
-        long start = FindReplace.KeyOf(fromRow, fromCol);
-        // 二分：第一个严格大于起点的下标。
-        int lo = 0;
-        int hi = keys.Count;
-        while (lo < hi) {
-            int mid = (lo + hi) / 2;
-            if (keys[mid] > start) { hi = mid; } else { lo = mid + 1; }
-        }
-        for (int pass = 0; pass < 2; pass = pass + 1) {
-            int begin = pass == 0 ? lo : 0;
-            int end = pass == 0 ? keys.Count : lo;
-            for (int i = begin; i < end; i = i + 1) {
-                int r = (int)(keys[i] / 16384L);
-                int c = (int)(keys[i] % 16384L);
-                if (FindReplace.Matches(wb, sheet, r, c, q)) {
-                    outRow = r;
-                    outCol = c;
-                    return true;
-                }
-            }
+        string upNeedle = q.matchCase ? "" : q.text.ToUpper();
+        FormatCodeCache cache = new FormatCodeCache();
+        Row start = sheet.GetRow(fromRow);
+        int last = Sheet.MaxCols - 1;
+        int hit = FindInRow(wb, sheet, start, fromCol, last, q, upNeedle, cache);
+        if (hit >= 0) { outRow = fromRow; outCol = hit; return true; }
+
+        List<int> rows = OrderedKeys(sheet.rows.Keys);
+        int split = 0;
+        while (split < rows.Count && rows[split] <= fromRow) { split++; }
+        for (int i = 0; i < rows.Count; i++) {
+            int index = split + i;
+            if (index >= rows.Count) { index -= rows.Count; }
+            int r = rows[index];
+            int through = r == fromRow ? fromCol : last;
+            hit = FindInRow(wb, sheet, sheet.GetRow(r), -1, through, q, upNeedle, cache);
+            if (hit >= 0) { outRow = r; outCol = hit; return true; }
         }
         return false;
     }
@@ -115,50 +126,68 @@ public class FindReplace {
         if (doc == null || q == null || q.text == null || q.text == "") { return -1; }
         Sheet sheet = doc.wb.GetSheet(sheetId);
         if (sheet == null) { return -1; }
-        List<long> keys = new List<long>();
-        FindReplace.CollectCells(sheet, keys);
+        FormatCodeCache cache = new FormatCodeCache();
         CompositeCommand comp = new CompositeCommand("全部替换");
         List<long> replacedKeys = new List<long>();
         bool touchesFormula = false;
-        for (int i = 0; i < keys.Count; i = i + 1) {
-            int r = (int)(keys[i] / 16384L);
-            int c = (int)(keys[i] % 16384L);
-            Cell cell = sheet.GetCell(r, c);
-            if (cell == null) { continue; }
-            // 公式口径优先：命中 "=原文" → 替换整条 "=" 前缀文本。
-            if (cell.HasFormula && q.matchFormula) {
-                string bar = "=" + cell.formula;
-                if (FindReplace.ContainsMatch(bar, q.text, q.matchCase)) {
-                    string replaced = FindReplace.ReplaceIn(bar, q, replacement);
-                    if (replaced == bar) { continue; }
-                    if (replaced.Length > 0 && replaced[0] == 61) {
-                        comp.Add(new SetCellFormulaCommand(sheetId, r, c, replaced.Substring(1)));
-                    } else {
-                        // "=..." 整体被换成非公式文本 → 落值清公式（Office 同向）。
-                        comp.Add(new SetCellFormulaCommand(sheetId, r, c, null));
-                        comp.Add(new SetCellValueCommand(sheetId, r, c,
-                            GridMetrics.ParseInput(replaced)));
+        string upNeedle = q.matchCase ? "" : q.text.ToUpper();
+        // 命令收集完才执行，遍历期间行列字典保持不变。
+        List<int> rows = OrderedKeys(sheet.rows.Keys);
+        for (int i = 0; i < rows.Count; i++) {
+            int r = rows[i];
+            Row row = sheet.GetRow(r);
+            if (row == null) { continue; }
+            List<int> cols = OrderedKeys(row.cells.Keys);
+            for (int j = 0; j < cols.Count; j++) {
+                int c = cols[j];
+                if (sheet.IsCellLocked(doc.wb, r, c)) { continue; }
+                Cell cell = row.GetCell(c);
+                if (cell == null) { continue; }
+                // 公式口径优先：命中 "=原文" → 替换整条 "=" 前缀文本；未命中公式时回落展示值（与 Matches/FindNext 同口径）。
+                if (cell.HasFormula && q.matchFormula) {
+                    string bar = "=" + cell.formula;
+                    if (FindReplace.ContainsMatchPre(bar, q.text, upNeedle, q.matchCase)) {
+                        string replaced = FindReplace.ReplaceInPre(bar, q, upNeedle, replacement);
+                        if (replaced == bar) { continue; }
+                        DataValidationRule dvF = sheet.FindValidation(r, c);
+                        if (dvF != null) {
+                            string dvErrF = "";
+                            if (!dvF.ValidateInput(sheet, replaced, out dvErrF)) { continue; }
+                        }
+                        if (replaced.Length > 0 && replaced[0] == 61) {
+                            comp.Add(new SetCellFormulaCommand(sheetId, r, c, replaced.Substring(1)));
+                        } else {
+                            // "=..." 整体被换成非公式文本 → 落值清公式（Office 同向）。
+                            comp.Add(new SetCellFormulaCommand(sheetId, r, c, null));
+                            comp.Add(new SetCellValueCommand(sheetId, r, c,
+                                GridMetrics.ParseInput(replaced)));
+                        }
+                        touchesFormula = true;
+                        replacedKeys.Add(KeyOf(r, c));
+                        continue;
                     }
-                    touchesFormula = true;
-                    replacedKeys.Add(keys[i]);
-                    continue;
                 }
+                // 值口径：展示文本替换 → 新内容按输入口径落格。
+                string disp = GridMetrics.CellDisplayCached(doc.wb, sheet, cell, cache);
+                string replacedV = FindReplace.ReplaceInPre(disp, q, upNeedle, replacement);
+                if (replacedV == disp) { continue; }
+                DataValidationRule dvV = sheet.FindValidation(r, c);
+                if (dvV != null) {
+                    string dvErrV = "";
+                    if (!dvV.ValidateInput(sheet, replacedV, out dvErrV)) { continue; }
+                }
+                if (cell.HasFormula) {
+                    comp.Add(new SetCellFormulaCommand(sheetId, r, c, null));
+                    touchesFormula = true;
+                }
+                if (replacedV == "") {
+                    comp.Add(new SetCellValueCommand(sheetId, r, c, CellValue.Blank()));
+                } else {
+                    comp.Add(new SetCellValueCommand(sheetId, r, c,
+                        GridMetrics.ParseInput(replacedV)));
+                }
+                replacedKeys.Add(KeyOf(r, c));
             }
-            // 值口径：展示文本替换 → 新内容按输入口径落格。
-            string disp = GridMetrics.CellDisplay(doc.wb, sheet, r, c);
-            string replacedV = FindReplace.ReplaceIn(disp, q, replacement);
-            if (replacedV == disp) { continue; }
-            if (cell.HasFormula) {
-                comp.Add(new SetCellFormulaCommand(sheetId, r, c, null));
-                touchesFormula = true;
-            }
-            if (replacedV == "") {
-                comp.Add(new SetCellValueCommand(sheetId, r, c, CellValue.Blank()));
-            } else {
-                comp.Add(new SetCellValueCommand(sheetId, r, c,
-                    GridMetrics.ParseInput(replacedV)));
-            }
-            replacedKeys.Add(keys[i]);
         }
         if (replacedKeys.Count == 0) { return 0; }
         if (!doc.history.Execute(doc.wb, comp)) { return -1; }
@@ -176,8 +205,13 @@ public class FindReplace {
     public static bool ContainsMatch(string haystack, string needle, bool matchCase) {
         if (haystack == null || needle == null || needle == "") { return false; }
         if (matchCase) { return haystack.IndexOf(needle) >= 0; }
+        return FindReplace.ContainsMatchPre(haystack, needle, needle.ToUpper(), false);
+    }
+
+    internal static bool ContainsMatchPre(string haystack, string needle, string upN, bool matchCase) {
+        if (haystack == null || needle == null || needle == "") { return false; }
+        if (matchCase) { return haystack.IndexOf(needle) >= 0; }
         string upH = haystack.ToUpper();
-        string upN = needle.ToUpper();
         if (upH.Length != haystack.Length || upN.Length != needle.Length) {
             return haystack.IndexOf(needle) >= 0;
         }
@@ -187,40 +221,33 @@ public class FindReplace {
     // 全部出现替换（大小写语义同 ContainsMatch；返回原串当 needle 空）。
     public static string ReplaceIn(string haystack, FindQuery q, string replacement) {
         if (haystack == null) { return null; }
+        if (q == null || q.text == null || q.text == "") { return haystack; }
+        string upN = q.matchCase ? "" : q.text.ToUpper();
+        return FindReplace.ReplaceInPre(haystack, q, upN, replacement);
+    }
+
+    static string ReplaceInPre(string haystack, FindQuery q, string upN, string replacement) {
+        if (haystack == null) { return null; }
         string rep = replacement == null ? "" : replacement;
         if (q.text == null || q.text == "") { return haystack; }
         bool useUpper = false;
         string upH = "";
-        string upN = "";
         if (!q.matchCase) {
             upH = haystack.ToUpper();
-            upN = q.text.ToUpper();
             useUpper = upH.Length == haystack.Length && upN.Length == q.text.Length;
         }
+        int at = useUpper ? upH.IndexOf(upN, 0) : haystack.IndexOf(q.text, 0);
+        if (at < 0) { return haystack; }
         StringBuilder sb = new StringBuilder();
         int i = 0;
-        while (true) {
-            int at = useUpper ? upH.IndexOf(upN, i) : haystack.IndexOf(q.text, i);
-            if (at < 0) { sb.Append(haystack.Substring(i)); break; }
+        while (at >= 0) {
             sb.Append(haystack.Substring(i, at - i));
             sb.Append(rep);
             i = at + q.text.Length;
+            at = useUpper ? upH.IndexOf(upN, i) : haystack.IndexOf(q.text, i);
         }
+        sb.Append(haystack.Substring(i));
         return sb.ToString();
-    }
-
-    // 插入排序（List<T> 无 Sort；行/列键量级小，与 XlsxWriter.SortInts 同形——
-    // 本类自持一份避免 UI 层反向依赖 writer 工具件）。
-    static void SortInts(List<int> a) {
-        for (int i = 1; i < a.Count; i = i + 1) {
-            int v = a[i];
-            int j = i - 1;
-            while (j >= 0 && a[j] > v) {
-                a[j + 1] = a[j];
-                j = j - 1;
-            }
-            a[j + 1] = v;
-        }
     }
 }
 
@@ -333,6 +360,10 @@ public class SheetSort {
     public static bool CanSort(Sheet sheet, RangeRef rangeIn, bool hasHeader, out string err) {
         err = "";
         if (sheet == null) { err = "表不存在"; return false; }
+        if (sheet.protection != null && sheet.protection.enabled) {
+            err = "工作表受保护，无法排序";
+            return false;
+        }
         RangeRef range = rangeIn.Normalized();
         int startRow = hasHeader ? range.minRow + 1 : range.minRow;
         if (range.maxRow - startRow + 1 < 2) {
@@ -343,11 +374,16 @@ public class SheetSort {
             err = "排序区域过大（上限 65536 格）";
             return false;
         }
-        for (int r = range.minRow; r <= range.maxRow; r = r + 1) {
+        int checkStart = hasHeader ? (range.minRow + 1) : range.minRow;
+        for (int r = checkStart; r <= range.maxRow; r = r + 1) {
             for (int c = range.minCol; c <= range.maxCol; c = c + 1) {
-                Cell cell = sheet.GetCell(r, c);
-                if (cell != null && cell.HasFormula) {
-                    err = "排序范围含公式，暂不支持重排";
+                if (sheet.IsSpillChild(r, c)) {
+                    err = "排序范围含动态数组溢出单元格，暂不支持部分重排";
+                    return false;
+                }
+                RangeRef sp = RangeRef.Cell(0, 0);
+                if (sheet.TryGetSpillRange(r, c, out sp) && (sp.RowCount() > 1 || sp.ColCount() > 1)) {
+                    err = "排序范围含多格动态数组溢出公式，暂不支持重排";
                     return false;
                 }
             }
@@ -363,8 +399,8 @@ public class SheetSort {
         return 4;
     }
 
-    // Excel 排序比较：数字 < 文本 < 布尔 < 错误；空白在升序与降序中均置底。
-    public static int CompareValues(CellValue a, CellValue b, bool ascending) {
+        // Excel 排序比较：数字 < 文本 < 布尔 < 错误；空白在升序与降序中均置底。
+    static int CompareValuesFast(CellValue a, string aLower, CellValue b, string bLower, bool ascending) {
         bool aBlank = a == null || a.IsBlank();
         bool bBlank = b == null || b.IsBlank();
         if (aBlank && bBlank) { return 0; }
@@ -380,7 +416,7 @@ public class SheetSort {
         } else if (ra == 1) {
             string sa = a.text == null ? "" : a.text;
             string sb = b.text == null ? "" : b.text;
-            cmp = FormulaEval.StrCompare(sa.ToLower(), sb.ToLower());
+            cmp = FormulaEval.StrCompare(aLower, bLower);
             if (cmp == 0) { cmp = FormulaEval.StrCompare(sa, sb); }
         } else if (ra == 2) {
             if (a.flag != b.flag) { cmp = a.flag ? 1 : (0 - 1); }
@@ -389,6 +425,12 @@ public class SheetSort {
                 CellErrorText.Display(a.error), CellErrorText.Display(b.error));
         }
         return ascending ? cmp : (0 - cmp);
+    }
+
+    public static int CompareValues(CellValue a, CellValue b, bool ascending) {
+        string aLower = (a != null && a.kind == CellValueKind.Text && a.text != null) ? a.text.ToLower() : "";
+        string bLower = (b != null && b.kind == CellValueKind.Text && b.text != null) ? b.text.ToLower() : "";
+        return SheetSort.CompareValuesFast(a, aLower, b, bLower, ascending);
     }
 
     static bool ValuesEqual(CellValue a, CellValue b) {
@@ -421,10 +463,12 @@ public class SheetSort {
         int n = range.maxRow - dataStart + 1;
         int cols = range.ColCount();
 
-        // 抓取数据行原序与全格快照（值 + 样式 id）。
+        // 抓取数据行原序与全格快照（值 + 公式 + 样式 id）。
         int[] order = new int[n];
         List<CellValue> keyVals = new List<CellValue>();
         List<CellValue> snapVals = new List<CellValue>();
+        List<bool> snapHasFormula = new List<bool>();
+        List<string> snapFormulas = new List<string>();
         List<int> snapStyles = new List<int>();
         for (int i = 0; i < n; i = i + 1) {
             int r = dataStart + i;
@@ -433,21 +477,61 @@ public class SheetSort {
             for (int c = range.minCol; c <= range.maxCol; c = c + 1) {
                 snapVals.Add(sheet.GetCellValue(r, c));
                 Cell cell = sheet.GetCell(r, c);
+                bool hasF = cell != null && cell.HasFormula;
+                snapHasFormula.Add(hasF);
+                snapFormulas.Add(hasF ? (cell.formula == null ? "" : cell.formula) : "");
                 snapStyles.Add(cell != null ? cell.styleId : 0);
             }
         }
 
-        // 稳定插入排序（相等键不交换，保持原相对顺序）。
-        for (int i = 1; i < n; i = i + 1) {
-            int curIdx = order[i];
-            CellValue curVal = keyVals[curIdx];
-            int j = i - 1;
-            while (j >= 0 && SheetSort.CompareValues(
-                keyVals[order[j]], curVal, spec.ascending) > 0) {
-                order[j + 1] = order[j];
-                j = j - 1;
+        // 预计算文本小写键 + 自底向上迭代稳定归并排序 O(N log N)（相等键保原序，零递归风险）。
+        string[] keyLower = new string[n];
+        for (int i = 0; i < n; i = i + 1) {
+            CellValue kv = keyVals[i];
+            keyLower[i] = (kv != null && kv.kind == CellValueKind.Text && kv.text != null)
+                ? kv.text.ToLower() : "";
+        }
+        int[] aux = new int[n];
+        int width = 1;
+        while (width < n) {
+            int left = 0;
+            while (left < n) {
+                int mid = left + width;
+                if (mid > n) { mid = n; }
+                int right = left + width * 2;
+                if (right > n) { right = n; }
+                int li = left;
+                int ri = mid;
+                int k = left;
+                while (li < mid && ri < right) {
+                    int liIdx = order[li];
+                    int riIdx = order[ri];
+                    if (SheetSort.CompareValuesFast(
+                        keyVals[liIdx], keyLower[liIdx], keyVals[riIdx], keyLower[riIdx], spec.ascending) <= 0) {
+                        aux[k] = liIdx;
+                        li = li + 1;
+                    } else {
+                        aux[k] = riIdx;
+                        ri = ri + 1;
+                    }
+                    k = k + 1;
+                }
+                while (li < mid) {
+                    aux[k] = order[li];
+                    li = li + 1;
+                    k = k + 1;
+                }
+                while (ri < right) {
+                    aux[k] = order[ri];
+                    ri = ri + 1;
+                    k = k + 1;
+                }
+                for (int m = left; m < right; m = m + 1) {
+                    order[m] = aux[m];
+                }
+                left = right;
             }
-            order[j + 1] = curIdx;
+            width = width * 2;
         }
 
         bool anyMoved = false;
@@ -462,16 +546,41 @@ public class SheetSort {
             int srcIdx = order[i];
             if (srcIdx == i) { continue; }
             int dstRow = dataStart + i;
+            int srcRow = dataStart + srcIdx;
+            int dRow = dstRow - srcRow;
             for (int ci = 0; ci < cols; ci = ci + 1) {
                 int c = range.minCol + ci;
-                CellValue newV = snapVals[srcIdx * cols + ci];
-                CellValue oldV = snapVals[i * cols + ci];
-                if (!SheetSort.ValuesEqual(oldV, newV)) {
-                    comp.Add(new SetCellValueCommand(sheetId, dstRow, c, newV));
-                    emitted = emitted + 1;
+                int sFlat = srcIdx * cols + ci;
+                int oFlat = i * cols + ci;
+                CellValue newV = snapVals[sFlat];
+                CellValue oldV = snapVals[oFlat];
+                bool srcHasF = snapHasFormula[sFlat];
+                bool oldHasF = snapHasFormula[oFlat];
+                string srcF = snapFormulas[sFlat];
+                string oldF = snapFormulas[oFlat];
+                if (srcHasF) {
+                    string shiftedF = FormulaShift.Shift(srcF, srcRow, c, dRow, 0);
+                    if (shiftedF == null) { shiftedF = srcF; }
+                    if (!oldHasF || oldF != shiftedF) {
+                        comp.Add(new SetCellFormulaCommand(sheetId, dstRow, c, shiftedF));
+                        emitted = emitted + 1;
+                    }
+                    if (!SheetSort.ValuesEqual(oldV, newV)) {
+                        comp.Add(new SetCellValueCommand(sheetId, dstRow, c, newV));
+                        emitted = emitted + 1;
+                    }
+                } else {
+                    if (oldHasF) {
+                        comp.Add(new SetCellFormulaCommand(sheetId, dstRow, c, null));
+                        emitted = emitted + 1;
+                    }
+                    if (!SheetSort.ValuesEqual(oldV, newV)) {
+                        comp.Add(new SetCellValueCommand(sheetId, dstRow, c, newV));
+                        emitted = emitted + 1;
+                    }
                 }
-                int newS = snapStyles[srcIdx * cols + ci];
-                int oldS = snapStyles[i * cols + ci];
+                int newS = snapStyles[sFlat];
+                int oldS = snapStyles[oFlat];
                 if (oldS != newS) {
                     comp.Add(new SetCellStyleCommand(sheetId, RangeRef.Cell(dstRow, c), newS));
                     emitted = emitted + 1;
@@ -483,6 +592,7 @@ public class SheetSort {
             err = "排序命令执行失败";
             return false;
         }
+        doc.engine.RebuildGraph();
         doc.engine.RecalculateAll();
         return true;
     }
@@ -558,7 +668,11 @@ public class SheetFilterState {
     }
 
     public static string DisplayForFilter(Workbook wb, Sheet sheet, int row, int col) {
-        string s = GridMetrics.CellDisplay(wb, sheet, row, col);
+        return DisplayForFilter(wb, sheet, row, col, null);
+    }
+
+    static string DisplayForFilter(Workbook wb, Sheet sheet, int row, int col, FormatCodeCache cache) {
+        string s = GridMetrics.CellDisplayCached(wb, sheet, sheet.GetCell(row, col), cache);
         if (s == null || s == "") { return SheetFilterState.BlankLabel; }
         return s;
     }
@@ -567,33 +681,34 @@ public class SheetFilterState {
     public List<string> UniqueValues(Workbook wb, Sheet sheet, int col) {
         List<string> vals = new List<string>();
         if (!this.active || sheet == null) { return vals; }
-        Dictionary<string, bool> seen = new Dictionary<string, bool>();
+        FormatCodeCache cache = new FormatCodeCache();
+        Dictionary<string, string> lower = new Dictionary<string, string>();
         bool hasBlank = false;
-        for (int r = this.range.minRow + 1; r <= this.range.maxRow; r = r + 1) {
-            string d = SheetFilterState.DisplayForFilter(wb, sheet, r, col);
-            if (d == SheetFilterState.BlankLabel) { hasBlank = true; continue; }
-            if (!seen.ContainsKey(d)) {
-                seen.Add(d, true);
+        for (int r = this.range.minRow + 1; r <= this.range.maxRow; r++) {
+            string d = DisplayForFilter(wb, sheet, r, col, cache);
+            if (d == BlankLabel) { hasBlank = true; continue; }
+            if (!lower.ContainsKey(d)) {
+                lower.Add(d, d.ToLower());
                 vals.Add(d);
             }
         }
-        for (int i = 1; i < vals.Count; i = i + 1) {
-            string cur = vals[i];
-            int j = i - 1;
-            while (j >= 0 && SheetFilterState.CompareLabel(vals[j], cur) > 0) {
-                vals[j + 1] = vals[j];
-                j = j - 1;
-            }
-            vals[j + 1] = cur;
-        }
-        if (hasBlank) { vals.Add(SheetFilterState.BlankLabel); }
+        Comparison<string> compare = (string a, string b) => {
+            int order = FormulaEval.StrCompare(lower[a], lower[b]);
+            if (order != 0) { return order; }
+            return FormulaEval.StrCompare(a, b);
+        };
+        vals.Sort(compare);
+        if (hasBlank) { vals.Add(BlankLabel); }
         return vals;
     }
 
-    static int CompareLabel(string a, string b) {
-        int c = FormulaEval.StrCompare(a.ToLower(), b.ToLower());
-        if (c != 0) { return c; }
-        return FormulaEval.StrCompare(a, b);
+    // null 表示不限制，空集合表示全部取消勾选。对话框和筛选共用这一语义。
+    public Dictionary<string, bool> AllowedSet(int col) {
+        List<string> allowed = null;
+        if (!this.colAllowed.TryGetValue(col, out allowed) || allowed == null) { return null; }
+        Dictionary<string, bool> result = new Dictionary<string, bool>();
+        for (int i = 0; i < allowed.Count; i++) { result[allowed[i]] = true; }
+        return result;
     }
 
     public void SetColFilter(Workbook wb, Sheet sheet, int col, string searchSub,
@@ -630,32 +745,22 @@ public class SheetFilterState {
         this.hiddenRows.Clear();
         if (!this.active || sheet == null || wb == null) { return; }
         if (!this.HasAnyCondition()) { return; }
-        for (int r = this.range.minRow + 1; r <= this.range.maxRow; r = r + 1) {
-            if (!this.RowMatches(wb, sheet, r)) {
-                this.hiddenRows[r] = true;
-            }
-        }
-    }
-
-    bool RowMatches(Workbook wb, Sheet sheet, int row) {
-        for (int c = this.range.minCol; c <= this.range.maxCol; c = c + 1) {
+        // 条件按列编译一次，只对仍可见的数据行计算展示值。
+        FormatCodeCache cache = new FormatCodeCache();
+        for (int c = this.range.minCol; c <= this.range.maxCol; c++) {
             string q = null;
             bool hasQ = this.colSearch.TryGetValue(c, out q) && q != null && q != "";
-            List<string> allowed = null;
-            bool hasA = this.colAllowed.TryGetValue(c, out allowed) && allowed != null;
-            if (!hasQ && !hasA) { continue; }
-            string disp = SheetFilterState.DisplayForFilter(wb, sheet, row, c);
-            if (hasQ && !FindReplace.ContainsMatch(disp, q, false)) {
-                return false;
-            }
-            if (hasA) {
-                bool ok = false;
-                for (int i = 0; i < allowed.Count; i = i + 1) {
-                    if (allowed[i] == disp) { ok = true; break; }
+            Dictionary<string, bool> allowed = this.AllowedSet(c);
+            if (!hasQ && allowed == null) { continue; }
+            string upper = hasQ ? q.ToUpper() : "";
+            for (int r = this.range.minRow + 1; r <= this.range.maxRow; r++) {
+                if (this.hiddenRows.ContainsKey(r)) { continue; }
+                string disp = DisplayForFilter(wb, sheet, r, c, cache);
+                if ((allowed != null && !allowed.ContainsKey(disp)) ||
+                    (hasQ && !FindReplace.ContainsMatchPre(disp, q, upper, false))) {
+                    this.hiddenRows[r] = true;
                 }
-                if (!ok) { return false; }
             }
         }
-        return true;
     }
 }

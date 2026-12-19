@@ -1,0 +1,783 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using Zan.Net.Http;
+using Zan.Net.Http.Client;
+using System.Text;
+using System.Threading;
+using Zan.AppUpdate;
+
+namespace Office.App;
+
+// ---- Wave 10H：应用版本信息 / Zan.AppUpdate 检查更新与热替换 / 运行时诊断 ----
+
+public static class OfficeBuildInfo {
+    public const string AppName = "Zan Office";
+    public const string AppVersion = "1.0.0";
+    public const string ReleaseChannel = "stable";
+
+    public static string OsName() {
+        #if WINDOWS
+        return "Windows";
+        #elif MACOS
+        return "macOS";
+        #else
+        return "Linux";
+        #endif
+    }
+
+    public static string ExePath() {
+        try {
+            string p = Environment.ProcessPath;
+            return p == null ? "" : p.Replace("\\", "/");
+        } catch (Exception ex) {
+            return "";
+        }
+    }
+
+    public static string ExeDir() {
+        string p = OfficeBuildInfo.ExePath();
+        if (p == "") { return "."; }
+        string d = Path.GetDirectoryName(p);
+        return (d == null || d == "") ? "." : d.Replace("\\", "/");
+    }
+}
+
+public class UpdateCheckResult {
+    public bool ok;
+    public bool hasUpdate;
+    public bool signatureVerified;
+    public string currentVersion;
+    public string remoteVersion;
+    public string releaseDate;
+    public string changelog;
+    public string packageUrl;
+    public long packageSize;
+    public string manifestSource;
+    public string errorMessage;
+    public UpdateManifest manifest;
+
+    public UpdateCheckResult() {
+        this.ok = false;
+        this.hasUpdate = false;
+        this.signatureVerified = false;
+        this.currentVersion = OfficeBuildInfo.AppVersion;
+        this.remoteVersion = "";
+        this.releaseDate = "";
+        this.changelog = "";
+        this.packageUrl = "";
+        this.packageSize = 0L;
+        this.manifestSource = "";
+        this.errorMessage = "";
+        this.manifest = null;
+    }
+}
+
+public class HttpFetchJob {
+    public Mutex gate;
+    public bool done;
+    public bool ok;
+    public string textBody;
+    public string err;
+
+    public HttpFetchJob() {
+        this.gate = new Mutex();
+        this.done = false;
+        this.ok = false;
+        this.textBody = "";
+        this.err = "";
+    }
+
+    private static void SafeCloseClient(HttpClient cli) {
+        if (cli == null) { return; }
+        try { cli.Close(); } catch (Exception exC) { }
+    }
+
+    public async void RunGetText(bool useTls, string host, int port, string reqPath) {
+        bool succ = false;
+        string body = "";
+        string errMsg = "";
+        HttpClient cli = null;
+        try {
+            cli = useTls ? HttpClient.CreateHttps(host, port) : new HttpClient(host, port);
+            cli.SetTimeout(12000);
+            HttpResponse resp = await cli.SendAsync("GET", reqPath, "");
+            if (resp != null && resp.statusCode >= 200 && resp.statusCode < 300) {
+                body = resp.body == null ? "" : resp.body;
+                succ = true;
+            } else {
+                int code = resp != null ? resp.statusCode : 0;
+                errMsg = "HTTP 状态异常: " + code.ToString();
+            }
+        } catch (Exception ex) {
+            errMsg = "网络请求失败: " + ex.Message;
+        } finally {
+            SafeCloseClient(cli);
+        }
+        this.gate.WaitOne();
+        this.ok = succ;
+        this.textBody = body;
+        this.err = errMsg;
+        this.done = true;
+        this.gate.ReleaseMutex();
+    }
+
+    public async void RunDownloadFile(bool useTls, string host, int port, string reqPath, string destPath) {
+        bool succ = false;
+        string errMsg = "";
+        HttpClient cli = null;
+        try {
+            cli = useTls ? HttpClient.CreateHttps(host, port) : new HttpClient(host, port);
+            cli.SetTimeout(30000);
+            int n = await cli.DownloadRangeToFileAsync(reqPath, destPath, "");
+            if (n > 0) {
+                succ = true;
+            } else {
+                string dlErr = cli.LastDownloadError();
+                errMsg = (dlErr != null && dlErr != "") ? ("下载失败: " + dlErr) : "下载返回空内容";
+            }
+        } catch (Exception ex) {
+            errMsg = "下载异常: " + ex.Message;
+        } finally {
+            SafeCloseClient(cli);
+        }
+        this.gate.WaitOne();
+        this.ok = succ;
+        this.err = errMsg;
+        this.done = true;
+        this.gate.ReleaseMutex();
+    }
+
+    public bool WaitDone(int timeoutMs) {
+        int waited = 0;
+        while (waited < timeoutMs) {
+            this.gate.WaitOne();
+            bool d = this.done;
+            this.gate.ReleaseMutex();
+            if (d) { return true; }
+            Thread.Sleep(15);
+            waited = waited + 15;
+        }
+        this.gate.WaitOne();
+        bool fin = this.done;
+        this.gate.ReleaseMutex();
+        return fin;
+    }
+}
+
+public static class OfficeUpdateService {
+    static bool signerConfigured = false;
+    static string signerSourceDesc = "未配置公钥";
+
+    public static bool HasTrustedSigner() {
+        return OfficeUpdateService.signerConfigured;
+    }
+
+    public static string TrustedSignerInfo() {
+        return OfficeUpdateService.signerSourceDesc;
+    }
+
+    public static bool SetTrustedSigner(string modulusHex, string expHex, string sourceDesc) {
+        AppUpdater.SetTrustedSigner(modulusHex, expHex);
+        if (AppUpdater.IsHex(modulusHex, 512, 1024)) {
+            OfficeUpdateService.signerConfigured = true;
+            OfficeUpdateService.signerSourceDesc = (sourceDesc != null && sourceDesc != "") ? sourceDesc : "内存配置公钥";
+            return true;
+        }
+        OfficeUpdateService.signerConfigured = false;
+        OfficeUpdateService.signerSourceDesc = "公钥配置无效（已fail-closed清空）";
+        return false;
+    }
+
+    static string SafeReadKeyFile(string path) {
+        if (path == null || path == "" || !File.Exists(path)) { return ""; }
+        try {
+            long sz = File.GetSize64(path);
+            if (sz <= 0L || sz > 65536L) { return ""; }
+            return File.ReadAllText(path);
+        } catch (Exception) {
+            return "";
+        }
+    }
+
+    public static bool ConfigureTrustedSignerLocalOnly(string appDir) {
+        string dir = (appDir != null && appDir != "") ? appDir : OfficeBuildInfo.ExeDir();
+        string localPem = dir + "/update_pubkey.pem";
+        string raw3 = OfficeUpdateService.SafeReadKeyFile(localPem);
+        if (raw3 != "" && AppUpdater.SetTrustedSignerPemBundle(raw3)) {
+            OfficeUpdateService.signerConfigured = true;
+            OfficeUpdateService.signerSourceDesc = "本地公钥: " + localPem;
+            return true;
+        }
+        string localKeys = dir + "/update_keys.txt";
+        string raw4 = OfficeUpdateService.SafeReadKeyFile(localKeys).Replace("\r\n", "\n").Trim();
+        if (raw4 != "" && AppUpdater.SetTrustedSigners(raw4)) {
+            OfficeUpdateService.signerConfigured = true;
+            OfficeUpdateService.signerSourceDesc = "本地密钥集: " + localKeys;
+            return true;
+        }
+        string localPub = dir + "/trusted_signer.pub";
+        string raw5 = OfficeUpdateService.SafeReadKeyFile(localPub).Replace("\r\n", "\n").Trim();
+        if (raw5 != "" && AppUpdater.SetTrustedSigners(raw5)) {
+            OfficeUpdateService.signerConfigured = true;
+            OfficeUpdateService.signerSourceDesc = "本地公钥: " + localPub;
+            return true;
+        }
+        return false;
+    }
+
+    public static bool ConfigureTrustedSignerFromEnvOrLocal(string appDir) {
+        // 信任根安全原则：已安装目录自带的公钥优先级严格高于环境变量，防止子进程环境变量劫持信任锚。
+        if (OfficeUpdateService.ConfigureTrustedSignerLocalOnly(appDir)) {
+            return true;
+        }
+        string keysetEnv = Environment.GetEnvironmentVariable("ZAN_UPDATE_PUBLIC_KEYSET_FILE");
+        string raw = OfficeUpdateService.SafeReadKeyFile(keysetEnv);
+        if (raw != "" && (AppUpdater.SetTrustedSignerPemBundle(raw) || AppUpdater.SetTrustedSigners(raw))) {
+            OfficeUpdateService.signerConfigured = true;
+            OfficeUpdateService.signerSourceDesc = "ENV keyset: " + keysetEnv;
+            return true;
+        }
+        string keyFileEnv = Environment.GetEnvironmentVariable("ZAN_UPDATE_PUBLIC_KEY_FILE");
+        string raw2 = OfficeUpdateService.SafeReadKeyFile(keyFileEnv);
+        if (raw2 != "" && (AppUpdater.SetTrustedSignerPemBundle(raw2) || AppUpdater.SetTrustedSigners(raw2))) {
+            OfficeUpdateService.signerConfigured = true;
+            OfficeUpdateService.signerSourceDesc = "ENV pubkey: " + keyFileEnv;
+            return true;
+        }
+        OfficeUpdateService.signerConfigured = false;
+        OfficeUpdateService.signerSourceDesc = "未配置可信更新公钥";
+        return false;
+    }
+
+    static bool TryParseStrictPort(string s, out int port) {
+        port = 0;
+        if (s == null || s.Length == 0 || s.Length > 5) { return false; }
+        long acc = 0L;
+        for (int i = 0; i < s.Length; i = i + 1) {
+            int ch = s[i] & 255;
+            if (ch < 48 || ch > 57) { return false; }
+            acc = acc * 10L + (long)(ch - 48);
+            if (acc > 65535L) { return false; }
+        }
+        if (acc <= 0L || acc > 65535L) { return false; }
+        port = (int)acc;
+        return true;
+    }
+
+    static string StripFileUriPrefix(string s) {
+        if (s == null) { return ""; }
+        if (s.StartsWith("file:///")) {
+            string after = s.Substring(8);
+            // Windows 驱动器路径 file:///C:/... 剥离第 3 个斜杠；POSIX file:///opt/... 保留根斜杠
+            if (after.Length >= 2 && (after[1] & 255) == 58) { return after; }
+            return "/" + after;
+        }
+        if (s.StartsWith("file://")) { return s.Substring(7); }
+        return s;
+    }
+
+    public static bool ParseHttpUrl(string url, out bool useTls, out string host, out int port, out string reqPath) {
+        useTls = false;
+        host = "";
+        port = 80;
+        reqPath = "/";
+        if (url == null) { return false; }
+        string u = url.Trim();
+        int hashPos = u.IndexOf("#");
+        if (hashPos >= 0) { u = u.Substring(0, hashPos); }
+        string rest = "";
+        if (u.StartsWith("https://")) {
+            useTls = true;
+            port = 443;
+            rest = u.Substring(8);
+        } else if (u.StartsWith("http://")) {
+            useTls = false;
+            port = 80;
+            rest = u.Substring(7);
+        } else {
+            return false;
+        }
+        int slash = rest.IndexOf("/");
+        int qmark = rest.IndexOf("?");
+        int split = slash;
+        if (qmark >= 0 && (split < 0 || qmark < split)) { split = qmark; }
+        string hostPort = split >= 0 ? rest.Substring(0, split) : rest;
+        if (split >= 0) {
+            reqPath = (rest[split] & 255) == 63 ? ("/" + rest.Substring(split)) : rest.Substring(split);
+        } else {
+            reqPath = "/";
+        }
+        if (reqPath == "") { reqPath = "/"; }
+        int colon = hostPort.IndexOf(":");
+        if (colon >= 0) {
+            host = hostPort.Substring(0, colon);
+            string portStr = hostPort.Substring(colon + 1);
+            int parsed = 0;
+            if (!OfficeUpdateService.TryParseStrictPort(portStr, out parsed)) { return false; }
+            port = parsed;
+        } else {
+            host = hostPort;
+        }
+        return host != "";
+    }
+
+    static string ResolveLocalManifestPath(string feedOrManifest) {
+        if (feedOrManifest == null) { return ""; }
+        string s = OfficeUpdateService.StripFileUriPrefix(feedOrManifest.Trim());
+        s = s.Replace("\\", "/");
+        if (Directory.Exists(s)) {
+            if (s.EndsWith("/")) { return s + "manifest.json"; }
+            return s + "/manifest.json";
+        }
+        return s;
+    }
+
+    public static string FetchManifestText(string feedOrManifest, out string resolvedSource, out string err) {
+        resolvedSource = "";
+        err = "";
+        if (feedOrManifest == null || feedOrManifest.Trim() == "") {
+            err = "请先配置更新源地址或本地更新目录";
+            return "";
+        }
+        string trimmed = feedOrManifest.Trim();
+        bool useTls = false;
+        string host = "";
+        int port = 80;
+        string reqPath = "/";
+        if (OfficeUpdateService.ParseHttpUrl(trimmed, out useTls, out host, out port, out reqPath)) {
+            int qp = reqPath.IndexOf("?");
+            string pathOnly = qp >= 0 ? reqPath.Substring(0, qp) : reqPath;
+            string queryPart = qp >= 0 ? reqPath.Substring(qp) : "";
+            if (!pathOnly.ToLower().EndsWith(".json")) {
+                pathOnly = pathOnly.EndsWith("/") ? (pathOnly + "manifest.json") : (pathOnly + "/manifest.json");
+                reqPath = pathOnly + queryPart;
+            }
+            resolvedSource = (useTls ? "https://" : "http://") + host + ":" + port.ToString() + reqPath;
+            HttpFetchJob job = new HttpFetchJob();
+            Task.Spawn(job.RunGetText(useTls, host, port, reqPath));
+            if (!job.WaitDone(15000)) {
+                err = "检查更新超时（15s）";
+                return "";
+            }
+            if (!job.ok) {
+                err = job.err != "" ? job.err : "拉取远端更新清单失败";
+                return "";
+            }
+            return job.textBody;
+        }
+        string localPath = OfficeUpdateService.ResolveLocalManifestPath(trimmed);
+        resolvedSource = localPath;
+        if (!File.Exists(localPath)) {
+            err = "未找到更新清单: " + localPath;
+            return "";
+        }
+        try {
+            return File.ReadAllText(localPath);
+        } catch (Exception ex) {
+            err = "读取更新清单失败: " + ex.Message;
+            return "";
+        }
+    }
+
+    public static UpdateCheckResult CheckForUpdates(string feedOrManifest, string currentVersion, bool requireSigned) {
+        UpdateCheckResult res = new UpdateCheckResult();
+        res.currentVersion = (currentVersion != null && currentVersion != "") ? currentVersion : OfficeBuildInfo.AppVersion;
+        if (!OfficeUpdateService.HasTrustedSigner()) {
+            OfficeUpdateService.ConfigureTrustedSignerFromEnvOrLocal(OfficeBuildInfo.ExeDir());
+        }
+        string src = "";
+        string err = "";
+        string raw = OfficeUpdateService.FetchManifestText(feedOrManifest, out src, out err);
+        res.manifestSource = src;
+        if (err != "") {
+            res.errorMessage = err;
+            return res;
+        }
+        UpdateManifest m = UpdateManifest.Parse(raw);
+        if (m == null || !AppUpdater.ValidManifest(m)) {
+            res.errorMessage = "更新清单格式无效或缺少 SHA-256 元数据";
+            return res;
+        }
+        res.manifest = m;
+        res.remoteVersion = m.version;
+        res.releaseDate = m.releaseDate;
+        res.changelog = m.changelog;
+        res.packageUrl = m.packageUrl;
+        res.packageSize = m.packageSize;
+
+        bool sigOk = false;
+        if (OfficeUpdateService.HasTrustedSigner()) {
+            sigOk = AppUpdater.VerifyManifestSignature(m, null);
+        }
+        res.signatureVerified = sigOk;
+        if (requireSigned && !sigOk) {
+            res.ok = false;
+            res.errorMessage = OfficeUpdateService.HasTrustedSigner()
+                ? "更新清单 RSA 签名校验失败（已拒绝）"
+                : "未配置可信发布者公钥（已拒绝未验证清单）";
+            return res;
+        }
+        res.ok = true;
+        res.hasUpdate = AppUpdater.HasNewVersion(res.currentVersion, m.version);
+        return res;
+    }
+
+    static int downloadAttemptSeq = 0;
+
+    static bool DownloadOrCopyPackage(string packageUrl, string manifestDir, string destZipPath, out string err) {
+        err = "";
+        if (packageUrl == null || packageUrl.Trim() == "") {
+            err = "清单缺少 packageUrl";
+            return false;
+        }
+        string u = packageUrl.Trim();
+        bool useTls = false;
+        string host = "";
+        int port = 80;
+        string reqPath = "/";
+        if (OfficeUpdateService.ParseHttpUrl(u, out useTls, out host, out port, out reqPath)) {
+            OfficeUpdateService.downloadAttemptSeq = OfficeUpdateService.downloadAttemptSeq + 1;
+            string partPath = destZipPath + ".part" + OfficeUpdateService.downloadAttemptSeq.ToString();
+            if (File.Exists(partPath)) {
+                try { File.Delete(partPath); } catch (Exception ex) { }
+            }
+            HttpFetchJob job = new HttpFetchJob();
+            Task.Spawn(job.RunDownloadFile(useTls, host, port, reqPath, partPath));
+            if (!job.WaitDone(30000)) {
+                err = "下载更新包超时（30s）";
+                return false;
+            }
+            if (!job.ok) {
+                try { if (File.Exists(partPath)) { File.Delete(partPath); } } catch (Exception exD) { }
+                err = job.err != "" ? job.err : "下载更新包失败";
+                return false;
+            }
+            try {
+                if (File.Exists(destZipPath)) { File.Delete(destZipPath); }
+                File.Copy(partPath, destZipPath);
+                try { File.Delete(partPath); } catch (Exception exD2) { }
+            } catch (Exception exC) {
+                err = "提交已下载更新包失败: " + exC.Message;
+                return false;
+            }
+            return true;
+        }
+        string srcPath = OfficeUpdateService.StripFileUriPrefix(u);
+        srcPath = srcPath.Replace("\\", "/");
+        if (!File.Exists(srcPath) && manifestDir != null && manifestDir != "") {
+            string relCandidate = manifestDir.Replace("\\", "/");
+            if (!relCandidate.EndsWith("/")) { relCandidate = relCandidate + "/"; }
+            relCandidate = relCandidate + Path.GetFileName(srcPath);
+            if (File.Exists(relCandidate)) { srcPath = relCandidate; }
+        }
+        if (!File.Exists(srcPath)) {
+            err = "未找到更新包文件: " + srcPath;
+            return false;
+        }
+        try {
+            if (File.Exists(destZipPath)) { File.Delete(destZipPath); }
+            File.Copy(srcPath, destZipPath);
+            return true;
+        } catch (Exception ex) {
+            err = "复制更新包失败: " + ex.Message;
+            return false;
+        }
+    }
+
+    static bool SameNormalizedPath(string a, string b) {
+        if (a == null || b == null) { return false; }
+        string fa = Path.GetFullPath(a).Replace("\\", "/").ToLower();
+        string fb = Path.GetFullPath(b).Replace("\\", "/").ToLower();
+        while (fa.Length > 1 && fa.EndsWith("/")) { fa = fa.Substring(0, fa.Length - 1); }
+        while (fb.Length > 1 && fb.EndsWith("/")) { fb = fb.Substring(0, fb.Length - 1); }
+        return fa == fb;
+    }
+
+    public static bool StageAndApply(UpdateManifest manifest, string manifestSource, string targetRoot,
+        string pendingRoot, string workRoot, string[] relaunchArgs, out bool needsRestart, out string message) {
+        needsRestart = false;
+        message = "";
+        if (manifest == null) {
+            message = "缺少有效更新清单";
+            return false;
+        }
+        string dataRoot = OfficeSettings.UserDataDir();
+        string pend = (pendingRoot != null && pendingRoot != "") ? pendingRoot : Path.Combine(dataRoot, "pending_update").Replace("\\", "/");
+        string tgt = (targetRoot != null && targetRoot != "") ? targetRoot : OfficeBuildInfo.ExeDir();
+        string wrk = (workRoot != null && workRoot != "") ? workRoot : Path.Combine(dataRoot, "update_work").Replace("\\", "/");
+        if (!OfficeUpdateService.HasTrustedSigner()) {
+            // 安装与暂存阶段只认目标目录本地信任锚，禁止环境变量注入签名公钥绕过信任根。
+            OfficeUpdateService.ConfigureTrustedSignerLocalOnly(tgt);
+        }
+        if (!AppUpdater.VerifyManifestSignature(manifest, null)) {
+            message = "更新清单签名校验失败（已拒绝安装）";
+            return false;
+        }
+        if (!AppUpdater.HasNewVersion(OfficeBuildInfo.AppVersion, manifest.version)) {
+            message = "目标版本 v" + manifest.version + " 不高于当前版本 v" + OfficeBuildInfo.AppVersion + "（防降级保护已拒绝）";
+            return false;
+        }
+        try {
+            if (!Directory.Exists(pend)) { Directory.CreateDirectoryRecursive(pend); }
+            if (!Directory.Exists(wrk)) { Directory.CreateDirectoryRecursive(wrk); }
+        } catch (Exception ex) {
+            message = "创建暂存目录失败: " + ex.Message;
+            return false;
+        }
+
+        string pendManifest = pend + "/manifest.json";
+        string pendZip = pend + "/release.zip";
+        try {
+            manifest.SaveToFile(pendManifest);
+        } catch (Exception ex) {
+            message = "写入暂存清单失败: " + ex.Message;
+            return false;
+        }
+
+        string mDir = (manifestSource != null && manifestSource != "" && !manifestSource.StartsWith("http"))
+            ? Path.GetDirectoryName(manifestSource) : "";
+        string dlErr = "";
+        if (!OfficeUpdateService.DownloadOrCopyPackage(manifest.packageUrl, mDir, pendZip, out dlErr)) {
+            message = dlErr;
+            return false;
+        }
+        if (!File.Exists(pendZip) || File.GetSize64(pendZip) != manifest.packageSize) {
+            message = "更新包大小与签名清单不一致";
+            return false;
+        }
+        string actualSha = AppUpdater.HashBytes(File.ReadAllBytes(pendZip));
+        if (actualSha.ToLower() != manifest.packageSha256.ToLower()) {
+            message = "更新包 SHA-256 校验失败";
+            return false;
+        }
+
+        string exePath = OfficeBuildInfo.ExePath();
+        string exeName = exePath != "" ? Path.GetFileName(exePath) : "";
+        string exeDir = exePath != "" ? Path.GetDirectoryName(exePath) : "";
+        bool isSelfLockedWindows = false;
+        #if WINDOWS
+        if (exeName != "" && exeDir != "" && OfficeUpdateService.SameNormalizedPath(exeDir, tgt)) {
+            string exeLow = exeName.ToLower();
+            bool touchesExe = manifest.FindFile(exeName) != null;
+            if (!touchesExe && manifest.files != null) {
+                for (int fi = 0; fi < manifest.files.Count; fi = fi + 1) {
+                    UpdateFileEntry fe = manifest.files[fi];
+                    if (fe != null && fe.path != null && fe.path.Replace("\\", "/").ToLower() == exeLow) {
+                        touchesExe = true;
+                        break;
+                    }
+                }
+            }
+            if (touchesExe) {
+                isSelfLockedWindows = true;
+            }
+        }
+        #endif
+
+        if (isSelfLockedWindows) {
+            if (!UpdateBootstrap.Begin(tgt, pend, wrk, manifest, relaunchArgs)) {
+                message = "启动 Windows 热替换引导器失败（请确认更新包包含完整 EXE 与 DLL）";
+                return false;
+            }
+            needsRestart = true;
+            message = "已就绪，正在重启并应用更新至 v" + manifest.version;
+            return true;
+        }
+
+        bool applied = AppUpdater.UpdateTo(OfficeBuildInfo.AppVersion, pendManifest, pendZip, tgt, true, null);
+        if (!applied) {
+            message = "应用更新包失败";
+            return false;
+        }
+        message = "已将目标目录更新至 v" + manifest.version;
+        return true;
+    }
+
+    // UpdateBootstrap.Handle 回调：在独立工作目录副本中校验并原子覆盖安装目录。
+    public static int BootstrapApply(string targetRoot, string pendingRoot, string manifestSha256, bool install) {
+        if (!OfficeUpdateService.HasTrustedSigner()) {
+            // 热替换引导阶段严格只认安装目录本地公钥，绝不信任环境变量注入公钥
+            if (!OfficeUpdateService.ConfigureTrustedSignerLocalOnly(targetRoot)) {
+                return 0;
+            }
+        }
+        string mPath = pendingRoot + "/manifest.json";
+        string zPath = pendingRoot + "/release.zip";
+        if (!File.Exists(mPath)) { return 0; }
+        if (manifestSha256 != null && manifestSha256 != "") {
+            string actualManifestSha = AppUpdater.HashBytes(File.ReadAllBytes(mPath));
+            if (actualManifestSha.ToLower() != manifestSha256.ToLower()) { return 0; }
+        }
+        UpdateManifest m = UpdateManifest.LoadFromFile(mPath);
+        if (m == null || !AppUpdater.VerifyManifestSignature(m, null)) { return 0; }
+        if (!AppUpdater.HasNewVersion(OfficeBuildInfo.AppVersion, m.version)) { return 0; }
+        if (!File.Exists(zPath) || File.GetSize64(zPath) != m.packageSize) { return 0; }
+        string zHash = AppUpdater.HashBytes(File.ReadAllBytes(zPath));
+        if (zHash.ToLower() != m.packageSha256.ToLower()) { return 0; }
+        if (!install) { return 1; }
+        return AppUpdater.ApplyPackage(zPath, m, targetRoot, true, null) ? 1 : 0;
+    }
+}
+
+public class OfficeDiagnosticsSummary {
+    public string appVersion;
+    public string channel;
+    public string osName;
+    public string exePath;
+    public string workDir;
+    public string configPath;
+    public string draftDir;
+    public string feedUrl;
+    public string signerInfo;
+    public string integritySummary;
+    public bool integrityClean;
+    public bool hasInstalledManifest;
+    public bool fileAssocRegistered;
+    public string crashLogTail;
+
+    public OfficeDiagnosticsSummary() {
+        this.appVersion = OfficeBuildInfo.AppVersion;
+        this.channel = OfficeBuildInfo.ReleaseChannel;
+        this.osName = OfficeBuildInfo.OsName();
+        this.exePath = OfficeBuildInfo.ExePath();
+        this.workDir = Directory.GetCurrentDirectory().Replace("\\", "/");
+        this.configPath = "";
+        this.draftDir = "";
+        this.feedUrl = "";
+        this.signerInfo = "";
+        this.integritySummary = "未检查";
+        this.integrityClean = false;
+        this.hasInstalledManifest = false;
+        this.fileAssocRegistered = false;
+        this.crashLogTail = "";
+    }
+
+    public static OfficeDiagnosticsSummary Collect(OfficeSettings settings, string configPath, string draftDir) {
+        OfficeDiagnosticsSummary d = new OfficeDiagnosticsSummary();
+        d.configPath = (configPath == null || configPath == "") ? OfficeSettings.ResolveDefaultConfigPath() : configPath;
+        d.draftDir = (draftDir == null || draftDir == "") ? OfficeRecoveryStore.ResolveDefaultDraftDir() : draftDir;
+        d.feedUrl = (settings != null && settings.updateFeedUrl != null) ? settings.updateFeedUrl : "";
+        if (!OfficeUpdateService.HasTrustedSigner()) {
+            OfficeUpdateService.ConfigureTrustedSignerFromEnvOrLocal(OfficeBuildInfo.ExeDir());
+        }
+        d.signerInfo = OfficeUpdateService.TrustedSignerInfo();
+        d.fileAssocRegistered = OfficeWinShell.AreUserFileAssociationsRegistered(d.exePath);
+
+        string appDir = OfficeBuildInfo.ExeDir();
+        string localManifest = appDir + "/manifest.json";
+        if (File.Exists(localManifest)) {
+            d.hasInstalledManifest = true;
+            UpdateManifest m = UpdateManifest.LoadFromFile(localManifest);
+            if (m == null) {
+                d.integritySummary = "本地 manifest.json 解析失败";
+                d.integrityClean = false;
+            } else if (!OfficeUpdateService.HasTrustedSigner()) {
+                d.integritySummary = "存在本地清单 (v" + m.version + ", " + m.files.Count.ToString() + " 个文件)，未配置签名公钥";
+                d.integrityClean = false;
+            } else {
+                IntegrityReport rep = TamperDetector.Check(appDir, m, null);
+                d.integrityClean = rep.isClean;
+                if (rep.isClean) {
+                    d.integritySummary = "通过 SHA-256 完整性校验 (" + rep.okCount.ToString() + "/" + rep.totalChecked.ToString() + " 文件)";
+                } else {
+                    d.integritySummary = "异常: 缺失 " + rep.missingCount.ToString() + " / 篡改 " + rep.tamperedCount.ToString();
+                }
+            }
+        } else {
+            d.hasInstalledManifest = false;
+            d.integritySummary = "开发运行态（未部署 manifest.json）";
+            d.integrityClean = false;
+        }
+
+        string crashPath = Path.Combine(OfficeSettings.UserDataDir(), "zan_crash.log").Replace("\\", "/");
+        if (!File.Exists(crashPath) && File.Exists("build/zan_crash.log")) {
+            crashPath = "build/zan_crash.log";
+        }
+        if (File.Exists(crashPath)) {
+            try {
+                long sz = File.GetSize64(crashPath);
+                if (sz > 0 && sz <= 524288L) {
+                    byte[] logBytes = File.ReadAllBytes(crashPath);
+                    int takeStart = logBytes.Length > 1200 ? (logBytes.Length - 1200) : 0;
+                    StringBuilder csb = new StringBuilder();
+                    for (int li = takeStart; li < logBytes.Length; li = li + 1) {
+                        int b = logBytes[li] & 255;
+                        if (b == 0 || b == 13) { continue; }
+                        if (b == 10 || (b >= 32 && b < 127)) {
+                            csb.Append(Encoding.Utf8FromCodePoint(b));
+                        }
+                    }
+                    string cleanTail = csb.ToString();
+                    if (cleanTail.Length > 600) {
+                        d.crashLogTail = cleanTail.Substring(cleanTail.Length - 600);
+                    } else {
+                        d.crashLogTail = cleanTail;
+                    }
+                } else if (sz > 524288L) {
+                    d.crashLogTail = "(crash log size: " + sz.ToString() + " bytes)";
+                }
+            } catch (Exception ex) { }
+        }
+        return d;
+    }
+
+    public string ToText() {
+        StringBuilder sb = new StringBuilder();
+        sb.Append("=== Zan Office Diagnostics Report ===\n");
+        sb.Append("Product: ");
+        sb.Append(OfficeBuildInfo.AppName);
+        sb.Append(" v");
+        sb.Append(this.appVersion);
+        sb.Append(" (");
+        sb.Append(this.channel);
+        sb.Append(")\nOS: ");
+        sb.Append(this.osName);
+        sb.Append("\nExecutable: ");
+        sb.Append(this.exePath);
+        sb.Append("\nWorkingDir: ");
+        sb.Append(this.workDir);
+        sb.Append("\nDataMode: ");
+        sb.Append(OfficeSettings.IsPortableDataMode() ? "Portable (<exeDir>/data)" : "System UserData");
+        sb.Append("\nConfigPath: ");
+        sb.Append(this.configPath);
+        sb.Append("\nDraftDir: ");
+        sb.Append(this.draftDir);
+        sb.Append("\nUpdateFeed: ");
+        sb.Append(this.feedUrl == "" ? "(not configured)" : this.feedUrl);
+        sb.Append("\nTrustedSigner: ");
+        sb.Append(this.signerInfo);
+        sb.Append("\nIntegrity: ");
+        sb.Append(this.integritySummary);
+        sb.Append("\nFileAssociations: ");
+        #if WINDOWS
+        sb.Append(this.fileAssocRegistered ? "Registered (HKCU)" : "Not Registered");
+        #elif MACOS
+        sb.Append(this.fileAssocRegistered ? "Registered (Bundle)" : "Managed by .app Info.plist");
+        #else
+        sb.Append(this.fileAssocRegistered ? "Registered (XDG)" : "Not Registered");
+        #endif
+        sb.Append("\nEngineModules: Core, Xlsx, Docx, Pptx, Format, TextLayout, Pdf, Bitable, Collab, AppUpdate\n");
+        if (this.crashLogTail != "") {
+            sb.Append("\n--- Crash Log Tail ---\n");
+            sb.Append(this.crashLogTail);
+            sb.Append("\n");
+        }
+        return sb.ToString();
+    }
+
+    public bool ExportToFile(string outPath, out string err) {
+        err = "";
+        try {
+            string dir = Path.GetDirectoryName(outPath);
+            if (dir != null && dir != "" && !Directory.Exists(dir)) {
+                Directory.CreateDirectoryRecursive(dir);
+            }
+            File.WriteAllText(outPath, this.ToText());
+            return true;
+        } catch (Exception ex) {
+            err = "导出诊断报告失败: " + ex.Message;
+            return false;
+        }
+    }
+}

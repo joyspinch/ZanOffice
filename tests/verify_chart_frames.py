@@ -1,0 +1,610 @@
+"""Check chart frame ratio, dPt overrides, legend and OOXML gapWidth using desktop pixels."""
+from io import BytesIO
+import math
+from pathlib import Path
+import re
+import runpy
+from zipfile import ZipFile
+
+import pymupdf
+from PIL import Image, ImageChops
+
+ROOT = Path(__file__).resolve().parents[1]
+TESTS = ROOT / 'tests'
+reports = runpy.run_path(str(TESTS / 'smoke_office_reports.py'))
+COLORS = ('18569D', 'ED7D31', '007E64', '18569D')
+MARKERS = ('893EDF', 'E92689', '18BE5A')
+
+
+def line_fixture(path, combo=False, shaped=False, position='b'):
+    with ZipFile(ROOT / 'examples' / ('Office-sales' + path.suffix)) as src, ZipFile(path, 'w') as dest:
+        for part in src.namelist():
+            data = src.read(part)
+            if part == 'ppt/presentation.xml':
+                one, two = b'<p:sldId id="256" r:id="rId2"/>', b'<p:sldId id="257" r:id="rId3"/>'
+                data = data.replace(one + two, two + one)
+            if part.endswith('/charts/chart1.xml'):
+                xml = data.decode()
+                bars = re.search(r'<c:barChart>.*?</c:barChart>', xml).group()
+                series = re.search(r'<c:ser>.*?</c:ser>', bars).group()
+
+                def marker(color):
+                    symbol = '<c:symbol val="circle"/>'
+                    if shaped:
+                        shape, size = [('square', 12), ('diamond', 16), ('triangle', 10)][MARKERS.index(color)]
+                        symbol = f'<c:symbol val="{shape}"/><c:size val="{size}"/>'
+                    return (f'<c:marker>{symbol}<c:spPr><a:solidFill>'
+                            f'<a:srgbClr val="{color}"/></a:solidFill></c:spPr></c:marker>')
+
+                def line(index):
+                    values = series.replace('<c:idx val="0"/><c:order val="0"/>',
+                                            f'<c:idx val="{index}"/><c:order val="{index}"/>')
+                    # Missing category 1 must not shift the color of category 2.
+                    values = re.sub(r'<c:pt idx="1"><c:v>18620[^<]*</c:v></c:pt>', '', values)
+                    if index == 2:
+                        values = re.sub(r'<c:v>42250[^<]*</c:v>', '<c:v>10800</c:v>', values)
+                        values = re.sub(r'<c:pt idx="[23]"><c:v>(26999|20580)[^<]*</c:v></c:pt>', '', values)
+                        style = marker(MARKERS[2])
+                    else:
+                        style = (marker(MARKERS[0]) + '<c:dPt><c:idx val="2"/>' + marker(MARKERS[1]) +
+                                 '</c:dPt><c:dPt><c:idx val="3"/><c:marker><c:symbol val="none"/></c:marker></c:dPt>')
+                    return values.replace('<c:cat>', style + '<c:cat>')
+
+                lines = ('<c:lineChart><c:grouping val="standard"/>' + (line(1) + line(2) if combo else line(0)) +
+                         '<c:axId val="1"/><c:axId val="2"/></c:lineChart>')
+                xml = xml.replace(bars, (bars if combo else '') + lines)
+                xml = xml.replace('<c:legendPos val="b"/>', f'<c:legendPos val="{position}"/>')
+                if shaped:
+                    xml = xml.replace('<c:chart>', '<c:roundedCorners val="0"/><c:chart>')
+                xml = re.sub(r'(<c:legend><c:legendPos [^>]*/>)',
+                             r'\1<c:legendEntry><c:idx val="0"/><c:delete val="1"/></c:legendEntry>', xml)
+                data = xml.encode()
+            dest.writestr(part, data)
+
+
+PIE = ('AC2362', '126ABC', '009976', 'D66B21')
+
+
+def pie_fixture(path, position, *, tiny=False):
+    with ZipFile(ROOT / 'examples' / ('Office-sales' + path.suffix)) as src, ZipFile(path, 'w') as dest:
+        for part in src.namelist():
+            data = src.read(part)
+            if part == 'ppt/presentation.xml':
+                one, two = b'<p:sldId id="256" r:id="rId2"/>', b'<p:sldId id="257" r:id="rId3"/>'
+                data = data.replace(one + two, two + one)
+            if part.endswith('/charts/chart1.xml'):
+                xml = data.decode()
+                series = re.search(r'<c:ser>.*?</c:ser>', xml).group()
+                points = ''.join(f'<c:dPt><c:idx val="{i}"/><c:spPr><a:solidFill><a:srgbClr val="{code}"/>'
+                                 '</a:solidFill></c:spPr></c:dPt>' for i, code in enumerate(PIE))
+                series = series.replace('<c:cat>', points + '<c:cat>')
+                if tiny:
+                    values = iter(('1', '199', '200', '400'))
+                    series, count = re.subn(r'<c:v>[0-9.]+</c:v>', lambda _: f'<c:v>{next(values)}</c:v>', series)
+                    assert count == 4
+                if position == 'b':
+                    for label in ('华东', '华北', '华南', '西南'):
+                        series = series.replace(label, label + '区域销售与渠道年度回款分析及经销商业务数据汇总')
+                angle = '<c:firstSliceAng val="315"/>' if position == 'r' else ''
+                pie = f'<c:pieChart><c:varyColors val="1"/>{series}{angle}</c:pieChart>'
+                xml = re.sub(r'<c:barChart>.*?</c:valAx>', pie, xml)
+                hidden = '<c:legendEntry><c:idx val="0"/><c:delete val="1"/></c:legendEntry>' if position == 'l' else ''
+                xml = xml.replace('<c:legendPos val="b"/>', f'<c:legendPos val="{position}"/>' + hidden)
+                data = xml.encode()
+            dest.writestr(part, data)
+
+
+def check_circle(image, sectors, degrees):
+    # Verify all four quadrants. A negative start angle used to drop the upper left quadrant
+    # on GPU desktops, even though the four colors appeared in both plot and legend.
+    xs, ys = zip(*(pt for sector in sectors for pt in sector))
+    cx, cy = (min(xs)+max(xs))/2, (min(ys)+max(ys))/2
+    radius = (max(xs)-min(xs)+1)/2
+    assert abs(max(ys)-min(ys)+1-2*radius) <= 2
+    occupied = sum(map(len, sectors)) / (math.pi * radius**2)
+    assert .97 < occupied < 1.02, occupied
+    values = [42250.7, 18620.15, 26999.75, 20580]
+    for code, sector, value in zip(PIE, sectors, values, strict=True):
+        fraction = value / sum(values)
+        assert abs(len(sector) / len(xs) - fraction) < .01, (code, len(sector), len(xs), fraction)
+        mid = math.radians(degrees + fraction * 180)
+        x, y = round(cx + radius*.7*math.sin(mid)), round(cy - radius*.7*math.cos(mid))
+        assert image.getpixel((x, y)) == tuple(bytes.fromhex(code)), (code, x, y, degrees)
+        degrees += fraction * 360
+
+
+def check_small_slice(args, ext):
+    # 1 / 800 of the disk is 0.45 degrees. The first key is hidden, so its ink can only
+    # come from the arc. Look for partial coverage as well as opaque pixels along the ray.
+    path = args.output / f'fraction-{ext}.{ext}'
+    pie_fixture(path, 'l', tiny=True)
+    image = capture(args.exe, path).convert('RGB')
+    points = [pt for color in PIE[1:] for pt in marker_parts(image, color, True, 'l', min_gap=5)[0]]
+    xs, ys = zip(*points)
+    cx = (min(xs) + max(xs)) / 2
+    cy = (min(ys) + max(ys)) / 2
+    radius = (max(ys) - min(ys) + 1) / 2
+    rows = 0
+    for y in range(round(cy - radius*.95), round(cy - radius*.6)):
+        band = [image.getpixel((x, y)) for x in range(round(cx)-2, round(cx)+4)]
+        if any(r > g + 45 and b > g + 15 for r, g, b in band):
+            rows += 1
+    assert rows > radius*.22, (path, rows, radius)
+    print('PASS', path.name, 'visible 0.45 degree sector without a legend key, colored rows', rows)
+
+
+def check_pie(args, ext):
+    for pos in ('l', 'r', 'tr', 't', 'b'):
+        path = args.output / f'pie-{pos}-{ext}.{ext}'
+        pie_fixture(path, pos)
+        image = capture(args.exe, path).convert('RGB')
+        keys = []
+        sectors = []
+        for idx, color in enumerate(PIE):
+            if idx == 0 and pos == 'l':
+                pixels, _ = marker_parts(image, color, False)
+                sectors.append(pixels)
+                assert len(pixels) > 1000 and min(x for x, _ in pixels) > image.width * .25
+                continue
+            plot, key = marker_parts(image, color, True, pos, min_gap=5)
+            sectors.append(plot)
+            assert len(plot) > 1000 and 40 <= len(key) <= 90, (path, color, len(plot), len(key))
+            keys.append(tuple(round(sum(v)/len(v)) for v in zip(*key)))
+        check_circle(image, sectors, 315 if pos == 'r' else 0)
+        if pos == 'b':
+            assert len({y for x, y in keys}) > 1, (path, keys)
+            assert all(y > image.height*.55 for x, y in keys), keys
+        elif pos == 't':
+            assert len({y for x, y in keys}) == 1 and keys[0][1] < image.height*.4, keys
+        else:
+            assert len({x for x, y in keys}) == 1 and keys[0][1] + 20 < keys[-1][1], keys
+            assert keys[0][0] < image.width*.25 if pos == 'l' else keys[0][0] > image.width*.7, keys
+            if pos == 'tr':
+                assert keys[0][1] < image.height*.4, keys
+        print('PASS', path.name, 'point colors, legend layout and plot separation', keys)
+        if args.office and pos == 'l':
+            reference = path.with_name('office-' + path.stem + '.pdf')
+            runpy.run_path(str(TESTS / 'verify_report_pages.py'))['native'](path, reference)
+            with pymupdf.open(reference) as doc:
+                drawings = doc[0].get_drawings()
+                for idx, color in enumerate(PIE):
+                    matches = [d['rect'] for d in drawings if d['fill'] and
+                               all(abs(c*255-n) < 2 for c, n in zip(d['fill'], bytes.fromhex(color)))]
+                    assert matches and any(b.height > 20 for b in matches), (path, color, matches)
+                    assert any(b.height < 15 for b in matches) == (idx != 0), (path, color, matches)
+            print('PASS', reference.name, 'native pie colors and hidden category')
+
+
+def marker_parts(image, code, combo, position='b', min_gap=15):
+    # In this fixture every data color appears at a single point. Partition all exact pixels
+    # at the empty band separating the legend from the plot, then validate both components.
+    rgb = tuple(bytes.fromhex(code))
+    pixels = image.load()
+    points = [(x, y) for y in range(image.height) for x in range(image.width) if pixels[x, y] == rgb]
+    if not combo or code == MARKERS[1]:
+        return points, []
+    axis = 0 if position in ('l', 'r', 'tr') else 1
+    coords = sorted({pt[axis] for pt in points})
+    gap, split = max((b-a, b) for a, b in zip(coords, coords[1:]))
+    assert gap > min_gap, (code, position, gap)
+    lo = [pt for pt in points if pt[axis] < split]
+    hi = [pt for pt in points if pt[axis] >= split]
+    plot, key = (hi, lo) if position in ('t', 'l') else (lo, hi)
+    xs, ys = zip(*key)
+    assert max(xs)-min(xs) < 15 and max(ys)-min(ys) < 15, (code, position, key)
+    return plot, key
+
+
+def side_fixture(path, position):
+    with ZipFile(ROOT / 'examples/Office-sales.pptx') as src, ZipFile(path, 'w') as dest:
+        for part in src.namelist():
+            data = src.read(part)
+            if part == 'ppt/presentation.xml':
+                one, two = b'<p:sldId id="256" r:id="rId2"/>', b'<p:sldId id="257" r:id="rId3"/>'
+                data = data.replace(one + two, two + one)
+            if part == 'ppt/slides/slide2.xml':
+                data = data.replace(b'cx="10640000" cy="4350000"', b'cx="10640000" cy="2286000"')
+            if part.endswith('/charts/chart1.xml'):
+                xml = data.decode()
+                series = re.search(r'<c:ser>.*?</c:ser>', xml).group()
+                items = []
+                for i in range(11):
+                    item = series.replace('<c:idx val="0"/><c:order val="0"/>', f'<c:idx val="{i}"/><c:order val="{i}"/>')
+                    item = re.sub(r'<c:tx>.*?</c:tx>', f'<c:tx><c:v>Q{i:02}</c:v></c:tx>', item)
+                    item = re.sub(r'<c:v>([0-9.]+)</c:v>', lambda m: f'<c:v>{int(float(m[1])*(.5+i*.05))}</c:v>', item)
+                    items.append(item)
+                xml = xml.replace(series, ''.join(items))
+                hide = '<c:legendEntry><c:idx val="4"/><c:delete val="1"/></c:legendEntry>'
+                xml = xml.replace('<c:legendPos val="b"/>', f'<c:legendPos val="{position}"/>' + hide)
+                data = xml.encode()
+            dest.writestr(part, data)
+
+
+def side_keys(pdf, position):
+    with pymupdf.open(pdf) as doc:
+        words = doc[0].get_text('words')
+        keys = [w for w in words if w[4].startswith('Q')]
+        assert [w[4] for w in keys] == [f'Q{i:02}' for i in range(11) if i != 4], (pdf, keys)
+        # Ten visible keys must fit in two vertical columns without intersecting ticks or bars.
+        for column in (keys[:5], keys[5:]):
+            assert max(w[0] for w in column) - min(w[0] for w in column) < 1, column
+            assert all(a[3] < b[1] for a, b in zip(column, column[1:]))
+        assert max(w[2] for w in keys[:5]) + 8 < min(w[0] for w in keys[5:])
+        assert abs(keys[0][1] - keys[5][1]) < .5
+        frame = pymupdf.Rect(780000/12700, 1730000/12700, 11420000/12700, 1730000/12700+180)
+        bars = [item['rect'] for item in doc[0].get_drawings() if item['fill'] and frame.contains(item['rect']) and
+                8 < item['rect'].width < 24 and item['rect'].height > 8]
+        assert len(bars) == 44, (pdf, bars)
+        if position == 'l':
+            assert max(w[2] for w in keys) < min(r.x0 for r in bars)
+        else:
+            assert max(r.x1 for r in bars) < min(w[0] for w in keys) - 8
+        return keys[0][1]
+
+
+def multi_column_legends(exe, output):
+    tops = {}
+    for position in ('l', 'r', 'tr'):
+        path = output / f'side-{position}.pptx'
+        side_fixture(path, position)
+        tops[position] = side_keys(reports['export'](exe, path), position)
+        print('PASS', path.name, 'two side columns, 10 visible keys, 44 bars, no legend overlap')
+    assert abs(tops['l'] - tops['r']) < 1 and tops['tr'] < tops['r'] - 2, tops
+
+
+def check_positions(exe, output, ext):
+    for pos in ('t', 'l', 'r', 'tr'):
+        path = output / f'legend-{pos}-{ext}.{ext}'
+        line_fixture(path, combo=True, shaped=True, position=pos)
+        image = capture(exe, path).convert('RGB')
+        keys = []
+        for code in (MARKERS[0], MARKERS[2]):
+            plot, key = marker_parts(image, code, True, pos)
+            assert len(plot) > len(key) > 5, (path, len(plot), len(key))
+            keys.append(tuple(sum(v)/len(v) for v in zip(*key)))
+        (x, y), (u, v) = keys
+        if pos == 't':
+            assert abs(y-v) < 4 and u > x+30 and y < image.height * .4, keys
+        else:
+            assert abs(x-u) < 3 and v > y + 10, keys
+            assert x < image.width * .2 if pos == 'l' else x > image.width * .7, keys
+            if pos == 'tr':
+                assert y < image.height * .4, keys
+        print('PASS', path.name, 'legend keys separated from plotted data', keys)
+
+
+def check_markers(exe, path, combo):
+    line_fixture(path, combo)
+    image = capture(exe, path).convert('RGB')
+    points = []
+    for marker in MARKERS[:3 if combo else 2]:
+        pixels, legend = marker_parts(image, marker, combo)
+        if legend:
+            assert 5 <= len(legend) <= 120, (marker, legend)
+        assert 5 <= len(pixels) <= 40, (path, marker, len(pixels))
+        xs, ys = zip(*pixels)
+        assert max(xs)-min(xs) <= 6 and max(ys)-min(ys) <= 6, (path, marker, pixels)
+        points.append((sum(xs)/len(xs), sum(ys)/len(ys)))
+    assert points[1][0] - points[0][0] > image.width * .25, (path, points)
+    if combo:
+        assert abs(points[0][0] - points[2][0]) < 2 and points[2][1] > points[0][1] + 15, points
+    print('PASS', path.name, 'sparse series marker positions and colors', points)
+
+
+def check_shapes(exe, path, office):
+    line_fixture(path, combo=True, shaped=True)
+    image = capture(exe, path).convert('RGB')
+    scale = 1204 / 960 if path.suffix == '.pptx' else 2
+    found = {}
+    for code, shape, size in zip(MARKERS, ('square', 'diamond', 'triangle'), (12, 16, 10)):
+        pixels, key = marker_parts(image, code, True)
+        if key:
+            kx, ky = zip(*key)
+            key_size = max(kx)-min(kx)+1, max(ky)-min(ky)+1
+            assert all(abs(n-6*scale) <= 3 for n in key_size), (shape, key_size)
+            if shape == 'square':
+                assert len(key) == key_size[0] * key_size[1], key_size
+            else:
+                assert ky.count(min(ky)) < ky.count(max(ky)), key_size
+        assert pixels, (path, shape)
+        xs, ys = zip(*pixels)
+        w, h = max(xs)-min(xs)+1, max(ys)-min(ys)+1
+        assert max(abs(w-size*scale), abs(h-size*scale)) <= 3, (path, shape, w, h)
+        widths = [ys.count(y) for y in range(min(ys), max(ys)+1)]
+        top, mid, bottom = widths[h//5], widths[h//2], widths[-1-h//5]
+        if shape == 'square':
+            assert min(widths) == w, (path, widths)
+        elif shape == 'diamond':
+            assert mid > max(top, bottom) * 1.5, (path, widths)
+        else:
+            assert bottom > mid > top, (path, widths)
+        found[shape] = w, h
+    print('PASS', path.name, 'marker shapes and dimensions in pixels', found)
+    if office:
+        reference = path.with_name('office-' + path.stem + '.pdf')
+        runpy.run_path(str(TESTS / 'verify_report_pages.py'))['native'](path, reference)
+        with pymupdf.open(reference) as doc:
+            drawings = doc[0].get_drawings()
+            for code, shape in zip(MARKERS, found):
+                # The 6 pt legend keys use the same fills. Only compare the plotted data.
+                match, = [d for d in drawings if d['fill'] and d['rect'].width > 8 and
+                          all(abs(c*255-v) < 2 for c, v in zip(d['fill'], bytes.fromhex(code)))]
+                if shape != 'diamond':
+                    small, = [d['rect'] for d in drawings if d['fill'] and d['rect'].width <= 8 and
+                              all(abs(c*255-v) < 2 for c, v in zip(d['fill'], bytes.fromhex(code)))]
+                    assert abs(small.width - 6) < .1 and abs(small.height - 6) < .1, small
+                rect = match['rect']
+                w, h = found[shape]
+                assert max(abs(w-rect.width*scale), abs(h-rect.height*scale)) <= 3, (path, shape, rect, w, h)
+                assert match['items'][0][0] == ('re' if shape == 'square' else 'l'), match
+        print('PASS', path.name, 'three plotted marker sizes match native Office within 3 px')
+
+
+def fixture(path, gap, axis=None):
+    ppt = path.suffix == '.pptx'
+    with ZipFile(ROOT / 'examples' / ('Office-sales' + path.suffix)) as src, ZipFile(path, 'w') as dest:
+        for part in src.namelist():
+            data = src.read(part)
+            if part == 'ppt/presentation.xml':
+                # Change presentation order without breaking bidirectional notes relationships.
+                first = b'<p:sldId id="256" r:id="rId2"/>'
+                second = b'<p:sldId id="257" r:id="rId3"/>'
+                assert first + second in data
+                data = data.replace(first + second, second + first)
+            if part.endswith('/charts/chart1.xml'):
+                xml = data.decode()
+                def fill(value):
+                    return f'<c:spPr><a:solidFill>{value}</a:solidFill></c:spPr>'
+                style = fill('<a:srgbClr val="18569D"/>')
+                for i in (1, 2):
+                    color = '<a:schemeClr val="accent2"/>' if ppt and i == 1 else f'<a:srgbClr val="{COLORS[i]}"/>'
+                    style += f'<c:dPt><c:idx val="{i}"/>{fill(color)}</c:dPt>'
+                style += '<c:dLbls><c:showVal val="0"/></c:dLbls>'
+                xml = xml.replace('<c:cat>', style + '<c:cat>')
+                xml = xml.replace('</c:ser>', f'</c:ser><c:gapWidth val="{gap}"/>')
+                xml = xml.replace('<c:axPos val="l"/>', '<c:axPos val="l"/><c:numFmt formatCode="#,##0.00" sourceLinked="0"/>')
+                if axis:
+                    low, high, step = axis
+                    left, separator, right = xml.partition('<c:valAx>')
+                    assert separator
+                    right = right.replace('</c:scaling>', f'<c:max val="{high}"/><c:min val="{low}"/></c:scaling>', 1)
+                    xml = left + separator + right.replace('</c:valAx>', f'<c:majorUnit val="{step}"/></c:valAx>')
+                data = xml.encode()
+            dest.writestr(part, data)
+
+
+def bars(image):
+    # Take the row with the most solid fill. All four values in this fixture are positive.
+    palette = {tuple(bytes.fromhex(h)): h for h in COLORS}
+    pixels = image.convert('RGB').load()
+    best = []
+    for y in range(image.height):
+        runs = []
+        start = 0
+        previous = None
+        for x in range(image.width):
+            color = palette.get(pixels[x, y])
+            if color != previous:
+                if previous and x - start > 5:
+                    runs.append((previous, start, x - start))
+                previous, start = color, x
+        if sum(r[2] for r in runs) > sum(r[2] for r in best):
+            best = runs
+    return best
+
+
+def capture(exe, source):
+    if source.suffix == '.pptx':
+        raw = source.with_suffix('.raw')
+        reports['ui'](exe, source, source.stem, f'wait 700\nredraw full\ndump pixels {raw.name} 0 0 1920 1182\n')
+        image = Image.frombytes('RGB', (1920, 1182), raw.read_bytes()[24:], 'raw', 'BGRX')
+        image = image.crop((380, 405, 1508, 1000))
+    else:
+        with pymupdf.open(reports['export'](exe, source)) as doc:
+            meta, = doc[0].get_image_info(xrefs=True)
+            image = Image.open(BytesIO(doc.extract_image(meta['xref'])['image'])).convert('RGB')
+            rect = pymupdf.Rect(meta['bbox'])
+            assert abs(image.width * rect.height / (image.height * rect.width) - 1) < .005
+    image.save(source.with_suffix('.png'))
+    return image
+
+
+def relative_heights(image):
+    runs = bars(image)
+    assert tuple(code for code, x, width in runs) == COLORS, runs
+    heights = []
+    for code, x, width in runs:
+        rgb = tuple(bytes.fromhex(code))
+        heights.append(sum(image.getpixel((x + width//2, y)) == rgb for y in range(image.height)))
+    return [height / heights[0] for height in heights]
+
+
+def native_heights(page):
+    boxes = []
+    for drawing in page.get_drawings():
+        if not drawing['fill']:
+            continue
+        for code in set(COLORS):
+            if all(abs(c*255-v) < 2 for c, v in zip(drawing['fill'], bytes.fromhex(code))):
+                boxes.extend((item[1].x0, item[1].height) for item in drawing['items']
+                             if item[0] == 're' and item[1].height > 10)
+    boxes.sort()
+    assert len(boxes) == 4, boxes
+    return [height / boxes[0][1] for x, height in boxes]
+
+
+def axis_ticks(page):
+    ticks = [f'{n:,}.00' for n in range(10000, 60001, 6250)]
+    words = [w for w in page.get_text('words') if w[4] in ticks]
+    assert [w[4] for w in words] == ticks, words
+    assert all(a[1] > b[3] for a, b in zip(words, words[1:])), words
+    return ticks
+
+
+def check_scale(args, ext, upper=60000):
+    path = args.output / f'axis-{ext}-{upper}.{ext}'
+    fixture(path, 75, axis=(10000, upper, 6250))
+    actual = relative_heights(capture(args.exe, path))
+    if ext == 'pptx':
+        with pymupdf.open(reports['export'](args.exe, path)) as doc:
+            axis_ticks(doc[0])
+            # A partial last interval leaves space above the top tick. Never stretch
+            # the tick grid relative to the bars or add a tick at the manual maximum.
+            words = doc[0].get_text('words')
+            ticks = [w[1] for w in words if w[4].endswith('.00')]
+            assert len(ticks) == 9
+            tallest = max(d['rect'].height for d in doc[0].get_drawings() if d['fill'] and
+                          all(abs(c*255-v) < 2 for c, v in zip(d['fill'], bytes.fromhex(COLORS[0]))))
+            assert abs(tallest / (ticks[0]-ticks[-1]) - (42250.7-10000)/50000) < .005
+    expected = [(value-10000) / (42250.7-10000) for value in (42250.7, 18620.15, 26999.75, 20580)]
+    if args.office:
+        out = path.with_name(path.stem + '-office.pdf')
+        runpy.run_path(str(TESTS / 'verify_report_pages.py'))['native'](path, out)
+        with pymupdf.open(out) as doc:
+            axis_ticks(doc[0])
+            expected = native_heights(doc[0])
+    error = max(abs(a-b) for a, b in zip(actual, expected, strict=True))
+    assert error < .015, (path, actual, expected)
+    print(f'PASS {path.name} manual scale, relative height error {error:.4f}')
+
+
+def vector_plot(exe, source, gap=None):
+    """The same slide must keep vector colors, positions and text in the desktop PDF."""
+    with pymupdf.open(reports['export'](exe, source)) as document:
+        page = document[0]
+        assert not page.get_images(), source
+        text = page.get_text().splitlines()
+        assert all(name in text for name in reports['GROUPS']), (source, text)
+        drawings = page.get_drawings()
+
+        def fills(code):
+            return [d['rect'] for d in drawings if d['fill'] and d['rect'].width > 8 and
+                    all(abs(c*255-v) < 2 for c, v in zip(d['fill'], bytes.fromhex(code)))]
+
+        if gap is None:
+            shapes = []
+            for code, size in zip(MARKERS, [12, 16, 10]):
+                box, = fills(code)
+                assert abs(box.width-size) < .1 and abs(box.height-size) < .1, (source, box)
+                shapes.append(box)
+            x = [(box.x0+box.x1)/2 for box in shapes]
+            assert abs(x[0]-x[2]) < 1 and x[1]-x[0] > page.rect.width*.25, x
+            print('PASS', source.name, 'PDF vector marker sizes and sparse coordinates')
+        else:
+            assert all(f'{n:,}.00' in text for n in range(0, 50001, 10000)), text
+            bars = sorted([(box.x0, code, box.width) for code in set(COLORS) for box in fills(code)])
+            assert tuple(b[1] for b in bars) == COLORS, bars
+            ratio = (bars[-1][0]-bars[0][0]) / 3 / bars[0][2] - 1
+            assert abs(ratio-gap/100) < .06, (source, ratio)
+            print('PASS', source.name, 'PDF formatted axis, vector bar colors and gap', round(ratio*100, 1))
+
+
+def sheet_bars(image):
+    mask = ImageChops.difference(image.convert('RGB'), Image.new('RGB', image.size, '#4472C4'))
+    mask = mask.convert('L').point(lambda v: 255 if v <= 5 else 0)
+    runs = []
+    for x in range(mask.width):
+        box = mask.crop((x, 0, x+1, mask.height)).getbbox()
+        if box is None or box[3]-box[1] < 3:
+            continue
+        if runs and x == runs[-1][2]:
+            left, top, _, bottom = runs.pop()
+            runs.append((left, min(top, box[1]), x+1, max(bottom, box[3])))
+        else:
+            runs.append((x, box[1], x+1, box[3]))
+    return [b for b in runs if b[2]-b[0] >= 5]
+
+
+def check_sheet_chart(exe, path, reference, sign):
+    raw = path.with_suffix('.raw')
+    reports['ui'](exe, path, path.stem, f'wait 850\nredraw full\ndump pixels {raw.name} 0 0 1920 1182\n')
+    image = Image.frombytes('RGB', (1920, 1182), raw.read_bytes()[24:], 'raw', 'BGRX')
+    image.save(path.with_suffix('.png'))
+    actual = sheet_bars(image.crop((440, 485, 1570, 982)))
+    with Image.open(reference) as ref:
+        native = sheet_bars(ref)
+    for bars in (native, actual):
+        assert len(bars) == 30, (path, len(bars), bars)
+        # The first 24 points are positive. All six trailing points must start at the same zero.
+        zero = bars[0][3]
+        assert all(abs(b[3 if sign > 0 else 1]-zero) <= 2 for b in bars[24:]), bars
+    def heights(bars):
+        return [(b[3]-b[1]) / (bars[-1][3]-bars[-1][1]) for b in bars]
+    error = max(abs(a-b) for a, b in zip(heights(actual), heights(native), strict=True))
+    assert error < .015, (path, error)
+    print(f'PASS {path.name} 30 bars, signed tail and normalized heights within {error:.4f} of Excel')
+
+
+def sheet_charts(args):
+    from win32com.client import DispatchEx
+    # Identical leading rows used to hide a 24-point truncation on both screen and print.
+    excel = DispatchEx('Excel.Application')
+    try:
+        for name, sign in [('positive', 1), ('negative', -1)]:
+            path = args.output / f'{name}.xlsx'
+            reference = args.output / f'{name}-excel.png'
+            book = excel.Workbooks.Add()
+            try:
+                sheet = book.Worksheets(1)
+                sheet.Name = 'Series'
+                rows = [(f'D{i:02}', 5+i % 7 if i <= 24 else sign*(i-23)*20) for i in range(1, 31)]
+                sheet.Range('A1:B31').Value = (('Day', 'Amount'), *rows)
+                chart = sheet.ChartObjects().Add(170, 24, 575, 275).Chart
+                chart.ChartType = 51
+                chart.SetSourceData(sheet.Range('A1:B31'), 2)
+                chart.HasTitle = True
+                chart.ChartTitle.Text = 'Daily sales'
+                chart.HasLegend = False
+                assert list(chart.SeriesCollection(1).Values) == [v for _, v in rows]
+                assert chart.Export(str(reference), 'PNG')
+                book.SaveAs(str(path), 51)
+            finally:
+                book.Close(False)
+            check_sheet_chart(args.exe, path, reference, sign)
+    finally:
+        excel.Quit()
+
+
+def check(args):
+    args.output.mkdir(parents=True)
+    multi_column_legends(args.exe, args.output)
+    if args.office:
+        sheet_charts(args)
+    for ext in ('pptx', 'docx'):
+        check_scale(args, ext)
+        if ext == 'pptx':
+            check_scale(args, ext, 61000)
+        check_markers(args.exe, args.output / f'line-{ext}.{ext}', False)
+        check_markers(args.exe, args.output / f'combo-{ext}.{ext}', True)
+        check_shapes(args.exe, args.output / f'shapes-{ext}.{ext}', args.office)
+        if ext == 'pptx':
+            vector_plot(args.exe, args.output / 'shapes-pptx.pptx')
+        check_positions(args.exe, args.output, ext)
+        check_pie(args, ext)
+        check_small_slice(args, ext)
+        for gap in (75, 225):
+            source = args.output / f'points-{ext}-{gap}.{ext}'
+            fixture(source, gap)
+            image = capture(args.exe, source)
+            runs = bars(image)
+            assert tuple(r[0] for r in runs) == COLORS, (source, runs)
+            ratio = (runs[3][1] - runs[0][1]) / 3 / runs[0][2] - 1
+            assert abs(ratio - gap / 100) < .10, (source, ratio)
+            print('PASS', source.name, 'four bar colors, measured gap', round(ratio * 100, 1), '%')
+            if ext == 'pptx':
+                vector_plot(args.exe, source, gap)
+            if args.office and gap == 75:
+                out = source.with_name('office-' + source.stem + '.pdf')
+                runpy.run_path(str(TESTS / 'verify_report_pages.py'))['native'](source, out)
+                with pymupdf.open(out) as ref:
+                    page = ref[0]
+                    fills = [d['fill'] for d in page.get_drawings() if d['fill'] and d['rect'].height > 10]
+                    for code in set(COLORS):
+                        assert any(all(abs(c*255 - n) < 2 for c, n in zip(fill, bytes.fromhex(code))) for fill in fills), code
+                    assert '10,000.00' in page.get_text()
+                print('PASS', out.name, 'reference fills and formatted ticks')
+
+
+if __name__ == '__main__':
+    parse = runpy.run_path(str(TESTS / 'verify_word_layout.py'))['desktop_args']
+    check(parse(__file__, __doc__, office=True))

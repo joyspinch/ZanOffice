@@ -1,8 +1,8 @@
 using System;
 using System.Collections.Generic;
-using Office;
-using Office.TextLayout;
-using Gui;
+using Zan.Office.Core;
+using Zan.TextLayout;
+using Zan.Gui;
 
 namespace Office.UI;
 
@@ -27,26 +27,69 @@ public class DocCaretMap {
     public List<string> paraTexts;
     // 段行距系数（与 lines 的 paragraphIndex 对齐；≤0 按 1.0）。
     public List<double> paraSpacing;
+    // 每段字体度量（可选——为空时退回全局 fontPx/ascent/descent，保持向后兼容）。
+    public List<int> paraFontPx;
+    public List<double> paraAscents;
+    public List<double> paraDescents;
     // 像素字号（布局所用）。
     public int fontPx;
     // 纵向度量（ascent/descent/lineGap，像素）。
     public double ascent;
     public double descent;
     public double lineGap;
+    // 多栏几何（像素口径；单栏时 colCount=1）。
+    public int colCount;
+    public double colWidth;
+    public double colGap;
+    private Dictionary<int, DocInlineLine> inlinePositions;
+    private double inlineScale;
+
+    public void SetInlinePositions(int lineIdx, DocInlineLine row, double scale) {
+        if (row == null || row.caretXs.Count == 0) { return; }
+        if (this.inlinePositions == null) { this.inlinePositions = new Dictionary<int, DocInlineLine>(); }
+        this.inlineScale = scale;
+        this.inlinePositions[lineIdx] = row;
+    }
+
+    public static int InlineCp(List<double> positions, double target) {
+        for (int i = 1; i < positions.Count; i++) {
+            if (target <= (positions[i - 1] + positions[i]) * 0.5) { return i - 1; }
+        }
+        return positions.Count - 1;
+    }
 
     public DocCaretMap() {
         this.lines = new List<LayoutLine>();
         this.paraTexts = new List<string>();
         this.paraSpacing = new List<double>();
+        this.paraFontPx = new List<int>();
+        this.paraAscents = new List<double>();
+        this.paraDescents = new List<double>();
         this.fontPx = 16;
         this.ascent = 0.0;
         this.descent = 0.0;
         this.lineGap = 0.0;
+        this.colCount = 1;
+        this.colWidth = 0.0;
+        this.colGap = 0.0;
+    }
+
+    public void SetColumns(int count, double width, double gap) {
+        this.colCount = count > 1 ? count : 1;
+        this.colWidth = width > 0.0 ? width : 0.0;
+        this.colGap = gap >= 0.0 ? gap : 0.0;
     }
 
     // 重建映射（布局事实变化后调用）。
     public void Build(List<LayoutLine> allLines, List<string> texts,
         List<double> spacing, int pxFont) {
+        this.BuildRich(allLines, texts, spacing, null, pxFont);
+    }
+
+    // 富文本重建（支持每段独立像素字号）。
+    public void BuildRich(List<LayoutLine> allLines, List<string> texts,
+        List<double> spacing, List<int> fontPxs, int pxFont) {
+        this.inlinePositions = null;
         this.lines = new List<LayoutLine>();
         if (allLines != null) {
             for (int i = 0; i < allLines.Count; i = i + 1) {
@@ -65,10 +108,44 @@ public class DocCaretMap {
                 this.paraSpacing.Add(spacing[i]);
             }
         }
+        this.paraFontPx = new List<int>();
+        this.paraAscents = new List<double>();
+        this.paraDescents = new List<double>();
+        if (fontPxs != null) {
+            for (int i = 0; i < fontPxs.Count; i = i + 1) {
+                int fp = fontPxs[i] > 0 ? fontPxs[i] : pxFont;
+                this.paraFontPx.Add(fp);
+                double asc = Canvas.FontAscent(fp);
+                double desc = Canvas.FontHeight(fp) - asc;
+                this.paraAscents.Add(asc);
+                this.paraDescents.Add(desc);
+            }
+        }
         this.fontPx = pxFont;
         this.ascent = Canvas.FontAscent(pxFont);
         this.descent = Canvas.FontHeight(pxFont) - Canvas.FontAscent(pxFont);
         this.lineGap = 0.0;
+    }
+
+    public int FontPxOf(int para) {
+        if (para >= 0 && para < this.paraFontPx.Count && this.paraFontPx[para] > 0) {
+            return this.paraFontPx[para];
+        }
+        return this.fontPx;
+    }
+
+    public double AscentOf(int para) {
+        if (para >= 0 && para < this.paraAscents.Count) {
+            return this.paraAscents[para];
+        }
+        return this.ascent;
+    }
+
+    public double DescentOf(int para) {
+        if (para >= 0 && para < this.paraDescents.Count) {
+            return this.paraDescents[para];
+        }
+        return this.descent;
     }
 
     public int LineCount() { return this.lines.Count; }
@@ -84,19 +161,25 @@ public class DocCaretMap {
     // 行顶（盒内 y）= 基线 − ascent。
     public double LineTop(int i) {
         if (i < 0 || i >= this.lines.Count) { return 0.0; }
-        return this.lines[i].baselineY - this.ascent;
+        DocInlineLine row = null;
+        if (this.inlinePositions != null && this.inlinePositions.TryGetValue(i, out row)) {
+            return this.lines[i].baselineY - row.height * this.inlineScale;
+        }
+        return this.lines[i].baselineY - this.AscentOf(this.lines[i].paragraphIndex);
     }
 
     // 行进距（按该行所在段的行距系数）。
     public double LineAdvance(int i) {
         if (i < 0 || i >= this.lines.Count) { return this.ascent + this.descent; }
+        DocInlineLine row = null;
+        if (this.inlinePositions != null && this.inlinePositions.TryGetValue(i, out row)) { return row.advance * this.inlineScale; }
         int para = this.lines[i].paragraphIndex;
         double factor = 1.0;
         if (para >= 0 && para < this.paraSpacing.Count) {
             factor = this.paraSpacing[para];
         }
         if (factor <= 0.0) { factor = 1.0; }
-        return (this.ascent + this.descent + this.lineGap) * factor;
+        return (this.AscentOf(para) + this.DescentOf(para) + this.lineGap) * factor;
     }
 
     // 行底（盒内 y）。
@@ -136,7 +219,7 @@ public class DocCaretMap {
             if (b < ln.byteEnd) { return i; }
             if (b == ln.byteEnd) {
                 int nxt = this.NextLineOfPara(i);
-                if (nxt >= 0 && this.lines[nxt].byteStart == b) { return nxt; }
+                if (nxt >= 0 && this.lines[nxt].byteStart == b) { prev = i; continue; }
                 return i;
             }
             prev = i;
@@ -158,6 +241,10 @@ public class DocCaretMap {
     public double CaretX(int lineIdx, int para, int cp) {
         if (lineIdx < 0 || lineIdx >= this.lines.Count) { return 0.0; }
         LayoutLine ln = this.lines[lineIdx];
+        DocInlineLine row = null;
+        if (this.inlinePositions != null && this.inlinePositions.TryGetValue(lineIdx, out row)) {
+            return ln.startX + row.caretXs[Math.Max(0, Math.Min(cp - row.cpStart, row.caretXs.Count - 1))] * this.inlineScale;
+        }
         string txt = this.ParaText(para);
         int b = DocCp.CpToByte(txt, cp);
         return ln.startX + this.WidthToByte(lineIdx, para, b);
@@ -168,10 +255,15 @@ public class DocCaretMap {
         if (lineIdx < 0 || lineIdx >= this.lines.Count) { return 0; }
         LayoutLine ln = this.lines[lineIdx];
         string txt = this.ParaText(para);
+        int fp = this.FontPxOf(para);
         double target = x - ln.startX;
+        DocInlineLine row = null;
+        if (this.inlinePositions != null && this.inlinePositions.TryGetValue(lineIdx, out row)) {
+            return row.cpStart + InlineCp(row.caretXs, target / this.inlineScale);
+        }
         if (target <= 0.0) { return this.CpOfByte(txt, ln.byteStart); }
         int baseCp = this.CpOfByte(txt, ln.byteStart);
-        double tabStep = this.TabStep();
+        double tabStep = this.TabStepOf(fp);
         double w = 0.0;
         int i = ln.byteStart;
         int n = 0;
@@ -180,7 +272,7 @@ public class DocCaretMap {
             int used = Encoding.DecodeCodePoint(txt, i, cpBuf);
             if (used <= 0) { break; }
             int cp = cpBuf[0];
-            double adv = this.AdvanceOf(cp, w, ln, tabStep);
+            double adv = this.AdvanceOf(cp, w, ln, tabStep, fp);
             if (target <= w + adv / 2.0) { return baseCp + n; }
             w = w + adv;
             i = i + used;
@@ -223,9 +315,49 @@ public class DocCaretMap {
         return new int[] { para, cp };
     }
 
+    // y → 指定页指定栏上的行号（该栏无行返回 -1）。
+    public int LineAtYOnPageCol(int pageIndex, int colIdx, double y) {
+        int n = this.lines.Count;
+        int prev = 0 - 1;
+        int last = 0 - 1;
+        for (int i = 0; i < n; i = i + 1) {
+            LayoutLine ln = this.lines[i];
+            if (ln.pageIndex != pageIndex || ln.columnIndex != colIdx) { continue; }
+            double top = this.LineTop(i);
+            double bottom = this.LineBottom(i);
+            if (y < top) { return prev >= 0 ? prev : i; }
+            if (y < bottom) { return i; }
+            prev = i;
+            last = i;
+        }
+        return last;
+    }
+
     // 指定页上的命中测试：盒内坐标 → {段序, 码点}（该页无行返回 {-1, 0}）。
     public int[] HitTestOnPage(int pageIndex, double x, double y) {
-        int lineIdx = this.LineAtYOnPage(pageIndex, y);
+        int lineIdx = 0 - 1;
+        if (this.colCount > 1 && this.colWidth > 0.0) {
+            double step = this.colWidth + this.colGap;
+            int targetCol = step > 0.0 ? (int)((x + this.colGap * 0.5) / step) : 0;
+            if (targetCol < 0) { targetCol = 0; }
+            if (targetCol >= this.colCount) { targetCol = this.colCount - 1; }
+            lineIdx = this.LineAtYOnPageCol(pageIndex, targetCol, y);
+            if (lineIdx < 0) {
+                for (int c = targetCol - 1; c >= 0; c = c - 1) {
+                    lineIdx = this.LineAtYOnPageCol(pageIndex, c, y);
+                    if (lineIdx >= 0) { break; }
+                }
+            }
+            if (lineIdx < 0) {
+                for (int c = targetCol + 1; c < this.colCount; c = c + 1) {
+                    lineIdx = this.LineAtYOnPageCol(pageIndex, c, y);
+                    if (lineIdx >= 0) { break; }
+                }
+            }
+        }
+        if (lineIdx < 0) {
+            lineIdx = this.LineAtYOnPage(pageIndex, y);
+        }
         if (lineIdx < 0) { return new int[] { 0 - 1, 0 }; }
         int para = this.lines[lineIdx].paragraphIndex;
         int cp = this.CpAtX(lineIdx, para, x);
@@ -236,11 +368,12 @@ public class DocCaretMap {
     double WidthToByte(int lineIdx, int para, int byteOff) {
         LayoutLine ln = this.lines[lineIdx];
         string txt = this.ParaText(para);
+        int fp = this.FontPxOf(para);
         int b0 = ln.byteStart;
         int b1 = ln.byteEnd;
         if (byteOff <= b0) { return 0.0; }
         if (byteOff > b1) { byteOff = b1; }
-        double tabStep = this.TabStep();
+        double tabStep = this.TabStepOf(fp);
         double w = 0.0;
         int i = b0;
         int[] cpBuf = new int[1];
@@ -248,27 +381,28 @@ public class DocCaretMap {
             int used = Encoding.DecodeCodePoint(txt, i, cpBuf);
             if (used <= 0) { break; }
             int cp = cpBuf[0];
-            w = w + this.AdvanceOf(cp, w, ln, tabStep);
+            w = w + this.AdvanceOf(cp, w, ln, tabStep, fp);
             i = i + used;
         }
         return w;
     }
 
     // 单码点 advance（tab 按制表位；两端对齐空格附加 spaceExtra）。
-    double AdvanceOf(int cp, double curWidth, LayoutLine ln, double tabStep) {
+    double AdvanceOf(int cp, double curWidth, LayoutLine ln, double tabStep, int fp) {
         if (cp == 9) {
             double stop = (Math.Floor(curWidth / tabStep) + 1.0) * tabStep;
             return stop - curWidth;
         }
         if (cp == 10 || cp == 13) { return 0.0; }
-        double adv = Canvas.MeasureText(Encoding.Utf8FromCodePoint(cp), this.fontPx);
+        double adv = DocCanvasMetrics.CachedAdvance(fp, cp);
         if (cp == 32 && ln.spaceExtra > 0.0) { adv = adv + ln.spaceExtra; }
+        if (ln.charExtra > 0.0) { adv = adv + ln.charExtra; }
         return adv;
     }
 
     // 制表位步进（默认 8×空格宽——与 LineBreaker 同口径）。
-    double TabStep() {
-        double space = Canvas.MeasureText(" ", this.fontPx);
+    double TabStepOf(int fp) {
+        double space = DocCanvasMetrics.CachedAdvance(fp, 32);
         if (space <= 0.0) { space = 1.0; }
         return space * 8.0;
     }

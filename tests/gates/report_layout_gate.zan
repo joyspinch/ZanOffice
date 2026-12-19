@@ -1,0 +1,487 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using Zan.Docx;
+using Zan.Pptx;
+using Zan.Bitable.Core;
+using Zan.Office.Core;
+using Office.App;
+using Office.Bitable.UI;
+using Office.UI;
+
+// 真实的视图取数、分组、刷新、打印路径，不需要 Office 或外部测试数据。
+class ReportLayoutGate {
+    static int failures;
+    static void Check(bool ok, string message) {
+        if (!ok) { failures++; Console.WriteLine("FAIL " + message); }
+    }
+
+    static void Plans() {
+        List<int> minimum = new List<int>();
+        minimum.Add(900); minimum.Add(1400); minimum.Add(1700); minimum.Add(3100);
+        List<int> ideal = new List<int>();
+        ideal.Add(1500); ideal.Add(1450); ideal.Add(1800); ideal.Add(3200);
+        List<ReportPanel> panels = ReportPanel.Columns(ideal, minimum, 4000);
+        Check(panels.Count == 2 && panels[0].offset == 0 && panels[0].widths.Count == 3 && panels[1].offset == 2 &&
+              panels[1].widths[0] == 900 && panels[1].widths[1] == 3100, "exact boundary preserves category and metrics");
+        Check(ReportPanel.Columns(ideal, minimum, 3999).Count == 0, "impossible last column rejects partial plan");
+        for (int w = 4000; w <= 8500; w += 37) {
+            panels = ReportPanel.Columns(ideal, minimum, w);
+            int offset = 0;
+            for (int i = 0; i < panels.Count; i++) {
+                ReportPanel part = panels[i];
+                Check(part.offset == offset && part.widths.Count > 1, "continuous column positions");
+                int used = 0;
+                for (int k = 0; k < part.widths.Count; k++) {
+                    Check(part.widths[k] >= minimum[k == 0 ? 0 : offset + k], "no compressed amount");
+                    used += part.widths[k];
+                }
+                Check(used == w, "column distribution includes rounding remainder");
+                offset += part.widths.Count - 1;
+            }
+            Check(offset == 3, "all numeric columns present");
+        }
+        ReportBand band = new ReportBand();
+        band.heading = 600; band.continuation = 1200; band.subtotal = 850;
+        List<ReportBand> bands = new List<ReportBand>();
+        bands.Add(band);
+        for (int n = 1; n <= 120; n++) {
+            band.details.Add(n % 7 == 1 ? 2400 : 600);
+            List<ReportSection> plan = ReportSection.Measured(bands, 7800);
+            int pos = 0;
+            for (int j = 0; j < plan.Count; j++) {
+                ReportSection part = plan[j];
+                Check(part.newPage && part.offset == pos && part.last == (j + 1 == plan.Count), "continuous slices");
+                Check(part.count >= 2 || n == 1, "avoid single detail");
+                int used = (j == 0 ? band.heading : band.continuation) + (part.last ? band.subtotal : 0);
+                for (int k = 0; k < part.count; k++) { used += band.details[pos]; pos++; }
+                Check(used <= 7800, "each slice fits");
+            }
+            Check(pos == n, "every detail appears once");
+            if (n == 7) { Check(plan.Count == 1, "one tall row does not set the whole page capacity"); }
+        }
+        band.details.Add(6000);
+        Check(ReportSection.Measured(bands, 7800).Count == 0, "reject impossible last row with subtotal");
+        band.details.Clear(); band.details.Add(500); band.details.Add(500);
+        bands.Add(band);
+        List<ReportSection> pair = ReportSection.Measured(bands, 4900);
+        Check(pair.Count == 2 && !pair[1].newPage, "share an exact fit");
+        Check(ReportSection.Measured(bands, 4899)[1].newPage, "move the whole group");
+        band.continuation = 9000;
+        Check(ReportSection.Measured(bands, 2450).Count == 2, "a continuation is optional on a single page");
+    }
+
+    static void Add(BitableTable table, int i, string label) {
+        BitableRecord record = table.AddRecord();
+        record.SetCell("fld_1", CellData.FromText(label));
+        record.SetCell("fld_2", CellData.FromNumber(i));
+        record.SetCell("fld_3", CellData.FromNumber(200 + i));
+        record.SetCell("fld_4", CellData.FromText("已确认"));
+        record.SetCell("fld_5", CellData.FromNumber(999999));
+    }
+
+    static List<DocTableRow> Details(DocDocument doc) {
+        List<DocTableRow> result = new List<DocTableRow>();
+        for (int i = 0; i < doc.blocks.Count; i++) {
+            DocTable t = doc.blocks[i] as DocTable;
+            if (t == null || t.rows.Count < 2 || t.rows[1].cells.Count != 1) { continue; }
+            for (int j = 1; j < t.rows.Count; j++) {
+                DocTableRow row = t.rows[j];
+                if (row.cells.Count == 3 && !DocText.ParaText((DocParagraph)row.cells[0].blocks[0]).EndsWith(" · 小计")) { result.Add(row); }
+            }
+        }
+        return result;
+    }
+
+    static int Save(string name, DocDocument doc, DocxPackage pkg) {
+        DocxWriter writer = new DocxWriter(); writer.package = pkg;
+        File.WriteAllBytes("build/gates/report-" + name + ".docx", writer.Save(doc));
+        DocShell shell = new DocShell(""); shell.state.doc = doc;
+        shell.layoutRenderScale = 3.0; shell.RecomputeLayout(48);
+        int expected = 1;
+        for (int i = 0; i < doc.blocks.Count; i++) {
+            DocParagraph p = doc.blocks[i] as DocParagraph;
+            if (p != null && p.paraFormat.pageBreakBefore == DocTriState.On) { expected++; }
+        }
+        Check(shell.pages.Count == expected, name + " no implicit extra pages");
+        return expected;
+    }
+
+    static void Verify(DocDocument doc, bool tall, bool changed) {
+        List<DocTableRow> rows = Details(doc);
+        Check(rows.Count == (changed ? 39 : 38), "visible rows");
+        int styled = 0;
+        for (int i = 0; i < rows.Count; i++) {
+            DocTableRow row = rows[i];
+            int id = i + 1;
+            if (changed && i == 0) { id = 2; }
+            if (changed && i == 1) { id = 1; }
+            bool gold = row.cells[0].shading.value == Argb.Parse("F7D59B").value;
+            Check(gold == (id <= 34 && id % 3 == 1), "styles follow identity across pages");
+            string value = changed && id == 1 ? "-17.25" : id.ToString() + ".00";
+            Check(DocText.ParaText((DocParagraph)row.cells[1].blocks[0]) == value, "fresh amount in view order");
+            if (!gold) { continue; }
+            DocParagraph label = (DocParagraph)row.cells[0].blocks[0];
+            Check(label.runs.Count == 2 && label.runs[1].runFormat.szHalf == 36 && label.runs[1].runFormat.eastAsia == "宋体", "mixed type");
+            Check(tall ? row.height == 1450 : row.height > 510, "manual or measured minimum height");
+            styled++;
+        }
+        Check(styled == 12, "all styled records survive");
+    }
+
+    static List<DocTableRow> FlatRows(DocDocument doc, bool summary) {
+        List<DocTableRow> rows = new List<DocTableRow>();
+        bool detail = false;
+        for (int i = 0; i < doc.blocks.Count; i++) {
+            DocParagraph p = doc.blocks[i] as DocParagraph;
+            if (p != null && DocText.ParaText(p).StartsWith("明细记录")) { detail = true; }
+            DocTable page = doc.blocks[i] as DocTable;
+            if (page == null || summary == detail) { continue; }
+            for (int r = 1; r < page.rows.Count; r++) { rows.Add(page.rows[r]); }
+        }
+        return rows;
+    }
+
+    static void ReplaceDetail(DocTable table, int index, string color) {
+        DocTableRow old = table.rows[index];
+        DocTableRow inserted = new DocTableRow();
+        inserted.cells = old.cells; inserted.height = old.height; inserted.heightRule = old.heightRule;
+        inserted.cells[1].shading = Argb.Parse(color);
+        table.rows.RemoveAt(index); table.rows.Insert(index, inserted);
+    }
+
+    static void RecreatedChecks(OfficeTabHost host, bool grouped) {
+        OfficeReport source = new OfficeReport();
+        if (source.Read(host, null) != "") { Check(false, "recreated read"); return; }
+        source.link.grouped = grouped;
+        DocxPackage pkg = null; bool kept = false;
+        DocDocument old = source.Word(null, out pkg, out kept);
+        if (old == null) { Check(false, "recreated initial"); return; }
+        DocTable table = (DocTable)old.blocks[6];
+        int start = grouped ? 2 : 1;
+        ReplaceDetail(table, start, "FFC5A1");
+        DocTableRow moved = table.rows[start]; table.rows[start] = table.rows[start + 2]; table.rows[start + 2] = moved;
+        table.tblCellMarXml = "<w:tblCellMar><w:top w:w=\"75\" w:type=\"dxa\"/><w:left w:w=\"100\" w:type=\"dxa\"/><w:bottom w:w=\"75\" w:type=\"dxa\"/><w:right w:w=\"260\" w:type=\"dxa\"/></w:tblCellMar>";
+        moved.cells[1].marginsXml = "<w:tcMar><w:right w:w=\"420\" w:type=\"dxa\"/></w:tcMar>";
+        ((DocParagraph)moved.cells[1].blocks[0]).runs[0].text = "999.00";
+        OfficeReport fresh = new OfficeReport();
+        if (fresh.Read(host, source.link) != "") { Check(false, "recreated reread"); return; }
+        DocDocument doc = fresh.Word(old, out pkg, out kept);
+        if (doc == null) { Check(false, "recreated refresh"); return; }
+        List<DocTableRow> rows = grouped ? Details(doc) : FlatRows(doc, false);
+        Check(kept && rows.Count == 38 && rows[0] is DocBoundRow && rows[0].cells[1].shading.value == Argb.Parse("FFC5A1").value &&
+            DocText.ParaText((DocParagraph)rows[0].cells[1].blocks[0]) == "1.00" && !(moved is DocBoundRow),
+            "single recreated row recovered from missing ID without modifying old document");
+        DocTableInsets margins = DocTableInsets.ForTable((DocTable)doc.blocks[6], false);
+        Check(margins.left == 100 && margins.right == 260 && margins.ForCell(rows[0].cells[1]).right == 420 &&
+            margins.ForCell(rows[1].cells[1]).right == 260, "recreated row keeps its own right margin without changing siblings");
+        Save(grouped ? "rebuilt-groups" : "rebuilt-flat", doc, pkg);
+        ReplaceDetail(table, start + 1, "DEC19B");
+        DocDocument ambiguous = fresh.Word(old, out pkg, out kept);
+        if (ambiguous == null) { Check(false, "ambiguous refresh"); return; }
+        rows = grouped ? Details(ambiguous) : FlatRows(ambiguous, false);
+        Check(!kept && rows.Count == 38 && rows[0].cells[1].shading.value != Argb.Parse("FFC5A1").value &&
+            rows[1].cells[1].shading.value != Argb.Parse("DEC19B").value, "ambiguous unbound rows must not exchange styles");
+    }
+
+    static void NarrowChecks(OfficeTabHost host, bool grouped) {
+        OfficeReport source = new OfficeReport();
+        if (source.Read(host, null) != "") { Check(false, "narrow read"); return; }
+        source.link.grouped = grouped;
+        DocxPackage pkg = null; bool kept = false;
+        DocDocument doc = source.Word(null, out pkg, out kept);
+        if (doc == null) { Check(false, "narrow initial"); return; }
+        int previous = doc.blocks.Count;
+        for (int i = 6; i < doc.blocks.Count; i += 2) {
+            DocTable t = (DocTable)doc.blocks[i];
+            t.grid[1] += t.grid[0] - 480; t.grid[0] = 480;
+        }
+        List<DocTableRow> original = grouped ? Details(doc) : FlatRows(doc, false);
+        original[17].cells[1].shading = Argb.Parse("F7D59B");
+        int count = 0;
+        for (int k = 0; k < 2; k++) {
+            OfficeReport refreshed = new OfficeReport();
+            if (refreshed.Read(host, source.link) != "") { Check(false, "narrow reread"); return; }
+            doc = refreshed.Word(doc, out pkg, out kept);
+            if (doc == null) { Check(false, "narrow refresh"); return; }
+            Check(kept && doc.blocks.Count > previous && (k == 0 || count == doc.blocks.Count), "narrow repagination stable");
+            count = doc.blocks.Count;
+            for (int i = 6; i < count; i += 2) {
+                DocTable t = (DocTable)doc.blocks[i];
+                Check(t.grid[0] == 480 && t.rows[0].cells[0].width == 480, "new pages retain narrow column");
+            }
+            List<DocTableRow> details = grouped ? Details(doc) : FlatRows(doc, false);
+            Check(details.Count == 38 && details[17].height > 510 && details[17].cells[0].width == 480 &&
+                details[17].cells[1].shading.value == Argb.Parse("F7D59B").value &&
+                DocText.ParaText((DocParagraph)details[17].cells[1].blocks[0]) == "18.00", "narrow row amount and shading");
+            if (k == 1) { Save(grouped ? "narrow-groups" : "narrow-flat", doc, pkg); }
+        }
+    }
+
+    static void FlatChecks(OfficeTabHost host) {
+        OfficeReport source = new OfficeReport();
+        if (source.Read(host, null) != "") { Check(false, "flat read"); return; }
+        bool kept = false; DocxPackage pkg = null;
+        DocDocument old = source.Word(null, out pkg, out kept);
+        if (old == null) { Check(false, "flat initial"); return; }
+        List<DocTableRow> summary = FlatRows(old, true);
+        List<DocTableRow> details = FlatRows(old, false);
+        if (summary.Count != 3 || details.Count != 38) { Check(false, "flat fixture"); return; }
+        summary[0].height = 7100; summary[1].height = 6600;
+        summary[0].cells[0].shading = Argb.Parse("CFE5FC");
+        summary[2].cells[1].shading = Argb.Parse("C6F3CE");
+        for (int i = 0; i < 38; i += 3) {
+            details[i].height = 1450;
+            details[i].cells[0].shading = Argb.Parse("F7D59B");
+        }
+        DocTable moved = (DocTable)old.blocks[6];
+        DocTableRow swap = moved.rows[1]; moved.rows[1] = moved.rows[2]; moved.rows[2] = swap;
+        old.comments.Add(new DocComment(5, "QA", "", "复核标题", 1));
+        old.comments.Add(new DocComment(7, "QA", "", "核对明细", 4));
+        old.commentsModified = true;
+        DocEditModel edit = new DocEditModel(old);
+        edit.PushUndo();
+        moved.rows[2].height = 900;
+        Check(edit.Undo() && edit.Redo() && edit.Undo(), "flat undo redo after moving equal labels");
+        Check(FlatRows(old, false)[1] != swap, "undo rebuilt the detail rows");
+        OfficeReport refreshed = new OfficeReport();
+        if (refreshed.Read(host, source.link) != "") { Check(false, "flat refresh read"); return; }
+        DocDocument doc = refreshed.Word(old, out pkg, out kept);
+        if (doc == null) { Check(false, "flat refresh"); return; }
+        int pages = Save("flat", doc, pkg);
+        List<DocTableRow> rows = FlatRows(doc, false);
+        List<DocTableRow> groups = FlatRows(doc, true);
+        Check(kept && pages >= 6, "flat repagination with styles");
+        Check(groups.Count == 3 && groups[0].height == 7100 && groups[1].height == 6600 &&
+              groups[2].cells[1].shading.value == Argb.Parse("C6F3CE").value, "summary and total retained");
+        int gold = 0;
+        for (int i = 0; i < rows.Count; i++) {
+            if (rows[i].cells[0].shading.value == Argb.Parse("F7D59B").value && i % 3 == 0 && rows[i].height == 1450) { gold++; }
+        }
+        Check(rows.Count == 38 && gold == 13, "flat styles across pages");
+        Check(doc.comments.Count == 2 && doc.comments[0].paraIndex == 1 && doc.comments[1].paraIndex == 5, "comments follow section after repagination");
+        DocDocument stable = refreshed.Word(doc, out pkg, out kept);
+        if (stable == null) { Check(false, "flat repeat"); return; }
+        Check(kept && Save("flat-again", stable, pkg) == pages && stable.comments.Count == 2, "stable flat pagination and comments");
+        Check(old.comments[1].paraIndex == 4 && doc.comments[1] != old.comments[1], "comment source remains independent");
+        Console.WriteLine("flat pages=" + pages.ToString() + " gold=" + gold.ToString() + " comments=" + doc.comments.Count.ToString());
+        string error = "";
+        Presentation original = source.Slides(out error);
+        Presentation next = refreshed.Slides(out error);
+        if (original == null || next == null) { Check(false, "slide layout fixture"); return; }
+        Check(ReportStyles.Slides(original, next), "unchanged generated slide layout remains valid");
+        next = refreshed.Slides(out error);
+        if (next == null) { Check(false, "fresh candidate"); return; }
+        Slide page = original.slides[2];
+        PptTable table = (PptTable)page.shapes[4];
+        table.xfrm.y = 100000;
+        table.rows[1].heightEmu = 6500000;
+        table.rows[1].cells[0].fillColor = Argb.Parse("F7D59B");
+        page.shapes[2].xfrm.x = -100000;
+        page.shapes[2].txBody.paras[0].runs[0].runFormat.SetSz(16000);
+        original.slides[1].shapes[4].xfrm.y = 6000000;
+        original.slides[3].shapes[4].xfrm.x = 840000;
+        bool full = ReportStyles.Slides(original, next);
+        PptTable repaired = (PptTable)next.slides[2].shapes[4];
+        PptShape title = next.slides[2].shapes[2];
+        Check(!full && repaired.xfrm.y >= 1570000 && repaired.rows[1].heightEmu < 1000000 && title.xfrm.x >= 0 &&
+              title.txBody.paras[0].runs[0].runFormat.sz < 6000, "repair slide overlaps and oversized typography");
+        Check(repaired.rows[1].cells[0].fillColor.value == Argb.Parse("F7D59B").value && next.slides[3].shapes[4].xfrm.x == 840000,
+              "retain safe table color and position");
+        Check(next.slides[1].shapes[4].xfrm.y < 2000000 && table.xfrm.y == 100000, "chart stays inside content, source unchanged");
+        PptxWriter writer = new PptxWriter();
+        File.WriteAllBytes("build/gates/report-repaired.pptx", writer.Save(next));
+    }
+
+    // 同一份来源按不同纸宽分列，金额、分组小计和图表必须始终来自完整快照。
+    static void ColumnChecks() {
+        OfficeTabHost host = new OfficeTabHost(2, OfficeTabItem.KindBitable);
+        host.bitableShell = new BitableShell("examples/Office-sales-source.zbit");
+        BitableTable table = host.bitableShell.model.ActiveTable();
+        if (table == null) { Check(false, "columns source"); return; }
+        BitableView view = table.ActiveView();
+        if (view == null) { Check(false, "columns view"); return; }
+        view.filters.Clear(); view.hiddenFieldIds.Clear();
+        table.fields[3].kind = FieldKind.Number; table.fields[3].name = "净回款";
+        table.records.Clear(); table.RebuildIndexes();
+        for (int i = 1; i <= 27; i++) {
+            BitableRecord item = table.AddRecord();
+            item.SetCell("fld_1", CellData.FromText(i <= 21 ? "华东" : "华南"));
+            item.SetCell("fld_2", CellData.FromNumber(9800000000.0 + i));
+            item.SetCell("fld_3", CellData.FromNumber(-9700000000.0 - i));
+            item.SetCell("fld_4", CellData.FromNumber(8700000000.0 + i));
+            item.SetCell("fld_5", CellData.FromNumber(-8100000000.0 - i));
+        }
+        host.bitableShell.InvalidateQuery();
+        for (int mode = 0; mode < 3; mode++) {
+            OfficeReport source = new OfficeReport();
+            string problem = source.Read(host, null);
+            if (problem != "" || source.headings.Count != 5) { Check(false, "column read " + problem); return; }
+            source.link.grouped = mode == 1;
+            if (mode == 2) { Check(source.Configure(3, PptChartKind.Bar, false, 2) == "", "mixed summary only"); }
+            string before = source.Summary();
+            bool kept = false; DocxPackage pkg = null;
+            DocDocument old = source.Word(null, out pkg, out kept);
+            if (old == null) { Check(false, "wide source"); return; }
+            int width = mode == 1 ? 4000 : 6100;
+            old.page.pageW = old.page.marginLeft + old.page.marginRight + width;
+            old.page.pageH = 16838; old.page.orient = "portrait";
+            DocDocument doc = source.Word(old, out pkg, out kept);
+            if (doc == null) { Check(false, "column layout"); return; }
+            string name = mode == 0 ? "columns" : (mode == 1 ? "columns-grouped" : "columns-summary");
+            int pages = Save(name, doc, pkg);
+            int summaries = 0; int details = 0; int totals = 0; int subtotals = 0;
+            int metrics = 0; int amounts = 0;
+            for (int k = 3; k + 1 < doc.blocks.Count; k += 2) {
+                DocParagraph heading = (DocParagraph)doc.blocks[k];
+                DocTable t = (DocTable)doc.blocks[k + 1];
+                bool summary = DocText.ParaText(heading).StartsWith("区域汇总");
+                int size = 0;
+                for (int j = 0; j < t.grid.Count; j++) { size += t.grid[j]; }
+                Check(size == width && t.grid.Count >= 2 && t.grid.Count <= 3, "each column group fits " + name);
+                if (summary) { summaries++; metrics += t.grid.Count - 1; } else { details++; }
+                for (int r = 1; r < t.rows.Count; r++) {
+                    DocTableRow row = t.rows[r];
+                    string label = DocText.ParaText((DocParagraph)row.cells[0].blocks[0]);
+                    if (row.cells.Count == 1) { Check(row.cells[0].span == t.grid.Count, "local group span"); continue; }
+                    if (summary) { if (label == "合计" || label == "汇总") { totals += t.grid.Count - 1; } }
+                    else if (label.EndsWith("小计")) { subtotals += t.grid.Count - 1; }
+                    else { amounts += t.grid.Count - 1; }
+                }
+            }
+            Console.WriteLine(name + " width=" + doc.page.ColumnWidthTwips().ToString() + " panels=" + summaries.ToString() + " pages=" + pages.ToString());
+            Check(doc.page.ColumnWidthTwips() == width && summaries == (mode == 1 ? 4 : 2), "keep requested sheet " + name);
+            Check(metrics == 4 && totals == 4 && subtotals == (mode == 1 ? 8 : 0), "unique totals per metric");
+            Check(amounts == (mode == 2 ? 0 : 108) && (details == 0) == (mode == 2), "all detail amounts once");
+            Check(source.Summary() == before && source.headings.Count == 5, "column layout leaves source and AI summary intact");
+            OfficeChartData saved = OfficeChartData.ReadWord(pkg.PartBytes(DocChartEdit.UnitChart));
+            Check(saved != null && saved.chart.series[0].showValues == 0, "narrow chart avoids wrapping long labels " + name);
+            string slideError = "";
+            Presentation slides = source.Slides(out slideError);
+            if (slides == null) { Check(false, "slide projection " + slideError); return; }
+            PptChart slideChart = (PptChart)slides.slides[1].shapes[4];
+            PptTable slideTable = (PptTable)slides.slides[2].shapes[4];
+            Check(slideChart.series[0].showValues == 1 && slideTable.colWidths.Count == 5, "Word does not change PPT labels or columns");
+            OfficeReport fresh = new OfficeReport();
+            if (fresh.Read(host, source.link) != "") { Check(false, "column reread"); return; }
+            DocDocument again = fresh.Word(doc, out pkg, out kept);
+            if (again == null) { Check(false, "column refresh"); return; }
+            Check(kept && Save(name + "-again", again, pkg) == pages, "repeat split layout " + name);
+            if (mode == 2) { continue; }
+            int first = mode == 1 ? 12 : 8;
+            DocTable a = (DocTable)again.blocks[first];
+            DocTable b = (DocTable)again.blocks[first + 2];
+            a.grid[0] += 100; a.grid[1] -= 100;
+            b.grid[0] -= 100; b.grid[1] += 100;
+            int index = mode == 1 ? 2 : 1;
+            b.rows[index].cells[1].shading = Argb.Parse("F7D59B");
+            DocDocument edited = fresh.Word(again, out pkg, out kept);
+            if (edited == null) { Check(false, "per-page widths"); return; }
+            DocTable left = (DocTable)edited.blocks[first];
+            DocTable right = (DocTable)edited.blocks[first + 2];
+            Check(kept && left.grid[0] == a.grid[0] && right.grid[0] == b.grid[0] &&
+                  right.rows[index].cells[1].width == b.grid[1] && right.rows[index].cells[1].shading.value == Argb.Parse("F7D59B").value,
+                  "distinct widths retained on successive pages " + name);
+            Save(name + "-widths", edited, pkg);
+            int shifted = left.grid[1] - 450;
+            left.grid[0] += shifted; left.grid[1] = 450;
+            DocDocument safe = fresh.Word(edited, out pkg, out kept);
+            if (safe == null) { Check(false, "repair invalid width"); return; }
+            DocTable repaired = (DocTable)safe.blocks[first];
+            DocTable intact = (DocTable)safe.blocks[first + 2];
+            Check(!kept && repaired.grid[1] > 1600 && left.grid[1] == 450 && intact.grid[0] == right.grid[0] &&
+                  intact.rows[index].cells[1].shading.value == Argb.Parse("F7D59B").value, "unsafe width isolated to one page " + name);
+        }
+    }
+
+    static int Main() {
+        ColumnChecks();
+        Plans();
+        OfficeTabHost host = new OfficeTabHost(1, OfficeTabItem.KindBitable);
+        host.bitableShell = new BitableShell("examples/Office-sales-source.zbit");
+        BitableTable table = host.bitableShell.model.ActiveTable();
+        if (table == null) { Console.WriteLine("FAIL table"); return 1; }
+        table.records.Clear(); table.RebuildIndexes();
+        for (int i = 1; i <= 38; i++) { Add(table, i, i <= 34 ? "华东" : "华南"); }
+        host.bitableShell.InvalidateQuery();
+        RecreatedChecks(host, false); RecreatedChecks(host, true);
+        NarrowChecks(host, false); NarrowChecks(host, true);
+        FlatChecks(host);
+        OfficeReport report = new OfficeReport();
+        string err = report.Read(host, null);
+        if (err != "") { Console.WriteLine(err); return 1; }
+        report.link.grouped = true;
+        bool kept = false; DocxPackage pkg = null;
+        DocDocument prev = report.Word(null, out pkg, out kept);
+        if (prev == null) { return 1; }
+        List<DocTableRow> details = Details(prev);
+        if (details.Count != 38) { return 1; }
+        for (int i = 0; i < 34; i += 3) {
+            DocTableCell cell = details[i].cells[0];
+            cell.shading = Argb.Parse("F7D59B");
+            DocParagraph p = (DocParagraph)cell.blocks[0];
+            p.runs[0].text = "华";
+            p.AddRun("东").runFormat.SetFont("Arial").SetEastAsia("宋体").SetSizeHalf(36).SetBold(true);
+        }
+        DocDocument autoFit = report.Word(prev, out pkg, out kept);
+        if (autoFit == null) { Console.WriteLine("FAIL autoFit"); return 1; }
+        Check(kept, "font-only edits retained");
+        Verify(autoFit, false, false); Save("font", autoFit, pkg);
+        for (int i = 0; i < 34; i += 3) { details[i].height = 1450; }
+        DocDocument copy = report.Word(prev, out pkg, out kept);
+        if (copy == null) { Console.WriteLine("FAIL copy"); return 1; }
+        Check(kept, "size edits retained"); Verify(copy, true, false);
+        int pages = Save("mixed", copy, pkg);
+        DocDocument again = report.Word(copy, out pkg, out kept);
+        if (again == null) { Console.WriteLine("FAIL again"); return 1; }
+        Verify(again, true, false);
+        Check(kept && Save("again", again, pkg) == pages, "stable second refresh");
+        again.page.pageW = again.page.marginLeft + again.page.marginRight + 5600;
+        DocDocument narrow = report.Word(again, out pkg, out kept);
+        if (narrow == null) { Console.WriteLine("FAIL narrow"); return 1; }
+        Check(narrow.page.ColumnWidthTwips() == 5600, "keep narrow page when amounts fit");
+        Verify(narrow, true, false); Save("narrow", narrow, pkg);
+        again.page.pageW = again.page.marginLeft + again.page.marginRight + 1400;
+        DocDocument fallback = report.Word(again, out pkg, out kept);
+        if (fallback == null) { Console.WriteLine("FAIL fallback"); return 1; }
+        Check(!kept && fallback.page.ColumnWidthTwips() > 1400, "unusable page fallback");
+        DocTable secondPage = (DocTable)copy.blocks[8];
+        DocTable thirdPage = (DocTable)copy.blocks[10];
+        secondPage.rows[0].cells[0].shading = Argb.Parse("793558");
+        thirdPage.rows[0].cells[0].shading = Argb.Parse("153759");
+        secondPage.rows[1].cells[0].shading = Argb.Parse("F8E5CC");
+        thirdPage.rows[1].cells[0].shading = Argb.Parse("E3E5FF");
+        DocDocument variants = report.Word(copy, out pkg, out kept);
+        if (variants == null) { Check(false, "variants"); return 1; }
+        DocTable two = (DocTable)variants.blocks[8]; DocTable three = (DocTable)variants.blocks[10];
+        Check(kept && two.rows[0].cells[0].shading.value == Argb.Parse("793558").value &&
+              three.rows[0].cells[0].shading.value == Argb.Parse("153759").value &&
+              two.rows[1].cells[0].shading.value == Argb.Parse("F8E5CC").value &&
+              three.rows[1].cells[0].shading.value == Argb.Parse("E3E5FF").value, "independent page headers and continuations");
+        Save("variants", variants, pkg);
+        BitableRecord first = table.records[0];
+        first.SetCell("fld_2", CellData.FromNumber(-17.25));
+        table.records[0] = table.records[1]; table.records[1] = first;
+        Add(table, 39, "华东（续）"); table.RebuildIndexes(); host.bitableShell.InvalidateQuery();
+        OfficeReport changed = new OfficeReport();
+        if (changed.Read(host, report.link) != "") { return 1; }
+        DocTable detail = (DocTable)copy.blocks[6];
+        DocTableRow moved = detail.rows[2]; detail.rows[2] = detail.rows[3]; detail.rows[3] = moved;
+        DocEditModel edit = new DocEditModel(copy);
+        edit.PushUndo();
+        detail.rows[3].height = 850;
+        Check(edit.Undo() && Details(copy)[1] != moved, "grouped undo recreates moved rows");
+        DocDocument updated = changed.Word(copy, out pkg, out kept);
+        if (updated == null) { Console.WriteLine("FAIL updated"); return 1; }
+        Check(!kept, "new category signals partial match"); Verify(updated, true, true);
+        Save("changed", updated, pkg);
+        Check(Details(copy)[1].height == 1450 && DocText.ParaText((DocParagraph)Details(copy)[1].cells[1].blocks[0]) == "1.00",
+              "refresh leaves source styles and values intact");
+        Check(edit.Redo(), "grouped redo");
+        OfficeReport retry = new OfficeReport();
+        if (retry.Read(host, report.link) != "") { return 1; }
+        DocDocument redone = retry.Word(copy, out pkg, out kept);
+        Check(redone != null && Details(redone)[1].height == 850, "redo style follows source ID across sort");
+        return failures == 0 ? 0 : 1;
+    }
+}

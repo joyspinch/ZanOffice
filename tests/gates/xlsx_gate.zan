@@ -1,8 +1,9 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
-using Office;
-using Office.Xlsx;
+using Zan.Office.Core;
+using Zan.Office.Core.Commands;
+using Zan.Xlsx;
 
 /*
  * xlsx 基准语料闸门——**不依赖任何外部程序**。
@@ -73,9 +74,60 @@ public class Program {
             List<string> rtFacts = SplitFacts(fb2.Build(wb2));
             if (Compare(golden, rtFacts, name + " 写侧")) { Pass(name + " 写侧保真"); }
         }
+        if (caseCount == 0) { Fail("未找到配套的 src.xlsx 与 golden.facts"); }
+        else { CheckEditedWorkbook(); }
         Console.WriteLine("---- 闸门结果：PASS " + passed + " / FAIL " + failed + "（用例 " + caseCount + " 个）----");
         if (failed > 0) { return 1; }
         return 0;
+    }
+
+    // 透传重排后工作簿和关系表必须指向同一工作表，空表也要能查到新名称。
+    private static void CheckEditedWorkbook() {
+        Workbook original = new Workbook();
+        Sheet a = original.SheetAt(0);
+        Sheet b = original.AddSheet("B");
+        if (a == null || b == null) { Fail("建表失败"); return; }
+        a.SetCellValue(0, 0, CellValue.Number(17));
+        // 空白分组行也必须保留。移动行后不能按原物理位置回填分组属性。
+        Row group = a.EnsureRow(3);
+        group.outlineLevel = 2;
+        group.collapsed = true;
+        XlsxWriter seed = new XlsxWriter();
+        byte[] bytes = seed.Save(original);
+        if (bytes == null) { Fail(seed.error); return; }
+        XlsxReader reader = new XlsxReader();
+        Workbook wb = reader.Load(bytes);
+        if (wb == null || reader.package == null || !wb.RenameSheet(b.id, "已改名") || !wb.MoveSheet(b.id, 0)) {
+            Fail("重排工作表失败"); return;
+        }
+        Sheet grouped = wb.GetSheet(a.id);
+        Row before = grouped == null ? null : grouped.GetRow(3);
+        if (grouped == null || before == null || before.outlineLevel != 2 || !before.collapsed) {
+            Fail("空白行分组或折叠属性丢失"); return;
+        }
+        StructuralOps.ShiftRows(grouped, 2, 2);
+        Sheet edited = wb.GetSheet(b.id);
+        if (edited == null) { Fail("工作表丢失"); return; }
+        edited.SetCellValue(4, 2, CellValue.Text("新内容"));
+        XlsxWriter writer = new XlsxWriter();
+        writer.package = reader.package;
+        byte[] saved = writer.Save(wb);
+        if (saved == null) { Fail(writer.error); return; }
+        XlsxReader reopened = new XlsxReader();
+        Workbook result = reopened.Load(saved);
+        if (result == null || result.SheetCount != 2) { Fail("重开工作簿失败"); return; }
+        Sheet first = result.SheetAt(0);
+        Sheet second = result.SheetAt(1);
+        if (first == null || second == null || first.name != "已改名" || first.id != b.id ||
+            first.GetText(4, 2) != "新内容" || second.name != a.name || second.id != a.id || second.GetNumber(0, 0) != 17) {
+            Fail("透传保存后表名、表序或数据不一致"); return;
+        }
+        Row moved = second.GetRow(5);
+        Row old = second.GetRow(3);
+        if (moved == null || moved.outlineLevel != 2 || !moved.collapsed || (old != null && (old.outlineLevel > 0 || old.collapsed))) {
+            Fail("插行后分组与折叠属性未随行移动"); return;
+        }
+        Pass("改名、移动、编辑和分组行位移后重开");
     }
 
     // 读 golden.facts 的行（跳过空行与 "#" 注释/标记行）。

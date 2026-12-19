@@ -503,6 +503,20 @@ Gui 依赖收敛在 PresShell.zan 单文件，编辑/视图语义全部在 headl
 | `PresDocState` | class（headless，探针可直构） | 演示状态：pres（失败回落空 16:9 一页）+ loadOk/loadError/filePath；活动页/选中/文本编辑态归 `PresEditModel` |
 | `PresEditModel` | class（headless，PresEdit.zan） | 编辑模型：活动页/选中形状/文本光标（段序+码点）+ 加删页/插文本框与形状/移动/删除/形状剪贴/撤销重做（快照式，连续键入合并一个撤销单位）；`dirty` 标记未保存 |
 | `PresViewModel` | class（headless，PresView.zan） | 视图模型：缩放档位（适应窗口 / 10..400% 档位表）+ 滚动偏移与钳制 + 放映状态机（放映中/结束画面/起始页/末页）+ 放映方式（范围/循环/单击换片/定时换片间隔）；`PresCommander.view` 与 `PresShell.view` 共用同一实例 |
+| `OfficeChartData` | class（headless） | `Create` 将共享分类、系列和稀疏值转为图表数据。按顺序调用 `Draw(doc, number)` 插入正文内嵌绘图，序号从 1 开始。`PresChartExport.WordPackage(drawings)` 为新讲义生成配套的 `DocxPackage`，须传给 `DocxWriter.package`。 |
+| `DocChartPreview` | static class | `Bind(doc, pkg)` 为正文中的内嵌图表生成内存 PNG，供排版、打印和 PDF 共用。只读内部关系的缓存。`DocShell.BindEditModel` 自动调用。`OfficeChartData.IsPreview(run)` 区分图表预览与可编辑图片。 |
+| `DocChartEdit` | class | `Allocate` 分配新图表的部件及关系。`Open` 校验旧图表和内嵌工作簿可无损重建。`DocEditModel.ApplyChart` 记录图表与预览的撤销快照。`DocDocState.PrepareWriter` 在另存、加密及恢复文件写入前合并部件，失败时须停止写入。 |
+| `DocChartPanel` | class | `DocShell.ShowChartDialog` 打开本地正文内嵌图表。窗口可容纳时显示最多 10 行、含分类共 6 列的网格。批量模式允许 199 个分类与 11 个系列，保留缺失值与零的区别。 |
+| `DocEditModel.EffectiveInputFormat()` | 方法 | 返回当前插入点的有效字符格式，合并继承属性与待输入格式。功能区同步显示字体和半磅精度字号，移动光标清除待输入格式。有选区时读取起点处的字符格式，正向与反向选择一致。 |
+| `DocEditModel` 选区操作 | 方法 | `HasTextSelection()` 区分正文和活动单元格。`MoveByWord(right, extend)` 按词移动或扩选，`MoveToTextPosition(para, cp, extend)` 使用码点位置。`SelectWordAtCaret()` 按连续汉字、字母与数字、空白、标点分组，保留数字之间的小数点与千位逗号。`SelectCurrentParagraph()` 仅选当前段。 |
+| `ShellRibbon.SetContextTabs` | 方法 | `ShellRibbonBuilders.BuildWordTable()` 返回表格布局和设计两个选项卡。进入表格时追加一次，保留折叠状态。传入 `null` 移除，返回最近一次选择的普通选项卡。工具按钮在派发命令前将焦点交还给 `editorFocus`，新打开的输入面板可以接管焦点。 |
+| `DocEditModel` 表格操作 | 方法 | `CanMergeTableCellRight()`、`CanMergeTableCellDown()` 和 `CanUnmergeTableCell()` 共用执行前校验。`SetTableCellVAlign` 接受 `top`、`center`、`bottom`。`SetTableCellShading` 接受 `Argb` 或 `Argb.None()`。两者针对合并起点，值未变时不入撤销栈。`ToggleTableHeader()` 设置首行重复或取消连续表头。有效网格插列时按原列宽比例为新增列腾出空间。 |
+| `DocSizePanel` | class | 表格内 `Ctrl+Shift+T`、样式侧栏或右键菜单打开。按厘米设置当前列宽、当前行高度，留空行高恢复自动。首次渲染后聚焦可用字段，Tab 切换，Enter 应用，Esc 放弃。校验失败选中出错字段，保留另一项。确认时检查文档、单元格、编辑序号和协同、修订状态。 |
+| `DocEditModel` 精确尺寸 | 方法 | `SetTableDimensions(width, height)` 使用 twip，宽为 0 保留原宽，高为 0 恢复自动。与右邻列联动，末列与左邻联动。合并格、单列或无有效网格时只允许调行高。两项先校验再合并为一次撤销。`DistributeTableColumns()` 按累计边界取整均分整表，保持总宽不变，误差不超过 1 twip，已等宽时保留重做栈。 |
+| `DocTableResize` | class | 在正文表格的内部列界和行底显示调整光标与参考线。命中沿用当前页的缩放、重复表头、合并跨度和页边距。预览以厘米显示，松手时校验编辑序号并一次提交，Esc、滚轮、失去捕获或切换文档会取消。协同和修订期间关闭手势。 |
+| `DocEditModel` 表格尺寸 | 方法 | `ResizeTableColumn(block, leftCol, width)` 使用从零开始的逻辑列号与 twip 宽度，成对调整并同步合并格和续格的 `tcW`。缺少有效网格或行跨度不齐时拒绝调整列宽。`ResizeTableRow(block, rowIndex, height)` 使用从零开始的行号和 twip 高度，保留 `exact`，其余使用 `atLeast`。两者成功时各生成一个撤销点。 |
+| `DocSelectionBar` | class | 鼠标拖选、双击选词或三击选段后显示，可连续切换粗体、斜体、下划线、删除线，应用黄色高亮、清除格式和复制。按 Esc 收起并保留选区，再按 Esc 取消选区。正文拖到上下边缘可连续滚动，单元格内的拖选限定在当前单元格。 |
+| `PresChartExport` | class（headless） | `Save(pres, source, password, out message)` 返回 PPTX 字节，失败返回 null。保存、另存和自动恢复共用此入口。新建或重写的图表用 `XlsxWriter` 生成内嵌工作簿，缓存与单元格引用同步，最后对整包加密。未改动的导入图表按原包透传。 |
 | `PresCommander` | class（headless） | 演示窗体命令中心：`Run(state, id)` 中央分发；`menus` 字段供占位反馈取标签；`edit` 字段指向当前编辑模型；`view` 字段指向视图模型（缩放/放映语义落 `PresViewModel`） |
 | `PresShapeView` | class（headless） | 形状渲染事实：shapeIdx（slide.shapes 下标，命中/选中回指）+ kind（0 矩形/1 椭圆/2 线/3 其它→矩形近似）+ x/y/w/h（画布相对 px）+ texts（txBody 每段一行）+ fontPx（sz 缺省 18pt）+ anchor |
 | `PresLayout` | static class（headless） | 几何纯函数：`FitCanvas`（幻灯片 EMU → 区域内等比居中矩形，零/负页面回落 16:9）/ `ShapeViews`（`PptInherit.EffectiveXfrm/EffectiveTextBody` 唯一入口 → EMU 等比映射 px；不可定位形状跳过；`Units.RoundHalfUp` 取整；字号下限可调——缩略图用小下限）/ `KindOf`（prstGeom → 分型） |
@@ -582,13 +596,14 @@ Slide  ViewSlide()                    // 当前渲染页（放映态=放映页�
 |---|---|---|---|---|
 | 文件(F) | 新建（Ctrl+N） | file.new | 已接 | `NewDocument`：换空 16:9 演示 + rebindNew → `BindEditModel` |
 | 文件(F) | 打开（Ctrl+O） | file.open | 已接（W8） | FilePicker 浮层（pptx 过滤）→ `LoadFile` 换绑编辑模型 |
-| 文件(F) | 保存（Ctrl+S） | file.save | 已接 | `PptxWriter.SaveFile`（原路径；无路径落 untitled.pptx）；成功后清 dirty |
+| 文件(F) | 保存（Ctrl+S） | file.save | 已接 | 已有路径时通过 `PresChartExport.Save` 和 `OfficeFileSave.Write` 写入。未命名时打开另存为，成功后清除修改标记 |
 | 文件(F) | 另存为 | file.saveas | 已接（W8） | FilePicker 保存模式；确认后 `SaveToPath` + 清 dirty |
 | 文件(F) | 退出 | file.exit | 已接 | `pendingExit` + `app.RequestClose()` |
 | 开始(H) | 撤销/重做（Ctrl+Z/Y） | edit.undo/redo | 已接（W12b） | `PresEditModel.Undo/Redo`（快照）；无操作给状态栏反馈 |
 | 开始(H) | 粘贴/剪切/复制（Ctrl+V/X/C） | edit.paste/cut/copy | 已接（W12b） | 形状级剪贴（模型内快照；系统剪贴板富文本仍留 M0-10） |
 | 开始(H) | 新建幻灯片/文本框/形状 | pres.start.newslide/textbox/shape | 已接（W12b） | `AddSlide`（当前页后插页并切过去）/ `AddTextBox`（默认框位，插入即文本态）/ `AddShape`（默认矩形） |
-| 插入(I) | 图片/表格/图表 | pres.insert.picture/table/chart | **占位** | 图片引用/表格/图表模型未建（TODO） |
+| 插入(I) | 图片/表格/图表 | pres.insert.picture/table/chart | 已接 | 选择图片或通过对话框插入表格、原生图表 |
+| 插入(I) | 编辑图表数据 | pres.chart.edit | 已接 | 选中图表后编辑分类和系列，`PresEditModel` 记录改动。撤销、重做时恢复图表修改标记和 3D 旋转参数。 |
 | 设计(D) | 主题/页面设置 | pres.design.theme/pagesetup | **占位** | 主题/页面设置模型未建（TODO） |
 | 切换(T) | 切换效果/声音 | pres.trans.effect/sound | **占位** | 切换动画未建（TODO） |
 | 放映(S) | 从头开始（F5）/从当前开始（Shift+F5）/设置放映方式 | pres.show.begin/current/setup | 已接（W13b） | `PresCommander.StartShow` → `PresViewModel.StartShow`（范围=从当前时 F5 也从当前页起）；设置放映方式 = `PresShowSetupPanel` 浮层（overlay=6） |

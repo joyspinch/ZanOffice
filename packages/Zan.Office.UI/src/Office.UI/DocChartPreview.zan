@@ -1,0 +1,101 @@
+using System;
+using System.Collections.Generic;
+using Zan.Docx;
+using Zan.Gui;
+using Zan.Office.Core;
+using Zan.Xml;
+
+namespace Office.UI;
+
+// 屏幕、打印及 PDF 共用内存预览。fromPkg 避免向 DOCX 写入 PNG，原生 drawing 和关系始终由原包透传。
+public static class DocChartPreview {
+    public static byte[] Render(OfficeChartData data) {
+        return RenderAt(data, 4064000, 2032000);
+    }
+
+    // 按图框的物理尺寸以 144 dpi 取样。超大图只降采样一次，两轴共用比例。
+    public static PresShapeView Frame(int cx, int cy) {
+        if (cx <= 0 || cy <= 0) { cx = 4064000; cy = 2032000; }
+        double unit = Math.Max(6350.0, Math.Max(cx, cy) / 1536.0);
+        PresShapeView view = new PresShapeView();
+        view.w = Math.Max(1, (int)Math.Round(cx / unit));
+        view.h = Math.Max(1, (int)Math.Round(cy / unit));
+        view.chartPxPerPt = 12700.0 / unit;
+        return view;
+    }
+
+    public static byte[] RenderAt(OfficeChartData data, int cx, int cy) {
+        if (data == null) { return null; }
+        PresShapeView view = Frame(cx, cy);
+        view.chartStyle = data.style;
+        view.chartTitle = data.chart.title;
+        view.chartCats = data.chart.categories;
+        view.chartKind = data.chart.chartKind;
+        view.chartSeries = data.chart.series;
+        view.chartPoints = data.columns;
+        Canvas canvas = new Canvas(view.w, view.h);
+        try {
+            canvas.Clear(0xFFFFFFFF);
+            PresShell.PaintChart(canvas, view, 0, 0, null, false);
+            return OfficePngEncoder.EncodeCanvas(canvas);
+        } finally { canvas.Destroy(); }
+    }
+
+    private static string Reference(string raw) {
+        if (raw == null || raw.Length > 262144 || !raw.Contains("chart")) { return ""; }
+        XmlDocument xml = XmlDocument.Parse("<root>" + raw + "</root>");
+        XmlNode node = xml.RootElement();
+        string[] path = new string[] { "drawing", "inline", "graphic", "graphicData", "chart" };
+        for (int i = 0; i < path.Length && node != null; i++) {
+            node = node.Element(path[i]);
+            if (i == 1 && node != null) {
+                XmlNode props = node.Element("docPr");
+                if (props != null) {
+                    string hidden = props.AttrOr("hidden", "").ToLower();
+                    if (hidden == "1" || hidden == "true" || hidden == "on") { return ""; }
+                }
+            }
+        }
+        return node == null ? "" : node.AttrOr("id", "");
+    }
+
+    public static void Bind(DocDocument doc, DocxPackage pkg) {
+        if (doc == null || pkg == null) { return; }
+        List<OoxmlRelEntry> rels = OoxmlPackage.ParseRels(pkg.PartBytes(pkg.documentRelsPath));
+        if (rels == null) { return; }
+        Dictionary<string, string> targets = new Dictionary<string, string>();
+        for (int i = 0; i < rels.Count; i++) {
+            OoxmlRelEntry rel = rels[i];
+            if (rel.tail == "chart" && rel.mode != "External") { targets[rel.id] = OoxmlPackage.ResolveTarget(pkg.documentPath, rel.target); }
+        }
+        if (targets.Count == 0) { return; }
+        int count = 0;
+        for (int i = 0; i < doc.blocks.Count; i++) {
+            DocParagraph paragraph = doc.blocks[i] as DocParagraph;
+            if (paragraph == null) { continue; }
+            for (int j = 0; j < paragraph.runs.Count; j++) {
+                DocRun run = paragraph.runs[j];
+                if (run.imageRid != "" || run.revType == "del") { continue; }
+                try {
+                    string rid = DocChartPreview.Reference(run.rawXml);
+                    string target = "";
+                    if (rid == "" || rid.Contains("|") || !targets.TryGetValue(rid, out target)) { continue; }
+                    string key = "#chart:" + rid;
+                    DocImageAsset first = doc.FindImageByRid(key);
+                    if (first != null && (first.cxEmu != run.imgCxEmu || first.cyEmu != run.imgCyEmu)) {
+                        key += "|" + run.imgCxEmu.ToString() + "x" + run.imgCyEmu.ToString();
+                    }
+                    if (doc.FindImageByRid(key) == null) {
+                        if (count >= 100) { continue; }
+                        count++;
+                        byte[] png = RenderAt(OfficeChartData.ReadWord(pkg.PartBytes(target)), run.imgCxEmu, run.imgCyEmu);
+                        if (png == null) { continue; }
+                        DocImageAsset preview = doc.AddImageAsset(key, "", "png", png, run.imgCxEmu, run.imgCyEmu);
+                        preview.fromPkg = true;
+                    }
+                    run.imageRid = key;
+                } catch (Exception ex) { continue; }
+            }
+        }
+    }
+}

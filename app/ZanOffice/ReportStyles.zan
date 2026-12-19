@@ -1,0 +1,264 @@
+using System;
+using System.Collections.Generic;
+using Zan.Docx;
+using Office.UI;
+using Zan.Pptx;
+
+namespace Office.App;
+
+// 刷新时只迁移匹配对象的格式，不复用旧值、图表缓存、关系或外部链接。
+public static class ReportStyles {
+    private static void WordText(DocParagraph src, DocParagraph dest) {
+        if (src.runs.Count == 0 || dest.runs.Count != 1 || dest.runs[0].rawXml != "") { return; }
+        for (int i = 0; i < src.runs.Count; i++) {
+            DocRun r = src.runs[i];
+            if (r.revType != "" || r.imageRid != "" || r.rawXml != "" || r.brType != DocBreakKind.None || r.isMath || r.isRawInline) { return; }
+        }
+        dest.paraFormat.jc = src.paraFormat.jc;
+        if (src.runs.Count == 1 || DocText.ParaText(src) != DocText.ParaText(dest)) {
+            dest.runs[0].runFormat = src.runs[0].runFormat.Clone();
+            return;
+        }
+        dest.runs.Clear();
+        for (int i = 0; i < src.runs.Count; i++) {
+            DocRun r = src.runs[i];
+            dest.AddRunWith(r.text, r.runFormat.Clone());
+        }
+    }
+
+    public static void Chart(PptChart src, PptChart dest) {
+        if (src.chartKind != dest.chartKind || src.series.Count != 1 || dest.series.Count != 1) { return; }
+        if (src.series[0].name != dest.series[0].name) { return; }
+        OfficeChartData drawing = new OfficeChartData();
+        drawing.chart = dest;
+        drawing.CopySeriesStyle(src.series);
+        dest.dirty = true;
+    }
+
+    // 结构变化时，只有来源说明和标题有固定位置，不按序号套用分类行格式。
+    public static void MatchingHeadings(DocDocument src, DocDocument dest) {
+        if (src.blocks.Count < 2 || dest.blocks.Count < 2) { return; }
+        for (int i = 0; i < 2; i++) {
+            DocParagraph a = src.blocks[i] as DocParagraph;
+            DocParagraph b = dest.blocks[i] as DocParagraph;
+            if (a != null && b != null && DocText.ParaText(a) == DocText.ParaText(b)) { WordText(a, b); }
+        }
+    }
+
+    // DocxWriter 的批注索引只计正文段落。章节页数变化时按章节和分片序号重定位。
+    private static List<string> Anchors(DocDocument doc) {
+        List<string> keys = new List<string>();
+        for (int i = 0; i < doc.blocks.Count; i++) {
+            DocParagraph p = doc.blocks[i] as DocParagraph;
+            if (p == null) { continue; }
+            string text = DocText.ParaText(p);
+            if (i < 3) { keys.Add(i.ToString() + "/" + text); continue; }
+            int split = text.LastIndexOf("    ");
+            int slash = text.LastIndexOf(" / ");
+            if (split >= 0 && slash > split + 4) { keys.Add("section/" + text.Substring(0, slash)); }
+            else { keys.Add("section/" + text + "    1"); }
+        }
+        return keys;
+    }
+
+    public static bool Comments(DocDocument old, DocDocument doc) {
+        if (old == null || old.comments.Count == 0) { return true; }
+        List<string> before = Anchors(old);
+        List<string> after = Anchors(doc);
+        for (int i = 0; i < old.comments.Count; i++) {
+            DocComment note = old.comments[i];
+            if (note.paraIndex < 0 || note.paraIndex >= before.Count) { continue; }
+            string key = before[note.paraIndex];
+            int match = -1;
+            for (int j = 0; j < after.Count; j++) {
+                if (after[j] != key) { continue; }
+                if (match >= 0) { match = -1; break; }
+                match = j;
+            }
+            if (match < 0) { continue; }
+            DocComment copy = new DocComment(note.id, note.author, note.date, note.text, match);
+            copy.resolved = note.resolved;
+            doc.comments.Add(copy);
+        }
+        doc.commentsModified = doc.comments.Count > 0;
+        return doc.comments.Count == old.comments.Count;
+    }
+
+    public static bool SameRow(DocTableRow a, DocTableRow b) {
+        return MatchCells(a, b, b.isHeader);
+    }
+
+    private static bool MatchCells(DocTableRow a, DocTableRow b, bool labels) {
+        if (a.cells.Count != b.cells.Count || a.isHeader != b.isHeader) { return false; }
+        for (int c = 0; c < b.cells.Count; c++) {
+            DocTableCell x = a.cells[c];
+            DocTableCell y = b.cells[c];
+            if (x.span != y.span || x.vMerge != y.vMerge || x.blocks.Count != 1 || y.blocks.Count != 1) { return false; }
+            DocParagraph p = x.blocks[0] as DocParagraph;
+            DocParagraph q = y.blocks[0] as DocParagraph;
+            if (p == null || q == null || ((c == 0 || labels) && DocText.ParaText(p) != DocText.ParaText(q))) { return false; }
+        }
+        return true;
+    }
+
+    private static bool SameGrid(DocTable src, DocTable dest) {
+        if (src.grid.Count != dest.grid.Count || src.rows.Count != dest.rows.Count) { return false; }
+        for (int r = 0; r < dest.rows.Count; r++) {
+            if (!MatchCells(src.rows[r], dest.rows[r], r == 0 || dest.rows[r].isHeader)) { return false; }
+        }
+        return true;
+    }
+
+    public static void WordTableStyle(DocTable src, DocTable dest) {
+        for (int i = 0; i < dest.grid.Count; i++) { dest.grid[i] = src.grid[i]; }
+        WordTableFormat(src, dest);
+    }
+
+    public static void WordTableFormat(DocTable src, DocTable dest) {
+        dest.borders = src.borders.Clone();
+        dest.jc = src.jc;
+        dest.shading = src.shading;
+        dest.cellMarginX = src.cellMarginX;
+        dest.cellMarginY = src.cellMarginY;
+        dest.cellMarginBottom = src.cellMarginBottom;
+        dest.tblCellMarXml = src.tblCellMarXml;
+    }
+
+    public static void WordRow(DocTableRow a, DocTableRow b, bool widths) {
+        b.height = a.height;
+        b.heightRule = a.heightRule;
+        for (int c = 0; c < b.cells.Count; c++) {
+            DocTableCell x = a.cells[c];
+            DocTableCell y = b.cells[c];
+            if (widths) { y.width = x.width; }
+            y.shading = x.shading;
+            y.borders = x.borders.Clone();
+            y.vAlign = x.vAlign;
+            y.CopyMargins(x);
+            WordText((DocParagraph)x.blocks[0], (DocParagraph)y.blocks[0]);
+        }
+    }
+
+    private static void WordGrid(DocTable src, DocTable dest) {
+        int total = 0;
+        int available = 0;
+        for (int c = 0; c < src.grid.Count; c++) { total += src.grid[c]; available += dest.grid[c]; }
+        bool widths = total <= available || dest.rows.Count == 0 || !dest.rows[0].isHeader;
+        if (widths) { WordTableStyle(src, dest); }
+        for (int r = 0; r < dest.rows.Count; r++) { WordRow(src.rows[r], dest.rows[r], widths); }
+    }
+
+    public static bool Word(DocDocument src, DocDocument dest) {
+        if (src == null || dest == null || src.blocks.Count != dest.blocks.Count) { return false; }
+        return WordPrefix(src, dest);
+    }
+
+    public static bool WordPrefix(DocDocument src, DocDocument dest) {
+        if (src.blocks.Count < dest.blocks.Count) { return false; }
+        for (int i = 0; i < dest.blocks.Count; i++) {
+            DocBlock a = src.blocks[i];
+            DocBlock b = dest.blocks[i];
+            if (b is DocTable) {
+                if (!(a is DocTable) || !SameGrid((DocTable)a, (DocTable)b)) { return false; }
+            } else if (!(a is DocParagraph) || !(b is DocParagraph)) { return false; }
+        }
+        for (int i = 0; i < dest.blocks.Count; i++) {
+            if (dest.blocks[i] is DocTable) { WordGrid((DocTable)src.blocks[i], (DocTable)dest.blocks[i]); }
+            else { WordText((DocParagraph)src.blocks[i], (DocParagraph)dest.blocks[i]); }
+        }
+        return true;
+    }
+
+    private static void SlideText(PptTextBody src, PptTextBody dest) {
+        if (src == null || dest == null || src.paras.Count != dest.paras.Count) { return; }
+        for (int i = 0; i < dest.paras.Count; i++) {
+            PptParagraph a = src.paras[i];
+            PptParagraph b = dest.paras[i];
+            if (a.runs.Count == 0 || b.runs.Count != 1) { continue; }
+            bool plain = true;
+            for (int j = 0; j < a.runs.Count; j++) { if (a.runs[j].isBr || a.runs[j].isFld) { plain = false; } }
+            if (!plain) { continue; }
+            b.paraFormat.algn = a.paraFormat.algn;
+            if (a.runs.Count == 1 || a.PlainText() != b.PlainText()) {
+                b.runs[0].runFormat = a.runs[0].runFormat.Clone();
+            } else {
+                b.runs.Clear();
+                for (int j = 0; j < a.runs.Count; j++) { b.AddRunWith(a.runs[j].text, a.runs[j].runFormat.Clone()); }
+            }
+        }
+    }
+
+    private static bool SameSlideGrid(PptTable src, PptTable dest) {
+        if (src.rows.Count != dest.rows.Count || src.colWidths.Count != dest.colWidths.Count) { return false; }
+        for (int r = 0; r < dest.rows.Count; r++) {
+            if (src.rows[r].cells.Count != dest.rows[r].cells.Count) { return false; }
+            for (int c = 0; c < dest.rows[r].cells.Count; c++) {
+                PptTableCell a = src.rows[r].cells[c];
+                PptTableCell b = dest.rows[r].cells[c];
+                if (a.gridSpan != b.gridSpan || a.rowSpan != b.rowSpan || a.hMerge != b.hMerge || a.vMerge != b.vMerge) { return false; }
+                if ((r == 0 || c == 0) && a.PlainText() != b.PlainText()) { return false; }
+            }
+        }
+        return true;
+    }
+
+    private static void SlideGrid(PptTable src, PptTable dest, bool geometry, bool typography) {
+        if (geometry) {
+            for (int c = 0; c < dest.colWidths.Count; c++) { dest.colWidths[c] = src.colWidths[c]; }
+        }
+        for (int r = 0; r < dest.rows.Count; r++) {
+            if (geometry) { dest.rows[r].heightEmu = src.rows[r].heightEmu; }
+            for (int c = 0; c < dest.rows[r].cells.Count; c++) {
+                PptTableCell a = src.rows[r].cells[c];
+                PptTableCell b = dest.rows[r].cells[c];
+                b.fillColor = a.fillColor;
+                b.borderColor = a.borderColor;
+                b.borderWidthPt = a.borderWidthPt;
+                if (typography) { SlideText(a.txBody, b.txBody); }
+            }
+        }
+    }
+
+    public static bool Slides(Presentation src, Presentation dest) {
+        if (src == null || dest == null || src.slides.Count != dest.slides.Count) { return false; }
+        for (int i = 0; i < dest.slides.Count; i++) {
+            Slide origin = src.slides[i];
+            Slide target = dest.slides[i];
+            if (origin.shapes.Count != target.shapes.Count) { return false; }
+            for (int j = 0; j < target.shapes.Count; j++) {
+                PptShape a = origin.shapes[j];
+                PptShape b = target.shapes[j];
+                if (a.name != b.name || (a is PptTable) != (b is PptTable) || (a is PptChart) != (b is PptChart)) { return false; }
+                if (b is PptTable && !SameSlideGrid((PptTable)a, (PptTable)b)) { return false; }
+            }
+        }
+        bool complete = true;
+        for (int i = 0; i < dest.slides.Count; i++) {
+            Slide page = dest.slides[i];
+            bool report = page.shapes.Count >= 4 && page.shapes[2].name == "BriefingTitle";
+            for (int j = 0; j < dest.slides[i].shapes.Count; j++) {
+                PptShape a = src.slides[i].shapes[j];
+                PptShape b = dest.slides[i].shapes[j];
+                bool text = b.name == "BriefingTitle" || b.name == "BriefingCounter";
+                if (report && !text && !(b is PptChart) && !(b is PptTable)) { continue; }
+                bool geometry = !report || OfficeFrameFit.Place(page, j, a.xfrm, dest.slideW, dest.slideH);
+                if (b is PptTable) {
+                    PptTable grid = (PptTable)a;
+                    PptTable fresh = (PptTable)b;
+                    if (report && geometry) { geometry = OfficeFrameFit.Grid(grid) && OfficeFrameFit.Cells(grid, fresh, grid); }
+                    bool typography = geometry || OfficeFrameFit.Cells(grid, fresh, fresh);
+                    SlideGrid(grid, fresh, geometry, typography);
+                } else if (report && text) {
+                    if (geometry && !OfficeFrameFit.Text(a.txBody, b.txBody, a.xfrm.cx, a.xfrm.cy, false)) { geometry = false; }
+                    if (geometry || OfficeFrameFit.Text(a.txBody, b.txBody, b.xfrm.cx, b.xfrm.cy, false)) { SlideText(a.txBody, b.txBody); }
+                } else {
+                    SlideText(a.txBody, b.txBody);
+                    if (b is PptChart) { Chart((PptChart)a, (PptChart)b); }
+                }
+                if (geometry && a.xfrm != null) { b.xfrm = a.xfrm.Clone(); }
+                if (!geometry) { complete = false; }
+            }
+        }
+        return complete;
+    }
+}

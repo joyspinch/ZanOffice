@@ -1,9 +1,9 @@
 using System;
 using System.Collections.Generic;
-using Office;
-using Gui;
-using Gui.Widget;
-using Gui.Backend;
+using Zan.Office.Core;
+using Zan.Gui;
+using Zan.Gui.Widget;
+using Zan.Gui.Backend;
 
 namespace Office.UI;
 
@@ -22,15 +22,40 @@ namespace Office.UI;
 // 非 EditorShell 壳宿主（DocShell/PresShell，W7b）的轻量转发目标：
 // 宿主自建 weak relay 对象，sink 经委托指向 relay（relay→宿主 weak，
 // 不成强环）。
+// UTF-8 码点安全省略号截断（沿用框架的整行度量）。
+public static class UiText {
+    public static string Ellipsize(string text, int maxW, int fontPx) {
+        return Zan.Gui.Text.FitLine(text, maxW, fontPx, false);
+    }
+}
+
 public delegate void ShellCmdAction(string id);
 
 // 壳层命令汇：控件 → 宿主的 weak 转发（避免 控件→委托→宿主 强环）。
 public class ShellCmdSink {
     weak EditorShell owner;
-    ShellCmdAction action;      // 非 null = relay 路径（W7b Doc/Pres 壳）
+    weak DocShell docOwner;
+    weak PresShell presOwner;
+    ShellCmdAction action;      // 非 null = relay 路径（外部回调）
 
     public ShellCmdSink(EditorShell s) {
         this.owner = s;
+        this.docOwner = null;
+        this.presOwner = null;
+        this.action = null;
+    }
+
+    public ShellCmdSink(DocShell s) {
+        this.owner = null;
+        this.docOwner = s;
+        this.presOwner = null;
+        this.action = null;
+    }
+
+    public ShellCmdSink(PresShell s) {
+        this.owner = null;
+        this.docOwner = null;
+        this.presOwner = s;
         this.action = null;
     }
 
@@ -38,10 +63,16 @@ public class ShellCmdSink {
     // 壳→sink→委托→relay→(weak)壳 无环（ARC 纪律同 ShellCmdSink）。
     public ShellCmdSink(ShellCmdAction a) {
         this.owner = null;
+        this.docOwner = null;
+        this.presOwner = null;
         this.action = a;
     }
 
     public void Run(string id) {
+        DocShell ds = this.docOwner;
+        if (ds != null) { ds.RunCommand(id); return; }
+        PresShell ps = this.presOwner;
+        if (ps != null) { ps.RunCommand(id); return; }
         ShellCmdAction act = this.action;
         if (act != null) { act(id); return; }
         EditorShell sh = this.owner;
@@ -58,10 +89,11 @@ public class ShellMenuBar : Control {
     public ShellCmdSink sink;
 
     // 度量（基数，Frame 时 Scale 成像素）。
-    public int menuBase = 24;
-    public int itemBase = 24;
-    public int sepBase = 7;
+    public int menuBase = 26;
+    public int itemBase = 28;
+    public int sepBase = 8;
     public int menuH;
+    public bool popupOnly;
 
     // 几何（画布坐标；ComputeStrip / ComputePopup 维护，绘制与命中同源）。
     int stripX;
@@ -85,7 +117,8 @@ public class ShellMenuBar : Control {
         this.InitControl("shellmenubar");
         this.model = m;
         this.sink = sink;
-        this.menuH = 24;
+        this.menuH = 26;
+        this.popupOnly = false;
         this.wiresOwnEvents = true;
         this.menuRectX = new int[0];
         this.menuRectW = new int[0];
@@ -109,17 +142,17 @@ public class ShellMenuBar : Control {
     // ---- 几何（绘制与命中同源）----
 
     void ComputeStrip(App app, int font) {
-        int unit = app.Scale(1);
         int count = this.model.MenuCount();
         this.menuRectX = new int[count];
         this.menuRectW = new int[count];
-        int x = 4 * unit;
+        int x = app.Scale(4);
+        int padW = app.Scale(12);
         for (int i = 0; i < count; i = i + 1) {
             MenuSpec m = this.model.MenuAt(i);
             string label = m == null ? "" : m.label;
             int tw = Canvas.MeasureText(label, font);
             this.menuRectX[i] = x;
-            this.menuRectW[i] = tw + 12 * unit;
+            this.menuRectW[i] = tw + padW;
             x = x + this.menuRectW[i];
         }
         this.stripX = this.bx;
@@ -131,10 +164,10 @@ public class ShellMenuBar : Control {
     void ComputePopup(App app, int font) {
         MenuSpec m = this.model.MenuAt(this.model.openIndex);
         if (m == null) { this.popupW = 0; this.popupH = 0; return; }
-        int unit = app.Scale(1);
         int itemH = app.Scale(this.itemBase);
         int sepH = app.Scale(this.sepBase);
-        int padX = 2 * unit;
+        int padX = app.Scale(2);
+        this.popupPad = padX;
         int count = m.items.Count;
         this.itemRectY = new int[count];
         this.itemRectH = new int[count];
@@ -150,8 +183,9 @@ public class ShellMenuBar : Control {
                 if (aw > accelW) { accelW = aw; }
             }
         }
-        int w = labelW + accelW + 36 * unit;
-        if (w < 120 * unit) { w = 120 * unit; }
+        int w = labelW + accelW + app.Scale(36);
+        int minW = app.Scale(120);
+        if (w < minW) { w = minW; }
         int y = 0;
         for (int i = 0; i < count; i = i + 1) {
             MenuItem it = m.items[i];
@@ -190,7 +224,7 @@ public class ShellMenuBar : Control {
 
     // 命中区：1 = 菜单条 2 = 下拉浮层 3 = 右键菜单 0 = 无。
     public int HitAny(int x, int y) {
-        if (y >= this.by && y < this.by + this.menuH && x >= this.bx
+        if (!this.popupOnly && y >= this.by && y < this.by + this.menuH && x >= this.bx
             && x < this.bx + this.bw) { return 1; }
         if (this.model.openIndex >= 0 && this.popupW > 0
             && x >= this.popupX && x < this.popupX + this.popupW
@@ -212,12 +246,12 @@ public class ShellMenuBar : Control {
         return 0 - 1;
     }
 
-    // 下拉内命中：菜单项下标或 -1（相对 popup 几何；padX = 2×unit 顶衬）。
+    // 下拉内命中：菜单项下标或 -1（相对 popup 几何；popupPad 顶衬与绘制同源）。
     int PopupItemAt(int x, int y) {
         MenuSpec m = this.model.MenuAt(this.model.openIndex);
         if (m == null) { return 0 - 1; }
         int lx = x - this.popupX;
-        int ly = y - this.popupY - this.appScaleUnit * 2;
+        int ly = y - this.popupY - this.popupPad;
         if (lx < 0 || lx >= this.popupW) { return 0 - 1; }
         for (int i = 0; i < m.items.Count; i = i + 1) {
             if (ly >= this.itemRectY[i] && ly < this.itemRectY[i] + this.itemRectH[i]) {
@@ -227,7 +261,7 @@ public class ShellMenuBar : Control {
         return 0 - 1;
     }
 
-    int appScaleUnit;   // ComputePopup 写入（padX 换算用；命中复算同一 Scale）
+    int popupPad;   // ComputePopup 写入（与 PaintPopup/PopupItemAt 同源）
 
     // 右键菜单内命中：下标或 -1。
     int CtxItemAt(int x, int y) {
@@ -263,7 +297,6 @@ public class ShellMenuBar : Control {
     // 命中前的几何同步（事件可能先于本帧绘制到达：先算再命中，同源）。
     void SyncCtxGeometry(App app) {
         int font = this.MenuFont(app);
-        int unit = app.Scale(1);
         List<MenuItem> items = this.model.ctxItems;
         if (items == null) { this.ctxW = 0; this.ctxH = 0; return; }
         int labelW = 0;
@@ -280,9 +313,10 @@ public class ShellMenuBar : Control {
         }
         this.ctxItemH = app.Scale(this.itemBase);
         this.ctxSepH = app.Scale(this.sepBase);
-        this.ctxPad = 2 * unit;
-        this.ctxW = labelW + accelW + 36 * unit;
-        if (this.ctxW < 120 * unit) { this.ctxW = 120 * unit; }
+        this.ctxPad = app.Scale(2);
+        this.ctxW = labelW + accelW + app.Scale(36);
+        int minCtxW = app.Scale(120);
+        if (this.ctxW < minCtxW) { this.ctxW = minCtxW; }
         this.ctxRowY = new int[items.Count];
         int y = 0;
         for (int i = 0; i < items.Count; i = i + 1) {
@@ -301,8 +335,8 @@ public class ShellMenuBar : Control {
     }
 
     int MenuFont(App app) {
-        int font = app.Scale(12);
-        if (font < 9) { font = 9; }
+        int font = app.Scale(13);
+        if (font < 10) { font = 10; }
         return font;
     }
 
@@ -324,7 +358,6 @@ public class ShellMenuBar : Control {
             }
         } else if (hit == 2) {
             this.ComputePopup(app, this.MenuFont(app));
-            this.appScaleUnit = app.Scale(1);
             int ii = this.PopupItemAt(e.x, e.y);
             if (ii >= 0) {
                 if (this.model.SelectItem(this.model.openIndex, ii)) {
@@ -372,75 +405,82 @@ public class ShellMenuBar : Control {
         Theme t = app.theme;
         int font = this.MenuFont(app);
         this.ComputeStrip(app, font);
-        // 菜单条底。
-        c.FillRect(this.bx, this.by, this.bw, this.menuH, t.bgSecondary);
-        c.DrawLine(this.bx, this.by + this.menuH, this.bx + this.bw,
-            this.by + this.menuH, t.divider, 1);
-        int unit = app.Scale(1);
-        for (int i = 0; i < this.model.MenuCount(); i = i + 1) {
-            MenuSpec m = this.model.MenuAt(i);
-            if (m == null) { continue; }
-            int mx = this.bx + this.menuRectX[i];
-            int mw = this.menuRectW[i];
-            bool open = this.model.openIndex == i;
-            if (open) {
-                c.FillRect(mx, this.by, mw, this.menuH, t.bgActive);
+        if (!this.popupOnly) {
+            // 菜单条底。
+            c.FillRect(this.bx, this.by, this.bw, this.menuH,
+                UiTheme.SurfaceBg(t.bgSecondary, t.glass, 210));
+            c.DrawLine(this.bx, this.by + this.menuH, this.bx + this.bw,
+                this.by + this.menuH, t.divider, 1);
+            int padLabel = app.Scale(6);
+            for (int i = 0; i < this.model.MenuCount(); i = i + 1) {
+                MenuSpec m = this.model.MenuAt(i);
+                if (m == null) { continue; }
+                int mx = this.bx + this.menuRectX[i];
+                int mw = this.menuRectW[i];
+                bool open = this.model.openIndex == i;
+                if (open) {
+                    c.FillRect(mx, this.by, mw, this.menuH, t.bgActive);
+                }
+                c.DrawText(mx + padLabel, Canvas.CenterTextY(this.by, this.menuH, font),
+                    m.label, open ? t.textPrimary : t.textSecondary, font);
             }
-            c.DrawText(mx + 6 * unit, Canvas.CenterTextY(this.by, this.menuH, font),
-                m.label, open ? t.textPrimary : t.textSecondary, font);
         }
         // 下拉浮层（最上层语义由宿主渲染次序保证）。
         if (this.model.openIndex >= 0) {
             this.ComputePopup(app, font);
-            this.appScaleUnit = unit;
-            this.PaintPopup(app, c, t, font, unit);
+            this.PaintPopup(app, c, t, font);
         }
         // 右键菜单。
         if (this.model.ctxOpen) {
             this.SyncCtxGeometry(app);
-            this.PaintList(app, c, t, font, unit, this.ctxX, this.ctxY,
+            this.PaintList(app, c, t, font, this.ctxX, this.ctxY,
                 this.ctxW, this.ctxH, this.model.ctxItems, this.model.ctxHighlight,
                 this.ctxPad, this.ctxItemH, this.ctxSepH, this.ctxRowY);
         }
     }
 
-    void PaintPopup(App app, Canvas c, Theme t, int font, int unit) {
+    void PaintPopup(App app, Canvas c, Theme t, int font) {
         MenuSpec m = this.model.MenuAt(this.model.openIndex);
         if (m == null) { return; }
-        this.PaintList(app, c, t, font, unit, this.popupX, this.popupY,
+        this.PaintList(app, c, t, font, this.popupX, this.popupY,
             this.popupW, this.popupH, m.items, this.model.highlight,
-            this.appScaleUnit * 2, app.Scale(this.itemBase), app.Scale(this.sepBase),
+            this.popupPad, app.Scale(this.itemBase), app.Scale(this.sepBase),
             this.itemRectY);
     }
 
-    // 通用列表绘制（下拉与右键菜单同源）：底 + 边框 + 行（高亮/禁用/加速键）
+    // 通用列表绘制（下拉与右键菜单同源）：柔化投影 + 圆角底 + 边框 + 行（高亮/禁用/加速键）
     // + 分隔线（Office 分组分隔惯例：内缩横线）。
-    void PaintList(App app, Canvas c, Theme t, int font, int unit,
+    void PaintList(App app, Canvas c, Theme t, int font,
         int x, int y, int w, int h, List<MenuItem> items, int highlight,
         int pad, int itemH, int sepH, int[] rowY) {
-        c.FillRect(x, y, w, h, t.bgSecondary);
-        c.DrawRect(x, y, w, h, t.borderPrimary, 1);
+        int r6 = app.Scale(6);
+        int s1 = app.Scale(1);
+        int s2 = app.Scale(2);
+        int s3 = app.Scale(3);
+        int s4 = app.Scale(4);
+        int s6 = app.Scale(6);
+        int s8 = app.Scale(8);
+        int s10 = app.Scale(10);
+        c.ShadowRoundRect(x + 1, y + s2, w, h, r6, s8, 0x26000000);
+        c.SurfaceRoundRect(x, y, w, h, r6, t.bgPrimary, t.borderPrimary, 1);
         if (items == null) { return; }
-        int accelX = x + w - 8 * unit;
+        int accelX = x + w - s8;
         for (int i = 0; i < items.Count; i = i + 1) {
             MenuItem it = items[i];
             int ry = y + pad + rowY[i];
             if (it.separator) {
-                c.DrawLine(x + 6 * unit, ry + sepH / 2, x + w - 6 * unit,
+                c.DrawLine(x + s6, ry + sepH / 2, x + w - s6,
                     ry + sepH / 2, t.divider, 1);
                 continue;
             }
+            int accentInk = UiTheme.SkinAccentInk(t.primary, t.bgPrimary, UiTheme.AppExcel);
             if (i == highlight) {
-                c.FillRect(x + 2 * unit, ry, w - 4 * unit, itemH, t.bgActive);
+                c.FillRoundRect(x + s4, ry + s1, w - s8, itemH - s2, s4, t.bgHover);
+                c.FillRoundRect(x + s4, ry + s4, s3, itemH - s8, s2, accentInk);
             }
-            int fg = it.enabled ? t.textPrimary : t.textDisabled;
-            c.DrawText(x + 10 * unit, Canvas.CenterTextY(ry, itemH, font),
-                it.label, fg, font);
-            if (it.accel != null && it.accel != "") {
-                int aw = Canvas.MeasureText(it.accel, font);
-                c.DrawText(accelX - aw, Canvas.CenterTextY(ry, itemH, font),
-                    it.accel, it.enabled ? t.textSecondary : t.textDisabled, font);
-            }
+            int fg = it.enabled ? (i == highlight ? accentInk : t.textPrimary) : t.textDisabled;
+            c.DrawTextPair(x + s10, ry, accelX - x - s10, itemH, it.label, it.accel,
+                fg, it.enabled ? t.textSecondary : t.textDisabled, font, s8, false);
         }
     }
 }
@@ -452,7 +492,7 @@ public class ShellToolBar : Control {
     public List<ToolItemSpec> items;
     public ShellCmdSink sink;
 
-    public int toolBase = 28;
+    public int toolBase = 30;
     public int toolH;
 
     // 几何（画布坐标；每帧 ComputeLayout 维护，绘制与命中同源）。
@@ -467,7 +507,7 @@ public class ShellToolBar : Control {
         this.InitControl("shelltoolbar");
         this.items = items;
         this.sink = sink;
-        this.toolH = 28;
+        this.toolH = 30;
         this.wiresOwnEvents = true;
         this.btnX = new int[0];
         this.btnW = new int[0];
@@ -489,35 +529,39 @@ public class ShellToolBar : Control {
         this.RenderTree(app);
     }
 
-    // 布局：按钮宽 = 文本 + 12px 内衬；分隔线占 4px。全部同档（small 高）。
+    // 布局：按钮宽 = 文本 + 14px 内衬；分隔线占 4px。全部同档（small 高）。
     void ComputeLayout(App app) {
         int font = this.BtnFont(app);
-        int unit = app.Scale(1);
+        int s2 = app.Scale(2);
+        int s3 = app.Scale(3);
+        int s4 = app.Scale(4);
+        int s6 = app.Scale(6);
+        int padBtn = app.Scale(14);
         int n = this.items.Count;
         this.btnX = new int[n];
         this.btnW = new int[n];
-        int x = 4 * unit;
-        int bh2 = this.toolH - 6 * unit;
-        this.btnY = this.by + 3 * unit;
+        int x = s4;
+        int bh2 = this.toolH - s6;
+        this.btnY = this.by + s3;
         this.btnH = bh2;
         for (int i = 0; i < n; i = i + 1) {
             ToolItemSpec it = this.items[i];
             if (it.kind == 1) {
                 this.btnX[i] = x;
-                this.btnW[i] = 4 * unit;
-                x = x + 4 * unit;
+                this.btnW[i] = s4;
+                x = x + s4;
                 continue;
             }
             int tw = Canvas.MeasureText(it.label, font);
             this.btnX[i] = x;
-            this.btnW[i] = tw + 14 * unit;
-            x = x + this.btnW[i] + 2 * unit;
+            this.btnW[i] = tw + padBtn;
+            x = x + this.btnW[i] + s2;
         }
     }
 
     int BtnFont(App app) {
-        int font = app.Scale(12);
-        if (font < 9) { font = 9; }
+        int font = app.Scale(13);
+        if (font < 10) { font = 10; }
         return font;
     }
 
@@ -592,16 +636,17 @@ public class ShellToolBar : Control {
         Theme t = app.theme;
         this.ComputeLayout(app);
         int font = this.BtnFont(app);
-        int unit = app.Scale(1);
-        c.FillRect(this.bx, this.by, this.bw, this.toolH, t.bgSecondary);
+        int s2 = app.Scale(2);
+        c.FillRect(this.bx, this.by, this.bw, this.toolH,
+            UiTheme.SurfaceBg(t.bgSecondary, t.glass, 210));
         c.DrawLine(this.bx, this.by + this.toolH, this.bx + this.bw,
             this.by + this.toolH, t.divider, 1);
         for (int i = 0; i < this.items.Count; i = i + 1) {
             ToolItemSpec it = this.items[i];
             if (it.kind == 1) {
-                int sx = this.bx + this.btnX[i] + 2 * unit;
-                c.DrawLine(sx, this.btnY + 2 * unit, sx, this.btnY + this.btnH
-                    - 2 * unit, t.divider, 1);
+                int sx = this.bx + this.btnX[i] + s2;
+                c.DrawLine(sx, this.btnY + s2, sx, this.btnY + this.btnH
+                    - s2, t.divider, 1);
                 continue;
             }
             int bx2 = this.bx + this.btnX[i];
@@ -635,7 +680,7 @@ public class ShellStatusBar : Control {
     // 最近反馈文案（EditorShell.statusText 属性转发到此处）。
     public string statusText;
 
-    public int statusBase = 24;
+    public int statusBase = 26;
     public int statusH;
 
     string statsText;
@@ -646,7 +691,7 @@ public class ShellStatusBar : Control {
         this.doc = d;
         this.model = m;
         this.statusText = "";
-        this.statusH = 24;
+        this.statusH = 26;
         this.wiresOwnEvents = true;
         this.statsText = null;
         this.statsKey = 0;
@@ -668,7 +713,11 @@ public class ShellStatusBar : Control {
         App app = this.App;
         if (app == null || e.handled) { return; }
         e.Handle();
+        int zhit = ShellZoomBar.HitTest(app, this.bx + this.bw, this.by, this.statusH, e.x, e.y);
         EditorShell sh = this.host;
+        if (zhit == 0 - 1 && sh != null) { sh.RunCommand(ShellCmd.ViewZoomOut); return; }
+        if (zhit == 1 && sh != null) { sh.RunCommand(ShellCmd.ViewZoomIn); return; }
+        if (zhit == 2 && sh != null) { sh.RunCommand(ShellCmd.ViewZoom100); return; }
         if (sh != null) { sh.FocusGrid(); }
         app.RequestRedraw();
     }
@@ -676,31 +725,35 @@ public class ShellStatusBar : Control {
     public override void OnPaint(App app) {
         Canvas c = app.canvas;
         Theme t = app.theme;
-        int font = app.Scale(12);
-        if (font < 9) { font = 9; }
-        c.FillRect(this.bx, this.by, this.bw, this.statusH, t.bgSecondary);
+        int font = app.Scale(13);
+        if (font < 10) { font = 10; }
+        int addrFont = app.Scale(12);
+        if (addrFont < 9) { addrFont = 9; }
+        int stBg = UiTheme.SurfaceBg(t.bgSecondary, t.glass, 215);
+        c.FillRect(this.bx, this.by, this.bw, this.statusH, stBg);
         c.DrawLine(this.bx, this.by, this.bx + this.bw, this.by, t.divider, 1);
         string addr = A1.CellName(this.model.activeRow, this.model.activeCol);
         string mode = this.model.editing ? "输入中" : "就绪";
-        string left = addr + "  " + mode;
+        int badgeX = this.bx + app.Scale(8);
+        int badgeY = this.by + app.Scale(4);
+        int badgeW = app.Scale(46);
+        int badgeH = this.statusH - app.Scale(8);
+        int badgeBg = UiTheme.SkinPrimary(t.primary, UiTheme.AppExcel);
+        c.FillRoundRect(badgeX, badgeY, badgeW, badgeH, app.Scale(4), badgeBg);
+        c.DrawTextCentered(badgeX, badgeY, badgeW, badgeH, addr, UiTheme.ContrastOn(badgeBg, t.textInverse), addrFont);
+        string left = mode;
         if (this.statusText != null && this.statusText != "") {
-            left = left + "  |  " + this.statusText;
+            left = left + "  ·  " + this.statusText;
         }
-        c.DrawText(this.bx + 10, Canvas.CenterTextY(this.by, this.statusH, font),
-            left, t.textSecondary, font);
-        // W12c 缩放比例（右侧；有选区统计时统计在其左侧）。
-        string zoom = "缩放 " + this.model.ZoomLabel();
-        int zw = Canvas.MeasureText(zoom, font);
-        c.DrawText(this.bx + this.bw - zw - 10,
-            Canvas.CenterTextY(this.by, this.statusH, font), zoom,
-            t.textSecondary, font);
-        string stats = this.StatsText();
-        if (stats != "") {
-            int tw = Canvas.MeasureText(stats, font);
-            c.DrawText(this.bx + this.bw - zw - 10 - tw - 16,
-                Canvas.CenterTextY(this.by, this.statusH, font), stats,
-                t.textSecondary, font);
-        }
+        int zBarW = ShellZoomBar.TotalWidth(app);
+        int leftX = this.bx + app.Scale(62);
+        int statsMaxX = this.bx + this.bw - zBarW - app.Scale(12);
+        c.DrawTextPair(leftX, this.by, statsMaxX - leftX, this.statusH, left, this.StatsText(),
+            t.textSecondary, t.textSecondary, font, app.Scale(8), false);
+        double zRatio = this.model.zoomPct / 100.0;
+        int accentInk = UiTheme.SkinAccentInk(t.primary, t.bgPrimary, UiTheme.AppExcel);
+        ShellZoomBar.Paint(app, c, t, this.bx + this.bw, this.by, this.statusH,
+            zRatio, this.model.ZoomLabel(), font, accentInk);
     }
 
     // 选区统计文本（缓存：撤销栈深度/表/选区任一变化才重算——每帧重算在
@@ -735,6 +788,10 @@ public class ShellDialog : Control {
     public int py;
     public int pw;
     public int ph;
+    public int basePw;
+    public int basePh;
+    public int basePad;
+    public int uiScale;
     public weak EditorShell shell;
 
     // 页脚按钮（null/"" = 不画该钮）：extra 最左、confirm 居中、cancel 最右。
@@ -742,7 +799,7 @@ public class ShellDialog : Control {
     public string cancelLabel;
     public string extraLabel;
 
-    // 布局（派生内容区坐标 = 控件相对；标题带 24px，页脚底衬 10px）。
+    // 布局（派生内容区坐标 = 控件相对；经 SyncScale 按 DPI 缩放）。
     protected int pad;
     protected int titleH;
     protected int btnY;
@@ -755,6 +812,7 @@ public class ShellDialog : Control {
     int closeBtnW;
     int extraX;
     int extraW;
+    int hoverBtn;    // -1=无, 0=关闭块, 1=extra, 2=confirm, 3=cancel
 
     public ShellDialog(string title, int pw, int ph) {
         this.InitControl("shelldialog");
@@ -763,23 +821,55 @@ public class ShellDialog : Control {
         this.visible = false;
         this.px = 0;
         this.py = 0;
+        this.basePw = pw;
+        this.basePh = ph;
+        this.basePad = 10;
+        this.uiScale = 100;
         this.pw = pw;
         this.ph = ph;
         this.pad = 10;
-        this.titleH = 24;
-        this.btnY = ph - 26 - 10;
-        this.btnH = 26;
+        this.titleH = 30;
+        this.btnH = 28;
+        this.btnY = ph - 28 - 10;
         this.confirmLabel = null;
         this.cancelLabel = "关闭";
         this.extraLabel = null;
-        this.closeW = Canvas.MeasureText("×", 12) + 12;
+        this.hoverBtn = 0 - 1;
+        this.closeW = 20;
     }
 
     public override string Kind() { return "ShellDialog"; }
 
-    // 立即宿主入口：设界 + 自绘（派生在调用后叠放自己的输入框）。
+    public int DpiPx(int v) {
+        return (v * this.uiScale + 50) / 100;
+    }
+
+    public int DpiFont(int v) {
+        int f = (v * this.uiScale + 50) / 100;
+        return f < 9 ? 9 : f;
+    }
+
+    public void EnsureScale(App app) {
+        int s = (app != null && app.dpiScale > 0) ? app.dpiScale : 100;
+        if (s == this.uiScale) { return; }
+        this.uiScale = s;
+        this.SyncScale();
+    }
+
+    public virtual void SyncScale() {
+        this.pw = this.DpiPx(this.basePw);
+        this.ph = this.DpiPx(this.basePh);
+        this.pad = this.DpiPx(this.basePad);
+        this.titleH = this.DpiPx(30);
+        this.btnH = this.DpiPx(28);
+        this.btnY = this.ph - this.btnH - this.pad;
+        this.closeW = this.DpiPx(20);
+    }
+
+    // 立即宿主入口：同步 DPI 缩放 + 设界 + 自绘（派生在调用后叠放自己的输入框）。
     public void Render(App app, int x, int y) {
         this.UseApp(app);
+        this.EnsureScale(app);
         this.px = x;
         this.py = y;
         this.bx = x;
@@ -792,25 +882,26 @@ public class ShellDialog : Control {
 
     // 页脚几何（右对齐：[extra] [confirm] [cancel]）。
     void ComputeFooter() {
+        int gap = this.DpiPx(8);
         this.closeBtnW = this.BtnW(this.cancelLabel);
         this.applyW = this.BtnW(this.confirmLabel);
         this.extraW = this.BtnW(this.extraLabel);
         int x = this.pw - this.pad - this.closeBtnW;
         this.closeBtnX = x;
         if (this.confirmLabel != null && this.confirmLabel != "") {
-            x = x - 8 - this.applyW;
+            x = x - gap - this.applyW;
             this.applyX = x;
         }
         if (this.extraLabel != null && this.extraLabel != "") {
-            x = x - 8 - this.extraW;
+            x = x - gap - this.extraW;
             this.extraX = x;
         }
-        this.closeX = this.pw - this.closeW - 6;
+        this.closeX = this.pw - this.closeW - this.DpiPx(6);
     }
 
     int BtnW(string label) {
         if (label == null || label == "") { return 0; }
-        return Canvas.MeasureText(label, 12) + 24;
+        return Canvas.MeasureText(label, this.DpiFont(13)) + this.DpiPx(24);
     }
 
     // 关闭（统一收口：visible=false + weak 宿主回调）。W8 起虚——
@@ -840,39 +931,79 @@ public class ShellDialog : Control {
         Theme t = app.theme;
         int x0 = this.bx;
         int y0 = this.by;
-        // 对话框底 + 边框（比面板细框高一档：borderPrimary）。
-        c.FillRect(x0, y0, this.pw, this.ph, t.bgSecondary);
-        c.DrawRect(x0, y0, this.pw, this.ph, t.borderPrimary, 1);
-        // 标题带。
-        c.FillRect(x0 + 1, y0 + 1, this.pw - 2, this.titleH, t.bgTertiary);
-        c.DrawText(x0 + this.pad, y0 + 6, this.title, t.textPrimary, 12);
-        // 关闭块（完整 16×16 按钮盒，右上角）。
-        c.DrawRect(x0 + this.closeX, y0 + 4, this.closeW, 16, t.borderSecondary, 1);
-        c.DrawTextCentered(x0 + this.closeX, y0 + 4, this.closeW, 16, "×",
-            t.textSecondary, 12);
+        int df = this.DpiFont(13);
+        int rad = this.DpiPx(8);
+        // 商业级圆角卡片投影 + 面板主表面 + 分层标题带。
+        c.ShadowRoundRect(x0 + 1, y0 + this.DpiPx(4), this.pw, this.ph, rad, this.DpiPx(14), 0x30000000);
+        c.SurfaceRoundRect(x0, y0, this.pw, this.ph, rad, t.bgPrimary, t.borderPrimary, 1);
+        c.FillRoundRectIn(x0 + 1, y0 + 1, this.pw - 2, this.titleH,
+            rad > 1 ? rad - 1 : rad, Corner.Top(), t.bgSecondary);
+        c.DrawLine(x0 + 1, y0 + this.titleH, x0 + this.pw - 1, y0 + this.titleH, t.divider, 1);
+        c.DrawTextPair(x0 + this.pad, y0 + 1, this.closeX - this.pad - this.DpiPx(8),
+            this.titleH, this.title, "", t.textPrimary, t.textPrimary, df, 0, false);
+        // 关闭块（按 DPI 缩放按钮盒，右上角，含悬停红反馈）。
+        int cbSize = this.DpiPx(20);
+        int cbTop = y0 + (this.titleH - cbSize) / 2;
+        bool closeHov = this.hoverBtn == 0;
+        c.SurfaceRoundRect(x0 + this.closeX, cbTop, this.closeW, cbSize, this.DpiPx(5),
+            closeHov ? UiTheme.CloseHover : t.bgPrimary,
+            closeHov ? UiTheme.CloseHover : t.borderSecondary, 1);
+        c.DrawGlyphIn("close", x0 + this.closeX, cbTop, this.closeW, cbSize,
+            this.DpiPx(12), closeHov ? 0xFFFFFFFF : t.textSecondary);
         // 内容区。
         this.PaintContent(app);
         // 页脚。
         if (this.extraLabel != null && this.extraLabel != "") {
             this.PaintFooterButton(app, c, x0 + this.extraX, y0 + this.btnY,
-                this.extraW, this.btnH, this.extraLabel);
+                this.extraW, this.btnH, this.extraLabel, false, this.hoverBtn == 1);
         }
         if (this.confirmLabel != null && this.confirmLabel != "") {
             this.PaintFooterButton(app, c, x0 + this.applyX, y0 + this.btnY,
-                this.applyW, this.btnH, this.confirmLabel);
+                this.applyW, this.btnH, this.confirmLabel, true, this.hoverBtn == 2);
         }
         if (this.cancelLabel != null && this.cancelLabel != "") {
             this.PaintFooterButton(app, c, x0 + this.closeBtnX, y0 + this.btnY,
-                this.closeBtnW, this.btnH, this.cancelLabel);
+                this.closeBtnW, this.btnH, this.cancelLabel, false, this.hoverBtn == 3);
         }
     }
 
     void PaintFooterButton(App app, Canvas c, int x, int y, int w, int h,
-        string label) {
+        string label, bool primary, bool hovered) {
         Theme t = app.theme;
-        c.FillRect(x, y, w, h, t.bgPrimary);
-        c.DrawRect(x, y, w, h, t.borderSecondary, 1);
-        c.DrawTextCentered(x, y, w, h, label, t.textPrimary, 12);
+        int bg = primary ? (hovered ? t.primaryHover : t.primary)
+            : (hovered ? t.bgHover : t.bgSecondary);
+        int bdr = primary ? bg : t.borderSecondary;
+        int fg = primary ? UiTheme.ContrastOn(bg, t.textInverse) : t.textPrimary;
+        c.SurfaceRoundRect(x, y, w, h, this.DpiPx(5), bg, bdr, 1);
+        c.DrawTextCentered(x, y, w, h, label, fg, this.DpiFont(13));
+    }
+
+    public override void OnPointerMove(RoutedEventArgs e) {
+        if (e == null) { return; }
+        int lx = e.x - this.bx;
+        int ly = e.y - this.by;
+        int oldH = this.hoverBtn;
+        this.hoverBtn = 0 - 1;
+        int cbSize = this.DpiPx(20);
+        int cbTop = (this.titleH - cbSize) / 2;
+        if (ly >= cbTop && ly < cbTop + cbSize && lx >= this.closeX && lx < this.closeX + this.closeW) {
+            this.hoverBtn = 0;
+        } else if (ly >= this.btnY && ly < this.btnY + this.btnH) {
+            if (this.cancelLabel != null && this.cancelLabel != ""
+                && lx >= this.closeBtnX && lx < this.closeBtnX + this.closeBtnW) {
+                this.hoverBtn = 3;
+            } else if (this.confirmLabel != null && this.confirmLabel != ""
+                && lx >= this.applyX && lx < this.applyX + this.applyW) {
+                this.hoverBtn = 2;
+            } else if (this.extraLabel != null && this.extraLabel != ""
+                && lx >= this.extraX && lx < this.extraX + this.extraW) {
+                this.hoverBtn = 1;
+            }
+        }
+        if (oldH != this.hoverBtn) {
+            App app = this.App;
+            if (app != null) { app.RequestRedraw(); }
+        }
     }
 
     public override void OnPointerDown(RoutedEventArgs e) {
@@ -882,7 +1013,9 @@ public class ShellDialog : Control {
         int lx = e.x - this.bx;
         int ly = e.y - this.by;
         // 关闭块。
-        if (ly >= 4 && ly < 20 && lx >= this.closeX && lx < this.closeX + this.closeW) {
+        int cbSize = this.DpiPx(20);
+        int cbTop = (this.titleH - cbSize) / 2;
+        if (ly >= cbTop && ly < cbTop + cbSize && lx >= this.closeX && lx < this.closeX + this.closeW) {
             this.Close();
             app.RequestRedraw();
             return;

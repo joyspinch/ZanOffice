@@ -1,0 +1,692 @@
+using System;
+using System.Collections.Generic;
+using Zan.Docx;
+using Zan.Office.Core;
+using Zan.Office.Pdf;
+using Zan.TextLayout;
+
+namespace Office.UI;
+
+// 正文和单元格内的行内图片、文字及光标。全部几何量为磅，直到交给屏幕栅格化才取整。
+// 段落标记保留光标位置，行高由最高图片决定，同行对象共用底部基线。
+public class DocInlineLine {
+    public List<DocImageAsset> assets = new List<DocImageAsset>();
+    public List<double> widths = new List<double>();
+    public List<double> heights = new List<double>();
+    public List<double> xs = new List<double>();
+    public List<double> ys = new List<double>();
+    public double left;
+    public double height;
+    public double advance;
+    public double markHeight;
+    public double textDescent;
+    public bool exact;
+    public List<double> textXs;
+    public List<double> caretXs;
+    public List<LayoutLine> pieces;
+    public DocPdfParaSegment segment;
+    public double fontPt;
+
+    public int byteStart;
+    public int byteEnd;
+    public int cpStart;
+    public int firstSpan;
+    public double width;
+    public double top;
+
+    public LayoutLine ScreenLine(int index, double scale) {
+        LayoutLine ln = new LayoutLine();
+        ln.lineIndex = index;
+        ln.byteStart = this.byteStart;
+        ln.byteEnd = this.byteEnd;
+        ln.text = this.segment.text.Substring(this.byteStart, this.byteEnd - this.byteStart);
+        ln.startX = this.left * scale;
+        ln.width = this.width * scale;
+        ln.naturalWidth = ln.width;
+        return ln;
+    }
+
+    public void AddPiece(int start, int end, double x) {
+        if (end <= start) { return; }
+        LayoutLine part = new LayoutLine();
+        part.byteStart = start;
+        part.byteEnd = end;
+        part.startX = x;
+        part.text = this.segment.text.Substring(start, end - start);
+        this.pieces.Add(part);
+    }
+
+    public static bool Eligible(DocParagraph p) {
+        if (p == null || p.tocRole != 0) { return false; }
+        bool found = false;
+        for (int i = 0; i < p.runs.Count; i++) {
+            DocRun r = p.runs[i];
+            if (r.text != "" || r.brType != DocBreakKind.None || r.revType != "" || r.IsFloatingImage() || r.IsShape() || r.isMath) { return false; }
+            if (r.imageRid != null && r.imageRid != "") { found = true; }
+            else if (r.rawXml != "") { return false; }
+        }
+        return found;
+    }
+
+    void FinishRow(int start, double indent, double area, double used, double high, DocParaFormat pf) {
+        double x = indent;
+        if (pf.jc == "center") { x += (area - used) * 0.5; }
+        else if (pf.jc == "right" || pf.jc == "end") { x += area - used; }
+        if (start == 0) { this.left = x; }
+        this.height = this.advance + high;
+        for (int j = start; j < this.assets.Count; j++) {
+            this.xs.Add(x);
+            this.ys.Add(this.height - this.heights[j]);
+            x += this.widths[j];
+        }
+        double step = Math.Max(high, this.markHeight);
+        if (pf.lineRule == "exact" || pf.lineRule == "atLeast") {
+            step = Math.Max(high, pf.line / 20.0);
+            if (pf.lineRule == "atLeast") { step = Math.Max(step, this.markHeight); }
+        } else if (pf.line > 240) { step += (pf.line / 240.0 - 1.0) * this.markHeight; }
+        this.advance += step;
+    }
+
+    public static double MarkHeight(DocDocument doc, DocParaFormat pf) {
+        DocRunFormat mark = DocStyles.EffectiveRun(doc.styles, pf.styleId, null);
+        double pt = mark.szHalf > 0 ? mark.szHalf / 2.0 : 11.0;
+        double h = pt * DocCanvasMetrics.CachedHeightStyled(192, mark.fontName,
+            mark.bold == DocTriState.On, mark.italic == DocTriState.On) / 192.0;
+        return h > 0.0 ? h : pt * 1.2;
+    }
+
+    public static DocInlineLine Measure(DocDocument doc, DocParagraph p, DocParaFormat pf, double colW, double pageH) {
+        if (pf.numId > 0 || (pf.lineRule == "exact" && pf.line > 0) || !Eligible(p)) { return null; }
+        double indent = (pf.indLeft + (pf.hanging > 0 ? -pf.hanging : pf.firstLine)) / 20.0;
+        if (indent < 0.0) { indent = 0.0; }
+        double area = colW - indent - Math.Max(0, pf.indRight) / 20.0;
+        if (area < 1.0 || pageH < 1.0) { return null; }
+        DocInlineLine line = new DocInlineLine();
+        line.markHeight = MarkHeight(doc, pf);
+        double used = 0.0;
+        double high = 0.0;
+        int start = 0;
+        for (int i = 0; i < p.runs.Count; i++) {
+            DocRun r = p.runs[i];
+            if (r.imageRid == null || r.imageRid == "") { continue; }
+            DocImageAsset asset = doc.FindImageByRid(r.imageRid);
+            if (asset == null || asset.data == null || asset.data.Length == 0) { return null; }
+            double w = (r.imgCxEmu > 0 ? r.imgCxEmu : asset.cxEmu) / 12700.0;
+            double h = (r.imgCyEmu > 0 ? r.imgCyEmu : asset.cyEmu) / 12700.0;
+            if (w <= 0.0 || h <= 0.0) { return null; }
+            if (used > 0.0 && used + w > area + 0.001) {
+                line.FinishRow(start, indent, area, used, high, pf);
+                start = line.assets.Count;
+                indent = Math.Max(0, pf.indLeft) / 20.0;
+                area = colW - indent - Math.Max(0, pf.indRight) / 20.0;
+                if (area < 1.0) { return null; }
+                used = 0.0;
+                high = 0.0;
+            }
+            double scale = Math.Min(1.0, Math.Min(area / w, pageH / h));
+            w *= scale; h *= scale;
+            used += w;
+            line.assets.Add(asset); line.widths.Add(w); line.heights.Add(h);
+            high = Math.Max(high, h);
+        }
+        line.FinishRow(start, indent, area, used, high, pf);
+        if (line.height > pageH + 0.001) { return null; }
+        return line;
+    }
+}
+
+// 段落中的图片占宽但不占正文码点。按词和东亚禁则断行，每行独立保存源字节范围、字距和图框。
+public class DocInlineWrap {
+    public List<DocInlineLine> rows = new List<DocInlineLine>();
+    public double height;
+    DocInlineLine row;
+    DocPdfParaSegment segment;
+    DocParaFormat format;
+    double size;
+    double right;
+    double area;
+    double pageHeight;
+    double markHeight;
+    int offset;
+    int cpOffset;
+    bool continuesWord;
+
+    void Begin() {
+        this.row = new DocInlineLine();
+        this.row.segment = this.segment;
+        this.row.fontPt = this.size;
+        this.row.byteStart = this.offset;
+        this.row.cpStart = this.cpOffset;
+        this.row.caretXs = new List<double>();
+        this.row.textXs = new List<double>();
+        this.row.pieces = new List<LayoutLine>();
+        int extra = this.rows.Count == 0 ? (this.format.hanging > 0 ? -this.format.hanging : this.format.firstLine) : 0;
+        this.row.left = Math.Max(0, this.format.indLeft + extra) / 20.0;
+        this.area = this.right - this.row.left;
+    }
+
+    bool Finish() {
+        DocInlineLine line = this.row;
+        line.byteEnd = this.offset;
+        line.caretXs.Add(line.width);
+        line.top = this.height;
+        DocLineMetrics m = new DocLineMetrics();
+        for (int j = 0; j < line.textXs.Count; j++) {
+            DocPdfRunSpan sp = this.segment.spans[line.firstSpan + j];
+            int a = Math.Max(sp.byteStart, line.byteStart);
+            int b = Math.Min(sp.byteEnd, line.byteEnd);
+            m.Include(sp.fmt, this.segment.text.Substring(a, b - a), this.size);
+        }
+        line.exact = this.format.lineRule == "exact" && this.format.line > 0;
+        if (!line.exact && line.textXs.Count > 0 && m.ascent <= 0.0) { return false; }
+        line.height = Math.Max(line.height, m.ascent);
+        line.textDescent = m.descent;
+        line.markHeight = m.ascent + m.descent;
+        if (line.markHeight <= 0.0) { line.markHeight = this.markHeight; }
+        if (this.format.jc == "center") { line.left += Math.Max(0.0, this.area - line.width) * 0.5; }
+        else if (this.format.jc == "right" || this.format.jc == "end") { line.left += Math.Max(0.0, this.area - line.width); }
+        if (line.exact) {
+            // 固定行距的基线和文字段落一致。图片保持原始比例，溢出行框的部分在绘制时裁切。
+            line.advance = m.Advance(this.format);
+            line.height = m.Baseline(this.format, line.height);
+            line.textDescent = line.advance - line.height;
+        } else {
+            line.advance = Math.Max(line.markHeight, line.height + m.descent);
+            if (this.format.lineRule == "atLeast") { line.advance = Math.Max(line.advance, this.format.line / 20.0); }
+            else if (this.format.line > 240) { line.advance += (this.format.line / 240.0 - 1.0) * line.markHeight; }
+        }
+        if (line.height + line.textDescent > this.pageHeight + 0.001) { return false; }
+        for (int i = 0; i < line.assets.Count; i++) {
+            line.xs[i] += line.left;
+            line.ys.Add(line.height - line.heights[i]);
+        }
+        this.height += line.advance;
+        this.rows.Add(line);
+        return true;
+    }
+
+    bool Fit(double width) {
+        if (this.row.width > 0.0 && this.row.width + width > this.area + 0.001) {
+            if (!this.Finish()) { return false; }
+            this.Begin();
+        }
+        return width <= this.area + 0.001;
+    }
+
+    static double PairAdjustment(PdfTtfFontData left, PdfTtfFontData right, int first, int second, double pt) {
+        if (left == null || left != right || left.unitsPerEm <= 0) { return 0.0; }
+        int kern = DocLineMetrics.Windows(left).Kern(left.filePath, first, second);
+        if (kern == 0 || Math.Abs(kern) >= left.unitsPerEm) { return 0.0; }
+        return kern * pt / left.unitsPerEm;
+    }
+
+    static double MeasureWord(string text, int begin, int end, double pt, PdfFontMetrics fm, PdfTtfRunResolver resolver,
+        int[] cp, List<double> xs, List<int> cuts, List<int> cutCp, double limit, out int stop) {
+        stop = end;
+        xs.Clear(); cuts.Clear(); cutCp.Clear();
+        PdfTtfFontData previous = null;
+        int last = 0;
+        double width = 0.0;
+        for (int pos = begin; pos < end;) {
+            int used = Encoding.DecodeCodePoint(text, pos, cp);
+            if (used <= 0 || cp[0] < 32) { return -1.0; }
+            int gid = 0; int slot = -1; bool synth = false;
+            PdfTtfFontData face = resolver.Resolve(cp[0], out gid, out synth, out slot);
+            double adjust = PairAdjustment(previous, face, last, gid, pt);
+            double advance = face == null ? fm.AdvanceOf(cp[0]) : face.AdvanceEm(gid) * pt;
+            // Word 按整词整形后的下一个字形起点选断点。例如斜体 Te 的 T 可留在行尾。
+            // 只在临界处前看一个码点，下一行仍从新原点开始，不重复扣字距。
+            bool edge = limit > 0.0 && width + adjust + advance > limit + 0.001;
+            if (edge) {
+                if (pos + used >= end || Encoding.DecodeCodePoint(text, pos + used, cp) <= 0) { stop = pos; break; }
+                int nextGid = 0;
+                PdfTtfFontData nextFace = resolver.Resolve(cp[0], out nextGid, out synth, out slot);
+                advance += PairAdjustment(face, nextFace, gid, nextGid, pt);
+                if (advance <= 0.0 || width + adjust + advance > limit + 0.001) { stop = pos; break; }
+            }
+            if (adjust != 0.0) { width += adjust; cuts.Add(pos); cutCp.Add(xs.Count); }
+            xs.Add(width);
+            width += advance;
+            previous = face; last = gid; pos += used;
+            if (edge) { stop = pos; break; }
+        }
+        return width;
+    }
+
+    // 西文单词可能被直接格式或校对标记拆为多个 run。逆序预量相邻词首，避免在格式边界断词。
+    double[] Continuations(DocParagraph p) {
+        double[] tail = new double[p.runs.Count];
+        int span = this.segment.spans.Count;
+        double next = 0.0;
+        ParagraphStyle style = new ParagraphStyle();
+        for (int i = p.runs.Count - 1; i >= 0; i--) {
+            DocRun run = p.runs[i];
+            if (run.imageRid != null && run.imageRid != "") { next = 0.0; continue; }
+            string text = run.text;
+            if (text == null || text == "") { continue; }
+            span--;
+            if (span < 0) { return null; }
+            tail[i] = next;
+            if (i == 0 || (p.runs[i-1].imageRid != null && p.runs[i-1].imageRid != "")) { next = 0.0; continue; }
+            DocRunFormat fmt = this.segment.spans[span].fmt;
+            double pt = fmt.szHalf > 0 ? fmt.szHalf / 2.0 : this.size;
+            PdfFontMetrics fm = new PdfFontMetrics(pt, fmt.bold == DocTriState.On, fmt.fontName, fmt.eastAsia);
+            List<Tok> tokens = LineBreaker.Tokenize(text, style, fm);
+            if (tokens.Count == 0 || tokens[0].kind != 0) { next = 0.0; continue; }
+            PdfTtfRunResolver resolver = PdfTtfRegistry.CreateResolver(fmt.fontName, fmt.eastAsia,
+                fmt.bold == DocTriState.On, fmt.italic == DocTriState.On);
+            int stop = 0;
+            double first = MeasureWord(text, 0, tokens[0].byteEnd, pt, fm, resolver, new int[1],
+                new List<double>(), new List<int>(), new List<int>(), 0.0, out stop);
+            next = tokens.Count == 1 ? first + next : first;
+        }
+        return tail;
+    }
+
+    // 制表位相对栏左边界计算，已放置的图片参与推进。自定义制表位用尽后回到半英寸网格。
+    double NextTab() {
+        double x = this.row.left + this.row.width;
+        if (this.segment.tabStops != null) {
+            for (int i = 0; i < this.segment.tabStops.Count; i++) {
+                double stop = this.segment.tabStops[i];
+                if (stop > x + 0.001) { return stop - x; }
+            }
+        }
+        return 36.0 * (Math.Floor((x + 0.001) / 36.0) + 1.0) - x;
+    }
+
+    bool Text(string text, int index, double tail) {
+        if (index >= this.segment.spans.Count) { return false; }
+        DocPdfRunSpan sp = this.segment.spans[index];
+        if (sp.byteStart != this.offset || sp.byteEnd - sp.byteStart != text.Length) { return false; }
+        DocRunFormat fmt = sp.fmt;
+        double pt = fmt.szHalf > 0 ? fmt.szHalf / 2.0 : this.size;
+        PdfFontMetrics fm = new PdfFontMetrics(pt, fmt.bold == DocTriState.On, fmt.fontName, fmt.eastAsia);
+        PdfTtfRunResolver resolver = PdfTtfRegistry.CreateResolver(fmt.fontName, fmt.eastAsia,
+            fmt.bold == DocTriState.On, fmt.italic == DocTriState.On);
+        ParagraphStyle style = new ParagraphStyle();
+        style.collapseSpaces = false;
+        List<Tok> tokens = LineBreaker.Tokenize(text, style, fm);
+        int[] cp = new int[1];
+        // 按一个不可拆词组预量，放置后才将字距和码点位置交给行。空格保留原始字节。
+        List<double> xs = new List<double>();
+        List<int> cuts = new List<int>();
+        List<int> cutCp = new List<int>();
+        int start = 0;
+        double origin = 0.0;
+        for (int t = 0; t < tokens.Count; t++) {
+            Tok token = tokens[t];
+            if (token.kind == 2) {
+                this.row.AddPiece(sp.byteStart + start, this.offset, origin);
+                double gap = this.NextTab();
+                if (this.row.textXs.Count == 0) { this.row.firstSpan = index; }
+                if (this.row.firstSpan + this.row.textXs.Count == index) { this.row.textXs.Add(this.row.width); }
+                this.row.caretXs.Add(this.row.width);
+                this.row.width += gap;
+                this.cpOffset++;
+                this.offset = sp.byteStart + token.byteEnd;
+                origin = this.row.width;
+                start = token.byteEnd;
+                continue;
+            }
+            int finish = t;
+            while (finish + 1 < tokens.Count && tokens[finish+1].kind != 2 && ((tokens[finish].kind == 3 && Kinsoku.IsLineEndForbidden(tokens[finish].cp))
+                || (tokens[finish+1].kind == 3 && Kinsoku.IsLineStartForbidden(tokens[finish+1].cp)))) { finish++; }
+            int begin = this.offset - sp.byteStart;
+            int last = tokens[finish].byteEnd;
+            int end = last;
+            // 格式边界不是断词点。词首按完整词宽决定是否另起一行，续段只用当前行余宽。
+            // 换行后重新测量，首行缩进和悬挂缩进可能令两行的可用宽度不同。
+            bool word = token.kind == 0 && finish == t;
+            bool continuation = word && this.continuesWord;
+            double limit = word ? Math.Max(0.0001, this.area - this.row.width) : 0.0;
+            double width = MeasureWord(text, begin, last, pt, fm, resolver, cp, xs, cuts, cutCp, limit, out end);
+            if (width < 0.0) { return false; }
+            bool split = end < last;
+            double required = width + (word && end == text.Length ? tail : 0.0);
+            bool move = continuation ? end == begin : split || this.row.width + required > this.area + 0.001;
+            if (token.kind != 1 && move && this.row.width > 0.0) {
+                if (start < begin) { this.row.AddPiece(sp.byteStart + start, this.offset, origin); }
+                start = begin;
+                if (!this.Finish()) { return false; }
+                this.Begin();
+                t--;
+                continue;
+            }
+            if (end <= begin || (token.kind != 1 && width > this.area + 0.001)) { return false; }
+            this.continuesWord = word && (split || (end == text.Length && tail > 0.0));
+            if (this.row.textXs.Count == 0) { this.row.firstSpan = index; }
+            if (this.row.firstSpan + this.row.textXs.Count == index) {
+                origin = this.row.width;
+                this.row.textXs.Add(origin);
+            }
+            for (int j = 0; j < cuts.Count; j++) {
+                this.row.AddPiece(sp.byteStart + start, sp.byteStart + cuts[j], origin);
+                start = cuts[j];
+                origin = this.row.width + xs[cutCp[j]];
+            }
+            for (int j = 0; j < xs.Count; j++) { this.row.caretXs.Add(this.row.width + xs[j]); }
+            this.offset = sp.byteStart + end;
+            this.cpOffset += xs.Count;
+            this.row.width += width;
+            t = finish;
+            if (split) {
+                this.row.AddPiece(sp.byteStart + start, this.offset, origin);
+                start = end;
+                if (!this.Finish()) { return false; }
+                this.Begin();
+                t--;
+            }
+        }
+        if (this.offset != sp.byteEnd) { return false; }
+        this.row.AddPiece(sp.byteStart + start, sp.byteEnd, origin);
+        return true;
+    }
+
+    public static DocInlineWrap Build(DocDocument doc, DocParagraph p, DocParaFormat pf, double colW, double pageH, bool cell) {
+        if (p == null || p.tocRole != 0 || pf.numId > 0) { return null; }
+        bool image = false;
+        bool text = false;
+        for (int i = 0; i < p.runs.Count; i++) {
+            DocRun r = p.runs[i];
+            if (r.brType != DocBreakKind.None || r.revType != "" || r.IsFloatingImage() || r.IsShape() || r.isMath) { return null; }
+            if (r.imageRid != null && r.imageRid != "") {
+                if (r.text != "") { return null; }
+                image = true;
+            } else if (r.text != null && r.text != "") {
+                if (r.text.IndexOf("{") >= 0 || r.text.IndexOf("\n") >= 0) { return null; }
+                text = true;
+            } else if (r.rawXml != "") { return null; }
+        }
+        if (!image) { return null; }
+        double indent = Math.Max(0, pf.indLeft + (pf.hanging > 0 ? -pf.hanging : pf.firstLine)) / 20.0;
+        double area = colW - indent - Math.Max(0, pf.indRight) / 20.0;
+        if (area <= 0.0) { return null; }
+        List<DocPdfParaSegment> parts = DocxPdfExporter.BuildSegments(doc, p, pf, "", "");
+        if (!text && parts.Count == 0) { parts.Add(new DocPdfParaSegment(false)); }
+        if (parts.Count != 1) { return null; }
+        DocInlineWrap wrap = new DocInlineWrap();
+        wrap.segment = parts[0];
+        wrap.format = pf;
+        wrap.markHeight = DocInlineLine.MarkHeight(doc, pf);
+        wrap.size = DocxPdfExporter.DominantFontPt(doc, pf.styleId, parts[0].spans);
+        wrap.right = area + indent;
+        wrap.pageHeight = pageH;
+        wrap.Begin();
+        double[] tail = wrap.Continuations(p);
+        if (tail == null) { return null; }
+        int span = 0;
+        for (int i = 0; i < p.runs.Count; i++) {
+            DocRun r = p.runs[i];
+            if (r.imageRid != null && r.imageRid != "") {
+                DocImageAsset asset = doc.FindImageByRid(r.imageRid);
+                if (asset == null || asset.data == null || asset.data.Length == 0) { return null; }
+                double w = (r.imgCxEmu > 0 ? r.imgCxEmu : asset.cxEmu) / 12700.0;
+                double h = (r.imgCyEmu > 0 ? r.imgCyEmu : asset.cyEmu) / 12700.0;
+                if (w <= 0.0 || h <= 0.0) { return null; }
+                if (!wrap.Fit(w)) {
+                    // 单栏正文的超宽行内图独占一行，可以延伸至右页边距内。表格和多栏仍受边界约束。
+                    double paper = (doc.page.pageW - doc.page.marginLeft) / 20.0;
+                    if (wrap.row.width > 0.0 || cell || doc.page.ColumnCount() != 1 || wrap.row.left + w > paper) { return null; }
+                }
+                DocInlineLine line = wrap.row;
+                line.assets.Add(asset); line.widths.Add(w); line.heights.Add(h); line.xs.Add(line.width);
+                line.height = Math.Max(line.height, h);
+                line.width += w;
+            } else if (r.text != null && r.text != "") {
+                if (!wrap.Text(r.text, span, tail[i])) { return null; }
+                span++;
+            }
+        }
+        if (span != parts[0].spans.Count || !wrap.Finish()) { return null; }
+        return wrap;
+    }
+
+    public double Required(int i, double full) {
+        DocInlineLine line = this.rows[i];
+        double need = line.height + line.textDescent;
+        if (this.format.widowControl == DocTriState.On && (i == 0 || i == this.rows.Count - 2) && i + 1 < this.rows.Count) {
+            DocInlineLine next = this.rows[i+1];
+            double pair = line.advance + next.height + next.textDescent;
+            if (pair <= full) { need = pair; }
+        }
+        if (i == 0 && this.format.keepLines == DocTriState.On && this.height <= full) { need = this.height; }
+        if (this.format.keepNext == DocTriState.On && (i == 0 || i == this.rows.Count - 1)) {
+            double together = this.height - line.top + Math.Max(0, this.format.after) / 20.0 + line.markHeight;
+            if (together <= full) { need = Math.Max(need, together); }
+        }
+        return need;
+    }
+}
+
+// 桌面矢量打印和文件导出共用 SDK 的页面流、文本、表格、脚注和页眉页脚。
+// 字形绘制与断行交给 SDK，桌面负责将实际字体的行框放入页面流。
+public static class DocInlinePdf {
+    static bool Text(PdfCanvas canvas, DocDocument doc, DocParagraph p, DocParaFormat pf, bool first,
+        DocPdfFlowState flow, DocPdfFootnoteTracker notes, int total, string day, string clock) {
+        if (pf.numId > 0 || doc.footnotes.Count > 0) { return false; }
+        for (int i = 0; i < p.runs.Count; i++) {
+            DocRun r = p.runs[i];
+            if (r.IsShape() || (r.imageRid != null && r.imageRid != "")) { return false; }
+        }
+        List<DocPdfParaSegment> parts = DocxPdfExporter.BuildSegments(doc, p, pf, day, clock);
+        if (parts.Count != 1 || parts[0].text == "") { return false; }
+        DocPdfParaSegment seg = parts[0];
+        double pt = 11.0;
+        PdfFontMetrics font = DocxPdfExporter.DominantFontMetrics(doc, pf.styleId, seg.spans, out pt);
+        DocLineMetrics m = DocLineMetrics.FromSegment(seg, pt);
+        if (m.ascent <= 0.0 && pf.lineRule != "exact") { return false; }
+        ParagraphStyle style = DocxPdfExporter.BuildParaStyle(pf, pt);
+        List<TextMetricSpan> spans = DocxPdfExporter.BuildPdfMetricSpans(seg, pt, font);
+        List<LayoutLine> lines = spans == null ? TextLayoutEngine.LayoutParagraph(seg.text, font, style, flow.colW)
+            : TextLayoutEngine.LayoutParagraphSpans(seg.text, font, spans, style, flow.colW);
+        double advance = m.Advance(pf);
+        if (lines.Count == 0 || advance <= 0.0) { return false; }
+        double baseline = m.Baseline(pf, font.Ascent());
+        double height = pf.lineRule == "exact" ? advance : baseline + m.descent;
+        if (flow.curY > flow.mTop + 0.5 || flow.curCol > 0) {
+            if (seg.pageBreakBefore) { flow.BreakPage(canvas, notes); }
+            else if (seg.colBreakBefore) { flow.AdvanceColumnOrPage(canvas, notes); }
+        }
+        if (first || flow.curY > flow.mTop + 0.5) {
+            flow.curY += DocParagraphSpacing.ExtraBefore(pf.before / 20.0, flow.previousAfter);
+        }
+        double full = flow.contentBottom - flow.mTop;
+        double need = (lines.Count - 1) * advance + height;
+        double keep = style.keepWithNext ? need + advance : need;
+        if (keep > full || (!style.keepWithNext && !style.keepLinesTogether)) {
+            keep = style.keepLinesTogether && need <= full ? need : height;
+        }
+        int level = DocxPdfExporter.HeadingLevelFromStyleId(pf.styleId);
+        int start = 0;
+        while (start < lines.Count) {
+            double remaining = flow.contentBottom - flow.curY;
+            int n = 0;
+            while (start + n < lines.Count && n * advance + height <= remaining + 0.001) { n++; }
+            if (flow.curY > flow.mTop + 0.5 && (n == 0 || (start == 0 && keep > remaining && keep <= full)
+                || (style.widowControl && n == 1 && lines.Count - start >= 3 && height + advance <= full))) {
+                flow.AdvanceColumnOrPage(canvas, notes);
+                continue;
+            }
+            if (n == 0) { n = 1; }
+            if (style.widowControl && n >= 3 && start + n == lines.Count - 1) { n--; }
+            int page = canvas.PageCount() - 1;
+            if (start == 0 && level >= 0) { canvas.AddBookmark(DocxPdfExporter.ExtractParaTitle(p), page, flow.curY, level); }
+            double bottom = flow.curY + (n - 1) * advance + height;
+            DocxPdfExporter.DrawPdfParaBox(canvas, pf, flow.ColX(), flow.colW, flow.curY, bottom);
+            for (int j = 0; j < n; j++) {
+                DocxPdfExporter.DrawLayoutLine(canvas, flow.ColX(), flow.curY + baseline, lines[start+j],
+                    seg, pt, false, flow.colW, page + 1, total, "", day, clock);
+                flow.curY += advance;
+            }
+            flow.RecordUsage(page, bottom);
+            start += n;
+            if (start < lines.Count) { flow.AdvanceColumnOrPage(canvas, notes); }
+        }
+        flow.previousAfter = Math.Max(0, pf.after) / 20.0;
+        flow.curY += flow.previousAfter;
+        return true;
+    }
+
+    static bool HasTotal(DocBlock block) {
+        if (block is DocParagraph) {
+            DocParagraph p = (DocParagraph)block;
+            for (int i = 0; i < p.runs.Count; i++) {
+                string t = p.runs[i].text;
+                if (t != null && (t.IndexOf("{PAGES}") >= 0 || t.IndexOf("{NUMPAGES}") >= 0)) { return true; }
+            }
+        } else if (block is DocTable) {
+            DocTable table = (DocTable)block;
+            for (int r = 0; r < table.rows.Count; r++) {
+                DocTableRow row = table.rows[r];
+                for (int c = 0; c < row.cells.Count; c++) {
+                    DocTableCell cell = row.cells[c];
+                    for (int i = 0; i < cell.blocks.Count; i++) {
+                        if (HasTotal(cell.blocks[i])) { return true; }
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    public static void PaintContent(PdfCanvas canvas, DocInlineLine line, double x, double y, double width,
+        int page, int total, string day, string clock) {
+        if (line.exact) { canvas.PushClip(x, y, Math.Max(width, line.left + line.width), line.advance); }
+        for (int i = 0; i < line.assets.Count; i++) {
+            DocxPdfExporter.DrawDocImageAt(canvas, x + line.xs[i], y + line.ys[i],
+                line.widths[i], line.heights[i], line.assets[i], true);
+        }
+        if (line.segment != null) {
+            for (int i = 0; i < line.pieces.Count; i++) {
+                DocxPdfExporter.DrawLayoutLine(canvas, x + line.left, y + line.height, line.pieces[i], line.segment,
+                    line.fontPt, false, width, page + 1, total, "", day, clock);
+            }
+        }
+        if (line.exact) { canvas.PopClip(); }
+    }
+
+    static void Draw(PdfCanvas canvas, DocDocument doc, DocPdfFlowState flow, DocPdfFootnoteTracker notes,
+        DocInlineLine line, DocInlineWrap wrap, int index, DocParaFormat pf, int pi, bool first, int total, string day, string clock) {
+        if (index == 0) {
+            if (pf.pageBreakBefore == DocTriState.On && (flow.curY > flow.mTop + 0.5 || flow.curCol > 0)) {
+                flow.BreakPage(canvas, notes);
+            }
+            if (first || flow.curY > flow.mTop + 0.5) {
+                flow.curY += DocParagraphSpacing.ExtraBefore(pf.before / 20.0, flow.previousAfter);
+            }
+        }
+        double after = wrap == null || index + 1 == wrap.rows.Count ? Math.Max(0, pf.after) / 20.0 : 0.0;
+        double full = flow.contentBottom - flow.mTop;
+        double need = wrap == null ? line.height + line.textDescent : wrap.Required(index, full);
+        double together = line.advance + after + line.markHeight;
+        if (wrap == null && pf.keepNext == DocTriState.On && together <= full) { need = together; }
+        int page = canvas.PageCount() - 1;
+        double limit = notes.PageBottomLimit(page, flow.contentBottom);
+        double reserve = index == 0 ? notes.MeasureParaFootnotes(doc, pi) : 0.0;
+        if (reserve > 0.0 && notes.pageFnReserved[page] <= 0.1) { reserve += 16.0; }
+        if (flow.curY + need > limit - reserve + 0.001 && flow.curY > flow.mTop + 0.5) {
+            flow.AdvanceColumnOrPage(canvas, notes);
+            page = canvas.PageCount() - 1;
+        }
+        if (reserve > 0.0) { notes.AssignParaFootnotesToPage(doc, pi, page); }
+        double bottom = flow.curY + line.height + line.textDescent;
+        DocxPdfExporter.DrawPdfParaBox(canvas, pf, flow.ColX(), flow.colW, flow.curY, bottom);
+        PaintContent(canvas, line, flow.ColX(), flow.curY, flow.colW, page, total, day, clock);
+        flow.RecordUsage(page, bottom);
+        flow.curY += line.advance + after;
+        flow.previousAfter = after;
+    }
+
+    static PdfCanvas Layout(DocDocument doc, int total, string day, string clock, bool countOnly, DocPageBands bands) {
+        DocPageSetup ps = doc.page;
+        double cw = ps.ContentWidth() / 20.0;
+        int cols = ps.ColumnCount();
+        double gap = cols > 1 ? ps.ColumnGapTwips() / 20.0 : 0.0;
+        double width = (cw - (cols - 1) * gap) / cols;
+        if (width < 24.0) { cols = 1; gap = 0.0; width = cw; }
+        double top = 0.0; double bottom = 0.0;
+        bands.Body(doc, out top, out bottom);
+        DocPdfFlowState flow = new DocPdfFlowState(ps.pageW / 20.0, ps.pageH / 20.0, ps.marginLeft / 20.0,
+            top, cw, ps.pageH / 20.0 - bottom, cols, width, gap, ps.colSep && cols > 1);
+        PdfCanvas canvas = new PdfCanvas();
+        canvas.title = "Zan Office Document";
+        canvas.AddPage(flow.pageW, flow.pageH);
+        DocPdfFootnoteTracker notes = new DocPdfFootnoteTracker(doc, cw);
+        Dictionary<int, int[]> counters = new Dictionary<int, int[]>();
+        int pi = 0;
+        for (int b = 0; b < doc.blocks.Count; b++) {
+            DocBlock block = doc.blocks[b];
+            if (block is DocTable) {
+                flow.previousAfter = 0.0;
+                if (!DocTablePdf.Draw(canvas, doc, (DocTable)block, notes, flow, total, day, clock, bands)) {
+                    DocxPdfExporter.RenderTable(canvas, doc, (DocTable)block, notes, flow, total, day, clock);
+                }
+            } else if (block is DocParagraph) {
+                DocParagraph p = (DocParagraph)block;
+                DocInlineLine line = null;
+                DocInlineWrap wrap = null;
+                DocParaFormat pf = DocStyles.EffectivePara(doc.styles, p.paraFormat.styleId, p.paraFormat);
+                if (doc.images.Count > 0) {
+                    wrap = DocInlineWrap.Build(doc, p, pf, width, flow.contentBottom - flow.mTop, false);
+                    if (wrap == null && DocInlineLine.Eligible(p)) {
+                        line = DocInlineLine.Measure(doc, p, pf, width, flow.contentBottom - flow.mTop);
+                    }
+                }
+                if (wrap != null) {
+                    for (int j = 0; j < wrap.rows.Count; j++) {
+                        Draw(canvas, doc, flow, notes, wrap.rows[j], wrap, j, pf, pi, b == 0, total, day, clock);
+                    }
+                } else if (line != null) { Draw(canvas, doc, flow, notes, line, null, 0, pf, pi, b == 0, total, day, clock); }
+                else if (!Text(canvas, doc, p, pf, b == 0, flow, notes, total, day, clock)) {
+                    DocxPdfExporter.RenderParagraph(canvas, doc, p, pi, b == 0, notes, counters, flow, null, null, total, day, clock);
+                }
+                pi++;
+            }
+        }
+        DocxPdfExporter.RenderEndnotes(canvas, doc, notes, flow);
+        if (!countOnly) {
+            DocxPdfExporter.RenderFootnotes(canvas, doc, notes, flow);
+            DocxPdfExporter.RenderColumnSeparators(canvas, flow);
+            bands.Draw(canvas, doc, flow, day, clock);
+            DocxPdfExporter.RenderWatermarks(canvas, doc, flow);
+        }
+        return canvas;
+    }
+
+    public static byte[] Bytes(DocDocument doc, DocPageBands bands, out PdfExportResult result) {
+        bool found = false;
+        bool count = false;
+        if (doc != null && doc.page != null && doc.page.pageW >= 2880 && doc.page.pageH >= 2880
+            && doc.page.ContentWidth() >= 1440 && doc.page.ContentHeight() >= 1440 && doc.page.marginLeft >= 0
+            && doc.page.marginRight >= 0 && doc.page.marginTop >= 0 && doc.page.marginBottom >= 0) {
+            for (int b = 0; b < doc.blocks.Count; b++) {
+                if (!count && HasTotal(doc.blocks[b])) { count = true; }
+                DocParagraph p = doc.blocks[b] as DocParagraph;
+                if (p == null) {
+                    if (doc.blocks[b] is DocTable) { found = true; }
+                    continue;
+                }
+                // 多节和自动目录仍交给 SDK 维护分节状态和目录页码映射。
+                if (p.paraFormat.sectPr != null || p.tocRole != 0) { found = false; break; }
+                found = true;
+            }
+        }
+        if (!found) { return DocxPdfExporter.ExportToBytes(doc, out result); }
+        string day = DocxPdfExporter.FormatNowDate();
+        string clock = DocxPdfExporter.FormatNowTime();
+        int total = count ? Layout(doc, 1, day, clock, true, bands).PageCount() : 1;
+        PdfCanvas canvas = Layout(doc, total, day, clock, false, bands);
+        result = PdfExportResult.Success(canvas.PageCount());
+        return canvas.ToBytes();
+    }
+
+    public static PdfExportResult Export(DocDocument doc, DocPageBands bands, string path) {
+        PdfExportResult res;
+        byte[] data = Bytes(doc, bands, out res);
+        if (!res.ok) { return res; }
+        string error = "";
+        if (!PdfCanvas.WriteBytesAtomic(path, data, out error)) { return PdfExportResult.Fail(error); }
+        return res;
+    }
+}

@@ -1,0 +1,294 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using Zan.Json;
+using Zan.Net.Http;
+using System.Threading;
+using Office.UI;
+
+namespace Office.App;
+
+public class OfficeCloudDoc {
+    public string localPath = "";
+    public bool useTls = false;
+    public string host = "";
+    public int port = 80;
+    public string sessionToken = "";
+    public string fileName = "";
+    public string downloadPath = "/api/office/file";
+    public string savePath = "/api/office/save";
+    public bool readOnly = true;
+}
+
+public class OfficeCloudToastMsg {
+    public string text = "";
+    public int kind = 0;
+}
+
+public class OfficeCloudUrlParts {
+    public bool ok = false;
+    public bool useTls = false;
+    public string host = "";
+    public int port = 80;
+}
+
+// 企业云端文档桥接器（配合 server-collab /api/office/* 一次性票据协议）：
+// - 接收 gui-wechat 传入的 --server <url> --open-ticket <otk-...>；
+// - 后台异步换取 4 小时单文件会话（ofs-...）并下载至本地缓存目录，主线程自动打开标签页；
+// - 当用户按 Ctrl+S / 点击保存时，若该文档为编辑会话，自动将最新字节回写至企业云端并弹出 Toast 反馈。
+public static class OfficeCloudBridge {
+    private static Mutex gate = new Mutex();
+    private static Dictionary<string, OfficeCloudDoc> boundDocs = new Dictionary<string, OfficeCloudDoc>();
+    private static List<string> pendingOpenPaths = new List<string>();
+    private static List<OfficeCloudToastMsg> pendingToasts = new List<OfficeCloudToastMsg>();
+
+    public static bool IsCloudFile(string path) {
+        if (path == null || path == "") { return false; }
+        OfficeCloudBridge.gate.WaitOne();
+        try { return OfficeCloudBridge.boundDocs.ContainsKey(OfficeCloudBridge.NormPathKey(path)); }
+        finally { OfficeCloudBridge.gate.ReleaseMutex(); }
+    }
+
+    private static string NormPathKey(string p) {
+        if (p == null) { return ""; }
+        return p.Trim().Replace("\\", "/").ToLower();
+    }
+
+    private static string SafeLocalName(string raw) {
+        if (raw == null || raw.Trim().Length == 0) { return "cloud_doc.docx"; }
+        string s = raw.Trim();
+        string outName = "";
+        for (int i = 0; i < s.Length; i = i + 1) {
+            int c = s[i] & 255;
+            if (c < 32 || c == 47 || c == 92 || c == 58 || c == 42 || c == 63
+                || c == 34 || c == 60 || c == 62 || c == 124) {
+                outName = outName + "_";
+            } else {
+                outName = outName + s.Substring(i, 1);
+            }
+        }
+        return outName.Length > 0 ? outName : "cloud_doc.docx";
+    }
+
+    private static OfficeCloudUrlParts ParseServerUrl(string raw) {
+        OfficeCloudUrlParts res = new OfficeCloudUrlParts();
+        if (raw == null) { return res; }
+        string u = raw.Trim();
+        if (u.StartsWith("https://")) {
+            res.useTls = true;
+            u = u.Substring(8);
+            res.port = 443;
+        } else if (u.StartsWith("http://")) {
+            res.useTls = false;
+            u = u.Substring(7);
+            res.port = 80;
+        } else {
+            return res;
+        }
+        int slash = u.IndexOf("/");
+        if (slash >= 0) { u = u.Substring(0, slash); }
+        int colon = u.LastIndexOf(":");
+        if (colon > 0) {
+            res.host = u.Substring(0, colon).Trim();
+            string pStr = u.Substring(colon + 1).Trim();
+            try { res.port = int.Parse(pStr); } catch (Exception) { return res; }
+        } else {
+            res.host = u.Trim();
+        }
+        res.ok = res.host.Length > 0 && res.port > 0 && res.port <= 65535;
+        return res;
+    }
+
+    private static void QueueToast(string text, int kind) {
+        OfficeCloudBridge.gate.WaitOne();
+        try {
+            OfficeCloudToastMsg m = new OfficeCloudToastMsg();
+            m.text = text;
+            m.kind = kind;
+            OfficeCloudBridge.pendingToasts.Add(m);
+        } finally {
+            OfficeCloudBridge.gate.ReleaseMutex();
+        }
+    }
+
+    private static void SafeClose(HttpClient cli) {
+        if (cli == null) { return; }
+        try { cli.Close(); } catch (Exception) { }
+    }
+
+    public static void BeginOpenTicket(string serverUrl, string ticket) {
+        if (serverUrl == null || ticket == null || ticket.Trim().Length == 0) { return; }
+        OfficeCloudUrlParts u = OfficeCloudBridge.ParseServerUrl(serverUrl);
+        if (!u.ok) {
+            OfficeCloudBridge.QueueToast("云端服务地址无效：" + serverUrl, OfficeToast.KindError);
+            return;
+        }
+        OfficeCloudBridge.QueueToast("正在从企业云端安全拉取文档…", OfficeToast.KindInfo);
+        Task.Spawn(OfficeCloudBridge.RunOpenAsync(u.useTls, u.host, u.port, ticket.Trim()));
+    }
+
+    private static async void RunOpenAsync(bool useTls, string host, int port, string ticket) {
+        HttpClient cli = null;
+        try {
+            cli = useTls ? HttpClient.CreateHttps(host, port) : new HttpClient(host, port);
+            cli.SetTimeout(15000);
+            cli.SetHeader("Content-Type", "application/json");
+            JsonWriter reqW = new JsonWriter();
+            reqW.WriteStartObject();
+            reqW.WriteProperty("ticket", ticket);
+            reqW.WriteEndObject();
+            HttpResponse resp = await cli.SendAsync("POST", "/api/office/exchange", reqW.ToJson());
+            if (resp == null || resp.statusCode < 200 || resp.statusCode >= 300) {
+                string errText = resp != null && resp.body != null ? resp.body : "网络或鉴权失败";
+                OfficeCloudBridge.QueueToast("云端票据验证失败：" + errText, OfficeToast.KindError);
+                return;
+            }
+            JsonDoc doc = JsonDoc.Parse(resp.body == null ? "" : resp.body);
+            if (doc == null || doc.root < 0 || !doc.PathBool("ok", false)) {
+                OfficeCloudBridge.QueueToast("云端票据换取失败", OfficeToast.KindError);
+                return;
+            }
+            string sessTok = doc.PathStr("sessionToken", "").Trim();
+            string fileName = doc.PathStr("fileName", "cloud_doc.docx").Trim();
+            string dlPath = doc.PathStr("downloadPath", "/api/office/file").Trim();
+            string svPath = doc.PathStr("savePath", "/api/office/save").Trim();
+            bool readOnly = doc.PathBool("readOnly", true);
+            if (sessTok.Length == 0) {
+                OfficeCloudBridge.QueueToast("服务端未返回有效会话令牌", OfficeToast.KindError);
+                return;
+            }
+            SafeClose(cli);
+            cli = null;
+
+            string cacheDir = Path.Combine(Path.GetTempPath(), "ZanOfficeCloud");
+            if (!Directory.Exists(cacheDir)) {
+                Directory.CreateDirectory(cacheDir);
+            }
+            string stamp = Environment.TickCount64.ToString();
+            string localPath = Path.Combine(cacheDir, stamp + "_" + OfficeCloudBridge.SafeLocalName(fileName));
+
+            cli = useTls ? HttpClient.CreateHttps(host, port) : new HttpClient(host, port);
+            cli.SetTimeout(30000);
+            cli.SetHeader("Authorization", "Bearer " + sessTok);
+            long dlBytes = await cli.DownloadBinaryToFileAsync(dlPath, localPath);
+            if (dlBytes <= 0L || !File.Exists(localPath)) {
+                OfficeCloudBridge.QueueToast("云端文档下载失败：" + cli.LastDownloadError(), OfficeToast.KindError);
+                return;
+            }
+
+            OfficeCloudDoc info = new OfficeCloudDoc();
+            info.localPath = localPath;
+            info.useTls = useTls;
+            info.host = host;
+            info.port = port;
+            info.sessionToken = sessTok;
+            info.fileName = fileName;
+            info.downloadPath = dlPath;
+            info.savePath = svPath;
+            info.readOnly = readOnly;
+
+            OfficeCloudBridge.gate.WaitOne();
+            try {
+                OfficeCloudBridge.boundDocs[OfficeCloudBridge.NormPathKey(localPath)] = info;
+                OfficeCloudBridge.pendingOpenPaths.Add(localPath);
+            } finally {
+                OfficeCloudBridge.gate.ReleaseMutex();
+            }
+            string modeLabel = readOnly ? "只读预览" : "编辑模式 · Ctrl+S 自动回写云端";
+            OfficeCloudBridge.QueueToast("已打开云端文档「" + fileName + "」（" + modeLabel + "）", OfficeToast.KindSuccess);
+        } catch (Exception ex) {
+            OfficeCloudBridge.QueueToast("打开云端文档异常：" + ex.Message, OfficeToast.KindError);
+        } finally {
+            SafeClose(cli);
+        }
+    }
+
+    public static void OnLocalFileSaved(string path, bool autoSave) {
+        if (autoSave || path == null || path.Length == 0) { return; }
+        OfficeCloudDoc info = null;
+        string key = OfficeCloudBridge.NormPathKey(path);
+        OfficeCloudBridge.gate.WaitOne();
+        try {
+            OfficeCloudBridge.boundDocs.TryGetValue(key, out info);
+        } finally {
+            OfficeCloudBridge.gate.ReleaseMutex();
+        }
+        if (info == null) { return; }
+        if (info.readOnly) {
+            OfficeCloudBridge.QueueToast("当前为只读预览会话，仅保存至本地缓存（如需云端修改请以编辑模式打开）", OfficeToast.KindWarn);
+            return;
+        }
+        OfficeCloudBridge.QueueToast("正在同步回写至企业云端…", OfficeToast.KindInfo);
+        Task.Spawn(OfficeCloudBridge.RunUploadAsync(info));
+    }
+
+    private static async void RunUploadAsync(OfficeCloudDoc info) {
+        HttpClient cli = null;
+        try {
+            byte[] raw = File.ReadAllBytes(info.localPath);
+            if (raw == null || raw.Length == 0) {
+                OfficeCloudBridge.QueueToast("回写失败：本地文件为空", OfficeToast.KindError);
+                return;
+            }
+            string b64 = Convert.ToBase64String(raw);
+            JsonWriter w = new JsonWriter();
+            w.WriteStartObject();
+            w.WriteProperty("fileName", info.fileName);
+            w.WriteProperty("contentBase64", b64);
+            w.WriteEndObject();
+            string payload = w.ToJson();
+
+            cli = info.useTls ? HttpClient.CreateHttps(info.host, info.port) : new HttpClient(info.host, info.port);
+            cli.SetTimeout(30000);
+            cli.SetHeader("Authorization", "Bearer " + info.sessionToken);
+            cli.SetHeader("Content-Type", "application/json");
+            HttpResponse resp = await cli.SendAsync("POST", info.savePath, payload);
+            if (resp == null || resp.statusCode < 200 || resp.statusCode >= 300) {
+                string err = resp != null && resp.body != null ? resp.body : "网络异常";
+                OfficeCloudBridge.QueueToast("云端回写失败：" + err, OfficeToast.KindError);
+                return;
+            }
+            JsonDoc doc = JsonDoc.Parse(resp.body == null ? "" : resp.body);
+            int ver = (doc != null && doc.root >= 0) ? doc.PathInt("saveCount", 1) : 1;
+            OfficeCloudBridge.QueueToast("已同步保存至企业云端（v" + ver.ToString() + "）", OfficeToast.KindSuccess);
+        } catch (Exception ex) {
+            OfficeCloudBridge.QueueToast("云端回写异常：" + ex.Message, OfficeToast.KindError);
+        } finally {
+            SafeClose(cli);
+        }
+    }
+
+    public static void PollUi(OfficeAppShell sh) {
+        if (sh == null) { return; }
+        List<string> toOpen = null;
+        List<OfficeCloudToastMsg> toToast = null;
+        OfficeCloudBridge.gate.WaitOne();
+        try {
+            if (OfficeCloudBridge.pendingOpenPaths.Count > 0) {
+                toOpen = new List<string>();
+                for (int i = 0; i < OfficeCloudBridge.pendingOpenPaths.Count; i = i + 1) {
+                    toOpen.Add(OfficeCloudBridge.pendingOpenPaths[i]);
+                }
+                OfficeCloudBridge.pendingOpenPaths.Clear();
+            }
+            if (OfficeCloudBridge.pendingToasts.Count > 0) {
+                toToast = new List<OfficeCloudToastMsg>();
+                for (int i = 0; i < OfficeCloudBridge.pendingToasts.Count; i = i + 1) {
+                    toToast.Add(OfficeCloudBridge.pendingToasts[i]);
+                }
+                OfficeCloudBridge.pendingToasts.Clear();
+            }
+        } finally {
+            OfficeCloudBridge.gate.ReleaseMutex();
+        }
+        if (toOpen != null) {
+            for (int i = 0; i < toOpen.Count; i = i + 1) {
+                sh.OpenFileTab(toOpen[i]);
+            }
+        }
+        if (toToast != null && toToast.Count > 0) {
+            OfficeCloudToastMsg last = toToast[toToast.Count - 1];
+            sh.ShowToast(last.text, last.kind);
+        }
+    }
+}

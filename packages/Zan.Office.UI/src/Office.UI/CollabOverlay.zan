@@ -1,0 +1,467 @@
+using System;
+using System.Collections.Generic;
+using Zan.Office.Core;
+using Zan.Gui;
+using Zan.Gui.Backend;
+
+namespace Office.UI;
+
+// ---- 协同与权限 UI 视图模型（纯视图与预检层，零 Office.Collab / Bitable 依赖）----
+//
+// 设计原则（依赖倒置）：
+//   - Office.UI 子壳（EditorShell / DocShell / PresShell / BitableShell）仅消费 CollabUiState；
+//   - 真实协同房间（CollabServerRoom / InMemoryCollabBus / CollabClientSession）由 app/ZanOffice/
+//     中的 OfficeCollabController 驱动，每帧或变更时双向同步到此视图模型。
+
+public class CollabPeerBadge {
+    public string clientId;
+    public string userId;
+    public string userName;
+    public string initials;
+    public string roleLabel;
+    public int colorArgb;
+    public string scopeId;        // sheetId / tableId / slideIdx
+    public string cursorRef;      // "D4" / "para=1,cp=6" / "shape=2" / "rec_2:fld_3"
+    public string selectionRef;
+    public string editingLockId;  // 独占软锁对象（如 PPT shapeId 或 Bitable cell key）
+    public bool isOnline;
+
+    public CollabPeerBadge() {
+        this.clientId = "";
+        this.userId = "";
+        this.userName = "";
+        this.initials = "?";
+        this.roleLabel = "编辑者";
+        this.colorArgb = 0xFF0EA5E9;
+        this.scopeId = "";
+        this.cursorRef = "";
+        this.selectionRef = "";
+        this.editingLockId = "";
+        this.isOnline = true;
+    }
+}
+
+public class CollabLockZone {
+    // 1=SheetRange, 2=BitableField, 3=BitableRowOwner, 4=DocSection, 5=SlideObject
+    public int scopeKind;
+    public string targetScope;
+    public string targetId;
+    public string rangeA1;
+    public string ownerFieldId;
+    public string matchValue;
+    public bool hidden;
+    public string reason;
+
+    public CollabLockZone() {
+        this.scopeKind = 0;
+        this.targetScope = "";
+        this.targetId = "";
+        this.rangeA1 = "";
+        this.ownerFieldId = "";
+        this.matchValue = "";
+        this.hidden = false;
+        this.reason = "该区域受保护，禁止编辑";
+    }
+}
+
+public class CollabQueuedOp {
+    public string opKind;
+    public string scope;
+    public string target;
+    public string field;
+    public string payloadJson;
+
+    public CollabQueuedOp(string opKind, string scope, string target, string field, string payloadJson) {
+        this.opKind = opKind == null ? "" : opKind;
+        this.scope = scope == null ? "" : scope;
+        this.target = target == null ? "" : target;
+        this.field = field == null ? "" : field;
+        this.payloadJson = payloadJson == null ? "{}" : payloadJson;
+    }
+}
+
+public class CollabUiState {
+    public const int RoleAdmin = 0;
+    public const int RoleEditor = 1;
+    public const int RoleRestricted = 2;
+    public const int RoleViewer = 3;
+
+    public bool enabled;
+    public int roleKind;
+    public string roleName;
+    public int baseBits;          // 1=View, 2=Comment, 4=Edit, 8=Export, 16=Manage, 31=Admin
+    public string currentUserId;
+    public string currentUserName;
+    public long serverRev;
+    public int rejectCount;
+    public int pendingCount;
+    public bool offlineSim;
+
+    public string lastToast;
+    public int lastToastTickMs;
+    public bool lastToastError;
+
+    public List<CollabPeerBadge> peers;
+    public List<CollabLockZone> lockZones;
+
+    // 轻量本地变更出站队列（FIFO，防止单帧/两次脉冲间多次编辑互相覆盖丢失）。
+    public int localEditPulseSeq;
+    public string lastLocalOpKind;
+    public string lastLocalOpScope;
+    public string lastLocalOpTarget;
+    public string lastLocalOpField;
+    public string lastLocalOpPayload;
+    public List<CollabQueuedOp> pendingLocalOps;
+
+    public CollabUiState() {
+        this.enabled = false;
+        this.roleKind = CollabUiState.RoleAdmin;
+        this.roleName = "管理员";
+        this.baseBits = 31;
+        this.currentUserId = "u_local";
+        this.currentUserName = "当前用户";
+        this.serverRev = 1L;
+        this.rejectCount = 0;
+        this.pendingCount = 0;
+        this.offlineSim = false;
+        this.lastToast = "";
+        this.lastToastTickMs = 0;
+        this.lastToastError = false;
+        this.peers = new List<CollabPeerBadge>();
+        this.lockZones = new List<CollabLockZone>();
+        this.localEditPulseSeq = 0;
+        this.lastLocalOpKind = "";
+        this.lastLocalOpScope = "";
+        this.lastLocalOpTarget = "";
+        this.lastLocalOpField = "";
+        this.lastLocalOpPayload = "{}";
+        this.pendingLocalOps = new List<CollabQueuedOp>();
+    }
+
+    public bool HasCommentBit() { return (this.baseBits & 2) == 2; }
+    public bool HasEditBit() { return (this.baseBits & 4) == 4; }
+    public bool HasExportBit() { return (this.baseBits & 8) == 8; }
+    public bool HasManageBit() { return (this.baseBits & 16) == 16; }
+
+    public int RoleAccentColor() {
+        if (this.roleKind == CollabUiState.RoleAdmin) { return 0xFF10B981; }
+        if (this.roleKind == CollabUiState.RoleEditor) { return 0xFF2563EB; }
+        if (this.roleKind == CollabUiState.RoleRestricted) { return 0xFFF59E0B; }
+        return 0xFF64748B;
+    }
+
+    public void NotifyBlocked(string reason) {
+        this.lastToast = (reason == null || reason == "") ? "权限不足，操作已被拦截" : reason;
+        this.lastToastError = true;
+        this.lastToastTickMs = BackendWindow.GetTickMs();
+    }
+
+    public void NotifySync(string msg) {
+        if (msg == null || msg == "") { return; }
+        this.lastToast = msg;
+        this.lastToastError = false;
+        this.lastToastTickMs = BackendWindow.GetTickMs();
+    }
+
+    public string ActiveToast() {
+        if (this.lastToast == null || this.lastToast == "") { return ""; }
+        int now = BackendWindow.GetTickMs();
+        int elapsed = now - this.lastToastTickMs;
+        if (elapsed < 0 || elapsed > 3800) { return ""; }
+        return this.lastToast;
+    }
+
+    public void RecordLocalOp(string opKind, string scope, string target, string field, string payloadJson) {
+        this.lastLocalOpKind = opKind == null ? "" : opKind;
+        this.lastLocalOpScope = scope == null ? "" : scope;
+        this.lastLocalOpTarget = target == null ? "" : target;
+        this.lastLocalOpField = field == null ? "" : field;
+        this.lastLocalOpPayload = payloadJson == null ? "{}" : payloadJson;
+        if (this.lastLocalOpKind != "") {
+            this.pendingLocalOps.Add(new CollabQueuedOp(
+                this.lastLocalOpKind, this.lastLocalOpScope, this.lastLocalOpTarget,
+                this.lastLocalOpField, this.lastLocalOpPayload));
+        }
+        this.localEditPulseSeq = this.localEditPulseSeq + 1;
+    }
+
+    public static bool TryParseA1Range(string text, out RangeRef outRange) {
+        outRange = new RangeRef(0, 0, 0 - 1, 0 - 1);
+        if (text == null || text.Trim() == "") { return false; }
+        string clean = text.Trim();
+        int colon = clean.IndexOf(":");
+        if (colon < 0) {
+            int r = 0; int c = 0;
+            if (!A1.TryParseCell(clean, out r, out c)) { return false; }
+            outRange = RangeRef.Cell(r, c);
+            return true;
+        }
+        string left = clean.Substring(0, colon).Trim();
+        string right = clean.Substring(colon + 1).Trim();
+        int r0 = 0; int c0 = 0;
+        int r1 = 0; int c1 = 0;
+        if (!A1.TryParseCell(left, out r0, out c0)) { return false; }
+        if (!A1.TryParseCell(right, out r1, out c1)) { return false; }
+        outRange = RangeRef.Rect(r0, c0, r1, c1);
+        return true;
+    }
+
+    public bool CanStructuralEdit(out string reason) {
+        reason = "";
+        if (!this.enabled) { return true; }
+        if (!this.HasEditBit()) {
+            reason = "只读访客禁止编辑文档";
+            return false;
+        }
+        if (!this.HasManageBit()) {
+            reason = "结构变更（增删行列/字段/页面）需要管理员权限";
+            return false;
+        }
+        return true;
+    }
+
+    public bool CanExport(out string reason) {
+        reason = "";
+        if (!this.enabled) { return true; }
+        if (!this.HasExportBit()) {
+            reason = "当前角色无导出权限";
+            return false;
+        }
+        return true;
+    }
+
+    public bool CanEditXlsxCell(string sheetId, int row, int col, out string reason) {
+        return this.CanEditXlsxRange(sheetId, RangeRef.Cell(row, col), out reason);
+    }
+
+    public bool CanEditXlsxRange(string sheetId, RangeRef rng, out string reason) {
+        reason = "";
+        if (!this.enabled) { return true; }
+        if (!this.HasEditBit()) {
+            reason = "只读权限：禁止修改单元格";
+            return false;
+        }
+        if (this.HasManageBit()) { return true; }
+        for (int i = 0; i < this.lockZones.Count; i = i + 1) {
+            CollabLockZone lz = this.lockZones[i];
+            if (lz.scopeKind != 1) { continue; }
+            if (lz.targetScope != "" && sheetId != "" && lz.targetScope != sheetId) { continue; }
+            RangeRef lr = new RangeRef(0, 0, 0 - 1, 0 - 1);
+            if (CollabUiState.TryParseA1Range(lz.rangeA1, out lr) && lr.Intersects(rng)) {
+                reason = lz.reason != "" ? lz.reason : ("目标区域 " + lz.rangeA1 + " 已被管理员锁定");
+                return false;
+            }
+        }
+        return true;
+    }
+
+    public bool CanEditDocPara(int paraIdx, out string reason) {
+        reason = "";
+        if (!this.enabled) { return true; }
+        if (!this.HasEditBit()) {
+            reason = "只读权限：禁止修改文档内容";
+            return false;
+        }
+        if (this.HasManageBit()) { return true; }
+        string pStr = paraIdx.ToString();
+        for (int i = 0; i < this.lockZones.Count; i = i + 1) {
+            CollabLockZone lz = this.lockZones[i];
+            if (lz.scopeKind == 4 && (lz.targetId == "" || lz.targetId == pStr)) {
+                reason = lz.reason != "" ? lz.reason : ("第 " + (paraIdx + 1).ToString() + " 段受保护，禁止修改");
+                return false;
+            }
+        }
+        return true;
+    }
+
+    public bool IsDocParaLocked(int paraIdx) {
+        string r = "";
+        return !this.CanEditDocPara(paraIdx, out r);
+    }
+
+    public bool CanEditPresShape(int slideIdx, int shapeId, out string reason) {
+        reason = "";
+        if (!this.enabled) { return true; }
+        if (!this.HasEditBit()) {
+            reason = "只读权限：禁止编辑幻灯片对象";
+            return false;
+        }
+        if (this.HasManageBit()) { return true; }
+        string sScope = slideIdx.ToString();
+        string shStr = shapeId.ToString();
+        for (int i = 0; i < this.lockZones.Count; i = i + 1) {
+            CollabLockZone lz = this.lockZones[i];
+            if (lz.scopeKind != 5) { continue; }
+            if (lz.targetScope != "" && lz.targetScope != sScope) { continue; }
+            if (lz.targetId == "" || lz.targetId == shStr) {
+                reason = lz.reason != "" ? lz.reason : "该幻灯片对象已被锁定，禁止修改";
+                return false;
+            }
+        }
+        return true;
+    }
+
+    public bool IsBitableFieldLocked(string tableId, string fieldId) {
+        if (!this.enabled || this.HasManageBit()) { return false; }
+        if (!this.HasEditBit()) { return true; }
+        for (int i = 0; i < this.lockZones.Count; i = i + 1) {
+            CollabLockZone lz = this.lockZones[i];
+            if (lz.scopeKind != 2) { continue; }
+            if (lz.targetScope != "" && tableId != "" && lz.targetScope != tableId) { continue; }
+            if (lz.targetId == "" || lz.targetId == fieldId) { return true; }
+        }
+        return false;
+    }
+
+    public bool IsBitableFieldHidden(string tableId, string fieldId) {
+        if (!this.enabled || this.HasManageBit()) { return false; }
+        for (int i = 0; i < this.lockZones.Count; i = i + 1) {
+            CollabLockZone lz = this.lockZones[i];
+            if (lz.scopeKind != 2 || !lz.hidden) { continue; }
+            if (lz.targetScope != "" && tableId != "" && lz.targetScope != tableId) { continue; }
+            if (lz.targetId == "" || lz.targetId == fieldId) { return true; }
+        }
+        return false;
+    }
+
+    public string BitableOwnerFieldId(string tableId) {
+        if (!this.enabled || this.HasManageBit()) { return ""; }
+        for (int i = 0; i < this.lockZones.Count; i = i + 1) {
+            CollabLockZone lz = this.lockZones[i];
+            if (lz.scopeKind != 3) { continue; }
+            if (lz.targetScope != "" && tableId != "" && lz.targetScope != tableId) { continue; }
+            if (lz.ownerFieldId != "") { return lz.ownerFieldId; }
+        }
+        return "";
+    }
+
+    public bool CanEditBitableCell(string tableId, string fieldId, string rowOwnerVal, out string reason) {
+        reason = "";
+        if (!this.enabled) { return true; }
+        if (!this.HasEditBit()) {
+            reason = "只读权限：禁止编辑多维表格";
+            return false;
+        }
+        if (this.HasManageBit()) { return true; }
+        for (int i = 0; i < this.lockZones.Count; i = i + 1) {
+            CollabLockZone lz = this.lockZones[i];
+            if (lz.targetScope != "" && tableId != "" && lz.targetScope != tableId) { continue; }
+            if (lz.scopeKind == 2 && (lz.targetId == "" || lz.targetId == fieldId)) {
+                reason = lz.reason != "" ? lz.reason : "受保护字段禁止修改";
+                return false;
+            }
+            if (lz.scopeKind == 3) {
+                string ov = rowOwnerVal == null ? "" : rowOwnerVal.Trim();
+                bool ok = false;
+                if (lz.matchValue != null && lz.matchValue != "") {
+                    ok = ov == lz.matchValue;
+                } else {
+                    ok = (this.currentUserId != "" && ov == this.currentUserId)
+                        || (this.currentUserName != "" && ov == this.currentUserName);
+                }
+                if (!ok) {
+                    reason = "行级权限：仅负责人（" + (ov == "" ? "未指派" : ov) + "）可改此行";
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    public CollabPeerBadge FindPeerEditingLock(string scopeId, string lockId) {
+        if (!this.enabled || lockId == null || lockId == "") { return null; }
+        for (int i = 0; i < this.peers.Count; i = i + 1) {
+            CollabPeerBadge p = this.peers[i];
+            if (p.editingLockId != lockId) { continue; }
+            if (scopeId != "" && p.scopeId != "" && p.scopeId != scopeId) { continue; }
+            return p;
+        }
+        return null;
+    }
+}
+
+public static class CollabOverlayPainter {
+    public static void DrawRemoteCellOverlay(Canvas c, int x, int y, int w, int h,
+        int colorArgb, string label, int fontPx, bool isLock) {
+        if (c == null || w < 6 || h < 6) { return; }
+        int fillCol = UiTheme.WithAlpha(colorArgb, isLock ? 30 : 20);
+        c.FillRect(x, y, w, h, fillCol);
+        c.DrawRect(x, y, w, h, colorArgb, 2);
+        if (label != null && label != "") {
+            int f = fontPx < 9 ? 9 : fontPx;
+            string text = isLock ? ("🔒 " + label) : label;
+            int pad = 5;
+            int pw = Canvas.MeasureText(text, f) + pad * 2;
+            int ph = f + 5;
+            int px = x;
+            int py = y - ph + 1;
+            if (w >= pw + 66 && h >= ph + 4) {
+                px = x + w - pw - 3;
+                py = y + (h - ph) / 2;
+            } else if (py < 2) {
+                py = y + 2;
+                px = x + w - pw - 2;
+                if (px < x) { px = x; }
+            }
+            c.FillRoundRect(px, py, pw, ph, 4, UiTheme.WithAlpha(colorArgb, 232));
+            c.DrawTextCentered(px, py, pw, ph, text, 0xFFFFFFFF, f);
+        }
+    }
+
+    public static void DrawLockOverlay(Canvas c, int x, int y, int w, int h,
+        string badgeText, int fontPx) {
+        if (c == null || w < 6 || h < 6) { return; }
+        int amber = 0xFFD97706;
+        c.FillRect(x, y, w, h, UiTheme.WithAlpha(0xFFF59E0B, 24));
+        c.DrawRect(x, y, w, h, UiTheme.WithAlpha(amber, 165), 1);
+        if (badgeText != null && badgeText != "" && w > 42) {
+            int f = fontPx < 9 ? 9 : fontPx;
+            int pw = Canvas.MeasureText(badgeText, f) + 10;
+            int ph = f + 5;
+            int px = x + w - pw - 4;
+            if (px < x + 2) { px = x + 2; }
+            int py = y + 3;
+            c.FillRoundRect(px, py, pw, ph, 4, UiTheme.WithAlpha(0xFFFEF3C7, 235));
+            c.DrawRoundRect(px, py, pw, ph, 4, UiTheme.WithAlpha(amber, 190), 1);
+            c.DrawTextCentered(px, py, pw, ph, badgeText, 0xFF92400E, f);
+        }
+    }
+
+    public static void DrawRemoteCaret(Canvas c, int cx, int cy, int ch,
+        int colorArgb, string name, int fontPx) {
+        if (c == null) { return; }
+        if (ch < 8) { ch = 8; }
+        c.FillRect(cx - 1, cy, 2, ch, colorArgb);
+        if (name != null && name != "") {
+            int f = fontPx < 9 ? 9 : fontPx;
+            int pw = Canvas.MeasureText(name, f) + 10;
+            int ph = f + 4;
+            int py = cy - ph - 1;
+            if (py < 2) { py = cy + ch + 1; }
+            c.FillRoundRect(cx - 1, py, pw, ph, 4, UiTheme.WithAlpha(colorArgb, 232));
+            c.DrawTextCentered(cx - 1, py, pw, ph, name, 0xFFFFFFFF, f);
+        }
+    }
+
+    public static void DrawCollabToast(Canvas c, Theme t, int bx, int by, int bw, int bh,
+        string msg, bool isErr, int fontPx) {
+        if (c == null || msg == null || msg == "" || bw < 120) { return; }
+        int f = fontPx < 10 ? 10 : fontPx;
+        int maxW = bw - 32;
+        string shownMsg = UiText.Ellipsize(msg, maxW - 28, f);
+        int tw = Canvas.MeasureText(shownMsg, f) + 28;
+        if (tw > maxW) { tw = maxW; }
+        int th = f + 14;
+        int tx = bx + (bw - tw) / 2;
+        int ty = by + bh - th - 14;
+        if (ty < by + 8) { ty = by + 8; }
+        int accent = isErr ? 0xFFDC2626 : 0xFF0284C7;
+        int bg = isErr ? 0xFFFEF2F2 : 0xFFF0F9FF;
+        if (t != null && UiTheme.IsDark(t.bgPrimary)) {
+            bg = isErr ? 0xFF450A0A : 0xFF0C4A6E;
+        }
+        c.ShadowRoundRect(tx + 1, ty + 2, tw, th, 8, 10, 0x30000000);
+        c.SurfaceRoundRect(tx, ty, tw, th, 8, UiTheme.WithAlpha(bg, 245), accent, 1);
+        c.DrawTextCentered(tx + 6, ty, tw - 12, th, shownMsg, isErr ? (UiTheme.IsDark(t.bgPrimary) ? 0xFFFECACA : 0xFFB91C1C) : (UiTheme.IsDark(t.bgPrimary) ? 0xFFBAE6FD : 0xFF0369A1), f);
+    }
+}

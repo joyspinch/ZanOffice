@@ -1,0 +1,163 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using Zan.Docx;
+using Zan.Gui.Graphics.Font;
+using Zan.Office.Pdf;
+
+namespace Office.UI;
+
+class DocFontFace {
+    public int winAsc;
+    public int winDesc;
+    public long positionOffset;
+    public int positionBytes;
+    public GposKerning pairs;
+
+    public int Kern(string path, int left, int right) {
+        if (this.positionBytes > 0 && this.positionBytes <= 1048576) {
+            int length = this.positionBytes;
+            this.positionBytes = 0;
+            byte[] table = FontFileReader.ReadRange(path, this.positionOffset, length);
+            if (table != null) { this.pairs = GposKerning.Parse(table, 0, table.Length); }
+        }
+        return this.pairs == null ? 0 : this.pairs.Lookup(left, right);
+    }
+}
+
+// 字形基线、单倍行框和下一行起点分别计算。全部尺寸为磅，缩放只发生在屏幕边界。
+public class DocLineMetrics {
+    public double ascent;
+    public double descent;
+    private static Dictionary<string, DocFontFace> windowsMetrics;
+
+    // hhea 的 ascender 可能是排印上升部。Word 西文行框用 OS/2.usWinAscent/Descent。
+    // 只索引已解析的字体文件，校验 glyf 偏移，避免取错 TTC 中另一张字面。
+    private static DocFontFace ReadWindows(PdfTtfFontData font) {
+        FileStream fs = null;
+        try {
+            fs = FileStream.OpenRead(font.filePath);
+            byte[] head = PdfTtfFontData.ReadExact(fs, 0L, 12);
+            if (head == null) { return null; }
+            int count = 1;
+            byte[] faces = null;
+            if (PdfTtfFontData.ReadTag(head, 0) == "ttcf") {
+                count = (int)PdfTtfFontData.ReadU32(head, 8);
+                if (count <= 0 || count > 64) { return null; }
+                faces = PdfTtfFontData.ReadExact(fs, 12L, count * 4);
+                if (faces == null) { return null; }
+            }
+            for (int k = 0; k < count; k++) {
+                long start = faces == null ? 0L : PdfTtfFontData.ReadU32(faces, k * 4);
+                if (faces != null) { head = PdfTtfFontData.ReadExact(fs, start, 12); }
+                if (head == null) { continue; }
+                int tables = PdfTtfFontData.ReadU16(head, 4);
+                if (tables < 1 || tables > 256) { continue; }
+                byte[] directory = PdfTtfFontData.ReadExact(fs, start + 12L, tables * 16);
+                if (directory == null) { continue; }
+                long os = 0L;
+                long glyphs = 0L;
+                DocFontFace face = new DocFontFace();
+                for (int j = 0; j < directory.Length; j += 16) {
+                    string tag = PdfTtfFontData.ReadTag(directory, j);
+                    if (tag == "glyf") { glyphs = PdfTtfFontData.ReadU32(directory, j + 8); }
+                    if (tag == "GPOS") {
+                        face.positionOffset = PdfTtfFontData.ReadU32(directory, j + 8);
+                        face.positionBytes = (int)PdfTtfFontData.ReadU32(directory, j + 12);
+                    }
+                    if (tag == "OS/2" && PdfTtfFontData.ReadU32(directory, j + 12) >= 78L) {
+                        os = PdfTtfFontData.ReadU32(directory, j + 8);
+                    }
+                }
+                if (os <= 0L || glyphs != font.glyfTableOffset) { continue; }
+                byte[] win = PdfTtfFontData.ReadExact(fs, os + 74L, 4);
+                if (win == null) { return null; }
+                face.winAsc = PdfTtfFontData.ReadU16(win, 0);
+                face.winDesc = PdfTtfFontData.ReadU16(win, 2);
+                return face;
+            }
+        } catch (Exception) {
+            return null;
+        } finally {
+            if (fs != null) { fs.Close(); }
+        }
+        return null;
+    }
+
+    static DocFontFace Windows(PdfTtfFontData font) {
+        if (windowsMetrics == null) { windowsMetrics = new Dictionary<string, DocFontFace>(); }
+        string key = font.filePath + "|" + font.psName;
+        DocFontFace win = null;
+        if (!windowsMetrics.TryGetValue(key, out win)) {
+            win = ReadWindows(font);
+            if (win == null || win.winAsc <= 0 || win.winAsc + win.winDesc > font.unitsPerEm * 4) {
+                win = new DocFontFace();
+                win.winAsc = font.ascender;
+                win.winDesc = -font.descender;
+            }
+            if (windowsMetrics.Count >= 32) { windowsMetrics.Clear(); }
+            windowsMetrics[key] = win;
+        }
+        return win;
+    }
+
+    public void Include(DocRunFormat fmt, string text, double fallbackPt) {
+        if (fmt == null || text == null || text.Length == 0) { return; }
+        int cp = DocParagraphSpacing.FirstEastAsianCodePoint(text);
+        bool east = cp > 0 && fmt.eastAsia != null && fmt.eastAsia != "";
+        string family = east ? fmt.eastAsia : fmt.fontName;
+        if (family == null || family == "") { return; }
+        bool bold = fmt.bold == DocTriState.On;
+        bool italic = fmt.italic == DocTriState.On;
+        double size = fmt.szHalf > 0 ? fmt.szHalf / 2.0 : fallbackPt;
+        PdfTtfRunResolver resolver = PdfTtfRegistry.CreateResolver(fmt.fontName, fmt.eastAsia, bold, italic);
+        int gid = 0;
+        int slot = -1;
+        bool synthetic = false;
+        PdfTtfFontData font = resolver.Resolve(cp > 0 ? cp : 65, out gid, out synthetic, out slot);
+        if (font == null || font.unitsPerEm <= 0 || font.ascender <= font.descender) { return; }
+        double unit = size / font.unitsPerEm;
+        double h = (font.ascender - font.descender) * unit;
+        double a = font.ascender * unit;
+        if (east) {
+            double leading = h * (DocParagraphSpacing.EastAsianLineFactor - 1.0);
+            a += leading * 0.5;
+            h += leading;
+        } else {
+            // 西文字体的 Windows 行框可能已经包含 hhea.lineGap，避免重复加入。
+            DocFontFace win = Windows(font);
+            double winH = (win.winAsc + win.winDesc) * unit;
+            if (font.hheaBytes != null && font.hheaBytes.Length >= 10) {
+                int gap = (font.hheaBytes[8] & 255) * 256 + (font.hheaBytes[9] & 255);
+                if (gap < 32768) { h += gap * unit; }
+            }
+            h = Math.Max(h, winH);
+            a = h - win.winDesc * unit;
+        }
+        this.ascent = Math.Max(this.ascent, a);
+        this.descent = Math.Max(this.descent, h - a);
+    }
+
+    public double Advance(DocParaFormat pf) {
+        double natural = this.ascent + this.descent;
+        if (pf.line > 0 && pf.lineRule == "exact") { return pf.line / 20.0; }
+        if (pf.line > 0 && pf.lineRule == "atLeast") { return Math.Max(natural, pf.line / 20.0); }
+        return natural * DocParagraphSpacing.LineMultiplier(pf);
+    }
+
+    public double Baseline(DocParaFormat pf, double fallback) {
+        if (pf.line > 0 && pf.lineRule == "exact") { return pf.line / 20.0 * 0.8; }
+        if (this.ascent <= 0.0) { return fallback; }
+        if (pf.line > 0 && pf.lineRule == "atLeast") { return this.Advance(pf) - this.descent; }
+        return this.ascent;
+    }
+
+    public static DocLineMetrics FromSegment(DocPdfParaSegment seg, double size) {
+        DocLineMetrics m = new DocLineMetrics();
+        for (int i = 0; i < seg.spans.Count; i++) {
+            DocPdfRunSpan span = seg.spans[i];
+            m.Include(span.fmt, seg.text.Substring(span.byteStart, span.byteEnd - span.byteStart), size);
+        }
+        return m;
+    }
+}

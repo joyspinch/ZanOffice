@@ -1,0 +1,285 @@
+using System;
+using System.Collections.Generic;
+using Zan.Gui;
+using Zan.Gui.Workflow;
+using Zan.Bitable.Core;
+using Office.UI;
+using Zan.Office.Workflow;
+using Zan.Workflow;
+
+namespace Office.Bitable.UI;
+
+// 多维表内置无限画布视图：
+//   mode == 1：自动化编排画布（BitableBase.automations <-> WorkflowCanvas 双向同步 + 一键试跑）
+//   mode == 2：表关系全景图（ER DAG，自动扫描 Relation / Lookup / Rollup 生成跨表拓扑）
+public class BitableWorkflowView {
+    public WorkflowCanvas canvas;
+    public int mode; // 0=关闭, 1=自动化画布, 2=表关系全景
+    public string lastMessage;
+    private bool fitAfterArrange;
+
+    // 布局几何（Paint 与点击命中同源）
+    public int viewX;
+    public int viewY;
+    public int viewW;
+    public int viewH;
+    public int barH;
+    public int canvasY;
+    public int canvasH;
+
+    private List<string> btnCmds;
+    private List<string> btnLabels;
+    private List<int> btnX;
+    private List<int> btnW;
+    private int btnY;
+    private int btnH;
+
+    public BitableWorkflowView() {
+        this.canvas = new WorkflowCanvas();
+        this.mode = 0;
+        this.lastMessage = "";
+        this.btnCmds = new List<string>();
+        this.btnLabels = new List<string>();
+        this.btnX = new List<int>();
+        this.btnW = new List<int>();
+    }
+
+    public void OpenAutomation(BitableBase model) {
+        this.mode = 1;
+        this.canvas.ReadOnly = false;
+        this.ReloadFromModel(model);
+    }
+
+    public void OpenSchema(BitableBase model) {
+        this.mode = 2;
+        this.canvas.ReadOnly = false;
+        this.ReloadFromModel(model);
+    }
+
+    public void Close() {
+        this.mode = 0;
+        this.canvas.Visible = false;
+        this.canvas.Arrange(0, 0, 0, 0);
+    }
+
+    public void ReloadFromModel(BitableBase model) {
+        if (model == null) { return; }
+        if (this.mode == 1) {
+            string json = BitableWorkflowBridge.BuildAutomationGraphJson(model);
+            this.canvas.LoadJson(json);
+            this.fitAfterArrange = true;
+            int rc = model.automations != null ? model.automations.Count : 0;
+            this.lastMessage = rc > 0
+                ? ("已载入 " + Convert.ToString(rc) + " 条自动化规则画布")
+                : "暂无自动化规则，点击「+ 新增规则流」快速创建";
+        } else if (this.mode == 2) {
+            string json = BitableWorkflowBridge.BuildSchemaGraphJson(model);
+            this.canvas.LoadJson(json);
+            this.fitAfterArrange = true;
+            if (this.canvas.Graph() != null && this.canvas.Graph().Edges.Count > 0) {
+                this.canvas.Graph().AutoLayoutDag(60.0, 60.0, 110.0, 48.0);
+            }
+            int tc = model.tables != null ? model.tables.Count : 0;
+            int ec = this.canvas.Graph() != null ? this.canvas.Graph().Edges.Count : 0;
+            this.lastMessage = "表关系全景 · " + Convert.ToString(tc) + " 张数据表 / " + Convert.ToString(ec) + " 条关联关系";
+        }
+    }
+
+    private void RebuildButtons() {
+        this.btnCmds.Clear();
+        this.btnLabels.Clear();
+        this.btnCmds.Add("back"); this.btnLabels.Add("← 数据表");
+        this.btnCmds.Add("undo"); this.btnLabels.Add("撤销");
+        this.btnCmds.Add("redo"); this.btnLabels.Add("重做");
+        if (this.mode == 1) {
+            this.btnCmds.Add("add_rule"); this.btnLabels.Add("+ 新增规则流");
+            this.btnCmds.Add("sync"); this.btnLabels.Add("同步至多维表");
+            this.btnCmds.Add("run"); this.btnLabels.Add("▶ 试跑自动化");
+            this.btnCmds.Add("layout"); this.btnLabels.Add("自动排版");
+            this.btnCmds.Add("fit"); this.btnLabels.Add("适配");
+            this.btnCmds.Add("to_schema"); this.btnLabels.Add("切换表关系图");
+        } else {
+            this.btnCmds.Add("refresh"); this.btnLabels.Add("刷新表关系");
+            this.btnCmds.Add("layout"); this.btnLabels.Add("自动拓扑排版");
+            this.btnCmds.Add("fit"); this.btnLabels.Add("适配视口");
+            this.btnCmds.Add("to_auto"); this.btnLabels.Add("切换自动化画布");
+        }
+    }
+
+    public void Paint(App app, BitableBase model, int x, int y, int w, int h) {
+        if (app == null || app.canvas == null || this.mode == 0) { return; }
+        Canvas c = app.canvas;
+        Theme t = app.theme;
+        bool dark = UiTheme.IsDark(t.bgPrimary);
+        int accent = this.mode == 1 ? UiTheme.AccentBitable : UiTheme.AccentWorkflow;
+
+        this.viewX = x;
+        this.viewY = y;
+        this.viewW = w;
+        this.viewH = h;
+        this.barH = app.Scale(38);
+        this.canvasY = y + this.barH;
+        this.canvasH = h - this.barH;
+        if (this.canvasH < 40) { this.canvasH = 40; }
+
+        // 顶部子工具条
+        c.FillRect(x, y, w, this.barH, t.bgSecondary);
+        c.DrawLine(x, y + this.barH - 1, x + w, y + this.barH - 1, t.divider, 1);
+
+        this.RebuildButtons();
+        this.btnX.Clear();
+        this.btnW.Clear();
+        int fSm = app.Scale(12);
+        int fXs = app.Scale(11);
+        int rad4 = app.Scale(4);
+        this.btnY = y + app.Scale(6);
+        this.btnH = app.Scale(26);
+        int cx = x + app.Scale(12);
+
+        for (int i = 0; i < this.btnCmds.Count; i = i + 1) {
+            string cmd = this.btnCmds[i];
+            string lbl = this.btnLabels[i];
+            int bw = Canvas.MeasureText(lbl, fSm) + app.Scale(16);
+            this.btnX.Add(cx);
+            this.btnW.Add(cx + bw < x + w - app.Scale(10) ? bw : 0);
+            if (cx + bw < x + w - app.Scale(10)) {
+                bool primary = cmd == "run" || cmd == "add_rule";
+                int bg = cmd == "run" ? accent : (primary ? UiTheme.WithAlpha(accent, dark ? 52 : 28) : t.bgPrimary);
+                int bd = primary ? accent : t.borderSecondary;
+                int fg = cmd == "run" ? 0xFFFFFFFF : (primary ? accent : t.textPrimary);
+                c.SurfaceRoundRect(cx, this.btnY, bw, this.btnH, rad4, bg, bd, 1);
+                c.DrawTextCentered(cx, this.btnY, bw, this.btnH, lbl, fg, fSm);
+            }
+            cx = cx + bw + app.Scale(6);
+        }
+
+        if (this.lastMessage != "" && cx + app.Scale(80) < x + w) {
+            c.DrawText(cx + app.Scale(8), Canvas.CenterTextY(y, this.barH, fXs), this.lastMessage, t.textSecondary, fXs);
+        }
+
+        // 中央 WorkflowCanvas
+        this.canvas.Visible = true;
+        this.canvas.UseApp(app);
+        this.canvas.Arrange(x, this.canvasY, w, this.canvasH);
+        if (this.fitAfterArrange && w > 40 && this.canvasH > 40) {
+            this.canvas.FitToView();
+            this.fitAfterArrange = false;
+        }
+        this.canvas.RenderTree(app);
+    }
+
+    public Control HitTest(int x, int y) {
+        if (this.mode == 0) { return null; }
+        if (x >= this.viewX && x < this.viewX + this.viewW
+            && y >= this.canvasY && y < this.canvasY + this.canvasH) {
+            return this.canvas;
+        }
+        return null;
+    }
+
+    // 处理顶部子工具条按钮点击；返回 true 表示已消费并可能修改了 mode / model。
+    public bool HandleBarClick(int x, int y, BitableBase model, out string statusMsg) {
+        statusMsg = "";
+        if (this.mode == 0) { return false; }
+        if (y < this.viewY || y >= this.viewY + this.barH) { return false; }
+
+        for (int i = 0; i < this.btnCmds.Count && i < this.btnX.Count; i = i + 1) {
+            int bx = this.btnX[i];
+            int bw = this.btnW[i];
+            if (x >= bx && x < bx + bw && y >= this.btnY && y < this.btnY + this.btnH) {
+                string cmd = this.btnCmds[i];
+                if (cmd == "undo" || cmd == "redo") {
+                    bool done = cmd == "undo" ? this.canvas.Undo() : this.canvas.Redo();
+                    statusMsg = done ? (cmd == "undo" ? "已撤销画布修改" : "已重做画布修改") : "没有可恢复的画布修改";
+                    return true;
+                }
+                if (cmd == "back") {
+                    this.Close();
+                    statusMsg = "已返回多维表数据视图";
+                    return true;
+                }
+                if (cmd == "to_schema") {
+                    this.OpenSchema(model);
+                    statusMsg = this.lastMessage;
+                    return true;
+                }
+                if (cmd == "to_auto") {
+                    this.OpenAutomation(model);
+                    statusMsg = this.lastMessage;
+                    return true;
+                }
+                if (cmd == "refresh") {
+                    this.ReloadFromModel(model);
+                    statusMsg = this.lastMessage;
+                    return true;
+                }
+                if (cmd == "layout") {
+                    this.canvas.AutoLayout();
+                    statusMsg = "已自动拓扑排版";
+                    return true;
+                }
+                if (cmd == "fit") {
+                    this.canvas.FitToView();
+                    statusMsg = "已适配视口";
+                    return true;
+                }
+                if (cmd == "add_rule" && model != null) {
+                    BitableTable tbl = model.ActiveTable();
+                    if (tbl != null) {
+                        int num = (model.automations != null ? model.automations.Count : 0) + 1;
+                        AutomationRule r = model.AddAutomationRule("规则流 " + Convert.ToString(num), tbl.id);
+                        r.triggerKind = AutomationTriggerKind.OnCellChanged;
+                        if (tbl.fields.Count > 0) {
+                            r.watchFieldId = tbl.fields[0].id;
+                            r.condFieldId = tbl.fields[0].id;
+                            r.condOp = FilterOp.IsNotEmpty;
+                        }
+                        r.actionKind = AutomationActionKind.AppendLog;
+                        r.actionValue = "触发自动处理：{{title}}";
+                        this.ReloadFromModel(model);
+                        statusMsg = "已新增自动化规则流：" + r.name;
+                    }
+                    return true;
+                }
+                if (cmd == "sync" && model != null) {
+                    int upd = 0;
+                    int add = 0;
+                    string json = this.canvas.ExportJson();
+                    statusMsg = BitableAutomationPreview.Validate(json);
+                    if (statusMsg != "") { this.lastMessage = statusMsg; return true; }
+                    if (BitableWorkflowBridge.SyncAutomationGraphToBase(json, model, out upd, out add)) {
+                        this.lastMessage = "已同步回多维表（更新 " + Convert.ToString(upd) + " / 新增 " + Convert.ToString(add) + "）";
+                        statusMsg = this.lastMessage;
+                    }
+                    return true;
+                }
+                if (cmd == "run" && model != null) {
+                    int skipped = 0;
+                    string graphJson = this.canvas.ExportJson();
+                    BitableBase trial = BitableAutomationPreview.Snapshot(model, graphJson, out skipped);
+                    if (trial == null) {
+                        statusMsg = BitableAutomationPreview.Validate(graphJson);
+                        if (statusMsg == "") { statusMsg = "无法建立试跑快照，请检查规则流"; }
+                        this.lastMessage = statusMsg;
+                        return true;
+                    }
+                    WorkflowRunner runner = BitableWorkflowBridge.CreateAutomationRunner(trial);
+                    List<WorkflowRunEvent> evs = this.canvas.RunWithEngine(runner);
+                    int okCnt = 0;
+                    int errCnt = 0;
+                    for (int ei = 0; ei < evs.Count; ei = ei + 1) {
+                        if (evs[ei].EventType == "node_done") { okCnt = okCnt + 1; }
+                        else if (evs[ei].EventType == "node_error") { errCnt = errCnt + 1; }
+                    }
+                    this.lastMessage = errCnt > 0
+                        ? ("试跑异常：" + Convert.ToString(errCnt) + " 节点出错")
+                        : ("自动化试跑完成 · " + Convert.ToString(okCnt) + " 节点通过");
+                    this.lastMessage += " · 原表未变，跳过 " + skipped.ToString() + " 条 Webhook";
+                    statusMsg = this.lastMessage;
+                    return true;
+                }
+            }
+        }
+        return true;
+    }
+}

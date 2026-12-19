@@ -7,7 +7,7 @@
 
 ## 1. 产品定位
 
-一套**可商用、跨平台、无广告**的 Office 办公套件，包含表格、文字、演示三件套。
+一套**可商用、跨平台、无广告**的 Office 办公套件，包含表格、文字、演示和报表。Report 负责字段选择、分组计算、模板和分页，复用表格的数据模型、文字和演示的版式及文件格式。第一阶段从工作表选区生成独立的可编辑报表。
 
 - **平台**：Windows 首发，macOS / Linux 跟进（Zan.Gui 原生驱动已覆盖 win/linux/macos 的 x64 与 arm64），Android 后置远期。
 - **格式承诺**：OOXML（xlsx / docx / pptx）完整读写 + PDF 导出 + CSV 导入导出。遗留二进制格式（.doc/.xls/.ppt）与 ODF 首版不做，列入远期。
@@ -15,6 +15,17 @@
 - **分发形态**：引擎与格式层发布为独立 Zan 包，全部 headless（零 GUI 依赖）——CLI 脚本、服务端批处理、第三方 Zan 工具都能直接读写处理 Office 文件，**不必安装或加载 Office UI**；UI 只是引擎之上的一层皮（对标 Apache POI / Univer headless 的定位）。
 - **体验承诺**：快捷键、交互行为、默认值全面对齐 WPS / MS Office 惯例，用户零学习成本迁移。
 - **终极目标**（尽可能做到）：常见商务文档高保真打开编辑保存，保真度沿 T1→T4 持续收敛；操作体验达到"像 WPS/Office"。
+
+### 文字、演示和报表的商业兼容验收目标
+
+| 场景 | 验收要求 |
+| --- | --- |
+| Word | DOCX 的段落样式、字体替代、分节、环绕和表格尺寸可编辑。与桌面 Word 逐页对照正文、图注、页眉页脚、重复表头和跨页位置。 |
+| PowerPoint | PPTX 的母版、主题、对象位置、图表、表格和备注可编辑。用桌面 PowerPoint 复查字形、溢出、图表序列、嵌入工作簿和放映效果。 |
+| Report | 用 Excel 独立计算可见记录和金额，与源表、汇总、明细及图表逐项核对。检查导出权限、隐藏数据、空值、错误值、精度、跨页合计及打印范围。标明生成时快照或可刷新的数据绑定。 |
+| 双向保存 | 从真实业务样本与新建文档两端出发，分别在 Microsoft Office 和 Zan Office 编辑、另存、互开。检查是否需要修复，已修改内容和未修改部件能否保留。PDF 对照可提取文字、数据、页码和视觉差异。 |
+
+按文件场景和 Office 版本记录实测结果。桌面样例验证覆盖的用例见 [验收说明](tests/gates/README.md)，其余能力持续按 [任务台账](TASKS.md) 追踪。
 
 ## 2. 不可协商红线
 
@@ -75,6 +86,7 @@ office/
 | core | Zan.Xml | XML DOM 解析/生成（OOXML 内容） |
 | core | Zan.Pdf | PDF 1.4 写入（需扩展中文字体嵌入） |
 | ui | Zan.Gui | 控件树、CSS 皮肤、文字 shaping、多平台后端 |
+| ui | Zan.Gui.Charts | 报表设计器静态图表，文档与工作表共用分类、数值比例尺和直角坐标投影 |
 | ui | Zan.Gui.DataTable | 数据网格/排序筛选/事务（表格编辑器底座） |
 | ui | Zan.Gui.Charts | Line/Bar/Pie/Scatter/Radar/Polar |
 | ui | Zan.Gui.Designer | WYSIWYG 画布 + 属性面板 + undo（演示底座） |

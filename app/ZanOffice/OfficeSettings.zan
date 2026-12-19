@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using Zan.Json;
 using System.Text;
 
 namespace Office.App;
@@ -13,27 +14,138 @@ namespace Office.App;
 //   3. UTF-8 行式配置文件读写（.zan-office/settings.ini），探针可传临时路径实测。
 
 public class RecentFileEntry {
-    public int appKind;    // 0 = 表格(xlsx), 1 = 文字(docx), 2 = 演示(pptx)
+    public int appKind;    // 0 = 表格(xlsx), 1 = 文字(docx), 2 = 演示(pptx), 3 = 多维表(zbit), 4 = 工作流(zanflow.json)
     public string path;
     public string name;
+    public bool pinned;
 
     public RecentFileEntry(int kind, string filePath) {
         this.appKind = kind;
         this.path = filePath == null ? "" : filePath;
         this.name = Path.GetFileName(this.path);
         if (this.name == null || this.name == "") { this.name = this.path; }
+        this.pinned = false;
     }
 }
 
 public class OfficeSettings {
     public const int MaxRecent = 12;
     public const string DefaultConfigPath = ".zan-office/settings.ini";
+    private static string cachedDataDir = "";
+    private static bool cachedPortable = false;
+
+    public static void ResetUserDataDirCache() {
+        OfficeSettings.cachedDataDir = "";
+        OfficeSettings.cachedPortable = false;
+    }
+
+    public static bool IsPortableDataMode() {
+        OfficeSettings.UserDataDir();
+        return OfficeSettings.cachedPortable;
+    }
+
+    private static bool TryEnsureWritableDir(string dir) {
+        if (dir == null || dir == "") { return false; }
+        try {
+            Directory.CreateDirectoryRecursive(dir);
+            if (!Directory.Exists(dir)) { return false; }
+            string probe = Path.Combine(dir, ".zan_write_probe");
+            File.WriteAllText(probe, "");
+            if (File.Exists(probe)) { File.Delete(probe); }
+            return true;
+        } catch (Exception) {
+            return false;
+        }
+    }
+
+    private static string SystemUserDataDir() {
+        string baseDir = "";
+        #if WINDOWS
+        baseDir = Environment.GetEnvironmentVariable("LOCALAPPDATA");
+        if (baseDir != null && baseDir != "") {
+            return Path.Combine(baseDir, "ZanOffice").Replace("\\", "/");
+        }
+        baseDir = Environment.GetEnvironmentVariable("USERPROFILE");
+        if (baseDir != null && baseDir != "") {
+            return Path.Combine(baseDir, ".zan-office").Replace("\\", "/");
+        }
+        #else
+        baseDir = Environment.GetEnvironmentVariable("XDG_CONFIG_HOME");
+        if (baseDir != null && baseDir != "") {
+            return Path.Combine(baseDir, "zan-office").Replace("\\", "/");
+        }
+        baseDir = Environment.GetEnvironmentVariable("HOME");
+        if (baseDir != null && baseDir != "") {
+            return Path.Combine(baseDir, ".zan-office").Replace("\\", "/");
+        }
+        #endif
+        return ".zan-office";
+    }
+
+    // 绿色便携优先解析：
+    //   1. 环境变量 ZAN_OFFICE_DATA_DIR（若已指定）；
+    //   2. 程序同目录 <exeDir>/data（可创建且可写时优先采用，实现解压即用不污染系统盘）；
+    //   3. 只读安装目录（如 Program Files）下自动回退至用户目录 LOCALAPPDATA/HOME。
+    public static string ResolveUserDataDirForExe(string exeDir, out bool isPortable) {
+        isPortable = false;
+        string envOverride = Environment.GetEnvironmentVariable("ZAN_OFFICE_DATA_DIR");
+        if (envOverride != null && envOverride != "") {
+            return envOverride.Replace("\\", "/");
+        }
+        if (exeDir != null && exeDir != "") {
+            string portableDir = Path.Combine(exeDir, "data").Replace("\\", "/");
+            if (OfficeSettings.TryEnsureWritableDir(portableDir)) {
+                isPortable = true;
+                return portableDir;
+            }
+        }
+        return OfficeSettings.SystemUserDataDir();
+    }
+
+    public static string UserDataDir() {
+        string envOverride = Environment.GetEnvironmentVariable("ZAN_OFFICE_DATA_DIR");
+        if (envOverride != null && envOverride != "") {
+            OfficeSettings.cachedPortable = false;
+            return envOverride.Replace("\\", "/");
+        }
+        if (OfficeSettings.cachedDataDir != "") {
+            return OfficeSettings.cachedDataDir;
+        }
+        string exeDir = "";
+        try {
+            string proc = Environment.ProcessPath;
+            if (proc != null && proc != "") {
+                string d = Path.GetDirectoryName(proc);
+                if (d != null && d != "") { exeDir = d.Replace("\\", "/"); }
+            }
+        } catch (Exception) { }
+        bool portable = false;
+        string resolved = OfficeSettings.ResolveUserDataDirForExe(exeDir, out portable);
+        OfficeSettings.cachedDataDir = resolved;
+        OfficeSettings.cachedPortable = portable;
+        return resolved;
+    }
+
+    public static string ResolveDefaultConfigPath() {
+        return Path.Combine(OfficeSettings.UserDataDir(), "settings.ini").Replace("\\", "/");
+    }
 
     public int themeMode;              // 0 = 浅色(Light), 1 = 深色(Dark)
+    public string skinName;            // 16 套系统皮肤名（如 "light", "dark", "liquidglass", "emerald"...）
+    public string uiLanguage;          // "auto" | "zh-CN" | "en-US"
+    public int uiDensity;              // 0 = 紧凑, 1 = 默认, 2 = 宽松
     public string defaultAuthor;
     public int defaultFontPt;          // 8..36，默认 12
     public bool showGridlinesDefault;  // 新建表格默认网格线
     public int autoSaveIntervalSec;    // 0 = 关, 30, 60, 300
+    public string aiServiceUrl = "";
+    public string aiModel = "";
+    public string collabServerUrl;     // "" = 本地沙盒演示，非空如 "ws://127.0.0.1:9640/ws"
+    public string collabUserName;      // 协同显示名（空则沿用 defaultAuthor / 本地化默认名）
+    public string updateFeedUrl;       // 更新清单路径或 URL（空则仅本地诊断）
+    public bool autoCheckUpdates;      // 启动时是否自动检查更新
+    public int winW;                   // 窗口逻辑宽度（默认 1280）
+    public int winH;                   // 窗口逻辑高度（默认 820）
     public List<RecentFileEntry> recentFiles;
     public string lastError;
 
@@ -45,47 +157,154 @@ public class OfficeSettings {
 
     public void ResetDefaults() {
         this.themeMode = 0;
+        this.skinName = "light";
+        this.uiLanguage = "auto";
+        this.uiDensity = 1;
         this.defaultAuthor = "Zan Office User";
         this.defaultFontPt = 12;
         this.showGridlinesDefault = true;
-        this.autoSaveIntervalSec = 0;
+        this.autoSaveIntervalSec = 60;
+        this.collabServerUrl = "";
+        this.collabUserName = "";
+        this.updateFeedUrl = "";
+        this.autoCheckUpdates = false;
+        this.winW = 1280;
+        this.winH = 820;
     }
 
-    // 按扩展名推断文档类型：0=xlsx, 1=docx, 2=pptx, -1=未知。
+    public void SetWindowSize(int w, int h) {
+        if (w < 640) { w = 640; }
+        if (w > 7680) { w = 7680; }
+        if (h < 420) { h = 420; }
+        if (h > 4320) { h = 4320; }
+        this.winW = w;
+        this.winH = h;
+    }
+
+    public OfficeSettings Clone() {
+        OfficeSettings c = new OfficeSettings();
+        c.themeMode = this.themeMode;
+        c.skinName = this.skinName;
+        c.uiLanguage = this.uiLanguage;
+        c.uiDensity = this.uiDensity;
+        c.defaultAuthor = this.defaultAuthor;
+        c.defaultFontPt = this.defaultFontPt;
+        c.showGridlinesDefault = this.showGridlinesDefault;
+        c.autoSaveIntervalSec = this.autoSaveIntervalSec;
+        c.aiServiceUrl = this.aiServiceUrl;
+        c.aiModel = this.aiModel;
+        c.collabServerUrl = this.collabServerUrl;
+        c.collabUserName = this.collabUserName;
+        c.updateFeedUrl = this.updateFeedUrl;
+        c.autoCheckUpdates = this.autoCheckUpdates;
+        c.winW = this.winW;
+        c.winH = this.winH;
+        c.recentFiles = new List<RecentFileEntry>();
+        if (this.recentFiles != null) {
+            for (int i = 0; i < this.recentFiles.Count; i = i + 1) {
+                RecentFileEntry e = this.recentFiles[i];
+                if (e != null) {
+                    RecentFileEntry copy = new RecentFileEntry(e.appKind, e.path);
+                    copy.pinned = e.pinned;
+                    c.recentFiles.Add(copy);
+                }
+            }
+        }
+        return c;
+    }
+
+    // 按扩展名推断文档类型：0=xlsx/csv/tsv, 1=docx/md/rtf/txt, 2=pptx, 3=zbit, -1=未知。
     public static int InferAppKind(string path) {
         if (path == null || path == "") { return 0 - 1; }
         string lo = path.ToLower();
-        if (lo.EndsWith(".xlsx")) { return 0; }
-        if (lo.EndsWith(".docx")) { return 1; }
+        if (lo.EndsWith(".xlsx") || lo.EndsWith(".csv") || lo.EndsWith(".tsv")) { return 0; }
+        if (lo.EndsWith(".docx") || lo.EndsWith(".md") || lo.EndsWith(".markdown")
+            || lo.EndsWith(".rtf") || lo.EndsWith(".txt")) { return 1; }
         if (lo.EndsWith(".pptx")) { return 2; }
+        if (lo.EndsWith(".zbit")) { return 3; }
+        if (lo.EndsWith(".zanflow.json") || lo.EndsWith(".zanflow")) { return 4; }
         return 0 - 1;
     }
 
     public static string KindLabel(int kind) {
-        if (kind == 0) { return "表格"; }
-        if (kind == 1) { return "文字"; }
-        if (kind == 2) { return "演示"; }
-        return "文档";
+        if (kind == 0) { return OfficeI18n.T("kind.table", "表格"); }
+        if (kind == 1) { return OfficeI18n.T("kind.doc", "文字"); }
+        if (kind == 2) { return OfficeI18n.T("kind.pres", "演示"); }
+        if (kind == 3) { return OfficeI18n.T("kind.bitable", "多维表"); }
+        if (kind == 4) { return OfficeI18n.T("kind.workflow", "工作流"); }
+        return OfficeI18n.T("kind.generic", "文档");
     }
 
-    // 记录最近打开/保存的文件（置于队首，按规范化路径大小写不敏感去重）。
+    public void CycleLanguage() {
+        string norm = OfficeI18n.NormalizePref(this.uiLanguage);
+        if (norm == "auto") { this.uiLanguage = "zh-CN"; }
+        else if (norm == "zh-CN") { this.uiLanguage = "en-US"; }
+        else { this.uiLanguage = "auto"; }
+        OfficeI18n.ApplyLanguage(this.uiLanguage);
+    }
+
+    public string LanguageLabel() {
+        return OfficeI18n.PreferenceLabel(this.uiLanguage);
+    }
+
+    // 记录最近打开/保存的文件（置顶项优先，按规范化路径大小写不敏感去重）。
     public void RecordRecent(string path, int kind) {
         if (path == null) { return; }
         string clean = path.Trim();
         if (clean == "") { return; }
         int k = kind;
-        if (k < 0 || k > 2) { k = OfficeSettings.InferAppKind(clean); }
+        if (k < 0 || k > 4) { k = OfficeSettings.InferAppKind(clean); }
         if (k < 0) { return; }
         string key = OfficeSettings.NormalizeKey(clean);
+        bool wasPinned = false;
         for (int i = this.recentFiles.Count - 1; i >= 0; i = i - 1) {
             if (OfficeSettings.NormalizeKey(this.recentFiles[i].path) == key) {
+                if (this.recentFiles[i].pinned) { wasPinned = true; }
                 this.recentFiles.RemoveAt(i);
             }
         }
-        this.recentFiles.Insert(0, new RecentFileEntry(k, clean));
-        while (this.recentFiles.Count > OfficeSettings.MaxRecent) {
-            this.recentFiles.RemoveAt(this.recentFiles.Count - 1);
+        RecentFileEntry ne = new RecentFileEntry(k, clean);
+        ne.pinned = wasPinned;
+        if (wasPinned) {
+            this.recentFiles.Insert(0, ne);
+        } else {
+            int insAt = 0;
+            while (insAt < this.recentFiles.Count && this.recentFiles[insAt].pinned) {
+                insAt = insAt + 1;
+            }
+            this.recentFiles.Insert(insAt, ne);
         }
+        while (this.recentFiles.Count > OfficeSettings.MaxRecent) {
+            int dropIdx = this.recentFiles.Count - 1;
+            while (dropIdx >= 0 && this.recentFiles[dropIdx].pinned) {
+                dropIdx = dropIdx - 1;
+            }
+            if (dropIdx < 0) { dropIdx = this.recentFiles.Count - 1; }
+            this.recentFiles.RemoveAt(dropIdx);
+        }
+    }
+
+    public bool TogglePinRecent(string path) {
+        if (path == null || path == "") { return false; }
+        string key = OfficeSettings.NormalizeKey(path);
+        for (int i = 0; i < this.recentFiles.Count; i = i + 1) {
+            if (OfficeSettings.NormalizeKey(this.recentFiles[i].path) == key) {
+                RecentFileEntry e = this.recentFiles[i];
+                e.pinned = !e.pinned;
+                this.recentFiles.RemoveAt(i);
+                if (e.pinned) {
+                    this.recentFiles.Insert(0, e);
+                } else {
+                    int insAt = 0;
+                    while (insAt < this.recentFiles.Count && this.recentFiles[insAt].pinned) {
+                        insAt = insAt + 1;
+                    }
+                    this.recentFiles.Insert(insAt, e);
+                }
+                return true;
+            }
+        }
+        return false;
     }
 
     public bool RemoveRecent(string path) {
@@ -119,23 +338,33 @@ public class OfficeSettings {
     }
 
     public string AutoSaveLabel() {
-        if (this.autoSaveIntervalSec <= 0) { return "关闭"; }
-        if (this.autoSaveIntervalSec == 30) { return "30 秒"; }
-        if (this.autoSaveIntervalSec == 60) { return "60 秒"; }
-        return (this.autoSaveIntervalSec / 60).ToString() + " 分钟";
+        if (this.autoSaveIntervalSec <= 0) { return OfficeI18n.T("settings.autosave_off", "关闭"); }
+        if (this.autoSaveIntervalSec == 30) { return OfficeI18n.TFmt("settings.autosave_sec", "{0} 秒", "30"); }
+        if (this.autoSaveIntervalSec == 60) { return OfficeI18n.TFmt("settings.autosave_sec", "{0} 秒", "60"); }
+        return OfficeI18n.TFmt("settings.autosave_min", "{0} 分钟", (this.autoSaveIntervalSec / 60).ToString());
     }
 
     public static string NormalizeKey(string path) {
         if (path == null) { return ""; }
-        string norm = path.Replace("\\", "/").Trim().ToLower();
-        return norm;
+        string clean = path.Trim();
+        if (clean == "") { return ""; }
+        try {
+            string full = Path.GetFullPath(clean);
+            if (full != null && full != "") { clean = full; }
+        } catch (Exception) { }
+        return clean.Replace("\\", "/").ToLower();
+    }
+
+    static string SanitizeIniVal(string s) {
+        if (s == null) { return ""; }
+        return s.Replace("\r", " ").Replace("\n", " ");
     }
 
     // 从磁盘读取设置（文件不存在视为空配置，返回 true 保持默认）。
     public bool Load(string configPath) {
         this.lastError = "";
         string p = (configPath == null || configPath == "")
-            ? OfficeSettings.DefaultConfigPath : configPath;
+            ? OfficeSettings.ResolveDefaultConfigPath() : configPath;
         if (!File.Exists(p)) { return true; }
         string raw = "";
         try {
@@ -146,6 +375,97 @@ public class OfficeSettings {
         }
         if (raw == null || raw == "") { return true; }
         this.recentFiles = new List<RecentFileEntry>();
+        try {
+        string trimmed = raw.Trim();
+        if (trimmed.StartsWith("{")) {
+            JsonValue root = JsonValue.Parse(trimmed);
+            if (root == null || !root.IsObject()) {
+                this.ResetDefaults();
+                this.recentFiles = new List<RecentFileEntry>();
+                this.lastError = "设置文件 JSON 格式损坏";
+                return false;
+            }
+            if (root != null && root.IsObject()) {
+                if (root.Get("themeMode") != null) {
+                    int tm = root.Int("themeMode", this.themeMode);
+                    this.themeMode = tm == 1 ? 1 : 0;
+                } else if (root.Get("theme") != null) {
+                    this.themeMode = root.Str("theme", "light") == "dark" ? 1 : 0;
+                }
+                string sk = root.Str("skinName", root.Str("skin", ""));
+                if (sk != "") { this.skinName = sk; }
+                string lg = root.Str("uiLanguage", root.Str("language", ""));
+                if (lg != "") { this.uiLanguage = OfficeI18n.NormalizePref(lg); }
+                if (root.Get("uiDensity") != null || root.Get("density") != null) {
+                    int d = root.Get("uiDensity") != null
+                        ? root.Int("uiDensity", 1) : root.Int("density", 1);
+                    if (d < 0) { d = 0; }
+                    if (d > 2) { d = 2; }
+                    this.uiDensity = d;
+                }
+                string au = root.Str("defaultAuthor", root.Str("author", ""));
+                if (au != "") { this.defaultAuthor = au; }
+                if (root.Get("defaultFontPt") != null || root.Get("fontPt") != null) {
+                    int pt = root.Get("defaultFontPt") != null
+                        ? root.Int("defaultFontPt", 12) : root.Int("fontPt", 12);
+                    this.SetFontPt(pt);
+                }
+                if (root.Get("showGridlinesDefault") != null) {
+                    this.showGridlinesDefault = root.Bool("showGridlinesDefault", true);
+                } else if (root.Get("gridlines") != null) {
+                    this.showGridlinesDefault = root.Bool("gridlines", true);
+                }
+                if (root.Get("autoSaveIntervalSec") != null || root.Get("autosave") != null) {
+                    int sec = root.Get("autoSaveIntervalSec") != null
+                        ? root.Int("autoSaveIntervalSec", 0) : root.Int("autosave", 0);
+                    this.autoSaveIntervalSec = sec < 0 ? 0 : sec;
+                }
+                if (root.Get("collabServerUrl") != null) {
+                    this.collabServerUrl = root.Str("collabServerUrl", "");
+                }
+                if (root.Get("collabUserName") != null) {
+                    this.collabUserName = root.Str("collabUserName", "");
+                }
+                if (root.Get("updateFeedUrl") != null) {
+                    this.updateFeedUrl = root.Str("updateFeedUrl", "");
+                }
+                if (root.Get("autoCheckUpdates") != null) {
+                    this.autoCheckUpdates = root.Bool("autoCheckUpdates", false);
+                }
+                if (root.Get("winW") != null || root.Get("winH") != null) {
+                    int w = root.Int("winW", this.winW);
+                    int h = root.Int("winH", this.winH);
+                    this.SetWindowSize(w, h);
+                }
+                JsonValue rfArr = root.Get("recentFiles");
+                if (rfArr != null && rfArr.IsArray()) {
+                    int rfCnt = rfArr.Count();
+                    for (int ri = 0; ri < rfCnt && this.recentFiles.Count < OfficeSettings.MaxRecent; ri = ri + 1) {
+                        JsonValue item = rfArr.At(ri);
+                        if (item == null) { continue; }
+                        string fpath = "";
+                        int kind = 0 - 1;
+                        bool pin = false;
+                        if (item.IsString()) {
+                            fpath = item.Str("", "").Trim();
+                        } else if (item.IsObject()) {
+                            fpath = item.Str("path", "").Trim();
+                            kind = item.Int("appKind", item.Int("kind", 0 - 1));
+                            pin = item.Bool("pinned", false);
+                        }
+                        if (fpath != "") {
+                            if (kind < 0 || kind > 4) { kind = OfficeSettings.InferAppKind(fpath); }
+                            if (kind >= 0) {
+                                RecentFileEntry ne = new RecentFileEntry(kind, fpath);
+                                ne.pinned = pin;
+                                this.recentFiles.Add(ne);
+                            }
+                        }
+                    }
+                }
+            }
+            return true;
+        }
         List<string> lines = raw.Split("\n");
         for (int i = 0; i < lines.Count; i = i + 1) {
             string line = lines[i].Trim();
@@ -156,6 +476,15 @@ public class OfficeSettings {
             string val = line.Substring(eq + 1).Trim();
             if (key == "theme") {
                 this.themeMode = val == "dark" ? 1 : 0;
+            } else if (key == "skin") {
+                if (val != "") { this.skinName = val; }
+            } else if (key == "language" || key == "ui_language") {
+                if (val != "") { this.uiLanguage = OfficeI18n.NormalizePref(val); }
+            } else if (key == "density") {
+                int d = OfficeSettings.ParseInt(val, 1);
+                if (d < 0) { d = 0; }
+                if (d > 2) { d = 2; }
+                this.uiDensity = d;
             } else if (key == "author") {
                 if (val != "") { this.defaultAuthor = val; }
             } else if (key == "font_pt") {
@@ -167,37 +496,77 @@ public class OfficeSettings {
                 int sec = OfficeSettings.ParseInt(val, 0);
                 if (sec < 0) { sec = 0; }
                 this.autoSaveIntervalSec = sec;
+            } else if (key == "ai_service_url") {
+                this.aiServiceUrl = val;
+            } else if (key == "ai_model") {
+                this.aiModel = val;
+            } else if (key == "collab_server") {
+                this.collabServerUrl = val;
+            } else if (key == "collab_user") {
+                this.collabUserName = val;
+            } else if (key == "update_feed") {
+                this.updateFeedUrl = val;
+            } else if (key == "auto_update") {
+                this.autoCheckUpdates = val == "1" || val == "true";
+            } else if (key == "win_w" || key == "winW") {
+                int w = OfficeSettings.ParseInt(val, this.winW);
+                this.SetWindowSize(w, this.winH);
+            } else if (key == "win_h" || key == "winH") {
+                int h = OfficeSettings.ParseInt(val, this.winH);
+                this.SetWindowSize(this.winW, h);
             } else if (key == "recent") {
                 int tab = val.IndexOf("|");
                 if (tab > 0) {
                     int kind = OfficeSettings.ParseInt(val.Substring(0, tab), 0 - 1);
                     string fpath = val.Substring(tab + 1).Trim();
                     if (fpath != "" && this.recentFiles.Count < OfficeSettings.MaxRecent) {
-                        if (kind < 0 || kind > 2) { kind = OfficeSettings.InferAppKind(fpath); }
+                        if (kind < 0 || kind > 4) { kind = OfficeSettings.InferAppKind(fpath); }
                         if (kind >= 0) { this.recentFiles.Add(new RecentFileEntry(kind, fpath)); }
+                    }
+                }
+            } else if (key == "recent_pinned") {
+                string pkey = OfficeSettings.NormalizeKey(val);
+                for (int ri = 0; ri < this.recentFiles.Count; ri = ri + 1) {
+                    if (OfficeSettings.NormalizeKey(this.recentFiles[ri].path) == pkey) {
+                        this.recentFiles[ri].pinned = true;
                     }
                 }
             }
         }
         return true;
+        } catch (Exception ex) {
+            this.ResetDefaults();
+            this.recentFiles = new List<RecentFileEntry>();
+            this.lastError = "解析设置失败（已回退默认）: " + ex.Message;
+            return false;
+        }
     }
 
     public bool Save(string configPath) {
         this.lastError = "";
         string p = (configPath == null || configPath == "")
-            ? OfficeSettings.DefaultConfigPath : configPath;
+            ? OfficeSettings.ResolveDefaultConfigPath() : configPath;
         try {
             string dir = Path.GetDirectoryName(p);
             if (dir != null && dir != "" && !Directory.Exists(dir)) {
-                Directory.CreateDirectory(dir);
+                Directory.CreateDirectoryRecursive(dir);
             }
             StringBuilder sb = new StringBuilder();
             sb.Append("# Zan Office Settings\n");
             sb.Append("theme=");
             sb.Append(this.themeMode == 1 ? "dark" : "light");
             sb.Append("\n");
+            sb.Append("skin=");
+            sb.Append(OfficeSettings.SanitizeIniVal((this.skinName == null || this.skinName == "") ? (this.themeMode == 1 ? "dark" : "light") : this.skinName));
+            sb.Append("\n");
+            sb.Append("language=");
+            sb.Append(OfficeSettings.SanitizeIniVal(OfficeI18n.NormalizePref(this.uiLanguage)));
+            sb.Append("\n");
+            sb.Append("density=");
+            sb.Append(this.uiDensity.ToString());
+            sb.Append("\n");
             sb.Append("author=");
-            sb.Append(this.defaultAuthor == null ? "Zan Office User" : this.defaultAuthor);
+            sb.Append(OfficeSettings.SanitizeIniVal(this.defaultAuthor == null ? "Zan Office User" : this.defaultAuthor));
             sb.Append("\n");
             sb.Append("font_pt=");
             sb.Append(this.defaultFontPt.ToString());
@@ -208,16 +577,72 @@ public class OfficeSettings {
             sb.Append("autosave=");
             sb.Append(this.autoSaveIntervalSec.ToString());
             sb.Append("\n");
+            sb.Append("win_w=");
+            sb.Append(this.winW.ToString());
+            sb.Append("\n");
+            sb.Append("win_h=");
+            sb.Append(this.winH.ToString());
+            sb.Append("\n");
+            if (this.aiServiceUrl != "" || this.aiModel != "") {
+                sb.Append("ai_service_url=" + OfficeSettings.SanitizeIniVal(this.aiServiceUrl) + "\n");
+                sb.Append("ai_model=" + OfficeSettings.SanitizeIniVal(this.aiModel) + "\n");
+            }
+            if (this.collabServerUrl != null && this.collabServerUrl != "") {
+                sb.Append("collab_server=");
+                sb.Append(OfficeSettings.SanitizeIniVal(this.collabServerUrl));
+                sb.Append("\n");
+            }
+            if (this.collabUserName != null && this.collabUserName != "") {
+                sb.Append("collab_user=");
+                sb.Append(OfficeSettings.SanitizeIniVal(this.collabUserName));
+                sb.Append("\n");
+            }
+            if (this.updateFeedUrl != null && this.updateFeedUrl != "") {
+                sb.Append("update_feed=");
+                sb.Append(OfficeSettings.SanitizeIniVal(this.updateFeedUrl));
+                sb.Append("\n");
+            }
+            sb.Append("auto_update=");
+            sb.Append(this.autoCheckUpdates ? "1" : "0");
+            sb.Append("\n");
             for (int i = 0; i < this.recentFiles.Count; i = i + 1) {
                 RecentFileEntry e = this.recentFiles[i];
                 if (e == null || e.path == "") { continue; }
+                string safePath = OfficeSettings.SanitizeIniVal(e.path);
                 sb.Append("recent=");
                 sb.Append(e.appKind.ToString());
                 sb.Append("|");
-                sb.Append(e.path);
+                sb.Append(safePath);
                 sb.Append("\n");
+                if (e.pinned) {
+                    sb.Append("recent_pinned=");
+                    sb.Append(safePath);
+                    sb.Append("\n");
+                }
             }
-            File.WriteAllText(p, sb.ToString());
+            string tmpP = p + ".tmp";
+            string bakP = p + ".bak";
+            bool movedBak = false;
+            try {
+                File.WriteAllText(tmpP, sb.ToString());
+                if (File.Exists(p)) {
+                    if (File.Exists(bakP)) { File.Delete(bakP); }
+                    File.Move(p, bakP);
+                    movedBak = true;
+                }
+                File.Move(tmpP, p);
+                if (movedBak && File.Exists(bakP)) {
+                    try { File.Delete(bakP); } catch (Exception) { }
+                }
+            } catch (Exception) {
+                if (movedBak && !File.Exists(p) && File.Exists(bakP)) {
+                    try { File.Move(bakP, p); } catch (Exception) { }
+                }
+                if (File.Exists(tmpP)) {
+                    try { File.Delete(tmpP); } catch (Exception) { }
+                }
+                throw;
+            }
             return true;
         } catch (Exception ex) {
             this.lastError = "保存设置失败: " + ex.Message;

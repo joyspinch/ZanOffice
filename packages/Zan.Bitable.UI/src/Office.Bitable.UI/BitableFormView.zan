@@ -1,0 +1,397 @@
+using System;
+using Zan.Office.Core;
+using Zan.Bitable.Core;
+using Office.UI;
+using Zan.Gui;
+using Zan.Gui.Widget;
+using Zan.Gui.Backend;
+
+namespace Office.Bitable.UI;
+
+// 表单视图输入框（Enter 提交当前字段并跳下一项，Esc 退出输入）。
+public class BitableFormInput : OfficeInput {
+    public weak BitableShell shell;
+
+    public BitableFormInput(BitableShell s) : base("") {
+        this.shell = s;
+    }
+
+    public override void OnKeyDown(RoutedEventArgs e) {
+        if (!e.handled) {
+            BitableShell sh = this.shell;
+            if (sh != null) {
+                if (e.keyCode == 27) { e.Handle(); sh.CancelFormEdit(); return; }
+                if (e.keyCode == 13 || e.keyCode == 9) { e.Handle(); sh.CommitFormEdit(true); return; }
+            }
+        }
+        base.OnKeyDown(e);
+    }
+}
+
+public class FormFieldHit {
+    public string fieldId;
+    public int x;
+    public int y;
+    public int w;
+    public int h;
+    public int auxBtnX; // 例如 Date 的 "今天" 按钮
+    public int auxBtnW;
+}
+
+public class FormOptionHit {
+    public string fieldId;
+    public string optName;
+    public int x;
+    public int y;
+    public int w;
+    public int h;
+}
+
+// 多维表格表单视图：居中收集卡片 + 全类型字段录入 + 提交直接写入数据表并触发公式重算。
+public class BitableFormView {
+    public int scrollY;
+    public int maxScrollY;
+    public int scrollBarPx;
+    public string editingFieldId;
+    public Dictionary<string, CellData> draft;
+    public string lastSubmittedMsg;
+    public bool lastMsgError;
+    public string errorFieldId;
+
+    public List<FormFieldHit> fieldHits;
+    public List<FormOptionHit> optHits;
+    public int resetBtnX;
+    public int resetBtnY;
+    public int resetBtnW;
+    public int resetBtnH;
+    public int submitBtnX;
+    public int submitBtnY;
+    public int submitBtnW;
+    public int submitBtnH;
+    public CollabUiState collab;
+
+    public BitableFormView() {
+        this.scrollY = 0;
+        this.maxScrollY = 0;
+        this.scrollBarPx = 10;
+        this.editingFieldId = "";
+        this.draft = new Dictionary<string, CellData>();
+        this.lastSubmittedMsg = "";
+        this.lastMsgError = false;
+        this.errorFieldId = "";
+        this.fieldHits = new List<FormFieldHit>();
+        this.optHits = new List<FormOptionHit>();
+        this.collab = null;
+    }
+
+    bool IsFieldHiddenForUser(BitableTable tbl, BitableView view, FieldDef f) {
+        if (f == null || f.hidden) { return true; }
+        if (view != null && view.IsFieldHidden(f.id)) { return true; }
+        if (this.collab != null && tbl != null && this.collab.IsBitableFieldHidden(tbl.id, f.id)) { return true; }
+        return false;
+    }
+
+    public void ResetDraft() {
+        this.draft.Clear();
+        this.editingFieldId = "";
+        this.lastMsgError = false;
+        this.errorFieldId = "";
+    }
+
+    public FieldDef PrimaryRequiredField(BitableTable tbl, BitableView view) {
+        if (tbl == null || tbl.fields.Count == 0) { return null; }
+        FieldDef primary = tbl.fields[0];
+        if (!this.IsFieldHiddenForUser(tbl, view, primary) && !FieldKindUtil.IsComputed(primary.kind)) {
+            return primary;
+        }
+        List<FieldDef> ef = this.EditableFields(tbl, view);
+        return ef.Count > 0 ? ef[0] : null;
+    }
+
+    public bool ValidateRequired(BitableTable tbl, BitableView view, out string errMsg) {
+        errMsg = "";
+        FieldDef req = this.PrimaryRequiredField(tbl, view);
+        if (req == null) {
+            this.lastMsgError = false;
+            this.errorFieldId = "";
+            return true;
+        }
+        CellData cd = this.GetDraft(req.id);
+        if (cd == null || cd.IsEmpty(req)) {
+            errMsg = "请填写必填项「" + req.name + "」";
+            this.lastMsgError = true;
+            this.errorFieldId = req.id;
+            this.lastSubmittedMsg = errMsg;
+            return false;
+        }
+        this.lastMsgError = false;
+        this.errorFieldId = "";
+        return true;
+    }
+
+    public CellData GetDraft(string fieldId) {
+        CellData cd = null;
+        if (this.draft.TryGetValue(fieldId, out cd)) { return cd; }
+        return null;
+    }
+
+    public void SetDraft(string fieldId, CellData val) {
+        if (fieldId == null || fieldId == "") { return; }
+        if (val == null || !val.hasValue) {
+            this.draft.Remove(fieldId);
+            return;
+        }
+        this.draft[fieldId] = val;
+        if (this.errorFieldId == fieldId) {
+            this.errorFieldId = "";
+            this.lastMsgError = false;
+            this.lastSubmittedMsg = "";
+        }
+    }
+
+    public List<FieldDef> EditableFields(BitableTable tbl, BitableView view) {
+        List<FieldDef> list = new List<FieldDef>();
+        if (tbl == null) { return list; }
+        for (int i = 0; i < tbl.fields.Count; i = i + 1) {
+            FieldDef f = tbl.fields[i];
+            if (this.IsFieldHiddenForUser(tbl, view, f) || FieldKindUtil.IsComputed(f.kind)) { continue; }
+            list.Add(f);
+        }
+        return list;
+    }
+
+    public void Paint(App app, BitableTable tbl, BitableView view, BitableFormInput input, int x, int y, int w, int h) {
+        Canvas c = app.canvas;
+        Theme t = app.theme;
+        bool dark = UiTheme.IsDark(t.bgPrimary);
+        int accent = UiTheme.AccentInkOf(UiTheme.AppBitable, dark);
+        int font = app.Scale(13);
+        int fTitle = app.Scale(20);
+        int fSm = app.Scale(12);
+        if (font < 10) { font = 10; }
+        if (fSm < 9) { fSm = 9; }
+
+        this.fieldHits.Clear();
+        this.optHits.Clear();
+        this.scrollBarPx = app.Scale(10);
+        if (this.scrollBarPx < 8) { this.scrollBarPx = 8; }
+
+        int bgBase = t.glass != 0 ? UiTheme.WithAlpha(t.bgTertiary, 175) : t.bgTertiary;
+        c.FillRect(x, y, w, h, bgBase);
+        if (tbl == null) { return; }
+
+        int formW = app.Scale(660);
+        if (formW > w - app.Scale(40)) { formW = w - app.Scale(40); }
+        if (formW < app.Scale(280)) { formW = w - app.Scale(16); }
+        int fx = x + (w - formW) / 2;
+        int pad = app.Scale(24);
+        int innerW = formW - pad * 2;
+
+        List<FieldDef> fields = this.EditableFields(tbl, view);
+        // 预先估算表单总高度以便滚动条裁剪
+        int headerCardH = app.Scale(106);
+        int footerH = app.Scale(68);
+        int contentH = app.Scale(24) + headerCardH + app.Scale(16);
+        for (int i = 0; i < fields.Count; i = i + 1) {
+            contentH = contentH + this.MeasureFieldBlockH(app, fields[i], innerW, fSm);
+        }
+        contentH = contentH + footerH + app.Scale(32);
+
+        this.maxScrollY = contentH - h;
+        if (this.maxScrollY < 0) { this.maxScrollY = 0; }
+        if (this.scrollY < 0) { this.scrollY = 0; }
+        if (this.scrollY > this.maxScrollY) { this.scrollY = this.maxScrollY; }
+
+        c.PushClip(x, y, w, h);
+        int cy = y + app.Scale(24) - this.scrollY;
+
+        // 1. 表单头部卡片
+        int cardBg = t.glass != 0 ? UiTheme.WithAlpha(t.bgPrimary, 236) : t.bgPrimary;
+        c.ShadowRoundRect(fx + 1, cy + 3, formW, headerCardH, app.Scale(10), app.Scale(8), 0x1A000000);
+        c.SurfaceRoundRect(fx, cy, formW, headerCardH, app.Scale(10), cardBg, t.borderPrimary, 1);
+        c.FillRoundRectIn(fx + 1, cy + 1, formW - 2, app.Scale(7), app.Scale(9), Corner.Top(), accent);
+
+        string fTitleStr = (view != null && view.formTitle != "") ? view.formTitle : ("数据收集表单 — " + tbl.name);
+        string fDescStr = (view != null && view.formDesc != "") ? view.formDesc : "填写下方字段后点击「提交并新增记录」，数据将实时写入当前多维表并自动计算公式。";
+        c.DrawText(fx + pad, cy + app.Scale(24), fTitleStr, t.textPrimary, fTitle);
+        c.PushClip(fx + pad, cy + app.Scale(56), innerW, app.Scale(28));
+        c.DrawText(fx + pad, cy + app.Scale(58), fDescStr, t.textSecondary, fSm);
+        c.PopClip();
+
+        if (this.lastSubmittedMsg != "") {
+            int tagW = Canvas.MeasureText(this.lastSubmittedMsg, fSm) + app.Scale(20);
+            int tagX = fx + formW - pad - tagW;
+            int tagY = cy + app.Scale(22);
+            int msgBg = this.lastMsgError ? (dark ? 0x44EF4444 : 0xFFFEE2E2) : UiTheme.AccentTintOf(UiTheme.AppBitable, dark);
+            int msgFg = this.lastMsgError ? (dark ? 0xFFF87171 : 0xFFDC2626) : accent;
+            c.FillRoundRect(tagX, tagY, tagW, app.Scale(24), app.Scale(12), msgBg);
+            c.DrawTextCentered(tagX, tagY, tagW, app.Scale(24), this.lastSubmittedMsg, msgFg, fSm);
+        }
+        cy = cy + headerCardH + app.Scale(16);
+
+        // 2. 表单字段卡片体
+        int bodyCardH = contentH - headerCardH - app.Scale(68);
+        if (bodyCardH < app.Scale(120)) { bodyCardH = app.Scale(120); }
+        c.ShadowRoundRect(fx + 1, cy + 3, formW, bodyCardH, app.Scale(10), app.Scale(8), 0x16000000);
+        c.SurfaceRoundRect(fx, cy, formW, bodyCardH, app.Scale(10), cardBg, t.borderPrimary, 1);
+
+        int curY = cy + app.Scale(20);
+        int lx = fx + pad;
+        FieldDef reqField = this.PrimaryRequiredField(tbl, view);
+        string reqFieldId = reqField != null ? reqField.id : "";
+        for (int i = 0; i < fields.Count; i = i + 1) {
+            FieldDef f = fields[i];
+            bool hasErr = this.lastMsgError && this.errorFieldId == f.id;
+            int blockH = this.MeasureFieldBlockH(app, f, innerW, fSm);
+            if (curY + blockH >= y && curY < y + h) {
+                // 字段标签行
+                c.DrawText(lx, curY, FieldKindUtil.IconTag(f.kind) + "  " + f.name, t.textPrimary, font);
+                if (f.id == reqFieldId) {
+                    int nameW = Canvas.MeasureText(FieldKindUtil.IconTag(f.kind) + "  " + f.name, font);
+                    c.DrawText(lx + nameW + app.Scale(6), curY, "*", 0xFFEF4444, font);
+                    if (hasErr) {
+                        c.DrawText(lx + nameW + app.Scale(18), curY + app.Scale(1), "（必填项不能为空）", 0xFFEF4444, fSm);
+                    }
+                }
+
+                int iy = curY + app.Scale(24);
+                int ih = app.Scale(34);
+                CellData cd = this.GetDraft(f.id);
+                if (f.kind == FieldKind.Checkbox) {
+                    bool on = cd != null && cd.flag;
+                    int bsz = app.Scale(20);
+                    int by = iy + (ih - bsz) / 2;
+                    c.SurfaceRoundRect(lx, by, bsz, bsz, app.Scale(5),
+                        on ? accent : t.bgSecondary, on ? accent : t.borderSecondary, 1);
+                    if (on) { c.DrawGlyphIn("check", lx, by, bsz, bsz, app.Scale(13), 0xFFFFFFFF); }
+                    c.DrawText(lx + bsz + app.Scale(10), Canvas.CenterTextY(iy, ih, font),
+                        on ? "是（点击取消勾选）" : "否（点击勾选）", t.textPrimary, font);
+                    FormFieldHit fh = new FormFieldHit();
+                    fh.fieldId = f.id; fh.x = lx; fh.y = iy; fh.w = innerW; fh.h = ih;
+                    fh.auxBtnX = 0 - 1; fh.auxBtnW = 0;
+                    this.fieldHits.Add(fh);
+                } else if (f.kind == FieldKind.Rating) {
+                    int val = cd != null && cd.hasValue ? (int)Math.Round(cd.number) : 0;
+                    int starW = app.Scale(28);
+                    for (int k = 1; k <= 5; k = k + 1) {
+                        c.DrawGlyphIn(k <= val ? "star" : "star-empty",
+                            lx + (k - 1) * starW, iy, starW, ih, app.Scale(18),
+                            k <= val ? 0xFFF59E0B : t.borderSecondary);
+                    }
+                    if (val > 0) {
+                        c.DrawText(lx + 5 * starW + app.Scale(8), Canvas.CenterTextY(iy, ih, fSm),
+                            val.ToString() + " / 5 分", t.textSecondary, fSm);
+                    }
+                    FormFieldHit fh = new FormFieldHit();
+                    fh.fieldId = f.id; fh.x = lx; fh.y = iy; fh.w = 5 * starW; fh.h = ih;
+                    fh.auxBtnX = 0 - 1; fh.auxBtnW = 0;
+                    this.fieldHits.Add(fh);
+                } else if (f.kind == FieldKind.SingleSelect || f.kind == FieldKind.MultiSelect) {
+                    int px = lx;
+                    int py = iy + app.Scale(2);
+                    int ph = app.Scale(26);
+                    for (int oi = 0; oi < f.options.Count; oi = oi + 1) {
+                        SelectOption opt = f.options[oi];
+                        int pw = Canvas.MeasureText(opt.name, fSm) + app.Scale(18);
+                        if (px + pw > lx + innerW && px > lx) {
+                            px = lx;
+                            py = py + ph + app.Scale(8);
+                        }
+                        bool sel = BitableGridView.HasSelected(cd, opt.name);
+                        int bg = sel ? opt.color.value : BitableGridView.MixPillBg(opt.color.value, dark);
+                        int fg = sel ? 0xFFFFFFFF : (dark ? 0xFFF8FAFC : opt.color.value);
+                        c.FillRoundRect(px, py, pw, ph, ph / 2, bg);
+                        c.DrawRoundRect(px, py, pw, ph, ph / 2, opt.color.value, 1);
+                        c.DrawTextCentered(px, py, pw, ph, opt.name, fg, fSm);
+                        FormOptionHit oh = new FormOptionHit();
+                        oh.fieldId = f.id; oh.optName = opt.name;
+                        oh.x = px; oh.y = py; oh.w = pw; oh.h = ph;
+                        this.optHits.Add(oh);
+                        px = px + pw + app.Scale(8);
+                    }
+                    if (f.options.Count == 0) {
+                        c.DrawText(lx, Canvas.CenterTextY(iy, ih, fSm), "（该字段暂无预设选项）", t.textSecondary, fSm);
+                    }
+                } else {
+                    int todayW = f.kind == FieldKind.Date ? app.Scale(66) : 0;
+                    int boxW = todayW > 0 ? (innerW - todayW - app.Scale(8)) : innerW;
+                    bool isEd = this.editingFieldId == f.id;
+                    if (isEd && input != null) {
+                        input.Render(app, lx, iy, boxW, ih);
+                    } else {
+                        c.SurfaceRoundRect(lx, iy, boxW, ih, app.Scale(6), t.bgSecondary,
+                            hasErr ? 0xFFEF4444 : t.borderSecondary, 1);
+                        string valTxt = cd != null ? cd.DisplayText(f) : "";
+                        string hint = hasErr ? ("请输入" + f.name + "（必填）") : ("点击输入" + f.name + "...");
+                        if (f.kind == FieldKind.Date) { hint = "YYYY-MM-DD（如 2026-11-24）"; }
+                        else if (f.kind == FieldKind.Number) { hint = "输入数值..."; }
+                        c.PushClip(lx + app.Scale(10), iy, boxW - app.Scale(20), ih);
+                        c.DrawText(lx + app.Scale(10), Canvas.CenterTextY(iy, ih, font),
+                            valTxt == "" ? hint : valTxt,
+                            valTxt == "" ? (hasErr ? 0xFFEF4444 : t.textSecondary) : t.textPrimary, font);
+                        c.PopClip();
+                    }
+                    int auxX = 0 - 1;
+                    if (todayW > 0) {
+                        auxX = lx + boxW + app.Scale(8);
+                        c.SurfaceRoundRect(auxX, iy, todayW, ih, app.Scale(6), t.bgSecondary, t.borderSecondary, 1);
+                        c.DrawTextCentered(auxX, iy, todayW, ih, "今天", accent, fSm);
+                    }
+                    FormFieldHit fh = new FormFieldHit();
+                    fh.fieldId = f.id; fh.x = lx; fh.y = iy; fh.w = boxW; fh.h = ih;
+                    fh.auxBtnX = auxX; fh.auxBtnW = todayW;
+                    this.fieldHits.Add(fh);
+                }
+            }
+            curY = curY + blockH;
+        }
+
+        // 3. 底部操作栏（重置 + 提交并新增记录）
+        int actY = curY + app.Scale(8);
+        c.DrawLine(lx, actY - app.Scale(10), lx + innerW, actY - app.Scale(10), t.divider, 1);
+        this.resetBtnW = app.Scale(96);
+        this.resetBtnH = app.Scale(34);
+        this.resetBtnX = lx;
+        this.resetBtnY = actY;
+        c.SurfaceRoundRect(this.resetBtnX, this.resetBtnY, this.resetBtnW, this.resetBtnH, app.Scale(6), t.bgSecondary, t.borderSecondary, 1);
+        c.DrawTextCentered(this.resetBtnX, this.resetBtnY, this.resetBtnW, this.resetBtnH, "重置表单", t.textPrimary, font);
+
+        this.submitBtnW = app.Scale(164);
+        this.submitBtnH = app.Scale(34);
+        this.submitBtnX = lx + innerW - this.submitBtnW;
+        this.submitBtnY = actY;
+        c.SurfaceRoundRect(this.submitBtnX, this.submitBtnY, this.submitBtnW, this.submitBtnH, app.Scale(6), accent, accent, 1);
+        c.DrawTextCentered(this.submitBtnX, this.submitBtnY, this.submitBtnW, this.submitBtnH, "提交并新增记录", 0xFFFFFFFF, font);
+
+        // 右侧垂直滚动条
+        if (this.maxScrollY > 0 && h > 24) {
+            int sbW = this.scrollBarPx;
+            int sbX = x + w - sbW - 2;
+            int thumbH = (int)(((long)h * (long)h) / (long)(contentH > 0 ? contentH : 1));
+            if (thumbH < app.Scale(28)) { thumbH = app.Scale(28); }
+            if (thumbH > h) { thumbH = h; }
+            int thumbY = y + (int)(((long)this.scrollY * (long)(h - thumbH)) / (long)this.maxScrollY);
+            c.FillRoundRect(sbX, y + 4, sbW, h - 8, sbW / 2, dark ? 0x1EFFFFFF : 0x14000000);
+            c.FillRoundRect(sbX + 1, thumbY, sbW - 2, thumbH, (sbW - 2) / 2, dark ? 0x55FFFFFF : 0x4C000000);
+        }
+        c.PopClip();
+    }
+
+    int MeasureFieldBlockH(App app, FieldDef f, int innerW, int fSm) {
+        if (f.kind == FieldKind.SingleSelect || f.kind == FieldKind.MultiSelect) {
+            int px = 0;
+            int rows = 1;
+            int ph = app.Scale(26);
+            for (int oi = 0; oi < f.options.Count; oi = oi + 1) {
+                int pw = Canvas.MeasureText(f.options[oi].name, fSm) + app.Scale(18);
+                if (px + pw > innerW && px > 0) {
+                    px = 0;
+                    rows = rows + 1;
+                }
+                px = px + pw + app.Scale(8);
+            }
+            return app.Scale(42) + rows * (ph + app.Scale(8));
+        }
+        return app.Scale(74);
+    }
+}

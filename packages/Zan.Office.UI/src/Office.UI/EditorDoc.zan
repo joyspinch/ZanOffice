@@ -1,9 +1,9 @@
 using System;
 using System.Collections.Generic;
-using Office;
-using Office.Commands;
-using Office.Formula;
-using Office.Xlsx;
+using Zan.Office.Core;
+using Zan.Office.Core.Commands;
+using Zan.Xlsx.Formula;
+using Zan.Xlsx;
 
 namespace Office.UI;
 
@@ -30,6 +30,10 @@ public class EditorDoc {
     public List<string> warnings;
     // 透传上下文（W10a）：打开时捕获，保存时交给 XlsxWriter 做保真回写。
     public XlsxPackage package;
+    // 文档打开/加密保存密码（"" = 未加密）。
+    public string password;
+    // 最近一次打开因文档加密或密码错误而失败。
+    public bool passwordRequired;
 
     public EditorDoc() {
         this.wb = new Workbook();
@@ -41,6 +45,8 @@ public class EditorDoc {
         this.lastError = "";
         this.warnings = new List<string>();
         this.package = null;
+        this.password = "";
+        this.passwordRequired = false;
     }
 
     // 引擎写回钩子 → 命令层（重算结果可撤销）。
@@ -52,15 +58,28 @@ public class EditorDoc {
         Workbook wbl = this.wb;
         CommandHistory hist = this.history;
         FormulaEngine.ValueWriter writer = (int sid, int row, int col, CellValue v) => {
-            hist.Execute(wbl, new SetCellValueCommand(sid, row, col, v));
+            hist.AttachRecalc(wbl, SetCellValueCommand.ForRecalc(sid, row, col, v));
         };
         this.engine.writeValue = writer;
     }
 
-    // 打开 xlsx：Load → 建图 → 全量重算 → 清撤销历史（加载不在撤销域）。
+    // 打开 xlsx 或 csv：Load → 建图 → 全量重算 → 清撤销历史（加载不在撤销域）。
     // 总是返回 EditorDoc：失败时 wb 保持空簿、lastError 带出
     // （"阶段: 细节"），调用方以 lastError 判定成败。
     public static EditorDoc OpenFile(string path) {
+        return EditorDoc.OpenFileWithPassword(path, "");
+    }
+
+    public static readonly int PASTE_CELL_CAP = 200000;
+    public OfficeFileVersion fileVersion = new OfficeFileVersion();
+
+    public static EditorDoc OpenFileWithPassword(string path, string password) {
+        if (path != null && path.ToLower().EndsWith(".csv")) {
+            return EditorDoc.OpenCsvFile(path);
+        }
+        if (path != null && path.ToLower().EndsWith(".tsv")) {
+            return EditorDoc.OpenTsvFile(path);
+        }
         EditorDoc doc = new EditorDoc();
         byte[] data = null;
         try {
@@ -74,34 +93,194 @@ public class EditorDoc {
             return doc;
         }
         XlsxReader reader = new XlsxReader();
-        Workbook loaded = reader.Load(data);
-        if (loaded == null) {
-            doc.lastError = reader.error;
+        Workbook loaded = null;
+        try {
+            loaded = (password != null && password != "")
+                ? reader.LoadWithPassword(data, password)
+                : reader.Load(data);
+        } catch (Exception ex) {
+            doc.lastError = "load: " + ex.Message;
             return doc;
         }
-        doc.wb = loaded;
-        doc.engine = new FormulaEngine(loaded);
-        doc.WireEngine();
+        if (loaded == null) {
+            doc.lastError = reader.error;
+            doc.passwordRequired = reader.passwordRequired;
+            return doc;
+        }
+        try {
+            doc.wb = loaded;
+            doc.engine = new FormulaEngine(loaded);
+            doc.WireEngine();
+            doc.engine.RebuildGraph();
+            doc.engine.RecalculateAll();
+            doc.history.Clear();
+            doc.fileVersion.Capture(path, data);
+            doc.filePath = path;
+            doc.warnings = reader.warnings;
+            doc.package = reader.package;      // W10a：保存时透传未建模部件
+            doc.password = password == null ? "" : password;
+            doc.passwordRequired = false;
+            doc.lastError = "";
+        } catch (Exception ex) {
+            doc.lastError = "init: " + ex.Message;
+        }
+        return doc;
+    }
+
+    // 导入 CSV 为单表工作簿（Sheet1 或以文件名命名的表）。
+    public static EditorDoc OpenCsvFile(string path) {
+        EditorDoc doc = new EditorDoc();
+        byte[] data = null;
+        try {
+            data = File.ReadAllBytes(path);
+        } catch (Exception ex) {
+            doc.lastError = "io: " + ex.Message;
+            return doc;
+        }
+        List<List<string>> rows = CsvOps.ParseCsv(OfficeFileSave.DecodeText(data));
+        Sheet sheet = doc.ActiveSheet();
+        for (int r = 0; r < rows.Count && r < Sheet.MaxRows; r = r + 1) {
+            List<string> cols = rows[r];
+            if (cols == null) { continue; }
+            for (int c = 0; c < cols.Count && c < Sheet.MaxCols; c = c + 1) {
+                string t = cols[c];
+                if (t == null || t == "") { continue; }
+                if (GridMetrics.IsFormulaText(t)) {
+                    sheet.SetFormulaCore(r, c, t.Substring(1));
+                } else {
+                    CellValue v = GridMetrics.ParseInput(t);
+                    if (v.kind != CellValueKind.Blank) {
+                        sheet.SetCellValue(r, c, v);
+                    }
+                }
+            }
+        }
         doc.engine.RebuildGraph();
         doc.engine.RecalculateAll();
         doc.history.Clear();
+        doc.fileVersion.Capture(path, data);
         doc.filePath = path;
-        doc.warnings = reader.warnings;
-        doc.package = reader.package;      // W10a：保存时透传未建模部件
+        doc.package = null;
         doc.lastError = "";
         return doc;
     }
 
-    // 保存 xlsx。成功 true；失败 false + lastError。
+    // 导入 TSV 为单表工作簿。
+    public static EditorDoc OpenTsvFile(string path) {
+        EditorDoc doc = new EditorDoc();
+        byte[] data = null;
+        try {
+            data = File.ReadAllBytes(path);
+        } catch (Exception ex) {
+            doc.lastError = "io: " + ex.Message;
+            return doc;
+        }
+        List<List<string>> rows = CsvOps.ParseTsv(OfficeFileSave.DecodeText(data));
+        Sheet sheet = doc.ActiveSheet();
+        for (int r = 0; r < rows.Count && r < Sheet.MaxRows; r = r + 1) {
+            List<string> cols = rows[r];
+            if (cols == null) { continue; }
+            for (int c = 0; c < cols.Count && c < Sheet.MaxCols; c = c + 1) {
+                string t = cols[c];
+                if (t == null || t == "") { continue; }
+                if (GridMetrics.IsFormulaText(t)) {
+                    sheet.SetFormulaCore(r, c, t.Substring(1));
+                } else {
+                    CellValue v = GridMetrics.ParseInput(t);
+                    if (v.kind != CellValueKind.Blank) {
+                        sheet.SetCellValue(r, c, v);
+                    }
+                }
+            }
+        }
+        doc.engine.RebuildGraph();
+        doc.engine.RecalculateAll();
+        doc.history.Clear();
+        doc.fileVersion.Capture(path, data);
+        doc.filePath = path;
+        doc.package = null;
+        doc.lastError = "";
+        return doc;
+    }
+
+    // 保存 xlsx（若目标扩展名为 .csv/.tsv 则落 CSV/TSV）。成功 true；失败 false + lastError。
     public bool SaveTo(string path) {
+        if (path != null && path.ToLower().EndsWith(".csv")) {
+            if (this.password != null && this.password != "") {
+                this.lastError = "加密工作簿禁止静默降级保存为明文 CSV，请先取消密码保护或显式另存为 .xlsx";
+                return false;
+            }
+            if (!this.WriteCsvTo(path, this.fileVersion)) { return false; }
+            this.filePath = path;
+            return true;
+        }
+        if (path != null && path.ToLower().EndsWith(".tsv")) {
+            if (this.password != null && this.password != "") {
+                this.lastError = "加密工作簿禁止静默降级保存为明文 TSV，请先取消密码保护或显式另存为 .xlsx";
+                return false;
+            }
+            return this.SaveTsvTo(path);
+        }
+        byte[] data = null;
         XlsxWriter writer = new XlsxWriter();
         writer.package = this.package;
-        byte[] data = writer.Save(this.wb);
+        try {
+            data = (this.password != null && this.password != "")
+                ? writer.SaveEncrypted(this.wb, this.password)
+                : writer.Save(this.wb);
+        } catch (Exception ex) {
+            this.lastError = "save: " + ex.Message;
+            return false;
+        }
         if (data == null) {
             this.lastError = writer.error;
             return false;
         }
-        File.WriteAllBytes(path, data);
+        string ioErr = "";
+        if (!OfficeFileSave.Write(path, data, this.fileVersion, out ioErr)) {
+            this.lastError = "save: " + ioErr;
+            return false;
+        }
+        this.filePath = path;
+        this.lastError = "";
+        return true;
+    }
+
+    // 导出当前活动工作表为 RFC 4180 UTF-8 CSV。
+    public bool SaveCsvTo(string path) {
+        // Export does not make this path the workbook's current file.
+        return this.WriteCsvTo(path, null);
+    }
+
+    private bool WriteCsvTo(string path, OfficeFileVersion version) {
+        Sheet sheet = this.ActiveSheet();
+        if (sheet == null) {
+            this.lastError = "csv: 无活动工作表";
+            return false;
+        }
+        string csv = CsvOps.BuildSheetCsv(this.wb, sheet);
+        string ioErr = "";
+        if (!OfficeFileSave.Write(path, Encoding.GetBytes(csv), version, out ioErr)) {
+            this.lastError = "csv: " + ioErr;
+            return false;
+        }
+        this.lastError = "";
+        return true;
+    }
+
+    // 导出当前活动工作表为制表符分隔 UTF-8 TSV。
+    public bool SaveTsvTo(string path) {
+        Sheet sheet = this.ActiveSheet();
+        if (sheet == null) {
+            this.lastError = "tsv: 无活动工作表";
+            return false;
+        }
+        string tsv = CsvOps.BuildSheetTsv(this.wb, sheet);
+        string ioErr = "";
+        if (!OfficeFileSave.Write(path, Encoding.GetBytes(tsv), this.fileVersion, out ioErr)) {
+            this.lastError = "tsv: " + ioErr;
+            return false;
+        }
         this.filePath = path;
         this.lastError = "";
         return true;
@@ -146,7 +325,19 @@ public class EditorDoc {
     public bool ApplyCellInput(int sheetId, int row, int col, string text) {
         Sheet sheet = this.wb.GetSheet(sheetId);
         if (sheet == null) { return false; }
+        if (sheet.IsCellLocked(this.wb, row, col)) {
+            this.lastError = "工作表受保护，单元格已锁定，无法编辑";
+            return false;
+        }
         string t = text == null ? "" : text;
+        DataValidationRule dv = sheet.FindValidation(row, col);
+        if (dv != null) {
+            string dvErr = "";
+            if (!dv.ValidateInput(sheet, t, out dvErr)) {
+                this.lastError = dvErr;
+                return false;
+            }
+        }
         bool ok = false;
         bool droppedFormula = false;
         if (t == "") {
@@ -164,6 +355,7 @@ public class EditorDoc {
             }
         } else if (GridMetrics.IsFormulaText(t)) {
             string formula = t.Substring(1);
+            droppedFormula = true;
             ok = this.history.Execute(this.wb,
                 new SetCellFormulaCommand(sheetId, row, col, formula));
         } else {
@@ -183,10 +375,9 @@ public class EditorDoc {
             }
         }
         if (ok) {
-            // 公式被清掉后依赖图里有死节点，先重建再增量重算，
-            // 避免引擎对"已无公式"的脏格写回 Blank 产生幻影命令。
+            // 增量更新单格依赖图（仅卸载/重连本格 AST 与边，避免大表全簿 RebuildGraph）。
             if (droppedFormula) {
-                this.engine.RebuildGraph();
+                this.engine.UpdateCellFormula(sheetId, row, col);
             }
             this.engine.MarkDirty(sheetId, row, col);
             this.engine.RecalculateDirty();
@@ -197,17 +388,28 @@ public class EditorDoc {
     // 清空选区内容（Delete 键）：只对有记录的格子下发清空命令，
     // 打包成一个撤销单元。选区巨大时按既有记录数收敛（遍历 rows 键控表）。
     public bool ClearCells(int sheetId, RangeRef sel) {
+        return this.ClearCellsFiltered(sheetId, sel, null);
+    }
+
+    public bool ClearCellsFiltered(int sheetId, RangeRef sel, SheetFilterState filter) {
         Sheet sheet = this.wb.GetSheet(sheetId);
         if (sheet == null) { return false; }
         RangeRef range = sel.Normalized();
+        if (sheet.IsRangeHasLockedCell(this.wb, range)) {
+            this.lastError = "工作表受保护，无法清除已锁定单元格";
+            return false;
+        }
         int count = 0;
+        bool skipHidden = range.RowCount() > 1;
         List<int> rowKeys = sheet.rows.Keys;
         List<long> keys = new List<long>();
         for (int i = 0; i < rowKeys.Count; i = i + 1) {
             int r = rowKeys[i];
             if (r < range.minRow || r > range.maxRow) { continue; }
+            if (skipHidden && filter != null && filter.IsRowHidden(r)) { continue; }
             Row row = sheet.GetRow(r);
             if (row == null) { continue; }
+            if (skipHidden && row.hidden) { continue; }
             List<int> colKeys = row.cells.Keys;
             for (int j = 0; j < colKeys.Count; j = j + 1) {
                 int c = colKeys[j];
@@ -248,12 +450,14 @@ public class EditorDoc {
             ok = this.history.Execute(this.wb, clearAll);
         }
         if (ok) {
-            if (droppedFormula) {
-                this.engine.RebuildGraph();
-            }
+            // 逐格更新已删除公式并标脏，保留 engine.blockedSpills 使同批被清除阻塞格立即唤醒受阻动态数组。
             for (int i = 0; i < keys.Count; i = i + 1) {
-                this.engine.MarkDirty(sheetId,
-                    StructuralOps.UnpackRow(keys[i]), StructuralOps.UnpackCol(keys[i]));
+                int r = StructuralOps.UnpackRow(keys[i]);
+                int c = StructuralOps.UnpackCol(keys[i]);
+                if (droppedFormula) {
+                    this.engine.UpdateCellFormula(sheetId, r, c);
+                }
+                this.engine.MarkDirty(sheetId, r, c);
             }
             this.engine.RecalculateDirty();
         }
@@ -266,12 +470,199 @@ public class EditorDoc {
         if (!this.history.Execute(this.wb, cmd)) { return -1; }
         return cmd.sheetId;
     }
-    // 重命名表（RenameSheet 命令；重名/空名失败）。
+    // 重命名表（RenameSheet 命令；重名/空名失败；成功后重建公式图并重算跨表引用）。
     public bool RenameSheet(int sheetId, string newName) {
-        return this.history.Execute(this.wb, new RenameSheetCommand(sheetId, newName));
+        if (!this.history.Execute(this.wb, new RenameSheetCommand(sheetId, newName))) {
+            return false;
+        }
+        this.engine.RebuildGraph();
+        this.engine.RecalculateAll();
+        return true;
+    }
+
+    // 复制工作表（含内容/样式/条件格式/数据验证/图表；可撤销）。成功返回新表 id，失败 -1。
+    public int DuplicateSheet(int sheetId) {
+        DuplicateSheetCommand cmd = new DuplicateSheetCommand(sheetId);
+        if (!this.history.Execute(this.wb, cmd)) {
+            this.lastError = "sheet: 复制工作表失败";
+            return 0 - 1;
+        }
+        this.engine.RebuildGraph();
+        this.engine.RecalculateAll();
+        return cmd.createdId;
+    }
+
+    // 删除工作表（RemoveSheetCommand，支持撤销；最后一张表拒绝）。
+    public bool DeleteSheet(int sheetId) {
+        if (!this.history.Execute(this.wb, new RemoveSheetCommand(sheetId))) {
+            this.lastError = "sheet: 不能删除唯一工作表";
+            return false;
+        }
+        this.engine.RebuildGraph();
+        this.engine.RecalculateAll();
+        return true;
+    }
+
+    // 左右移动工作表（delta = -1 / +1；可撤销）。
+    public bool MoveSheetBy(int sheetId, int delta) {
+        int idx = this.wb.IndexOfSheet(sheetId);
+        if (idx < 0) { return false; }
+        return this.history.Execute(this.wb, new MoveSheetCommand(sheetId, idx + delta));
+    }
+
+    // 设置工作表标签颜色（0 = 清除；可撤销）。
+    public bool SetSheetTabColor(int sheetId, int argb) {
+        return this.history.Execute(this.wb, new SetTabColorCommand(sheetId, argb));
+    }
+
+    // ---- 条件格式 / 数据验证 / 内置图表增删（全部进撤销域）----
+
+    public bool AddCondFormatRule(int sheetId, CondFormatRule rule) {
+        Sheet s = this.wb.GetSheet(sheetId);
+        if (s == null || rule == null) { return false; }
+        List<CondFormatRule> next = new List<CondFormatRule>();
+        for (int i = 0; i < s.condFormats.Count; i = i + 1) {
+            next.Add(s.condFormats[i].Clone());
+        }
+        next.Add(rule.Clone());
+        return this.history.Execute(this.wb,
+            new ReplaceCondFormatsCommand(sheetId, "添加条件格式", next));
+    }
+
+    public int ClearCondFormats(int sheetId, RangeRef sel) {
+        Sheet s = this.wb.GetSheet(sheetId);
+        if (s == null || s.condFormats == null) { return 0; }
+        RangeRef r = sel.Normalized();
+        int removed = 0;
+        List<CondFormatRule> next = new List<CondFormatRule>();
+        for (int i = 0; i < s.condFormats.Count; i = i + 1) {
+            CondFormatRule rule = s.condFormats[i];
+            bool hit = rule.range.Intersects(r);
+            if (!hit && rule.extraRanges != null) {
+                for (int j = 0; j < rule.extraRanges.Count; j = j + 1) {
+                    if (rule.extraRanges[j].Intersects(r)) { hit = true; break; }
+                }
+            }
+            if (hit) {
+                removed = removed + 1;
+            } else {
+                next.Add(rule.Clone());
+            }
+        }
+        if (removed > 0) {
+            this.history.Execute(this.wb,
+                new ReplaceCondFormatsCommand(sheetId, "清除条件格式", next));
+        }
+        return removed;
+    }
+
+    public bool SetDataValidation(int sheetId, DataValidationRule rule) {
+        Sheet s = this.wb.GetSheet(sheetId);
+        if (s == null || rule == null) { return false; }
+        RangeRef r = rule.range.Normalized();
+        List<DataValidationRule> next = new List<DataValidationRule>();
+        for (int i = 0; i < s.validations.Count; i = i + 1) {
+            if (!s.validations[i].range.Intersects(r)) {
+                next.Add(s.validations[i].Clone());
+            }
+        }
+        next.Add(rule.Clone());
+        return this.history.Execute(this.wb,
+            new ReplaceValidationsCommand(sheetId, "设置数据验证", next));
+    }
+
+    public int ClearDataValidations(int sheetId, RangeRef sel) {
+        Sheet s = this.wb.GetSheet(sheetId);
+        if (s == null || s.validations == null) { return 0; }
+        RangeRef r = sel.Normalized();
+        int removed = 0;
+        List<DataValidationRule> next = new List<DataValidationRule>();
+        for (int i = 0; i < s.validations.Count; i = i + 1) {
+            if (s.validations[i].range.Intersects(r)) {
+                removed = removed + 1;
+            } else {
+                next.Add(s.validations[i].Clone());
+            }
+        }
+        if (removed > 0) {
+            this.history.Execute(this.wb,
+                new ReplaceValidationsCommand(sheetId, "清除数据验证", next));
+        }
+        return removed;
+    }
+
+    public bool AddChart(int sheetId, SheetChart chart) {
+        if (chart == null) { return false; }
+        return this.history.Execute(this.wb, new AddChartCommand(sheetId, chart));
+    }
+
+    public bool DeleteChart(int sheetId, int index) {
+        return this.history.Execute(this.wb, new DeleteChartCommand(sheetId, index));
+    }
+
+    public bool ApplyPivotTable(int targetSheetId, int editPivotIndex, PivotTableDef pt,
+        bool createNewSheet, string newSheetName, out int outSheetId, out RangeRef outLocation, out string err) {
+        outSheetId = targetSheetId;
+        outLocation = RangeRef.Cell(0, 0);
+        err = "";
+        if (pt == null) { err = "透视表定义为空"; return false; }
+        ApplyPivotTableCommand cmd = new ApplyPivotTableCommand(targetSheetId, editPivotIndex, pt, createNewSheet, newSheetName);
+        if (!this.history.Execute(this.wb, cmd)) {
+            err = cmd.message != null && cmd.message != "" ? cmd.message : "生成数据透视表失败";
+            return false;
+        }
+        outSheetId = cmd.finalSheetId;
+        outLocation = cmd.resultLocation;
+        this.engine.RebuildGraph();
+        return true;
+    }
+
+    public bool RefreshPivotTable(int sheetId, int pivotIndex, out RangeRef outLocation, out string err) {
+        outLocation = RangeRef.Cell(0, 0);
+        err = "";
+        Sheet s = this.wb.GetSheet(sheetId);
+        if (s == null || s.pivotTables == null || pivotIndex < 0 || pivotIndex >= s.pivotTables.Count) {
+            err = "未找到需要刷新的数据透视表";
+            return false;
+        }
+        PivotTableDef pt = s.pivotTables[pivotIndex].Clone();
+        int dummySid = sheetId;
+        return this.ApplyPivotTable(sheetId, pivotIndex, pt, false, "", out dummySid, out outLocation, out err);
+    }
+
+    public bool DeletePivotTable(int sheetId, int pivotIndex) {
+        if (!this.history.Execute(this.wb, new DeletePivotTableCommand(sheetId, pivotIndex))) {
+            return false;
+        }
+        this.engine.RebuildGraph();
+        return true;
     }
 
     // ---- W5b：粘贴（TSV 矩阵）——一个撤销单元 ----
+
+    // 计算多行粘贴目标行映射：若选区/目标区存在隐藏（含筛选）行，按顺序跳过隐藏行以免静默覆写隐藏数据。
+    static List<int> ResolvePasteTargetRows(Sheet sheet, int startRow, int rowCount) {
+        return EditorDoc.ResolvePasteTargetRowsFiltered(sheet, startRow, rowCount, null);
+    }
+
+    public static List<int> ResolvePasteTargetRowsFiltered(Sheet sheet, int startRow, int rowCount, SheetFilterState filter) {
+        List<int> dst = new List<int>();
+        int r = startRow;
+        bool skipHidden = sheet != null && rowCount > 1;
+        for (int i = 0; i < rowCount; i = i + 1) {
+            if (skipHidden) {
+                while (r >= 0 && r < Sheet.MaxRows) {
+                    bool fltHidden = filter != null && filter.IsRowHidden(r);
+                    Row ro = sheet.GetRow(r);
+                    if (!fltHidden && (ro == null || !ro.hidden)) { break; }
+                    r = r + 1;
+                }
+            }
+            dst.Add(r);
+            r = r + 1;
+        }
+        return dst;
+    }
 
     // 把 TSV 矩阵粘贴到 (row, col) 起点：文本按 Office 输入口径分流（"" 清空、
     // "=" 开头走公式、其余 ParseInput 解析；覆盖公式格时复合"值+清公式"）。
@@ -279,19 +670,55 @@ public class EditorDoc {
     // + 逐格 MarkDirty + RecalculateDirty（公式结果经 writeValue 进撤销域，与
     // 单格输入同口径）。越界（MaxRows/MaxCols 之外）的格子跳过。
     public bool ApplyTsv(int sheetId, int row, int col, List<List<string>> matrix) {
+        return this.ApplyTsvFiltered(sheetId, row, col, matrix, null);
+    }
+
+    public bool ApplyTsvFiltered(int sheetId, int row, int col, List<List<string>> matrix, SheetFilterState filter) {
         Sheet sheet = this.wb.GetSheet(sheetId);
         if (sheet == null || matrix == null || matrix.Count == 0) { return false; }
+        long estCells = 0L;
+        int maxCols = 0;
+        for (int i = 0; i < matrix.Count; i = i + 1) {
+            if (matrix[i] != null) {
+                estCells = estCells + (long)matrix[i].Count;
+                if (matrix[i].Count > maxCols) { maxCols = matrix[i].Count; }
+                if (estCells > (long)EditorDoc.PASTE_CELL_CAP) {
+                    this.lastError = "粘贴数据量过大（上限 " + EditorDoc.PASTE_CELL_CAP.ToString() + " 格）";
+                    return false;
+                }
+            }
+        }
+        List<int> targetRows = EditorDoc.ResolvePasteTargetRowsFiltered(sheet, row, matrix.Count, filter);
+        if (maxCols > 0) {
+            int mr = targetRows[targetRows.Count - 1];
+            int mc = col + maxCols - 1;
+            if (mr >= Sheet.MaxRows) { mr = Sheet.MaxRows - 1; }
+            if (mc >= Sheet.MaxCols) { mc = Sheet.MaxCols - 1; }
+            if (sheet.IsRangeHasLockedCell(this.wb, RangeRef.Rect(row, col, mr, mc))) {
+                this.lastError = "工作表受保护，无法粘贴到已锁定单元格";
+                return false;
+            }
+        }
         CompositeCommand paste = new CompositeCommand("粘贴");
         bool touchesFormula = false;
         int count = 0;
         for (int i = 0; i < matrix.Count; i = i + 1) {
             List<string> fields = matrix[i];
             if (fields == null) { continue; }
+            int r = targetRows[i];
+            if (r < 0 || r >= Sheet.MaxRows) { continue; }
             for (int j = 0; j < fields.Count; j = j + 1) {
-                int r = row + i;
                 int c = col + j;
-                if (r < 0 || r >= Sheet.MaxRows || c < 0 || c >= Sheet.MaxCols) { continue; }
+                if (c < 0 || c >= Sheet.MaxCols) { continue; }
                 string t = fields[j] == null ? "" : fields[j];
+                DataValidationRule dv = sheet.FindValidation(r, c);
+                if (dv != null) {
+                    string dvErr = "";
+                    if (!dv.ValidateInput(sheet, t, out dvErr)) {
+                        this.lastError = dvErr;
+                        return false;
+                    }
+                }
                 Cell cell = sheet.GetCell(r, c);
                 bool hadFormula = cell != null && cell.HasFormula;
                 if (t == "") {
@@ -320,10 +747,115 @@ public class EditorDoc {
         for (int i = 0; i < matrix.Count; i = i + 1) {
             List<string> fields = matrix[i];
             if (fields == null) { continue; }
+            int r = targetRows[i];
+            if (r < 0 || r >= Sheet.MaxRows) { continue; }
             for (int j = 0; j < fields.Count; j = j + 1) {
-                int r = row + i;
                 int c = col + j;
-                if (r < 0 || r >= Sheet.MaxRows || c < 0 || c >= Sheet.MaxCols) { continue; }
+                if (c < 0 || c >= Sheet.MaxCols) { continue; }
+                this.engine.MarkDirty(sheetId, r, c);
+            }
+        }
+        this.engine.RecalculateDirty();
+        return true;
+    }
+
+    // Wave 4E：将 HTML <table> 矩阵粘贴到 (row, col) 起点（含值/公式 + 加粗/斜体/下划线/颜色/填充/对齐；一次撤销）。
+    public bool ApplyHtmlTable(int sheetId, int row, int col, List<List<HtmlClipCell>> matrix) {
+        Sheet sheet = this.wb.GetSheet(sheetId);
+        if (sheet == null || matrix == null || matrix.Count == 0) { return false; }
+        long estCells = 0L;
+        int maxCols = 0;
+        for (int i = 0; i < matrix.Count; i = i + 1) {
+            if (matrix[i] != null) {
+                estCells = estCells + (long)matrix[i].Count;
+                if (matrix[i].Count > maxCols) { maxCols = matrix[i].Count; }
+                if (estCells > (long)EditorDoc.PASTE_CELL_CAP) {
+                    this.lastError = "粘贴数据量过大（上限 " + EditorDoc.PASTE_CELL_CAP.ToString() + " 格）";
+                    return false;
+                }
+            }
+        }
+        List<int> targetRows = EditorDoc.ResolvePasteTargetRows(sheet, row, matrix.Count);
+        if (maxCols > 0) {
+            int mr = targetRows[targetRows.Count - 1];
+            int mc = col + maxCols - 1;
+            if (mr >= Sheet.MaxRows) { mr = Sheet.MaxRows - 1; }
+            if (mc >= Sheet.MaxCols) { mc = Sheet.MaxCols - 1; }
+            if (sheet.IsRangeHasLockedCell(this.wb, RangeRef.Rect(row, col, mr, mc))) {
+                this.lastError = "工作表受保护，无法粘贴到已锁定单元格";
+                return false;
+            }
+        }
+        bool allowFormat = sheet.protection == null || !sheet.protection.enabled || sheet.protection.formatCells;
+        CompositeCommand paste = new CompositeCommand("粘贴");
+        bool touchesFormula = false;
+        int count = 0;
+        for (int i = 0; i < matrix.Count; i = i + 1) {
+            List<HtmlClipCell> fields = matrix[i];
+            if (fields == null) { continue; }
+            int r = targetRows[i];
+            if (r < 0 || r >= Sheet.MaxRows) { continue; }
+            for (int j = 0; j < fields.Count; j = j + 1) {
+                int c = col + j;
+                if (c < 0 || c >= Sheet.MaxCols) { continue; }
+                HtmlClipCell hc = fields[j];
+                if (hc == null) { continue; }
+                string t = hc.text == null ? "" : hc.text;
+                DataValidationRule dv = sheet.FindValidation(r, c);
+                if (dv != null) {
+                    string dvErr = "";
+                    if (!dv.ValidateInput(sheet, t, out dvErr)) {
+                        this.lastError = dvErr;
+                        return false;
+                    }
+                }
+                Cell cell = sheet.GetCell(r, c);
+                bool hadFormula = cell != null && cell.HasFormula;
+                if (t == "") {
+                    if (hadFormula) {
+                        paste.Add(new SetCellFormulaCommand(sheetId, r, c, null));
+                        touchesFormula = true;
+                    }
+                    paste.Add(new SetCellValueCommand(sheetId, r, c, CellValue.Blank()));
+                } else if (GridMetrics.IsFormulaText(t)) {
+                    paste.Add(new SetCellFormulaCommand(sheetId, r, c, t.Substring(1)));
+                    touchesFormula = true;
+                } else {
+                    if (hadFormula) {
+                        paste.Add(new SetCellFormulaCommand(sheetId, r, c, null));
+                        touchesFormula = true;
+                    }
+                    paste.Add(new SetCellValueCommand(sheetId, r, c, GridMetrics.ParseInput(t)));
+                }
+                if (allowFormat && (hc.bold || hc.italic || hc.underline || hc.colorArgb != 0 || hc.bgArgb != 0 || hc.hAlign != "")) {
+                    int sid = cell != null ? cell.styleId : 0;
+                    CellStyle baseSt = this.wb.styles.Get(sid);
+                    CellStyle mod = baseSt != null ? baseSt.Clone() : new CellStyle();
+                    if (hc.bold) { mod.bold = true; }
+                    if (hc.italic) { mod.italic = true; }
+                    if (hc.underline) { mod.underline = UnderlineStyle.Single; }
+                    if (hc.colorArgb != 0) { mod.fontColor = new Argb(hc.colorArgb); }
+                    if (hc.bgArgb != 0) { mod.fillColor = new Argb(hc.bgArgb); }
+                    if (hc.hAlign == "left") { mod.horizontal = HAlign.Left; }
+                    else if (hc.hAlign == "center") { mod.horizontal = HAlign.Center; }
+                    else if (hc.hAlign == "right") { mod.horizontal = HAlign.Right; }
+                    int newSid = this.wb.styles.Intern(mod);
+                    paste.Add(new SetCellStyleCommand(sheetId, RangeRef.Cell(r, c), newSid));
+                }
+                count = count + 1;
+            }
+        }
+        if (count == 0) { return false; }
+        if (!this.history.Execute(this.wb, paste)) { return false; }
+        if (touchesFormula) { this.engine.RebuildGraph(); }
+        for (int i = 0; i < matrix.Count; i = i + 1) {
+            List<HtmlClipCell> fields = matrix[i];
+            if (fields == null) { continue; }
+            int r = targetRows[i];
+            if (r < 0 || r >= Sheet.MaxRows) { continue; }
+            for (int j = 0; j < fields.Count; j = j + 1) {
+                int c = col + j;
+                if (c < 0 || c >= Sheet.MaxCols) { continue; }
                 this.engine.MarkDirty(sheetId, r, c);
             }
         }
@@ -344,6 +876,10 @@ public class EditorDoc {
     public bool ApplyStyle(int sheetId, RangeRef sel, StyleApplySpec spec) {
         Sheet sheet = this.wb.GetSheet(sheetId);
         if (sheet == null || spec == null) { return false; }
+        if (sheet.protection != null && sheet.protection.enabled && !sheet.protection.formatCells) {
+            this.lastError = "工作表受保护，禁止更改单元格格式";
+            return false;
+        }
         RangeRef r = sel.Normalized();
         if (r.Area() > EditorDoc.STYLE_AREA_CAP) {
             this.lastError = "style: 选区过大（上限 65536 格），请缩小选区";
@@ -367,7 +903,26 @@ public class EditorDoc {
                 if (spec.setAlign) { mod.horizontal = spec.align; }
                 if (spec.setBold) { mod.bold = spec.bold; }
                 if (spec.setItalic) { mod.italic = spec.italic; }
-                if (spec.setFill) { mod.fillColor = spec.fill; }
+                if (spec.setUnderline) {
+                    mod.underline = spec.underline ? UnderlineStyle.Single : UnderlineStyle.None;
+                }
+                if (spec.setFill) {
+                    mod.fillColor = spec.fill;
+                    mod.fillPatternType = "";
+                    mod.fillFgColor = Argb.None();
+                    mod.fillGradient = false;
+                    mod.fillGradStart = Argb.None();
+                    mod.fillGradEnd = Argb.None();
+                    mod.fillGradAngle = 0.0;
+                }
+                if (spec.setWrapText) { mod.wrapText = spec.wrapText; }
+                if (spec.setFontSize && spec.fontSize > 0.0) { mod.fontSize = spec.fontSize; }
+                if (spec.setFontColor) { mod.fontColor = spec.fontColor; }
+                if (spec.setBorders) { EditorDoc.ApplyBorderSpec(mod, spec, r, row, col); }
+                if (spec.setProtection) {
+                    mod.locked = spec.locked;
+                    mod.hidden = spec.hidden;
+                }
                 int id = this.wb.styles.Intern(mod);
                 // 同行连续同 id → 延长当前 run；否则收口旧 run 开新 run。
                 if (runStyleId >= 0 && id == runStyleId && col == runEndCol + 1) {
@@ -391,6 +946,110 @@ public class EditorDoc {
             }
         }
         if (!this.history.Execute(this.wb, apply)) { return false; }
+        return true;
+    }
+
+    // 合并 / 取消合并单元格（一个撤销单元）：
+    //   - 若选区与已有合并区相交（含活动格落在合并区内）→ 取消所有相交合并区；
+    //   - 否则若选区面积 ≥ 2 → 创建合并区，且若左上角为 General 对齐则自动居中（Excel "合并后居中"口径）。
+    public bool ToggleMerge(int sheetId, RangeRef sel, out bool mergedOut) {
+        mergedOut = false;
+        Sheet sheet = this.wb.GetSheet(sheetId);
+        if (sheet == null) { return false; }
+        RangeRef r = sel.Normalized();
+        if (sheet.protection != null && sheet.protection.enabled
+            && (!sheet.protection.formatCells || sheet.IsRangeHasLockedCell(this.wb, r))) {
+            this.lastError = "工作表受保护，无法合并或取消合并单元格";
+            return false;
+        }
+        List<RangeRef> hits = new List<RangeRef>();
+        for (int i = 0; i < sheet.merges.Count; i = i + 1) {
+            RangeRef m = sheet.merges[i];
+            if (m.Intersects(r)) { hits.Add(m); }
+        }
+        if (hits.Count > 0) {
+            CompositeCommand unmerge = new CompositeCommand("取消合并单元格");
+            for (int i = 0; i < hits.Count; i = i + 1) {
+                unmerge.Add(new RemoveMergeCommand(sheetId, hits[i]));
+            }
+            if (!this.history.Execute(this.wb, unmerge)) {
+                this.lastError = "merge: 取消合并失败";
+                return false;
+            }
+            // 取消合并后标脏原合并区（限合理规模），自动唤醒被该合并区阻挡的 #SPILL! 动态数组。
+            for (int i = 0; i < hits.Count; i = i + 1) {
+                RangeRef hr = hits[i].Normalized();
+                if (hr.Area() <= 4096) {
+                    for (int rr = hr.minRow; rr <= hr.maxRow; rr = rr + 1) {
+                        for (int cc = hr.minCol; cc <= hr.maxCol; cc = cc + 1) {
+                            this.engine.MarkDirty(sheetId, rr, cc);
+                        }
+                    }
+                } else {
+                    this.engine.MarkDirty(sheetId, hr.minRow, hr.minCol);
+                }
+            }
+            this.engine.RecalculateDirty();
+            mergedOut = false;
+            return true;
+        }
+        if (r.Area() < 2) {
+            this.lastError = "merge: 请先选择至少两个单元格";
+            return false;
+        }
+        if (r.Area() > EditorDoc.STYLE_AREA_CAP) {
+            this.lastError = "merge: 选区过大，请缩小选区";
+            return false;
+        }
+        CompositeCommand mergeCmd = new CompositeCommand("合并单元格");
+        // Excel 口径：合并时仅保留左上角格值/公式，清空非主格原有值与公式（记入撤销命令，防隐藏旧值污染 SUM）。
+        bool clearedFormula = false;
+        bool clearedAny = false;
+        for (int rr = r.minRow; rr <= r.maxRow; rr = rr + 1) {
+            Row rowObj = sheet.GetRow(rr);
+            if (rowObj == null) { continue; }
+            for (int cc = r.minCol; cc <= r.maxCol; cc = cc + 1) {
+                if (rr == r.minRow && cc == r.minCol) { continue; }
+                Cell sub = rowObj.GetCell(cc);
+                if (sub == null) { continue; }
+                if (sub.formula != null) {
+                    mergeCmd.Add(new SetCellFormulaCommand(sheetId, rr, cc, null));
+                    clearedFormula = true;
+                    clearedAny = true;
+                }
+                CellValue subVal = sheet.GetCellValue(rr, cc);
+                if (subVal != null && subVal.kind != CellValueKind.Blank) {
+                    mergeCmd.Add(new SetCellValueCommand(sheetId, rr, cc, CellValue.Blank()));
+                    clearedAny = true;
+                }
+            }
+        }
+        mergeCmd.Add(new AddMergeCommand(sheetId, r));
+        Cell tl = sheet.GetCell(r.minRow, r.minCol);
+        int sid = tl != null ? tl.styleId : 0;
+        CellStyle st = this.wb.styles.Get(sid);
+        if (st.horizontal == HAlign.General) {
+            CellStyle mod = st.Clone();
+            mod.horizontal = HAlign.Center;
+            mod.vertical = VAlign.Center;
+            int nid = this.wb.styles.Intern(mod);
+            mergeCmd.Add(new SetCellStyleCommand(sheetId, RangeRef.Cell(r.minRow, r.minCol), nid));
+        }
+        if (!this.history.Execute(this.wb, mergeCmd)) {
+            this.lastError = "merge: 合并失败";
+            return false;
+        }
+        if (clearedFormula) { this.engine.RebuildGraph(); }
+        if (clearedAny) {
+            for (int rr = r.minRow; rr <= r.maxRow; rr = rr + 1) {
+                for (int cc = r.minCol; cc <= r.maxCol; cc = cc + 1) {
+                    if (rr == r.minRow && cc == r.minCol) { continue; }
+                    this.engine.MarkDirty(sheetId, rr, cc);
+                }
+            }
+            this.engine.RecalculateDirty();
+        }
+        mergedOut = true;
         return true;
     }
 
@@ -445,6 +1104,10 @@ public class EditorDoc {
         }
         if (!target.ContainsRect(source)) {
             this.lastError = "fill: 目标区域必须包含源";
+            return false;
+        }
+        if (sheet.IsRangeHasLockedCell(this.wb, target)) {
+            this.lastError = "工作表受保护，无法填充已锁定单元格";
             return false;
         }
         int down = target.maxRow - source.maxRow;
@@ -546,6 +1209,13 @@ public class EditorDoc {
                     GridMetrics.NumberFormatOf(this.wb, cell0.styleId));
             }
         }
+        int srcStyle0 = 0;
+        if (srcLen >= 1) {
+            int r0 = vertical ? srcMin : cross;
+            int c0 = vertical ? cross : srcMin;
+            Cell sc0 = sheet.GetCell(r0, c0);
+            if (sc0 != null) { srcStyle0 = sc0.styleId; }
+        }
         for (int k = 1; k <= count; k = k + 1) {
             int tr;
             int tc;
@@ -557,6 +1227,7 @@ public class EditorDoc {
                 tc = forward ? srcMin + srcLen + k - 1 : srcMin - k;
             }
             Cell dst = sheet.GetCell(tr, tc);
+            int dstStyle = dst != null ? dst.styleId : 0;
             bool dstHadFormula = dst != null && dst.HasFormula;
             if (allNumeric && srcLen >= 2) {
                 // 等差序列：下/右按源末延伸，上/左按源首回推。
@@ -567,6 +1238,14 @@ public class EditorDoc {
                 }
                 fill.Add(new SetCellValueCommand(sheetId, tr, tc, CellValue.Number(v)));
                 emitted = emitted + (dstHadFormula ? 2 : 1);
+                int idxS = forward ? (k - 1) % srcLen : (srcLen - 1 - ((k - 1) % srcLen));
+                int ss = srcMin + idxS;
+                Cell srcCellS = vertical ? sheet.GetCell(ss, cross) : sheet.GetCell(cross, ss);
+                int srcStyleS = srcCellS != null ? srcCellS.styleId : srcStyle0;
+                if (srcStyleS != dstStyle) {
+                    fill.Add(new SetCellStyleCommand(sheetId, RangeRef.Cell(tr, tc), srcStyleS));
+                    emitted = emitted + 1;
+                }
             } else if (allNumeric && srcLen == 1 && dateStep) {
                 // 日期序列：单格默认日步进 ±1（序列值直接加/减天数）。
                 double v = forward ? v0 + k : v0 - k;
@@ -576,6 +1255,10 @@ public class EditorDoc {
                 }
                 fill.Add(new SetCellValueCommand(sheetId, tr, tc, CellValue.Number(v)));
                 emitted = emitted + (dstHadFormula ? 2 : 1);
+                if (srcStyle0 != dstStyle) {
+                    fill.Add(new SetCellStyleCommand(sheetId, RangeRef.Cell(tr, tc), srcStyle0));
+                    emitted = emitted + 1;
+                }
             } else {
                 // 循环复制：下/右取源 [k-1 mod L]，上/左取源 [L-1-(k-1 mod L)]。
                 int idx = forward ? (k - 1) % srcLen : (srcLen - 1 - ((k - 1) % srcLen));
@@ -583,12 +1266,8 @@ public class EditorDoc {
                 int sr = vertical ? s : cross;
                 int sc = vertical ? cross : s;
                 Cell src = sheet.GetCell(sr, sc);
+                int srcStyle = src != null ? src.styleId : 0;
                 if (src != null && src.HasFormula) {
-                    // 公式引用平移（W6a FormulaShift，Office 填充口径）：逐目标格
-                    // 独立调用，位移 = 该目标格相对源格的 (dRow, dCol)——同一列
-                    // 向下填充每行位移不同。origin = 源公式格坐标（契约对称位，
-                    // A1 语义下平移只依赖位移量）。出界引用塌缩 #REF!（求值出
-                    // 错误值，W6c 口径）；null 出的失败形态按"原样复制"回落。
                     string shifted = FormulaShift.Shift(src.formula, sr, sc,
                         tr - sr, tc - sc);
                     if (shifted == null) {
@@ -618,6 +1297,10 @@ public class EditorDoc {
                         EditorDoc.SourceValue(sheet, sr, sc)));
                     emitted = emitted + (dstHadFormula ? 2 : 1);
                 }
+                if (srcStyle != dstStyle) {
+                    fill.Add(new SetCellStyleCommand(sheetId, RangeRef.Cell(tr, tc), srcStyle));
+                    emitted = emitted + 1;
+                }
             }
         }
         return touched;
@@ -636,6 +1319,830 @@ public class EditorDoc {
             return CellValue.Text(sheet.strings.Get(src.textId));
         }
         return CellValue.Blank();
+    }
+
+    // ---- Wave 5C：格式刷与多表成组批量编辑（单次撤销 + 重算合并）----
+
+    public bool ApplyStyleIdRange(int sheetId, RangeRef sel, int styleId) {
+        List<int> sids = new List<int>();
+        sids.Add(sheetId);
+        return this.ApplyStyleIdRangeSheets(sids, sel, styleId);
+    }
+
+    public bool ApplyStyleIdRangeSheets(List<int> sheetIds, RangeRef sel, int styleId) {
+        if (sheetIds == null || sheetIds.Count == 0) { return false; }
+        RangeRef r = sel.Normalized();
+        long total = (long)r.Area() * (long)sheetIds.Count;
+        if (total > (long)EditorDoc.STYLE_AREA_CAP) {
+            this.lastError = "style: 格式刷应用区域过大（上限 65536 格）";
+            return false;
+        }
+        CompositeCommand apply = new CompositeCommand("格式刷");
+        bool any = false;
+        for (int si = 0; si < sheetIds.Count; si = si + 1) {
+            int sid = sheetIds[si];
+            Sheet sh = this.wb.GetSheet(sid);
+            if (sh == null) { continue; }
+            if (sh.protection != null && sh.protection.enabled && !sh.protection.formatCells) {
+                this.lastError = "工作表受保护，禁止更改单元格格式";
+                return false;
+            }
+            apply.Add(new SetCellStyleCommand(sid, r, styleId));
+            any = true;
+        }
+        if (!any) { return false; }
+        return this.history.Execute(this.wb, apply);
+    }
+
+    public bool ApplyCellInputSheets(List<int> sheetIds, int row, int col, string text) {
+        if (sheetIds == null || sheetIds.Count <= 1) {
+            int sid0 = (sheetIds != null && sheetIds.Count == 1) ? sheetIds[0] : this.wb.activeSheetId;
+            return this.ApplyCellInput(sid0, row, col, text);
+        }
+        string t = text == null ? "" : text;
+        for (int si = 0; si < sheetIds.Count; si = si + 1) {
+            Sheet sh = this.wb.GetSheet(sheetIds[si]);
+            if (sh == null) { continue; }
+            if (sh.IsCellLocked(this.wb, row, col)) {
+                this.lastError = "工作表受保护，单元格已锁定，无法编辑";
+                return false;
+            }
+            DataValidationRule dv = sh.FindValidation(row, col);
+            if (dv != null) {
+                string dvErr = "";
+                if (!dv.ValidateInput(sh, t, out dvErr)) {
+                    this.lastError = dvErr;
+                    return false;
+                }
+            }
+        }
+        CompositeCommand grp = new CompositeCommand("成组输入");
+        bool droppedFormula = false;
+        List<int> touchedSids = new List<int>();
+        for (int si = 0; si < sheetIds.Count; si = si + 1) {
+            int sid = sheetIds[si];
+            Sheet sh = this.wb.GetSheet(sid);
+            if (sh == null) { continue; }
+            touchedSids.Add(sid);
+            Cell cell = sh.GetCell(row, col);
+            bool hadFormula = cell != null && cell.HasFormula;
+            if (t == "") {
+                if (hadFormula) {
+                    droppedFormula = true;
+                    grp.Add(new SetCellFormulaCommand(sid, row, col, null));
+                }
+                grp.Add(new SetCellValueCommand(sid, row, col, CellValue.Blank()));
+            } else if (GridMetrics.IsFormulaText(t)) {
+                droppedFormula = true;
+                grp.Add(new SetCellFormulaCommand(sid, row, col, t.Substring(1)));
+            } else {
+                CellValue v = GridMetrics.ParseInput(t);
+                grp.Add(new SetCellValueCommand(sid, row, col, v));
+                if (hadFormula) {
+                    droppedFormula = true;
+                    grp.Add(new SetCellFormulaCommand(sid, row, col, null));
+                }
+            }
+        }
+        if (touchedSids.Count == 0) { return false; }
+        if (!this.history.Execute(this.wb, grp)) { return false; }
+        if (droppedFormula) {
+            for (int si = 0; si < touchedSids.Count; si = si + 1) {
+                this.engine.UpdateCellFormula(touchedSids[si], row, col);
+            }
+        }
+        for (int si = 0; si < touchedSids.Count; si = si + 1) {
+            this.engine.MarkDirty(touchedSids[si], row, col);
+        }
+        this.engine.RecalculateDirty();
+        return true;
+    }
+
+    public bool ClearCellsSheets(List<int> sheetIds, RangeRef sel) {
+        return this.ClearCellsSheetsFiltered(sheetIds, sel, null);
+    }
+
+    public bool ClearCellsSheetsFiltered(List<int> sheetIds, RangeRef sel, SheetFilterState filter) {
+        if (sheetIds == null || sheetIds.Count <= 1) {
+            int sid0 = (sheetIds != null && sheetIds.Count == 1) ? sheetIds[0] : this.wb.activeSheetId;
+            return this.ClearCellsFiltered(sid0, sel, filter);
+        }
+        RangeRef range = sel.Normalized();
+        CompositeCommand clearAll = new CompositeCommand("成组清除内容");
+        List<long> dirtyPack = new List<long>();
+        List<int> dirtySids = new List<int>();
+        bool droppedFormula = false;
+        for (int si = 0; si < sheetIds.Count; si = si + 1) {
+            int sid = sheetIds[si];
+            Sheet sheet = this.wb.GetSheet(sid);
+            if (sheet == null) { continue; }
+            if (sheet.IsRangeHasLockedCell(this.wb, range)) {
+                this.lastError = "工作表受保护，无法清除已锁定单元格";
+                return false;
+            }
+            bool skipHidden = range.RowCount() > 1;
+            List<int> rowKeys = sheet.rows.Keys;
+            for (int i = 0; i < rowKeys.Count; i = i + 1) {
+                int r = rowKeys[i];
+                if (r < range.minRow || r > range.maxRow) { continue; }
+                if (skipHidden && si == 0 && filter != null && filter.IsRowHidden(r)) { continue; }
+                Row row = sheet.GetRow(r);
+                if (row == null) { continue; }
+                if (skipHidden && row.hidden) { continue; }
+                List<int> colKeys = row.cells.Keys;
+                for (int j = 0; j < colKeys.Count; j = j + 1) {
+                    int c = colKeys[j];
+                    if (c < range.minCol || c > range.maxCol) { continue; }
+                    Cell cell = sheet.GetCell(r, c);
+                    if (cell != null && cell.HasFormula) {
+                        droppedFormula = true;
+                        clearAll.Add(new SetCellFormulaCommand(sid, r, c, null));
+                    }
+                    clearAll.Add(new SetCellValueCommand(sid, r, c, CellValue.Blank()));
+                    dirtySids.Add(sid);
+                    dirtyPack.Add(StructuralOps.PackRC(r, c));
+                }
+            }
+        }
+        if (dirtyPack.Count == 0) { return true; }
+        if (!this.history.Execute(this.wb, clearAll)) { return false; }
+        if (droppedFormula) { this.engine.RebuildGraph(); }
+        for (int i = 0; i < dirtyPack.Count; i = i + 1) {
+            this.engine.MarkDirty(dirtySids[i],
+                StructuralOps.UnpackRow(dirtyPack[i]), StructuralOps.UnpackCol(dirtyPack[i]));
+        }
+        this.engine.RecalculateDirty();
+        return true;
+    }
+
+    public bool ApplyStyleSheets(List<int> sheetIds, RangeRef sel, StyleApplySpec spec) {
+        if (sheetIds == null || sheetIds.Count <= 1) {
+            int sid0 = (sheetIds != null && sheetIds.Count == 1) ? sheetIds[0] : this.wb.activeSheetId;
+            return this.ApplyStyle(sid0, sel, spec);
+        }
+        if (spec == null) { return false; }
+        RangeRef r = sel.Normalized();
+        if ((long)r.Area() * (long)sheetIds.Count > (long)EditorDoc.STYLE_AREA_CAP) {
+            this.lastError = "style: 成组选区过大，请缩小选区";
+            return false;
+        }
+        string code = spec.numberFormat;
+        if (code != null && (code == "" || code == "General")) { code = null; }
+        CompositeCommand apply = new CompositeCommand("成组应用格式");
+        for (int si = 0; si < sheetIds.Count; si = si + 1) {
+            int sid = sheetIds[si];
+            Sheet sheet = this.wb.GetSheet(sid);
+            if (sheet == null) { continue; }
+            if (sheet.protection != null && sheet.protection.enabled && !sheet.protection.formatCells) {
+                this.lastError = "工作表受保护，禁止更改单元格格式";
+                return false;
+            }
+            int runStartCol = -1;
+            int runEndCol = -1;
+            int runStyleId = -1;
+            for (int row = r.minRow; row <= r.maxRow; row = row + 1) {
+                for (int col = r.minCol; col <= r.maxCol; col = col + 1) {
+                    Cell cell = sheet.GetCell(row, col);
+                    int cellSid = cell != null ? cell.styleId : 0;
+                    CellStyle mod = this.wb.styles.Get(cellSid).Clone();
+                    if (spec.setNumberFormat) { mod.numberFormat = code; }
+                    if (spec.setAlign) { mod.horizontal = spec.align; }
+                    if (spec.setBold) { mod.bold = spec.bold; }
+                    if (spec.setItalic) { mod.italic = spec.italic; }
+                    if (spec.setUnderline) {
+                        mod.underline = spec.underline ? UnderlineStyle.Single : UnderlineStyle.None;
+                    }
+                    if (spec.setFill) {
+                        mod.fillColor = spec.fill;
+                        mod.fillPatternType = "";
+                        mod.fillFgColor = Argb.None();
+                        mod.fillGradient = false;
+                        mod.fillGradStart = Argb.None();
+                        mod.fillGradEnd = Argb.None();
+                        mod.fillGradAngle = 0.0;
+                    }
+                    if (spec.setWrapText) { mod.wrapText = spec.wrapText; }
+                    if (spec.setFontSize && spec.fontSize > 0.0) { mod.fontSize = spec.fontSize; }
+                    if (spec.setFontColor) { mod.fontColor = spec.fontColor; }
+                    if (spec.setBorders) { EditorDoc.ApplyBorderSpec(mod, spec, r, row, col); }
+                    if (spec.setProtection) {
+                        mod.locked = spec.locked;
+                        mod.hidden = spec.hidden;
+                    }
+                    int id = this.wb.styles.Intern(mod);
+                    if (runStyleId >= 0 && id == runStyleId && col == runEndCol + 1) {
+                        runEndCol = col;
+                        continue;
+                    }
+                    if (runStyleId >= 0) {
+                        apply.Add(new SetCellStyleCommand(sid,
+                            RangeRef.Rect(row, runStartCol, row, runEndCol), runStyleId));
+                    }
+                    runStartCol = col;
+                    runEndCol = col;
+                    runStyleId = id;
+                }
+                if (runStyleId >= 0) {
+                    apply.Add(new SetCellStyleCommand(sid,
+                        RangeRef.Rect(row, runStartCol, row, runEndCol), runStyleId));
+                    runStartCol = -1;
+                    runEndCol = -1;
+                    runStyleId = -1;
+                }
+            }
+        }
+        return this.history.Execute(this.wb, apply);
+    }
+
+    public bool SetCellComment(int sheetId, int row, int col, string author, string text) {
+        SetCellCommentCommand cmd = new SetCellCommentCommand(sheetId, row, col, author, text);
+        if (!this.history.Execute(this.wb, cmd)) {
+            this.lastError = cmd.message;
+            return false;
+        }
+        return true;
+    }
+
+    public bool SetCellHyperlink(int sheetId, int row, int col,
+        string target, string location, string tooltip, string display) {
+        Sheet sh = this.wb.GetSheet(sheetId);
+        if (sh == null) {
+            this.lastError = "工作表不存在";
+            return false;
+        }
+        string tgt = target != null ? target.Trim() : "";
+        string loc = location != null ? location.Trim() : "";
+        string disp = display != null ? display.Trim() : "";
+        CompositeCommand grp = new CompositeCommand((tgt != "" || loc != "") ? "设置超链接" : "取消超链接");
+        grp.Add(new SetHyperlinkCommand(sheetId, row, col, tgt, loc, tooltip, disp));
+        Cell existing = sh.GetCell(row, col);
+        if ((tgt != "" || loc != "") && disp != "") {
+            string curText = GridMetrics.CellDisplay(this.wb, sh, row, col);
+            if (existing == null || existing.kind == CellValueKind.Blank || curText != disp) {
+                if (existing != null && existing.HasFormula) {
+                    grp.Add(new SetCellFormulaCommand(sheetId, row, col, null));
+                }
+                grp.Add(new SetCellValueCommand(sheetId, row, col, CellValue.Text(disp)));
+            }
+        }
+        if (!this.history.Execute(this.wb, grp)) {
+            this.lastError = grp.message;
+            return false;
+        }
+        this.SyncAfterHistory();
+        return true;
+    }
+
+    public bool ApplyDefinedNames(List<DefinedName> nextNames, string label) {
+        ReplaceDefinedNamesCommand cmd = new ReplaceDefinedNamesCommand(this.wb.activeSheetId, label, nextNames);
+        if (!this.history.Execute(this.wb, cmd)) {
+            this.lastError = cmd.message;
+            return false;
+        }
+        this.SyncAfterHistory();
+        return true;
+    }
+
+    static void ApplyBorderSpec(CellStyle mod, StyleApplySpec spec, RangeRef r, int row, int col) {
+        Argb colRgb = new Argb(0xFF1E293B);
+        if (!spec.borderColor.IsNone()) { colRgb = spec.borderColor; }
+        string p = spec.borderPreset == null ? "" : spec.borderPreset;
+        if (p == "none") {
+            mod.borderLeft = BorderStyle.None;
+            mod.borderRight = BorderStyle.None;
+            mod.borderTop = BorderStyle.None;
+            mod.borderBottom = BorderStyle.None;
+            mod.borderLeftColor = Argb.None();
+            mod.borderRightColor = Argb.None();
+            mod.borderTopColor = Argb.None();
+            mod.borderBottomColor = Argb.None();
+            return;
+        }
+        if (p == "all") {
+            mod.borderLeft = BorderStyle.Thin;
+            mod.borderRight = BorderStyle.Thin;
+            mod.borderTop = BorderStyle.Thin;
+            mod.borderBottom = BorderStyle.Thin;
+            mod.borderLeftColor = colRgb;
+            mod.borderRightColor = colRgb;
+            mod.borderTopColor = colRgb;
+            mod.borderBottomColor = colRgb;
+            return;
+        }
+        if (p == "outside" || p == "outside_thick") {
+            BorderStyle bs = p == "outside_thick" ? BorderStyle.Medium : BorderStyle.Thin;
+            if (row == r.minRow) { mod.borderTop = bs; mod.borderTopColor = colRgb; }
+            if (row == r.maxRow) { mod.borderBottom = bs; mod.borderBottomColor = colRgb; }
+            if (col == r.minCol) { mod.borderLeft = bs; mod.borderLeftColor = colRgb; }
+            if (col == r.maxCol) { mod.borderRight = bs; mod.borderRightColor = colRgb; }
+            return;
+        }
+        if (p == "bottom" || p == "bottom_thick" || p == "bottom_double") {
+            if (row == r.maxRow) {
+                BorderStyle bs = BorderStyle.Thin;
+                if (p == "bottom_thick") { bs = BorderStyle.Medium; }
+                else if (p == "bottom_double") { bs = BorderStyle.Double; }
+                mod.borderBottom = bs;
+                mod.borderBottomColor = colRgb;
+            }
+            return;
+        }
+        if (p == "top_bottom") {
+            if (row == r.minRow) { mod.borderTop = BorderStyle.Thin; mod.borderTopColor = colRgb; }
+            if (row == r.maxRow) { mod.borderBottom = BorderStyle.Thin; mod.borderBottomColor = colRgb; }
+            return;
+        }
+        mod.borderLeft = spec.borderLeft;
+        mod.borderRight = spec.borderRight;
+        mod.borderTop = spec.borderTop;
+        mod.borderBottom = spec.borderBottom;
+        if (spec.borderLeft != BorderStyle.None) { mod.borderLeftColor = colRgb; } else { mod.borderLeftColor = Argb.None(); }
+        if (spec.borderRight != BorderStyle.None) { mod.borderRightColor = colRgb; } else { mod.borderRightColor = Argb.None(); }
+        if (spec.borderTop != BorderStyle.None) { mod.borderTopColor = colRgb; } else { mod.borderTopColor = Argb.None(); }
+        if (spec.borderBottom != BorderStyle.None) { mod.borderBottomColor = colRgb; } else { mod.borderBottomColor = Argb.None(); }
+    }
+}
+
+public class DuplicateSheetCommand : DocumentCommand {
+    int srcSheetId;
+    public int createdId;
+    Sheet dupSheet;
+    int dupIndex;
+    int savedActiveId;
+
+    public DuplicateSheetCommand(int srcSheetId) : base("复制工作表", srcSheetId) {
+        this.srcSheetId = srcSheetId;
+        this.createdId = 0 - 1;
+        this.dupSheet = null;
+        this.dupIndex = 0 - 1;
+        this.savedActiveId = 0 - 1;
+    }
+
+    public override bool Execute(Workbook doc) {
+        this.savedActiveId = doc.activeSheetId;
+        Sheet dst = doc.DuplicateSheet(this.srcSheetId, "");
+        if (dst == null) { return this.FailWith("duplicate failed"); }
+        this.createdId = dst.id;
+        this.sheetId = dst.id;
+        this.dupSheet = null;
+        this.succeeded = true;
+        return true;
+    }
+
+    public override bool Redo(Workbook doc) {
+        if (this.dupSheet != null) {
+            doc.ReinsertSheet(this.dupSheet, this.dupIndex);
+            this.dupSheet = null;
+            this.succeeded = true;
+            return true;
+        }
+        return this.Execute(doc);
+    }
+
+    public override void Undo(Workbook doc) {
+        if (this.createdId < 1 || doc.SheetCount <= 1) { return; }
+        int idx = doc.IndexOfSheet(this.createdId);
+        if (idx < 0) { return; }
+        this.dupIndex = idx;
+        this.dupSheet = doc.RemoveSheet(this.createdId);
+        doc.activeSheetId = this.savedActiveId;
+    }
+}
+
+public class MoveSheetCommand : DocumentCommand {
+    int toIndex;
+    int oldIndex;
+
+    public MoveSheetCommand(int sheetId, int toIndex) : base("移动工作表", sheetId) {
+        this.toIndex = toIndex;
+        this.oldIndex = 0 - 1;
+    }
+
+    public override bool Execute(Workbook doc) {
+        int cur = doc.IndexOfSheet(this.sheetId);
+        if (cur < 0) { return this.FailWith("sheet not found"); }
+        this.oldIndex = cur;
+        if (!doc.MoveSheet(this.sheetId, this.toIndex)) {
+            return this.FailWith("already at edge");
+        }
+        this.succeeded = true;
+        return true;
+    }
+
+    public override void Undo(Workbook doc) {
+        if (this.oldIndex >= 0) {
+            doc.MoveSheet(this.sheetId, this.oldIndex);
+        }
+    }
+}
+
+public class SetTabColorCommand : DocumentCommand {
+    int newArgb;
+    int oldArgb;
+    bool oldModified;
+
+    public SetTabColorCommand(int sheetId, int argb) : base("设置标签颜色", sheetId) {
+        this.newArgb = argb;
+        this.oldArgb = 0;
+        this.oldModified = false;
+    }
+
+    public override bool Execute(Workbook doc) {
+        Sheet s = doc.GetSheet(this.sheetId);
+        if (s == null) { return this.FailWith("sheet not found"); }
+        this.oldArgb = s.tabColorArgb;
+        this.oldModified = s.tabColorModified;
+        s.tabColorArgb = this.newArgb;
+        s.tabColorModified = true;
+        this.succeeded = true;
+        return true;
+    }
+
+    public override void Undo(Workbook doc) {
+        Sheet s = doc.GetSheet(this.sheetId);
+        if (s == null) { return; }
+        s.tabColorArgb = this.oldArgb;
+        s.tabColorModified = this.oldModified;
+    }
+}
+
+public class ReplaceCondFormatsCommand : DocumentCommand {
+    List<CondFormatRule> nextRules;
+    List<CondFormatRule> oldRules;
+    bool oldModified;
+
+    public ReplaceCondFormatsCommand(int sheetId, string label, List<CondFormatRule> nextRules)
+        : base(label, sheetId) {
+        this.nextRules = nextRules;
+        this.oldRules = null;
+        this.oldModified = false;
+    }
+
+    public override bool Execute(Workbook doc) {
+        Sheet s = doc.GetSheet(this.sheetId);
+        if (s == null) { return this.FailWith("sheet not found"); }
+        this.oldModified = s.condFormatsModified;
+        this.oldRules = new List<CondFormatRule>();
+        for (int i = 0; i < s.condFormats.Count; i = i + 1) {
+            this.oldRules.Add(s.condFormats[i].Clone());
+        }
+        s.condFormats.Clear();
+        if (this.nextRules != null) {
+            for (int i = 0; i < this.nextRules.Count; i = i + 1) {
+                s.condFormats.Add(this.nextRules[i].Clone());
+            }
+        }
+        s.condFormatsModified = true;
+        this.succeeded = true;
+        return true;
+    }
+
+    public override void Undo(Workbook doc) {
+        Sheet s = doc.GetSheet(this.sheetId);
+        if (s == null || this.oldRules == null) { return; }
+        s.condFormats.Clear();
+        for (int i = 0; i < this.oldRules.Count; i = i + 1) {
+            s.condFormats.Add(this.oldRules[i].Clone());
+        }
+        s.condFormatsModified = this.oldModified;
+    }
+}
+
+public class ReplaceValidationsCommand : DocumentCommand {
+    List<DataValidationRule> nextRules;
+    List<DataValidationRule> oldRules;
+    bool oldModified;
+
+    public ReplaceValidationsCommand(int sheetId, string label, List<DataValidationRule> nextRules)
+        : base(label, sheetId) {
+        this.nextRules = nextRules;
+        this.oldRules = null;
+        this.oldModified = false;
+    }
+
+    public override bool Execute(Workbook doc) {
+        Sheet s = doc.GetSheet(this.sheetId);
+        if (s == null) { return this.FailWith("sheet not found"); }
+        this.oldModified = s.validationsModified;
+        this.oldRules = new List<DataValidationRule>();
+        for (int i = 0; i < s.validations.Count; i = i + 1) {
+            this.oldRules.Add(s.validations[i].Clone());
+        }
+        s.validations.Clear();
+        if (this.nextRules != null) {
+            for (int i = 0; i < this.nextRules.Count; i = i + 1) {
+                s.validations.Add(this.nextRules[i].Clone());
+            }
+        }
+        s.validationsModified = true;
+        this.succeeded = true;
+        return true;
+    }
+
+    public override void Undo(Workbook doc) {
+        Sheet s = doc.GetSheet(this.sheetId);
+        if (s == null || this.oldRules == null) { return; }
+        s.validations.Clear();
+        for (int i = 0; i < this.oldRules.Count; i = i + 1) {
+            s.validations.Add(this.oldRules[i].Clone());
+        }
+        s.validationsModified = this.oldModified;
+    }
+}
+
+public class AddChartCommand : DocumentCommand {
+    SheetChart chart;
+    int addedIdx;
+    bool oldModified;
+
+    public AddChartCommand(int sheetId, SheetChart chart) : base("插入图表", sheetId) {
+        this.chart = chart != null ? chart.Clone() : null;
+        this.addedIdx = 0 - 1;
+        this.oldModified = false;
+    }
+
+    public override bool Execute(Workbook doc) {
+        Sheet s = doc.GetSheet(this.sheetId);
+        if (s == null || this.chart == null) { return this.FailWith("sheet or chart null"); }
+        this.oldModified = s.chartsModified;
+        s.charts.Add(this.chart.Clone());
+        this.addedIdx = s.charts.Count - 1;
+        s.chartsModified = true;
+        this.succeeded = true;
+        return true;
+    }
+
+    public override void Undo(Workbook doc) {
+        Sheet s = doc.GetSheet(this.sheetId);
+        if (s == null || this.addedIdx < 0 || this.addedIdx >= s.charts.Count) { return; }
+        s.charts.RemoveAt(this.addedIdx);
+        s.chartsModified = this.oldModified;
+    }
+}
+
+public class DeleteChartCommand : DocumentCommand {
+    int index;
+    SheetChart removed;
+    bool oldModified;
+
+    public DeleteChartCommand(int sheetId, int index) : base("删除图表", sheetId) {
+        this.index = index;
+        this.removed = null;
+        this.oldModified = false;
+    }
+
+    public override bool Execute(Workbook doc) {
+        Sheet s = doc.GetSheet(this.sheetId);
+        if (s == null || this.index < 0 || this.index >= s.charts.Count) {
+            return this.FailWith("chart index invalid");
+        }
+        this.oldModified = s.chartsModified;
+        this.removed = s.charts[this.index].Clone();
+        s.charts.RemoveAt(this.index);
+        s.chartsModified = true;
+        this.succeeded = true;
+        return true;
+    }
+
+    public override void Undo(Workbook doc) {
+        Sheet s = doc.GetSheet(this.sheetId);
+        if (s == null || this.removed == null) { return; }
+        int idx = this.index;
+        if (idx < 0) { idx = 0; }
+        if (idx > s.charts.Count) { idx = s.charts.Count; }
+        s.charts.Insert(idx, this.removed.Clone());
+        s.chartsModified = this.oldModified;
+    }
+}
+
+public class EditChartCommand : DocumentCommand {
+    int index;
+    string newTitle;
+    int newKind;
+    RangeRef newRange;
+    string oldTitle;
+    int oldKind;
+    RangeRef oldRange;
+    bool oldModified;
+
+    public EditChartCommand(int sheetId, int index, string title, int kind, RangeRef range)
+        : base("编辑图表", sheetId) {
+        this.index = index;
+        this.newTitle = title;
+        this.newKind = kind;
+        this.newRange = range;
+        this.oldTitle = "";
+        this.oldKind = 0;
+        this.oldRange = RangeRef.Cell(0, 0);
+        this.oldModified = false;
+    }
+
+    public override bool Execute(Workbook doc) {
+        Sheet s = doc.GetSheet(this.sheetId);
+        if (s == null || this.index < 0 || this.index >= s.charts.Count) {
+            return this.FailWith("chart index invalid");
+        }
+        SheetChart ch = s.charts[this.index];
+        this.oldTitle = ch.title;
+        this.oldKind = ch.chartKind;
+        this.oldRange = ch.dataRange;
+        this.oldModified = s.chartsModified;
+        ch.title = this.newTitle;
+        ch.chartKind = this.newKind;
+        ch.dataRange = this.newRange;
+        s.chartsModified = true;
+        this.succeeded = true;
+        return true;
+    }
+
+    public override void Undo(Workbook doc) {
+        Sheet s = doc.GetSheet(this.sheetId);
+        if (s == null || this.index < 0 || this.index >= s.charts.Count) { return; }
+        SheetChart ch = s.charts[this.index];
+        ch.title = this.oldTitle;
+        ch.chartKind = this.oldKind;
+        ch.dataRange = this.oldRange;
+        s.chartsModified = this.oldModified;
+    }
+}
+
+public class SetSheetPageSetupCommand : DocumentCommand {
+    int newOrient;
+    int newPaper;
+    double newTop;
+    double newBot;
+    double newLeft;
+    double newRight;
+    int newFit;
+    bool newRepeat;
+    bool applyPrintGrid;
+    bool newPrintGrid;
+    int oldOrient;
+    int oldPaper;
+    double oldTop;
+    double oldBot;
+    double oldLeft;
+    double oldRight;
+    int oldFit;
+    bool oldRepeat;
+    bool oldModified;
+    bool oldPrintGrid;
+    bool oldPrintOptModified;
+
+    public SetSheetPageSetupCommand(int sheetId, int orient, int paper,
+        double topIn, double botIn, double leftIn, double rightIn,
+        int fitToWidth, bool repeatHeader, string label) : base(label, sheetId) {
+        this.newOrient = orient;
+        this.newPaper = paper;
+        this.newTop = topIn;
+        this.newBot = botIn;
+        this.newLeft = leftIn;
+        this.newRight = rightIn;
+        this.newFit = fitToWidth;
+        this.newRepeat = repeatHeader;
+        this.applyPrintGrid = false;
+        this.newPrintGrid = false;
+        this.oldOrient = 1;
+        this.oldPaper = 9;
+        this.oldTop = 0.75;
+        this.oldBot = 0.75;
+        this.oldLeft = 0.70;
+        this.oldRight = 0.70;
+        this.oldFit = 0;
+        this.oldRepeat = false;
+        this.oldModified = false;
+        this.oldPrintGrid = false;
+        this.oldPrintOptModified = false;
+    }
+
+    public SetSheetPageSetupCommand(int sheetId, int orient, int paper,
+        double topIn, double botIn, double leftIn, double rightIn,
+        int fitToWidth, bool repeatHeader, bool printGridlines, string label) : base(label, sheetId) {
+        this.newOrient = orient;
+        this.newPaper = paper;
+        this.newTop = topIn;
+        this.newBot = botIn;
+        this.newLeft = leftIn;
+        this.newRight = rightIn;
+        this.newFit = fitToWidth;
+        this.newRepeat = repeatHeader;
+        this.applyPrintGrid = true;
+        this.newPrintGrid = printGridlines;
+        this.oldOrient = 1;
+        this.oldPaper = 9;
+        this.oldTop = 0.75;
+        this.oldBot = 0.75;
+        this.oldLeft = 0.70;
+        this.oldRight = 0.70;
+        this.oldFit = 0;
+        this.oldRepeat = false;
+        this.oldModified = false;
+        this.oldPrintGrid = false;
+        this.oldPrintOptModified = false;
+    }
+
+    public override bool Execute(Workbook doc) {
+        Sheet s = doc.GetSheet(this.sheetId);
+        if (s == null) { return this.FailWith("sheet not found"); }
+        this.oldOrient = s.pageOrientation;
+        this.oldPaper = s.pagePaperSize;
+        this.oldTop = s.marginTopIn;
+        this.oldBot = s.marginBottomIn;
+        this.oldLeft = s.marginLeftIn;
+        this.oldRight = s.marginRightIn;
+        this.oldFit = s.fitToWidth;
+        this.oldRepeat = s.repeatHeaderRows;
+        this.oldModified = s.pageSetupModified;
+        this.oldPrintGrid = s.printGridlines;
+        this.oldPrintOptModified = s.printOptionsModified;
+        s.pageOrientation = this.newOrient;
+        s.pagePaperSize = this.newPaper;
+        s.marginTopIn = this.newTop;
+        s.marginBottomIn = this.newBot;
+        s.marginLeftIn = this.newLeft;
+        s.marginRightIn = this.newRight;
+        s.fitToWidth = this.newFit;
+        s.repeatHeaderRows = this.newRepeat;
+        s.pageSetupModified = true;
+        if (this.applyPrintGrid) {
+            s.printGridlines = this.newPrintGrid;
+            s.printOptionsModified = true;
+        }
+        this.succeeded = true;
+        return true;
+    }
+
+    public override void Undo(Workbook doc) {
+        Sheet s = doc.GetSheet(this.sheetId);
+        if (s == null) { return; }
+        s.pageOrientation = this.oldOrient;
+        s.pagePaperSize = this.oldPaper;
+        s.marginTopIn = this.oldTop;
+        s.marginBottomIn = this.oldBot;
+        s.marginLeftIn = this.oldLeft;
+        s.marginRightIn = this.oldRight;
+        s.fitToWidth = this.oldFit;
+        s.repeatHeaderRows = this.oldRepeat;
+        s.pageSetupModified = this.oldModified;
+        if (this.applyPrintGrid) {
+            s.printGridlines = this.oldPrintGrid;
+            s.printOptionsModified = this.oldPrintOptModified;
+        }
+    }
+}
+
+public class SetSheetPrintGridlinesCommand : DocumentCommand {
+    bool nextPrint;
+    bool oldPrint;
+    bool oldOptMod;
+
+    public SetSheetPrintGridlinesCommand(int sheetId, bool nextPrintGridlines) : base("打印网格线", sheetId) {
+        this.nextPrint = nextPrintGridlines;
+        this.oldPrint = false;
+        this.oldOptMod = false;
+    }
+
+    public override bool Execute(Workbook doc) {
+        Sheet s = doc.GetSheet(this.sheetId);
+        if (s == null) { return this.FailWith("sheet not found"); }
+        this.oldPrint = s.printGridlines;
+        this.oldOptMod = s.printOptionsModified;
+        s.printGridlines = this.nextPrint;
+        s.printOptionsModified = true;
+        this.succeeded = true;
+        return true;
+    }
+
+    public override void Undo(Workbook doc) {
+        Sheet s = doc.GetSheet(this.sheetId);
+        if (s == null) { return; }
+        s.printGridlines = this.oldPrint;
+        s.printOptionsModified = this.oldOptMod;
+    }
+}
+
+public class ToggleGridlinesCommand : DocumentCommand {
+    bool nextShow;
+    bool oldShow;
+
+    public ToggleGridlinesCommand(int sheetId, bool nextShow) : base("切换网格线", sheetId) {
+        this.nextShow = nextShow;
+        this.oldShow = true;
+    }
+
+    public override bool Execute(Workbook doc) {
+        Sheet s = doc.GetSheet(this.sheetId);
+        if (s == null) { return this.FailWith("sheet not found"); }
+        this.oldShow = s.showGridlines;
+        s.showGridlines = this.nextShow;
+        this.succeeded = true;
+        return true;
+    }
+
+    public override void Undo(Workbook doc) {
+        Sheet s = doc.GetSheet(this.sheetId);
+        if (s == null) { return; }
+        s.showGridlines = this.oldShow;
     }
 }
 
@@ -656,7 +2163,25 @@ public class StyleApplySpec {
     public bool setAlign;
     public bool setBold;
     public bool setItalic;
+    public bool setUnderline;
+    public bool underline;
+    public bool setWrapText;
+    public bool wrapText;
+    public bool setFontSize;
+    public double fontSize;
+    public bool setFontColor;
+    public Argb fontColor;
     public Argb fill;
+    public bool setBorders;
+    public string borderPreset;
+    public BorderStyle borderLeft;
+    public BorderStyle borderRight;
+    public BorderStyle borderTop;
+    public BorderStyle borderBottom;
+    public Argb borderColor;
+    public bool setProtection;
+    public bool locked;
+    public bool hidden;
 
     public StyleApplySpec() {
         this.numberFormat = null;
@@ -668,7 +2193,258 @@ public class StyleApplySpec {
         this.setAlign = true;
         this.setBold = true;
         this.setItalic = true;
+        this.setUnderline = false;
+        this.underline = false;
+        this.setWrapText = false;
+        this.wrapText = false;
+        this.setFontSize = false;
+        this.fontSize = 0.0;
+        this.setFontColor = false;
+        this.fontColor = Argb.None();
         this.fill = Argb.None();
+        this.setBorders = false;
+        this.borderPreset = "";
+        this.borderLeft = BorderStyle.None;
+        this.borderRight = BorderStyle.None;
+        this.borderTop = BorderStyle.None;
+        this.borderBottom = BorderStyle.None;
+        this.borderColor = Argb.None();
+        this.setProtection = false;
+        this.locked = true;
+        this.hidden = false;
+    }
+}
+
+public class PivotCellSnap {
+    public int row;
+    public int col;
+    public CellValue val;
+    public int styleId;
+    public string formula;
+
+    public PivotCellSnap(int row, int col, CellValue val, int styleId, string formula) {
+        this.row = row;
+        this.col = col;
+        this.val = val;
+        this.styleId = styleId;
+        this.formula = formula;
+    }
+
+    public static void CaptureRect(Sheet s, RangeRef rr, Dictionary<long, bool> seen, List<PivotCellSnap> outSnaps) {
+        if (s == null || seen == null || outSnaps == null) { return; }
+        RangeRef nr = rr.Normalized();
+        for (int r = nr.minRow; r <= nr.maxRow; r = r + 1) {
+            for (int c = nr.minCol; c <= nr.maxCol; c = c + 1) {
+                if (r < 0 || r >= Sheet.MaxRows || c < 0 || c >= Sheet.MaxCols) { continue; }
+                long key = ((long)r << 20) | (long)c;
+                if (seen.ContainsKey(key)) { continue; }
+                seen.Add(key, true);
+                Cell existing = s.GetCell(r, c);
+                if (existing == null) {
+                    outSnaps.Add(new PivotCellSnap(r, c, CellValue.Blank(), 0, null));
+                } else {
+                    outSnaps.Add(new PivotCellSnap(r, c, s.GetCellValue(r, c), existing.styleId, existing.formula));
+                }
+            }
+        }
+    }
+
+    public static void RestoreAll(Sheet s, List<PivotCellSnap> snaps) {
+        if (s == null || snaps == null) { return; }
+        for (int i = 0; i < snaps.Count; i = i + 1) {
+            PivotCellSnap sn = snaps[i];
+            s.SetFormulaCore(sn.row, sn.col, sn.formula);
+            s.SetCellValue(sn.row, sn.col, sn.val);
+            s.SetCellStyleCore(sn.row, sn.col, sn.styleId);
+        }
+    }
+}
+
+public class ApplyPivotTableCommand : DocumentCommand {
+    int editIdx;
+    PivotTableDef nextPt;
+    bool createNewSheet;
+    string newSheetName;
+    int createdSheetId;
+    public int finalSheetId;
+    public RangeRef resultLocation;
+    List<PivotTableDef> oldPivots;
+    bool oldModified;
+    List<PivotCellSnap> snaps;
+
+    public ApplyPivotTableCommand(int targetSheetId, int editIdx, PivotTableDef nextPt,
+        bool createNewSheet, string newSheetName)
+        : base(editIdx >= 0 ? "更新数据透视表" : "插入数据透视表", targetSheetId) {
+        this.editIdx = editIdx;
+        this.nextPt = nextPt != null ? nextPt.Clone() : null;
+        this.createNewSheet = createNewSheet;
+        this.newSheetName = newSheetName != null ? newSheetName : "";
+        this.createdSheetId = 0 - 1;
+        this.finalSheetId = targetSheetId;
+        this.resultLocation = RangeRef.Cell(0, 0);
+        this.oldPivots = null;
+        this.oldModified = false;
+        this.snaps = new List<PivotCellSnap>();
+    }
+
+    public override bool Execute(Workbook doc) {
+        if (doc == null || this.nextPt == null) { return this.FailWith("透视表参数无效"); }
+        PivotTableDef ptWork = this.nextPt.Clone();
+        string compErr = "";
+        PivotGridResult res = PivotEngine.Compute(doc, ptWork, out compErr);
+        if (compErr != "") { return this.FailWith(compErr); }
+
+        Sheet target = null;
+        if (this.createNewSheet) {
+            string sName = this.newSheetName;
+            if (sName == "") {
+                int n = 1;
+                while (true) {
+                    string cand = "透视表" + n.ToString();
+                    if (doc.GetSheetByName(cand) == null) {
+                        sName = cand;
+                        break;
+                    }
+                    n = n + 1;
+                }
+                this.newSheetName = sName;
+            }
+            if (this.createdSheetId > 0) {
+                target = doc.AddSheetWithId(this.createdSheetId, sName);
+            } else {
+                target = doc.AddSheet(sName);
+                if (target != null) { this.createdSheetId = target.id; }
+            }
+            if (target == null) { return this.FailWith("新建透视表工作表失败"); }
+            this.finalSheetId = target.id;
+            this.sheetId = target.id;
+            ptWork.locationRef = RangeRef.Cell(0, 0);
+        } else {
+            target = doc.GetSheet(this.sheetId);
+            if (target == null) { return this.FailWith("目标工作表不存在"); }
+            this.finalSheetId = target.id;
+        }
+
+        this.oldModified = target.pivotTablesModified;
+        this.oldPivots = new List<PivotTableDef>();
+        if (target.pivotTables != null) {
+            for (int i = 0; i < target.pivotTables.Count; i = i + 1) {
+                this.oldPivots.Add(target.pivotTables[i].Clone());
+            }
+        }
+
+        RangeRef anchor = ptWork.locationRef.Normalized();
+        int ar = anchor.minRow >= 0 ? anchor.minRow : 0;
+        int ac = anchor.minCol >= 0 ? anchor.minCol : 0;
+        RangeRef newRect = RangeRef.Rect(ar, ac,
+            ar + (res.rowCount > 0 ? res.rowCount - 1 : 0),
+            ac + (res.colCount > 0 ? res.colCount - 1 : 0));
+
+        this.snaps = new List<PivotCellSnap>();
+        if (!this.createNewSheet) {
+            Dictionary<long, bool> seen = new Dictionary<long, bool>();
+            if (this.editIdx >= 0 && target.pivotTables != null && this.editIdx < target.pivotTables.Count) {
+                RangeRef oldRect = target.pivotTables[this.editIdx].locationRef.Normalized();
+                PivotCellSnap.CaptureRect(target, oldRect, seen, this.snaps);
+                for (int r = oldRect.minRow; r <= oldRect.maxRow; r = r + 1) {
+                    for (int c = oldRect.minCol; c <= oldRect.maxCol; c = c + 1) {
+                        target.SetFormulaCore(r, c, null);
+                        target.SetCellValue(r, c, CellValue.Blank());
+                        target.SetCellStyleCore(r, c, 0);
+                    }
+                }
+            }
+            PivotCellSnap.CaptureRect(target, newRect, seen, this.snaps);
+        }
+
+        ptWork.locationRef = RangeRef.Cell(ar, ac);
+        PivotEngine.MaterializeToSheet(doc, target, ptWork, res, false);
+
+        if (this.editIdx >= 0 && this.editIdx < target.pivotTables.Count) {
+            target.pivotTables[this.editIdx] = ptWork.Clone();
+        } else {
+            if (ptWork.cacheId <= 0) { ptWork.cacheId = doc.NextPivotCacheId(); }
+            if (ptWork.name == "") { ptWork.name = doc.NextPivotTableName(); }
+            target.pivotTables.Add(ptWork.Clone());
+        }
+        target.pivotTablesModified = true;
+        this.resultLocation = ptWork.locationRef;
+        this.affected = ptWork.locationRef;
+        this.succeeded = true;
+        return true;
+    }
+
+    public override void Undo(Workbook doc) {
+        if (doc == null) { return; }
+        if (this.createNewSheet && this.createdSheetId > 0) {
+            doc.RemoveSheet(this.createdSheetId);
+            return;
+        }
+        Sheet target = doc.GetSheet(this.finalSheetId);
+        if (target == null) { return; }
+        target.pivotTables.Clear();
+        if (this.oldPivots != null) {
+            for (int i = 0; i < this.oldPivots.Count; i = i + 1) {
+                target.pivotTables.Add(this.oldPivots[i].Clone());
+            }
+        }
+        target.pivotTablesModified = this.oldModified;
+        PivotCellSnap.RestoreAll(target, this.snaps);
+    }
+}
+
+public class DeletePivotTableCommand : DocumentCommand {
+    int index;
+    List<PivotTableDef> oldPivots;
+    bool oldModified;
+    List<PivotCellSnap> snaps;
+
+    public DeletePivotTableCommand(int sheetId, int index) : base("删除数据透视表", sheetId) {
+        this.index = index;
+        this.oldPivots = null;
+        this.oldModified = false;
+        this.snaps = new List<PivotCellSnap>();
+    }
+
+    public override bool Execute(Workbook doc) {
+        Sheet s = doc.GetSheet(this.sheetId);
+        if (s == null || s.pivotTables == null || this.index < 0 || this.index >= s.pivotTables.Count) {
+            return this.FailWith("透视表索引无效");
+        }
+        this.oldModified = s.pivotTablesModified;
+        this.oldPivots = new List<PivotTableDef>();
+        for (int i = 0; i < s.pivotTables.Count; i = i + 1) {
+            this.oldPivots.Add(s.pivotTables[i].Clone());
+        }
+        RangeRef loc = s.pivotTables[this.index].locationRef.Normalized();
+        this.snaps = new List<PivotCellSnap>();
+        Dictionary<long, bool> seen = new Dictionary<long, bool>();
+        PivotCellSnap.CaptureRect(s, loc, seen, this.snaps);
+        for (int r = loc.minRow; r <= loc.maxRow; r = r + 1) {
+            for (int c = loc.minCol; c <= loc.maxCol; c = c + 1) {
+                s.SetFormulaCore(r, c, null);
+                s.SetCellValue(r, c, CellValue.Blank());
+                s.SetCellStyleCore(r, c, 0);
+            }
+        }
+        s.pivotTables.RemoveAt(this.index);
+        s.pivotTablesModified = true;
+        this.affected = loc;
+        this.succeeded = true;
+        return true;
+    }
+
+    public override void Undo(Workbook doc) {
+        Sheet s = doc.GetSheet(this.sheetId);
+        if (s == null) { return; }
+        s.pivotTables.Clear();
+        if (this.oldPivots != null) {
+            for (int i = 0; i < this.oldPivots.Count; i = i + 1) {
+                s.pivotTables.Add(this.oldPivots[i].Clone());
+            }
+        }
+        s.pivotTablesModified = this.oldModified;
+        PivotCellSnap.RestoreAll(s, this.snaps);
     }
 }
 

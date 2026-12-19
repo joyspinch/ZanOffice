@@ -1,8 +1,10 @@
 # AGENTS.md — Zan Office 项目约定
 
-完整开发计划见 [PLAN.md](PLAN.md)，任务台账见 [TASKS.md](TASKS.md)。
+完整开发计划见 [PLAN.md](PLAN.md)，任务台账见 [TASKS.md](TASKS.md)。桌面 AI 助手的配置、数据范围和验证方法见 [AI.md](AI.md)。
 
-## 构建命令（唯一正确形态，工作目录 = 仓库根 D:\project\office）
+## 构建命令（工作目录 = 仓库根 D:\project\office）
+
+Windows 桌面整包使用 `python -I tools/build_windows.py`，默认以 `--publish` + `--auto-stdlib` 按需加载产出零外部 DLL 的单文件 `build/ZanOffice.exe`（`--dev` 可切换 `-O0` 快速增量迭代，`--oz` 启用 `-Oz` 极致体积优化）。可通过 `--sdk` 和 `--output` 指定 SDK 与产物位置，使用 `--verify-sdk` 按 `tools/windows-sdk.lock.json` 检查已验收的 SDK 输入。以下通用命令用于单独构建 CLI 和探针。
 
 ```
 D:/project/zan-lang/build/zanc.exe <全部.zan源文件...> --auto-stdlib -o build/<名字>.exe
@@ -19,11 +21,34 @@ D:/project/zan-lang/build/zanc.exe <全部.zan源文件...> --auto-stdlib -o bui
   （`find packages/... 探针.zan`），CLI 单独枚举含 tools/ 全源。
 - 编译器版本 zanc v0.2.22；诊断读 `diagnostics[]`（file/line/column），从第一条修起。
 
+## Windows SDK 验收与复现
+
+`tools/windows-sdk.lock.json` 的 `revision` 指向 `zan-lang` 上游源码提交。`inputs` 分别校验 37 个包（含 `zan.pkg`、源码、Zan.Gui.Charts 主题及 win-x64 驱动）、标准库、运行时源码 `src/runtime`、加速源码 `src/accel`、皮肤、图标、本机编译器、链接器及 MinGW 库，共 45 组输入。构建和门禁都显式指定 `ZAN_RUNTIME_SRC` 和 `ZAN_ACCEL_SRC`，导出目录须包含这两组源码。严格构建和门禁运行时忽略环境中的 `ZAN_RUNTIME_OBJ` 和 `ZAN_RUNTIME_EXTRA_OBJS`。文本按 LF 比较，二进制按原始字节比较。`--verify-sdk` 直接检查传入的源码目录，发现改动即退出。开发构建仍可使用工作区。
+
+从 `1776964862` 起，`zan-lang` 主仓通过 `tools/sdk_packages/zan.lock` 锁定独立包。Office 的导出和审计读取**目标提交**中的包锁。优先复制内容摘要匹配的本机安装目录，否则从同级 `../zan-packages-split/<仓库名>` 的 Git 对象库提取锁定提交。按 `zan-pm` 的 `zan-pkg-tree-v1` 格式再次校验整包 SHA-256 后才计算 Office 的 45 组输入。若本机缺包，在干净的 SDK 检出中运行 `python -I -B scripts/restore_sdk_packages.py`，或取得独立仓中锁定的提交。审计本身不联网，不更改包工作区。旧版单仓提交仍使用主仓 `packages/` 快照。
+
+共享 SDK 正在开发时，可从本地 Git 对象库导出锁定版本到一个新目录。下面的命令在 Office 根目录执行，`--compiler` 应指向原 SDK 的 `build/zanc.exe`。编译器、`ld.lld.exe` 和 `mingw/lib` 下的 `.a`、`.o` 文件须与验收指纹匹配。仅复制编译器会缺少链接依赖。
+
+```powershell
+python -I tools/build_windows.py --export-sdk build/sdk-release
+python -I tools/run_gates.py --sdk build/sdk-release --compiler ../zan-lang/build/zanc.exe
+python -I tools/build_windows.py --sdk build/sdk-release --compiler ../zan-lang/build/zanc.exe --verify-sdk --check-only
+python -I tools/build_windows.py --sdk build/sdk-release --compiler ../zan-lang/build/zanc.exe --verify-sdk
+```
+
+对照上游时，先执行 `git -C ../zan-lang fetch origin main`，再运行 `python -I tools/build_windows.py --audit-upstream origin/main`。命令只读取本地 Git 对象和工作区，输出 JSON，不刷新锁。`lock_to_upstream` 列出验收锁到上游提交的输入变化，`upstream_to_head` 列出本地提交差异，`head_to_worktree` 列出工作区差异。`local_toolchain_changes` 单列本机编译器、链接器和库的变化，`compiler_matches_lock` 只反映编译器本身。`upstream_contains_locked_commit` 为 false 时请核对两边的提交历史，判断是否有需要保留的修复。默认审计只报告差异，严格构建仍使用 `--verify-sdk`。
+
+要让自动验收在上游缺少锁定提交或任一输入变化时失败，可使用 `python -I tools/build_windows.py --audit-upstream origin/main --require-aligned`。命令保留 JSON 报告，`aligned` 为 false 时退出码为 1。`locked_only_commits` 和 `upstream_only_commits` 分别统计两边独有的提交。前者大于零时先检查原锁独有的修复，必要时将其连同测试同步上游。上游已包含锁定提交且 45 组输入全部一致时，其他包的更新或本机工作区差异不会阻塞上游验收。
+
+若 `locked_commit_available` 为 false，当前 Git 对象库找不到旧锁提交。此时提交包含关系和独有提交数为 null，仍逐组比较指纹，严格审计失败。先尝试获取旧对象。历史无法恢复时，用通过旧锁验证的源码快照和候选快照复核差异，再走候选验收流程。
+
+升级时先将需保留的行为和回归用例同步到 `zan-lang`。执行 `git -C ../zan-lang fetch origin main`，再运行 `python -I tools/build_windows.py --candidate origin/main --export-sdk build/sdk-next`。候选锁只写入导出目录。用 `build/sdk-next` 运行上述门禁。验收前可执行 `python -I tools/build_windows.py --sdk build/sdk-next --compiler ../zan-lang/build/zanc.exe --verify-sdk --sdk-lock build/sdk-next/windows-sdk.lock.json --output build/ZanOffice-candidate.exe`，按候选锁严格构建并联调。此命令不修改仓库验收锁。门禁、桌面联调、提交与编译器核对通过后，再将同一份候选 `windows-sdk.lock.json` 替换到 `tools/`，按默认锁复核。锁规则测试命令为 `python -I tests/test_windows_sdk.py`。
+
 ## 目录
 
 | 路径 | 内容 |
 |---|---|
-| `packages/<Name>/src/…` | 引擎与格式包（每包一个 README，公开 API 见包内 docs/API.md） |
+| `packages/<Name>/src/…` | 桌面 UI 交互包（`Zan.Office.UI`、`Zan.Bitable.UI`、`Zan.Workflow.UI`）；11 个纯 headless 引擎包已上移至 `../zan-lang/packages/`（`Zan.Office.Core/Format/Pdf/Collab/Collab.Net/Workflow`、`Zan.Xlsx/Docx/Pptx/TextLayout`、`Zan.Bitable.Core`） |
 | `app/` | 应用外壳（可执行） |
 | `tools/` | 命令行工具与基准库 diff 工具 |
 | `tests/fixtures` | 测试语料与固定样本 |

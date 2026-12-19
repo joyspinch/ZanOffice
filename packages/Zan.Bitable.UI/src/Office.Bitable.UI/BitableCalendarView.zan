@@ -1,0 +1,322 @@
+using System;
+using Zan.Office.Core;
+using Zan.Bitable.Core;
+using Office.UI;
+using Zan.Gui;
+using Zan.Gui.Backend;
+
+namespace Office.Bitable.UI;
+
+public class CalendarEventHit {
+    public string recordId;
+    public int x;
+    public int y;
+    public int w;
+    public int h;
+}
+
+// 多维表格日历视图：按日期字段自动排布月历日程，支持月份切换、今日高亮、点击打开记录抽屉。
+public class BitableCalendarView {
+    public int year;
+    public int month;
+    public bool monthInitialized;
+    public string lastTableId;
+    public string lastDateFieldId;
+    public List<CalendarEventHit> eventHits;
+    public int prevBtnX; public int prevBtnY; public int prevBtnW; public int prevBtnH;
+    public int nextBtnX; public int nextBtnY; public int nextBtnW; public int nextBtnH;
+    public int todayBtnX; public int todayBtnY; public int todayBtnW; public int todayBtnH;
+    public int fieldBtnX; public int fieldBtnY; public int fieldBtnW; public int fieldBtnH;
+    // Wave 32B：月历桶缓存（按 BitableQueryResult 引用 + 年月 + 日期字段，消除每帧全表日期解析）。
+    weak BitableQueryResult cachedQr;
+    string cachedBucketTableId;
+    string cachedBucketFieldId;
+    int cachedBucketYear;
+    int cachedBucketMonth;
+    List<List<int>> cachedDayBuckets;
+    public CollabUiState collab;
+
+    public BitableCalendarView() {
+        DateTime now = DateTime.LocalNow();
+        this.year = now.Year();
+        this.month = now.Month();
+        this.monthInitialized = false;
+        this.lastTableId = "";
+        this.lastDateFieldId = "";
+        this.eventHits = new List<CalendarEventHit>();
+        this.cachedQr = null;
+        this.cachedBucketTableId = "";
+        this.cachedBucketFieldId = "";
+        this.cachedBucketYear = 0;
+        this.cachedBucketMonth = 0;
+        this.cachedDayBuckets = null;
+        this.collab = null;
+    }
+
+    bool IsFieldHiddenForUser(BitableTable tbl, BitableView view, FieldDef f) {
+        if (f == null || f.hidden) { return true; }
+        if (view != null && view.IsFieldHidden(f.id)) { return true; }
+        if (this.collab != null && tbl != null && this.collab.IsBitableFieldHidden(tbl.id, f.id)) { return true; }
+        return false;
+    }
+
+    public FieldDef ResolveDateField(BitableTable tbl, BitableView view) {
+        if (tbl == null) { return null; }
+        if (view != null && view.dateFieldId != "") {
+            FieldDef df = tbl.GetField(view.dateFieldId);
+            if (df != null && !this.IsFieldHiddenForUser(tbl, view, df)
+                && (df.kind == FieldKind.Date || df.kind == FieldKind.CreatedTime || df.kind == FieldKind.ModifiedTime)) {
+                return df;
+            }
+        }
+        for (int i = 0; i < tbl.fields.Count; i = i + 1) {
+            if (!this.IsFieldHiddenForUser(tbl, view, tbl.fields[i]) && tbl.fields[i].kind == FieldKind.Date) { return tbl.fields[i]; }
+        }
+        for (int i = 0; i < tbl.fields.Count; i = i + 1) {
+            if (!this.IsFieldHiddenForUser(tbl, view, tbl.fields[i])
+                && (tbl.fields[i].kind == FieldKind.CreatedTime || tbl.fields[i].kind == FieldKind.ModifiedTime)) {
+                return tbl.fields[i];
+            }
+        }
+        return null;
+    }
+
+    public void PrevMonth() {
+        this.month = this.month - 1;
+        if (this.month < 1) { this.month = 12; this.year = this.year - 1; }
+        this.monthInitialized = true;
+    }
+
+    public void NextMonth() {
+        this.month = this.month + 1;
+        if (this.month > 12) { this.month = 1; this.year = this.year + 1; }
+        this.monthInitialized = true;
+    }
+
+    public void JumpToday() {
+        DateTime now = DateTime.LocalNow();
+        this.year = now.Year();
+        this.month = now.Month();
+        this.monthInitialized = true;
+    }
+
+    public void CycleDateField(BitableTable tbl, BitableView view) {
+        if (tbl == null || view == null) { return; }
+        List<FieldDef> dfs = new List<FieldDef>();
+        for (int i = 0; i < tbl.fields.Count; i = i + 1) {
+            if (this.IsFieldHiddenForUser(tbl, view, tbl.fields[i])) { continue; }
+            FieldKind k = tbl.fields[i].kind;
+            if (k == FieldKind.Date || k == FieldKind.CreatedTime || k == FieldKind.ModifiedTime) {
+                dfs.Add(tbl.fields[i]);
+            }
+        }
+        if (dfs.Count <= 1) { return; }
+        int cur = 0;
+        for (int i = 0; i < dfs.Count; i = i + 1) {
+            if (dfs[i].id == view.dateFieldId) { cur = i; break; }
+        }
+        view.dateFieldId = dfs[(cur + 1) % dfs.Count].id;
+        this.monthInitialized = false;
+    }
+
+    public void Paint(App app, BitableTable tbl, BitableView view, BitableQueryResult qr, int x, int y, int w, int h) {
+        Canvas c = app.canvas;
+        Theme t = app.theme;
+        bool dark = UiTheme.IsDark(t.bgPrimary);
+        int accent = UiTheme.AccentInkOf(UiTheme.AppBitable, dark);
+        int font = app.Scale(13);
+        int fTitle = app.Scale(15);
+        int fSm = app.Scale(11);
+        if (font < 10) { font = 10; }
+        if (fSm < 9) { fSm = 9; }
+
+        this.eventHits.Clear();
+        c.FillRect(x, y, w, h, t.bgPrimary);
+        if (tbl == null || qr == null) { return; }
+
+        FieldDef dateField = this.ResolveDateField(tbl, view);
+        string curDfId = dateField != null ? dateField.id : "";
+        if (tbl.id != this.lastTableId || curDfId != this.lastDateFieldId) {
+            this.lastTableId = tbl.id;
+            this.lastDateFieldId = curDfId;
+            this.monthInitialized = false;
+        }
+        if (!this.monthInitialized && dateField != null) {
+            for (int i = 0; i < qr.recordIndices.Count; i = i + 1) {
+                BitableRecord rec = tbl.records[qr.recordIndices[i]];
+                CellData cd = rec.GetCell(dateField.id);
+                int ry = 0; int rm = 0; int rd = 0;
+                if (cd != null && BitableUtil.TryParseYmd(cd.DisplayText(dateField), out ry, out rm, out rd)) {
+                    this.year = ry;
+                    this.month = rm;
+                    this.monthInitialized = true;
+                    break;
+                }
+            }
+            this.monthInitialized = true;
+        }
+
+        // 1. 顶部月历导航条
+        int navH = app.Scale(42);
+        c.FillRect(x, y, w, navH, t.bgSecondary);
+        c.DrawLine(x, y + navH - 1, x + w, y + navH - 1, t.divider, 1);
+
+        int pad = app.Scale(14);
+        int btnH = app.Scale(26);
+        int btnY = y + (navH - btnH) / 2;
+        this.prevBtnX = x + pad; this.prevBtnY = btnY; this.prevBtnW = app.Scale(28); this.prevBtnH = btnH;
+        this.nextBtnX = this.prevBtnX + this.prevBtnW + app.Scale(4); this.nextBtnY = btnY; this.nextBtnW = app.Scale(28); this.nextBtnH = btnH;
+        this.todayBtnX = this.nextBtnX + this.nextBtnW + app.Scale(8); this.todayBtnY = btnY; this.todayBtnW = app.Scale(52); this.todayBtnH = btnH;
+
+        c.SurfaceRoundRect(this.prevBtnX, btnY, this.prevBtnW, btnH, app.Scale(4), t.bgPrimary, t.borderSecondary, 1);
+        c.DrawGlyphIn("chevron-left", this.prevBtnX, btnY, this.prevBtnW, btnH, app.Scale(13), t.textPrimary);
+        c.SurfaceRoundRect(this.nextBtnX, btnY, this.nextBtnW, btnH, app.Scale(4), t.bgPrimary, t.borderSecondary, 1);
+        c.DrawGlyphIn("chevron-right", this.nextBtnX, btnY, this.nextBtnW, btnH, app.Scale(13), t.textPrimary);
+        c.SurfaceRoundRect(this.todayBtnX, btnY, this.todayBtnW, btnH, app.Scale(4), t.bgPrimary, t.borderSecondary, 1);
+        c.DrawTextCentered(this.todayBtnX, btnY, this.todayBtnW, btnH, "今天", accent, fSm);
+
+        string ymTitle = this.year.ToString() + " 年 " + this.month.ToString() + " 月";
+        c.DrawText(this.todayBtnX + this.todayBtnW + app.Scale(14), Canvas.CenterTextY(y, navH, fTitle), ymTitle, t.textPrimary, fTitle);
+
+        string dfLabel = "日期列: " + (dateField != null ? dateField.name : "无日期字段");
+        this.fieldBtnW = Canvas.MeasureText(dfLabel, fSm) + app.Scale(20);
+        this.fieldBtnX = x + w - pad - this.fieldBtnW;
+        this.fieldBtnY = btnY;
+        this.fieldBtnH = btnH;
+        c.SurfaceRoundRect(this.fieldBtnX, btnY, this.fieldBtnW, btnH, app.Scale(4), t.bgPrimary, t.borderSecondary, 1);
+        c.DrawTextCentered(this.fieldBtnX, btnY, this.fieldBtnW, btnH, dfLabel, t.textSecondary, fSm);
+
+        if (dateField == null) {
+            c.DrawTextCentered(x, y + navH, w, h - navH, "当前数据表没有日期字段，请先添加「日期」列以启用日历视图", t.textSecondary, font);
+            return;
+        }
+
+        // 2. 星期表头（一..日）
+        int weekH = app.Scale(28);
+        int gridTop = y + navH + weekH;
+        int gridH = h - navH - weekH;
+        if (gridH < 60) { return; }
+        int colW = w / 7;
+        string[] weekNames = new string[] { "周一", "周二", "周三", "周四", "周五", "周六", "周日" };
+        c.FillRect(x, y + navH, w, weekH, t.bgSecondary);
+        c.DrawLine(x, gridTop - 1, x + w, gridTop - 1, t.divider, 1);
+        for (int col = 0; col < 7; col = col + 1) {
+            int cx = x + col * colW;
+            int cw = (col == 6) ? (x + w - cx) : colW;
+            c.DrawTextCentered(cx, y + navH, cw, weekH, weekNames[col], col >= 5 ? accent : t.textSecondary, fSm);
+        }
+
+        // 3. 收集本月每日记录（1..31，按 queryResult/年月/日期字段缓存）
+        if (this.cachedDayBuckets == null || this.cachedQr != qr
+            || this.cachedBucketTableId != tbl.id || this.cachedBucketFieldId != dateField.id
+            || this.cachedBucketYear != this.year || this.cachedBucketMonth != this.month) {
+            List<List<int>> fresh = new List<List<int>>();
+            for (int d = 0; d <= 31; d = d + 1) { fresh.Add(new List<int>()); }
+            for (int i = 0; i < qr.recordIndices.Count; i = i + 1) {
+                int recIdx = qr.recordIndices[i];
+                BitableRecord rec = tbl.records[recIdx];
+                CellData cd = rec.GetCell(dateField.id);
+                int ry = 0; int rm = 0; int rd = 0;
+                if (cd != null && BitableUtil.TryParseYmd(cd.DisplayText(dateField), out ry, out rm, out rd)) {
+                    if (ry == this.year && rm == this.month && rd >= 1 && rd <= 31) {
+                        fresh[rd].Add(recIdx);
+                    }
+                }
+            }
+            this.cachedDayBuckets = fresh;
+            this.cachedQr = qr;
+            this.cachedBucketTableId = tbl.id;
+            this.cachedBucketFieldId = dateField.id;
+            this.cachedBucketYear = this.year;
+            this.cachedBucketMonth = this.month;
+        }
+        List<List<int>> dayBuckets = this.cachedDayBuckets;
+
+        // 计算本月 1 号对应的周一偏移（0=周一..6=周日）
+        DateTime firstDay = DateTime.FromDate(this.year, this.month, 1);
+        int dow = firstDay.DayOfWeek(); // 0=Sun, 1=Mon..6=Sat
+        int leadBlank = dow == 0 ? 6 : (dow - 1);
+        int daysInMon = DateTime.DaysInMonth(this.year, this.month);
+        int totalCells = leadBlank + daysInMon;
+        int rows = (totalCells + 6) / 7;
+        if (rows < 5) { rows = 5; }
+        int cellH = gridH / rows;
+
+        DateTime today = DateTime.LocalNow();
+        FieldDef colorField = null;
+        FieldDef titleField = null;
+        for (int fi = 0; fi < tbl.fields.Count; fi = fi + 1) {
+            FieldDef ff = tbl.fields[fi];
+            if (this.IsFieldHiddenForUser(tbl, view, ff)) { continue; }
+            if (titleField == null) { titleField = ff; }
+            if (colorField == null && ff.kind == FieldKind.SingleSelect) { colorField = ff; }
+        }
+
+        c.PushClip(x, gridTop, w, gridH);
+        for (int row = 0; row < rows; row = row + 1) {
+            int ry = gridTop + row * cellH;
+            int rh = (row == rows - 1) ? (gridTop + gridH - ry) : cellH;
+            for (int col = 0; col < 7; col = col + 1) {
+                int cx = x + col * colW;
+                int cw = (col == 6) ? (x + w - cx) : colW;
+                int dayNum = row * 7 + col - leadBlank + 1;
+                bool inMonth = dayNum >= 1 && dayNum <= daysInMon;
+                int cellBg = inMonth ? (col >= 5 ? t.bgSecondary : t.bgPrimary) : t.bgTertiary;
+                c.FillRect(cx, ry, cw, rh, cellBg);
+                c.DrawRect(cx, ry, cw, rh, t.divider, 1);
+                if (!inMonth) { continue; }
+
+                bool isToday = (this.year == today.Year() && this.month == today.Month() && dayNum == today.Day());
+                int dSz = app.Scale(20);
+                if (isToday) {
+                    c.FillRoundRect(cx + app.Scale(6), ry + app.Scale(4), dSz, dSz, dSz / 2, accent);
+                    c.DrawTextCentered(cx + app.Scale(6), ry + app.Scale(4), dSz, dSz, dayNum.ToString(), 0xFFFFFFFF, fSm);
+                } else {
+                    c.DrawText(cx + app.Scale(8), ry + app.Scale(6), dayNum.ToString(), t.textSecondary, fSm);
+                }
+
+                List<int> bucket = dayBuckets[dayNum];
+                int pillH = app.Scale(20);
+                int pillGap = app.Scale(3);
+                int py = ry + app.Scale(26);
+                int maxPills = (rh - app.Scale(30)) / (pillH + pillGap);
+                if (maxPills < 1) { maxPills = 1; }
+                for (int bi = 0; bi < bucket.Count; bi = bi + 1) {
+                    if (bi >= maxPills - 1 && bucket.Count > maxPills) {
+                        c.DrawText(cx + app.Scale(8), py + app.Scale(2), "+" + (bucket.Count - bi).ToString() + " 更多", t.textSecondary, fSm);
+                        break;
+                    }
+                    BitableRecord rec = tbl.records[bucket[bi]];
+                    int pCol = accent;
+                    if (colorField != null) {
+                        CellData ccd = rec.GetCell(colorField.id);
+                        if (ccd != null && ccd.hasValue) {
+                            SelectOption opt = colorField.FindOption(ccd.DisplayText(colorField));
+                            if (opt != null) { pCol = opt.color.value; }
+                        }
+                    }
+                    string title = rec.id;
+                    if (titleField != null) {
+                        CellData td = rec.GetCell(titleField.id);
+                        if (td != null && td.hasValue && td.DisplayText(titleField) != "") {
+                            title = td.DisplayText(titleField);
+                        }
+                    }
+                    int px = cx + app.Scale(5);
+                    int pw = cw - app.Scale(10);
+                    c.FillRoundRect(px, py, pw, pillH, app.Scale(4), BitableGridView.MixPillBg(pCol, dark));
+                    c.FillRect(px, py + app.Scale(2), app.Scale(3), pillH - app.Scale(4), pCol);
+                    string el = UiText.Ellipsize(title, pw - app.Scale(10), fSm);
+                    c.DrawText(px + app.Scale(7), Canvas.CenterTextY(py, pillH, fSm), el, dark ? 0xFFF8FAFC : t.textPrimary, fSm);
+
+                    CalendarEventHit hit = new CalendarEventHit();
+                    hit.recordId = rec.id;
+                    hit.x = px; hit.y = py; hit.w = pw; hit.h = pillH;
+                    this.eventHits.Add(hit);
+                    py = py + pillH + pillGap;
+                }
+            }
+        }
+        c.PopClip();
+    }
+}

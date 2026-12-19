@@ -1,0 +1,267 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using Zan.Json;
+using System.Text;
+using Zan.Office.Core;
+using Zan.Bitable.Core;
+using Zan.Docx;
+using Zan.Office.Pdf;
+using Zan.Office.Workflow;
+using Zan.Xlsx;
+using Zan.Workflow;
+using Office.Bitable.UI;
+
+class WorkflowGateProgram {
+    static int fails;
+    static string capturedWebhookBody;
+    static string capturedWebhookUrl;
+
+    static void Assert(string name, bool cond) {
+        if (!cond) {
+            fails = fails + 1;
+            Console.WriteLine("FAIL: " + name);
+        }
+    }
+
+    static bool MockWebhook(string method, string url, string body, string headers, string[] statusOut) {
+        WorkflowGateProgram.capturedWebhookUrl = url;
+        WorkflowGateProgram.capturedWebhookBody = body;
+        statusOut[0] = "HTTP 200 MOCK";
+        return true;
+    }
+
+    static JsonValue MakeNode(string kind, string id, double x, double y, Dictionary<string, string> overrides) {
+        OfficeNodeDef def = OfficeWorkflowPresets.FindNodeDef(kind);
+        if (def == null) { return JsonValue.NewObject(); }
+        return def.ToNodeJsonValue(id, x, y, overrides);
+    }
+
+    static void Main() {
+        fails = 0;
+        capturedWebhookBody = "";
+        capturedWebhookUrl = "";
+
+        string tmpDir = "build/gates/wf_tmp";
+        if (!Directory.Exists(tmpDir)) { Directory.CreateDirectory(tmpDir); }
+
+        // 1. 节点目录与预置 JSON 合法性
+        List<OfficeNodeDef> catalog = OfficeWorkflowPresets.BuildCatalog();
+        Assert("catalog has 11 office nodes", catalog.Count == 11);
+        JsonValue p1 = JsonValue.Parse(OfficeWorkflowPresets.CreateXlsxToPdfReportJson());
+        JsonValue p2 = JsonValue.Parse(OfficeWorkflowPresets.CreateBitableSyncJson());
+        JsonValue p3 = JsonValue.Parse(OfficeWorkflowPresets.CreateDocxBatchContractJson());
+        Assert("preset 1 valid v1", p1 != null && p1.Int("version", 0) == 1);
+        Assert("preset 2 valid v1", p2 != null && p2.Int("version", 0) == 1);
+        Assert("preset 3 valid v1", p3 != null && p3.Int("version", 0) == 1);
+
+        // 2. 构造测试 XLSX -> Filter -> DOCX -> PDF 真实端到端流水线
+        string srcXlsx = tmpDir + "/sales.xlsx";
+        string outDocx = tmpDir + "/sales_report.docx";
+        string outPdf = tmpDir + "/sales_report.pdf";
+        Workbook wb = new Workbook();
+        Sheet sh = wb.SheetCount > 0 ? wb.SheetAt(0) : wb.AddSheet("销售");
+        Assert("sheet created", sh != null);
+        if (sh != null) {
+            wb.RenameSheet(sh.id, "销售");
+            sh.SetCellValue(0, 0, CellValue.Text("客户"));
+            sh.SetCellValue(0, 1, CellValue.Text("状态"));
+            sh.SetCellValue(0, 2, CellValue.Text("金额"));
+            sh.SetCellValue(1, 0, CellValue.Text("星辰科技"));
+            sh.SetCellValue(1, 1, CellValue.Text("已完成"));
+            sh.SetCellValue(1, 2, CellValue.Number(128000.0));
+            sh.SetCellValue(2, 0, CellValue.Text("海蓝制造"));
+            sh.SetCellValue(2, 1, CellValue.Text("进行中"));
+            sh.SetCellValue(2, 2, CellValue.Number(52000.0));
+            sh.SetCellValue(3, 0, CellValue.Text("云帆传媒"));
+            sh.SetCellValue(3, 1, CellValue.Text("已完成"));
+            sh.SetCellValue(3, 2, CellValue.Number(95000.0));
+        }
+        XlsxWriter xw = new XlsxWriter();
+        byte[] xlsxBytes = xw.Save(wb);
+        Assert("seed xlsx saved", xlsxBytes != null && xlsxBytes.Length > 0);
+        File.WriteAllBytes(srcXlsx, xlsxBytes);
+
+        JsonValue wf1 = JsonValue.NewObject();
+        wf1.PutInt("version", 1);
+        wf1.PutStr("name", "GatePipe1");
+        JsonValue nArr = JsonValue.NewArray();
+        Dictionary<string, string> m1 = new Dictionary<string, string>();
+        m1["path"] = srcXlsx;
+        nArr.Append(WorkflowGateProgram.MakeNode("office_read_xlsx", "n1", 0.0, 0.0, m1));
+        Dictionary<string, string> m2 = new Dictionary<string, string>();
+        m2["field"] = "状态";
+        m2["op"] = "eq";
+        m2["value"] = "已完成";
+        nArr.Append(WorkflowGateProgram.MakeNode("office_filter_rows", "n2", 300.0, 0.0, m2));
+        Dictionary<string, string> m3 = new Dictionary<string, string>();
+        m3["templateText"] = "重点客户：{{客户}}\n命中数：{{count}}\n明细：\n{{input}}";
+        m3["outPath"] = outDocx;
+        nArr.Append(WorkflowGateProgram.MakeNode("office_docx_template", "n3", 600.0, 0.0, m3));
+        Dictionary<string, string> m4 = new Dictionary<string, string>();
+        m4["outPath"] = outPdf;
+        nArr.Append(WorkflowGateProgram.MakeNode("office_export_pdf", "n4", 900.0, 0.0, m4));
+        wf1.Put("nodes", nArr);
+
+        JsonValue eArr = JsonValue.NewArray();
+        JsonValue e1 = JsonValue.NewObject(); e1.PutStr("id", "e1"); e1.PutStr("fromNode", "n1"); e1.PutStr("fromPort", "rows"); e1.PutStr("toNode", "n2"); e1.PutStr("toPort", "rows"); eArr.Append(e1);
+        JsonValue e2 = JsonValue.NewObject(); e2.PutStr("id", "e2"); e2.PutStr("fromNode", "n2"); e2.PutStr("fromPort", "rows"); e2.PutStr("toNode", "n3"); e2.PutStr("toPort", "data"); eArr.Append(e2);
+        JsonValue e3 = JsonValue.NewObject(); e3.PutStr("id", "e3"); e3.PutStr("fromNode", "n2"); e3.PutStr("fromPort", "text"); e3.PutStr("toNode", "n3"); e3.PutStr("toPort", "text"); eArr.Append(e3);
+        JsonValue e4 = JsonValue.NewObject(); e4.PutStr("id", "e4"); e4.PutStr("fromNode", "n3"); e4.PutStr("fromPort", "path"); e4.PutStr("toNode", "n4"); e4.PutStr("toPort", "path"); eArr.Append(e4);
+        wf1.Put("edges", eArr);
+
+        WorkflowRunner runner = OfficeWorkflowEngine.CreateRunner();
+        List<WorkflowRunEvent> ev1 = runner.RunJson(wf1.ToJson(), null);
+        int done1 = 0;
+        int err1 = 0;
+        for (int i = 0; i < ev1.Count; i = i + 1) {
+            if (ev1[i].EventType == "node_done") { done1 = done1 + 1; }
+            if (ev1[i].EventType == "node_error") { err1 = err1 + 1; Console.WriteLine("ERR: " + ev1[i].Error); }
+        }
+        Assert("pipe1 4 nodes done", done1 == 4 && err1 == 0);
+        Assert("pipe1 docx exists", File.Exists(outDocx));
+        Assert("pipe1 pdf exists", File.Exists(outPdf));
+
+        DocxReader dr = new DocxReader();
+        DocDocument outDoc = dr.Load(File.ReadAllBytes(outDocx));
+        Assert("pipe1 docx readable", outDoc != null && outDoc.blocks.Count >= 3);
+        string firstPara = "";
+        if (outDoc != null && outDoc.blocks.Count > 0 && outDoc.blocks[0].kind == DocBlockKind.Paragraph) {
+            DocParagraph dp = (DocParagraph)outDoc.blocks[0];
+            for (int r = 0; r < dp.runs.Count; r = r + 1) { firstPara = firstPara + dp.runs[r].text; }
+        }
+        Assert("pipe1 docx template substituted", firstPara.IndexOf("星辰科技") >= 0);
+
+        byte[] pdfBytes = File.ReadAllBytes(outPdf);
+        Assert("pipe1 pdf header valid", pdfBytes.Length > 100 && pdfBytes[0] == 37 && pdfBytes[1] == 80 && pdfBytes[2] == 68 && pdfBytes[3] == 70);
+
+        // 再次运行验证缓存命中
+        List<WorkflowRunEvent> evCache = runner.RunJson(wf1.ToJson(), null);
+        int cachedCount = 0;
+        for (int i = 0; i < evCache.Count; i = i + 1) {
+            if (evCache[i].EventType == "node_cached") { cachedCount = cachedCount + 1; }
+        }
+        Assert("pipe1 second run hits 4 caches", cachedCount == 4);
+
+        // 3. CSV -> Bitable Append -> Bitable Read -> Write XLSX -> TextTemplate -> Mock Webhook
+        string srcCsv = tmpDir + "/orders.csv";
+        string outZbit = tmpDir + "/orders.zbit";
+        string outXlsx2 = tmpDir + "/orders_out.xlsx";
+        if (File.Exists(outZbit)) { File.Delete(outZbit); }
+        File.WriteAllText(srcCsv, "名称,预算\n智能体项目,80000\n办公协同,120000\n");
+
+        OfficeWorkflowEngine.customWebhookSender = WorkflowGateProgram.MockWebhook;
+        JsonValue wf2 = JsonValue.NewObject();
+        wf2.PutInt("version", 1);
+        wf2.PutStr("name", "GatePipe2");
+        JsonValue n2Arr = JsonValue.NewArray();
+        Dictionary<string, string> c1 = new Dictionary<string, string>(); c1["path"] = srcCsv;
+        n2Arr.Append(WorkflowGateProgram.MakeNode("office_read_csv", "c1", 0.0, 0.0, c1));
+        Dictionary<string, string> c2 = new Dictionary<string, string>(); c2["path"] = outZbit; c2["table"] = "订单库";
+        n2Arr.Append(WorkflowGateProgram.MakeNode("office_bitable_append", "c2", 260.0, 0.0, c2));
+        Dictionary<string, string> c3 = new Dictionary<string, string>(); c3["path"] = outZbit; c3["table"] = "订单库";
+        n2Arr.Append(WorkflowGateProgram.MakeNode("office_bitable_read", "c3", 520.0, 0.0, c3));
+        Dictionary<string, string> c4 = new Dictionary<string, string>(); c4["outPath"] = outXlsx2; c4["sheet"] = "同步结果";
+        n2Arr.Append(WorkflowGateProgram.MakeNode("office_write_xlsx", "c4", 780.0, 0.0, c4));
+        Dictionary<string, string> c5 = new Dictionary<string, string>(); c5["template"] = "已同步 {{count}} 条订单，首单：{{名称}}";
+        n2Arr.Append(WorkflowGateProgram.MakeNode("office_text_template", "c5", 780.0, 180.0, c5));
+        Dictionary<string, string> c6 = new Dictionary<string, string>(); c6["url"] = "https://mock.local/notify";
+        n2Arr.Append(WorkflowGateProgram.MakeNode("office_webhook", "c6", 1040.0, 180.0, c6));
+        wf2.Put("nodes", n2Arr);
+
+        JsonValue e2Arr = JsonValue.NewArray();
+        JsonValue ce1 = JsonValue.NewObject(); ce1.PutStr("id", "ce1"); ce1.PutStr("fromNode", "c1"); ce1.PutStr("fromPort", "rows"); ce1.PutStr("toNode", "c2"); ce1.PutStr("toPort", "rows"); e2Arr.Append(ce1);
+        JsonValue ce2 = JsonValue.NewObject(); ce2.PutStr("id", "ce2"); ce2.PutStr("fromNode", "c2"); ce2.PutStr("fromPort", "path"); ce2.PutStr("toNode", "c3"); ce2.PutStr("toPort", "path"); e2Arr.Append(ce2);
+        JsonValue ce3 = JsonValue.NewObject(); ce3.PutStr("id", "ce3"); ce3.PutStr("fromNode", "c3"); ce3.PutStr("fromPort", "rows"); ce3.PutStr("toNode", "c4"); ce3.PutStr("toPort", "rows"); e2Arr.Append(ce3);
+        JsonValue ce4 = JsonValue.NewObject(); ce4.PutStr("id", "ce4"); ce4.PutStr("fromNode", "c3"); ce4.PutStr("fromPort", "rows"); ce4.PutStr("toNode", "c5"); ce4.PutStr("toPort", "data"); e2Arr.Append(ce4);
+        JsonValue ce5 = JsonValue.NewObject(); ce5.PutStr("id", "ce5"); ce5.PutStr("fromNode", "c5"); ce5.PutStr("fromPort", "text"); ce5.PutStr("toNode", "c6"); ce5.PutStr("toPort", "payload"); e2Arr.Append(ce5);
+        wf2.Put("edges", e2Arr);
+
+        WorkflowRunner runner2 = OfficeWorkflowEngine.CreateRunner();
+        List<WorkflowRunEvent> ev2 = runner2.RunJson(wf2.ToJson(), null);
+        int done2 = 0;
+        int err2 = 0;
+        for (int i = 0; i < ev2.Count; i = i + 1) {
+            if (ev2[i].EventType == "node_done") { done2 = done2 + 1; }
+            if (ev2[i].EventType == "node_error") { err2 = err2 + 1; Console.WriteLine("ERR2: " + ev2[i].Error); }
+        }
+        Assert("pipe2 6 nodes done", done2 == 6 && err2 == 0);
+        Assert("pipe2 zbit exists", File.Exists(outZbit));
+        Assert("pipe2 xlsx exists", File.Exists(outXlsx2));
+        Assert("pipe2 webhook received rendered payload",
+            WorkflowGateProgram.capturedWebhookUrl == "https://mock.local/notify"
+            && WorkflowGateProgram.capturedWebhookBody.IndexOf("已同步 2 条订单") >= 0
+            && WorkflowGateProgram.capturedWebhookBody.IndexOf("智能体项目") >= 0);
+        OfficeWorkflowEngine.customWebhookSender = null;
+
+        // 4. Bitable 自动化画布双向同步 + 表关系 ER 图生成 + 试跑
+        BitableBase demo = BitableCodec.CreateDefaultDemo();
+        BitableTable t0 = demo.ActiveTable();
+        Assert("demo has active table", t0 != null && t0.fields.Count > 0);
+        if (t0 != null && t0.fields.Count > 0) {
+            AutomationRule r1 = demo.AddAutomationRule("高优任务写日志", t0.id);
+            r1.triggerKind = AutomationTriggerKind.OnRecordCreated;
+            r1.condFieldId = t0.fields[0].id;
+            r1.condOp = FilterOp.IsNotEmpty;
+            r1.actionKind = AutomationActionKind.AppendLog;
+            r1.actionValue = "新增任务：{{title}}";
+        }
+
+        string autoJson = BitableWorkflowBridge.BuildAutomationGraphJson(demo);
+        JsonValue autoDoc = JsonValue.Parse(autoJson);
+        Assert("bitable automation graph has nodes", autoDoc != null && autoDoc.Get("nodes").Count() >= 3);
+        Assert("bitable automation graph has groups", autoDoc != null && autoDoc.Get("groups").Count() >= 1);
+
+        // 反向同步验证
+        int upd = 0;
+        int add = 0;
+        bool synced = BitableWorkflowBridge.SyncAutomationGraphToBase(autoJson, demo, out upd, out add);
+        Assert("bitable automation sync ok", synced && upd >= 1);
+
+        // 自动化试跑验证
+        WorkflowRunner btRunner = BitableWorkflowBridge.CreateAutomationRunner(demo);
+        List<WorkflowRunEvent> btEv = btRunner.RunJson(autoJson, null);
+        int btErr = 0;
+        int btDone = 0;
+        for (int i = 0; i < btEv.Count; i = i + 1) {
+            if (btEv[i].EventType == "node_done") { btDone = btDone + 1; }
+            if (btEv[i].EventType == "node_error") { btErr = btErr + 1; }
+        }
+        Assert("bitable automation runner executes cleanly", btDone >= 3 && btErr == 0);
+
+        if (t0 != null) {
+            AutomationRule hook = demo.AddAutomationRule("试跑跳过外发", t0.id);
+            hook.enabled = true;
+            hook.actionKind = AutomationActionKind.HttpWebhook;
+            string trialJson = BitableWorkflowBridge.BuildAutomationGraphJson(demo);
+            string beforeTrial = BitableCodec.ToJson(demo);
+            int skipped = 0;
+            BitableBase trial = BitableAutomationPreview.Snapshot(demo, trialJson, out skipped);
+            Assert("dry run isolates webhook", trial != null && skipped >= 1 && !trial.automations[trial.automations.Count - 1].enabled && hook.enabled);
+            if (trial != null) { BitableWorkflowBridge.CreateAutomationRunner(trial).RunJson(trialJson, null); }
+            JsonValue invalid = JsonValue.Parse(trialJson);
+            invalid.Get("edges").Append(invalid.Get("edges").At(0));
+            Assert("reject fork", BitableAutomationPreview.Validate(invalid.ToJson()) != "");
+            invalid.Put("edges", JsonValue.NewArray());
+            Assert("reject disconnected rules", BitableAutomationPreview.Snapshot(demo, invalid.ToJson(), out skipped) == null);
+            Assert("dry run leaves source intact", beforeTrial == BitableCodec.ToJson(demo));
+        }
+
+        // 表关系 ER 图生成验证（增加项目里程碑表与双向关联）
+        BitableTable tProj = demo.CreateStarterTable("项目立项表");
+        if (t0 != null && tProj != null) {
+            demo.CreateBidirectionalRelation(t0, "所属项目", tProj, "关联任务", false);
+        }
+        string schemaJson = BitableWorkflowBridge.BuildSchemaGraphJson(demo);
+        JsonValue schemaDoc = JsonValue.Parse(schemaJson);
+        Assert("bitable schema graph has table nodes", schemaDoc != null && schemaDoc.Get("nodes").Count() == demo.tables.Count);
+        Assert("bitable schema graph has relation edges", schemaDoc != null && schemaDoc.Get("edges").Count() >= 2);
+
+        if (fails == 0) {
+            Console.WriteLine("PASS workflow_gate");
+        } else {
+            Console.WriteLine("FAIL workflow_gate fails=" + Convert.ToString(fails));
+            Environment.Exit(1);
+        }
+    }
+}

@@ -1,25 +1,27 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
-using Office;
-using Office.Docx;
-using Office.Formula;
-using Office.Pdf;
-using Office.Pptx;
-using Office.Xlsx;
+using Zan.Office.Core;
+using Zan.Bitable.Core;
+using Zan.Docx;
+using Zan.Xlsx.Formula;
+using Zan.Office.Pdf;
+using Zan.Pptx;
+using Zan.Xlsx;
 
 /*
- * office2pdf — Office (.xlsx / .docx / .pptx) → PDF 命令行转换器（纯 headless，零 Gui 依赖）。
+ * office2pdf — Office (.xlsx / .docx / .pptx / .zbit) → PDF 命令行转换器（纯 headless，零 Gui 依赖）。
  *
  * 用法：
- *   office2pdf <输入文件> [输出.pdf] [--calc]
+ *   office2pdf <输入文件> [输出.pdf] [--calc] [--sheet <index>] [--landscape]
  * 选项：
- *   --calc       读取 .xlsx 后全量重算公式再导出
- * 退出码：0 成功；1 读取/解析/导出失败；3 参数错误或不支持的扩展名。
+ *   --calc           读取 .xlsx 后全量重算公式再导出
+ *   --sheet <index>  仅导出第 index 张工作表（0-based，适用 .xlsx/.zbit）
+ *   --landscape      强制横向页面（.docx/.pptx 纵向页宽高互换；表格默认即横向）
+ * 退出码：0 成功；1 参数/读取/解析/导出失败。
  */
 
 public class Program {
-    static int exitCode = 0;
-
     static string DefaultOutPath(string inputPath) {
         int slash1 = inputPath.LastIndexOf("/");
         int slash2 = inputPath.LastIndexOf("\\");
@@ -40,6 +42,42 @@ public class Program {
         return path.Substring(dot).ToLower();
     }
 
+    static bool TryParseNonNegInt(string s, out int val) {
+        val = 0;
+        if (s == null || s.Length == 0) { return false; }
+        int acc = 0;
+        for (int i = 0; i < s.Length; i = i + 1) {
+            int ch = (int)s[i];
+            if (ch < 48 || ch > 57) { return false; }
+            int d = ch - 48;
+            if (acc > (2147483647 - d) / 10) { return false; }
+            acc = acc * 10 + d;
+        }
+        val = acc;
+        return true;
+    }
+
+    static bool KeepOnlySheet(Workbook wb, int sheetIndex, out string err) {
+        err = "";
+        if (wb == null) { err = "工作簿为空"; return false; }
+        if (sheetIndex < 0) { return true; }
+        if (sheetIndex >= wb.SheetCount) {
+            err = "--sheet 越界: " + sheetIndex.ToString() + "（共 " + wb.SheetCount.ToString() + " 张表）";
+            return false;
+        }
+        List<int> dropIds = new List<int>();
+        for (int i = 0; i < wb.SheetCount; i = i + 1) {
+            if (i != sheetIndex) {
+                Sheet s = wb.SheetAt(i);
+                if (s != null) { dropIds.Add(s.id); }
+            }
+        }
+        for (int i = 0; i < dropIds.Count; i = i + 1) {
+            wb.RemoveSheet(dropIds[i]);
+        }
+        return true;
+    }
+
     static int FinishExport(PdfExportResult res, string outPath) {
         if (res == null) {
             Console.ErrorWriteLine("错误: 导出返回空结果");
@@ -56,51 +94,164 @@ public class Program {
         return 0;
     }
 
-    static void Main(string[] args) {
+    static int Main(string[] args) {
         string inPath = "";
         string outPath = "";
         bool calc = false;
+        bool landscape = false;
+        bool includeNotes = false;
+        int sheetIndex = 0 - 1;
         for (int i = 0; i < args.Length; i = i + 1) {
             string a = args[i];
             if (a == "--help" || a == "-h") {
-                Console.WriteLine("用法: office2pdf <文件.(xlsx|docx|pptx)> [输出.pdf] [--calc]");
-                Environment.Exit(0);
+                Console.WriteLine("用法: office2pdf <文件.(xlsx|docx|pptx|zbit)> [输出.pdf] [--calc] [--sheet <index>] [--landscape] [--notes]");
+                return 0;
             }
             if (a == "--calc") { calc = true; continue; }
+            if (a == "--landscape") { landscape = true; continue; }
+            if (a == "--notes") { includeNotes = true; continue; }
             if (a == "--check-leaks") { continue; }
+            if (a == "--sheet") {
+                if (i + 1 >= args.Length) {
+                    Console.ErrorWriteLine("错误: --sheet 缺少下标参数");
+                    return 1;
+                }
+                i = i + 1;
+                if (!Program.TryParseNonNegInt(args[i], out sheetIndex)) {
+                    Console.ErrorWriteLine("错误: --sheet 参数无效: " + args[i]);
+                    return 1;
+                }
+                continue;
+            }
+            if (a.StartsWith("--sheet=")) {
+                string val = a.Substring(8);
+                if (!Program.TryParseNonNegInt(val, out sheetIndex)) {
+                    Console.ErrorWriteLine("错误: --sheet 参数无效: " + val);
+                    return 1;
+                }
+                continue;
+            }
             if (a.StartsWith("-")) {
                 Console.ErrorWriteLine("未知选项: " + a);
-                Environment.Exit(3);
+                return 1;
             }
             if (inPath.Length == 0) { inPath = a; continue; }
             if (outPath.Length == 0) { outPath = a; continue; }
             Console.ErrorWriteLine("多余参数: " + a);
-            Environment.Exit(3);
+            return 1;
         }
         if (inPath.Length == 0) {
-            Console.WriteLine("用法: office2pdf <文件.(xlsx|docx|pptx)> [输出.pdf] [--calc]");
-            Environment.Exit(3);
+            Console.WriteLine("用法: office2pdf <文件.(xlsx|docx|pptx|zbit)> [输出.pdf] [--calc] [--sheet <index>] [--landscape]");
+            return 1;
         }
         string ext = Program.ExtensionLower(inPath);
-        if (ext != ".xlsx" && ext != ".docx" && ext != ".pptx") {
-            Console.ErrorWriteLine("错误: 不支持的文件扩展名 '" + ext + "'（仅支持 .xlsx/.docx/.pptx）");
-            Environment.Exit(3);
+        if (ext != ".xlsx" && ext != ".docx" && ext != ".pptx" && ext != ".zbit") {
+            Console.ErrorWriteLine("错误: 不支持的文件扩展名 '" + ext + "'（仅支持 .xlsx/.docx/.pptx/.zbit）");
+            return 1;
         }
         if (outPath.Length == 0) {
             outPath = Program.DefaultOutPath(inPath);
         }
         if (!File.Exists(inPath)) {
             Console.ErrorWriteLine("错误: 文件不存在 " + inPath);
-            Environment.Exit(1);
+            return 1;
         }
 
-        byte[] data = File.ReadAllBytes(inPath);
+        if (ext == ".zbit") {
+            string bitErr = "";
+            BitableBase bb = BitableCodec.LoadFile(inPath, out bitErr);
+            if (bb == null) {
+                Console.ErrorWriteLine("错误: " + bitErr);
+                return 1;
+            }
+            Workbook wb = null;
+            try {
+                wb = BitableXlsxBridge.ExportBaseToWorkbook(bb);
+            } catch (Exception ex) {
+                Console.ErrorWriteLine("错误: 转换 .zbit 为工作簿失败: " + ex.Message);
+                return 1;
+            }
+            if (wb == null) {
+                Console.ErrorWriteLine("错误: 无法将 .zbit 转为工作簿");
+                return 1;
+            }
+            if (landscape) {
+                for (int si = 0; si < wb.sheets.Count; si = si + 1) {
+                    if (wb.sheets[si] != null) { wb.sheets[si].pageOrientation = 2; }
+                }
+            }
+            if (sheetIndex >= 0 && sheetIndex >= wb.sheets.Count) {
+                Console.ErrorWriteLine("错误: 工作表索引超界: " + sheetIndex.ToString()
+                    + "（共 " + wb.sheets.Count.ToString() + " 个工作表）");
+                return 1;
+            }
+            PdfExportResult res;
+            byte[] pdfBytes = XlsxPdfExporter.ExportToBytesForSheet(wb, sheetIndex, false, out res);
+            if (res == null || !res.ok || pdfBytes == null || pdfBytes.Length == 0) {
+                if (res != null && res.ok) {
+                    res = PdfExportResult.Fail("生成的 PDF 数据为空");
+                }
+                return Program.FinishExport(res, outPath);
+            }
+            string tmpPdf = outPath + ".tmp";
+            string bakPdf = outPath + ".bak";
+            bool movedBakPdf = false;
+            try {
+                string parentDir = Path.GetDirectoryName(outPath);
+                if (parentDir != null && parentDir.Length > 0 && !Directory.Exists(parentDir)) {
+                    Directory.CreateDirectoryRecursive(parentDir);
+                }
+                File.WriteAllBytes(tmpPdf, pdfBytes);
+                if (File.Exists(outPath)) {
+                    if (File.Exists(bakPdf)) { File.Delete(bakPdf); }
+                    File.Move(outPath, bakPdf);
+                    movedBakPdf = true;
+                }
+                File.Move(tmpPdf, outPath);
+                if (movedBakPdf && File.Exists(bakPdf)) {
+                    try { File.Delete(bakPdf); } catch (Exception) { }
+                }
+            } catch (Exception ex) {
+                if (movedBakPdf && !File.Exists(outPath) && File.Exists(bakPdf)) {
+                    try { File.Move(bakPdf, outPath); } catch (Exception) { }
+                }
+                if (File.Exists(tmpPdf)) {
+                    try { File.Delete(tmpPdf); } catch (Exception) { }
+                }
+                Console.ErrorWriteLine("错误: 写入 PDF 失败: " + ex.Message);
+                return 1;
+            }
+            return Program.FinishExport(res, outPath);
+        }
+
+        byte[] data = null;
+        try {
+            data = File.ReadAllBytes(inPath);
+        } catch (Exception ex) {
+            Console.ErrorWriteLine("错误: 读取输入文件失败: " + ex.Message);
+            return 1;
+        }
+        if (data == null || data.Length == 0) {
+            Console.ErrorWriteLine("错误: 输入文件为空");
+            return 1;
+        }
         if (ext == ".xlsx") {
             XlsxReader reader = new XlsxReader();
-            Workbook wb = reader.Load(data);
+            Workbook wb = null;
+            try {
+                wb = reader.Load(data);
+            } catch (Exception ex) {
+                Console.ErrorWriteLine("错误: 解析 .xlsx 失败: " + ex.Message);
+                return 1;
+            }
             if (wb == null) {
                 Console.ErrorWriteLine("错误: " + reader.error);
-                Environment.Exit(1);
+                return 1;
+            }
+            if (landscape) {
+                for (int si = 0; si < wb.sheets.Count; si = si + 1) {
+                    if (wb.sheets[si] != null) { wb.sheets[si].pageOrientation = 2; }
+                }
             }
             if (calc) {
                 FormulaEngine engine = new FormulaEngine(wb);
@@ -110,29 +261,72 @@ public class Program {
                     Console.ErrorWriteLine("警告: " + engine.warnings[i]);
                 }
             }
-            PdfExportResult res = XlsxPdfExporter.Export(wb, outPath);
-            exitCode = Program.FinishExport(res, outPath);
-            Environment.Exit(exitCode);
+            if (sheetIndex >= 0 && sheetIndex >= wb.sheets.Count) {
+                Console.ErrorWriteLine("错误: 工作表索引超界: " + sheetIndex.ToString()
+                    + "（共 " + wb.sheets.Count.ToString() + " 个工作表）");
+                return 1;
+            }
+            PdfExportResult res = XlsxPdfExporter.ExportSheet(wb, outPath, sheetIndex, false);
+            return Program.FinishExport(res, outPath);
         } else if (ext == ".docx") {
             DocxReader reader = new DocxReader();
-            DocDocument doc = reader.Load(data);
+            DocDocument doc = null;
+            try {
+                doc = reader.Load(data);
+            } catch (Exception ex) {
+                Console.ErrorWriteLine("错误: 解析 .docx 失败: " + ex.Message);
+                return 1;
+            }
             if (doc == null) {
                 Console.ErrorWriteLine("错误: " + reader.error);
-                Environment.Exit(1);
+                return 1;
+            }
+            if (landscape) {
+                if (doc.page != null && doc.page.pageW < doc.page.pageH) {
+                    int tmp = doc.page.pageW;
+                    doc.page.pageW = doc.page.pageH;
+                    doc.page.pageH = tmp;
+                    doc.page.orient = "landscape";
+                }
+                if (doc.blocks != null) {
+                    for (int bi = 0; bi < doc.blocks.Count; bi = bi + 1) {
+                        DocParagraph bp = doc.blocks[bi] as DocParagraph;
+                        if (bp != null && bp.paraFormat != null && bp.paraFormat.sectPr != null) {
+                            DocPageSetup sp = bp.paraFormat.sectPr;
+                            if (sp.pageW < sp.pageH) {
+                                int tmp2 = sp.pageW;
+                                sp.pageW = sp.pageH;
+                                sp.pageH = tmp2;
+                                sp.orient = "landscape";
+                            }
+                        }
+                    }
+                }
             }
             PdfExportResult res = DocxPdfExporter.Export(doc, outPath);
-            exitCode = Program.FinishExport(res, outPath);
-            Environment.Exit(exitCode);
+            return Program.FinishExport(res, outPath);
         } else {
             PptxReader reader = new PptxReader();
-            Presentation pres = reader.Load(data);
+            Presentation pres = null;
+            try {
+                pres = reader.Load(data);
+            } catch (Exception ex) {
+                Console.ErrorWriteLine("错误: 解析 .pptx 失败: " + ex.Message);
+                return 1;
+            }
             if (pres == null) {
                 Console.ErrorWriteLine("错误: " + reader.error);
-                Environment.Exit(1);
+                return 1;
             }
-            PdfExportResult res = PptxPdfExporter.Export(pres, outPath);
-            exitCode = Program.FinishExport(res, outPath);
-            Environment.Exit(exitCode);
+            if (landscape && pres.slideW < pres.slideH) {
+                int tmp = pres.slideW;
+                pres.slideW = pres.slideH;
+                pres.slideH = tmp;
+            }
+            PdfExportResult res = includeNotes
+                ? PptxPdfExporter.ExportWithNotes(pres, outPath)
+                : PptxPdfExporter.Export(pres, outPath);
+            return Program.FinishExport(res, outPath);
         }
     }
 }

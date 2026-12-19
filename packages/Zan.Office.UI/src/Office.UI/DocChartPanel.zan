@@ -1,0 +1,319 @@
+using System;
+using System.Collections.Generic;
+using Zan.Gui;
+using Zan.Gui.Widget;
+using Zan.Xlsx;
+using Zan.Pptx;
+using Zan.Docx;
+using Zan.Office.Core;
+
+namespace Office.UI;
+
+// 与演示共用图表选择器，但按 Word 的稀疏数据解析，末尾空点也必须占一行。
+public class DocChartPanel : PresChartPanel {
+    private weak DocShell owner;
+    private weak DocEditModel model;
+    private int sequence;
+    private DocChartEdit target;
+    private bool inserting;
+    private int paragraph;
+    private int rows;
+    private int cols;
+    public List<PresChartInput> cells = new List<PresChartInput>();
+    private Label corner = new Label("分类");
+    private Label note = new Label("");
+    private int availableHeight = 460;
+
+    public void FitWindow(App app, int width, int height) {
+        int scale = app.dpiScale > 0 ? app.dpiScale : 100;
+        this.availableHeight = height * 100 / scale;
+        int w = Math.Max(320, Math.Min(580, width * 100 / scale - 24));
+        if (this.basePw != w) { this.basePw = w; this.SyncScale(); }
+        if (this.gridMode && (this.basePh > this.availableHeight || w < 80 * this.cols + 40)) { this.ToText(); }
+    }
+
+    public bool MoveCell(PresChartInput input, RoutedEventArgs e) {
+        if (e.keyCode != 9 || Modifiers.HasCtrl(e.modifiers)) { return false; }
+        int idx = -1;
+        for (int i = 0; i < this.cells.Count; i++) { if (this.cells[i] == input) { idx = i; break; } }
+        idx += Modifiers.HasShift(e.modifiers) ? -1 : 1;
+        if (idx < -1) { idx = this.cells.Count - 1; }
+        PresChartInput next = idx < 0 || idx >= this.cells.Count ? this.titleInput : this.cells[idx];
+        next.Focus(); next.SelectAll(); return true;
+    }
+
+    private void AddField(string value) {
+        PresChartInput field = new PresChartInput(this);
+        field.SetText(value);
+        this.cells.Add(field);
+    }
+
+    // 常用短表直接编辑单元格。长表和更改行列数使用同一组批量输入框。
+    public void ToGrid() {
+        OfficeChartData data = this.ParseData();
+        if (data == null) { return; }
+        this.rows = data.chart.categories.Count;
+        this.cols = data.columns.Count + 1;
+        int height = 244 + 32 * this.rows;
+        if (this.rows > 10 || this.cols > 6 || height > this.availableHeight || this.basePw < 80 * this.cols + 40) {
+            this.errorText = "当前数据或窗口适合批量输入，请在此编辑"; return;
+        }
+        this.cells.Clear();
+        for (int col = 0; col < data.columns.Count; col++) { this.AddField(data.chart.series[col].name); }
+        for (int row = 0; row < this.rows; row++) {
+            this.AddField(data.chart.categories[row]);
+            for (int col = 0; col < data.columns.Count; col++) { this.AddField(data.columns[col][row]); }
+        }
+        this.gridMode = true;
+        this.basePh = height;
+        this.extraLabel = "批量输入";
+        this.SyncScale();
+    }
+
+    private void ToText() {
+        if (this.gridMode) {
+            StringBuilder cats = new StringBuilder();
+            StringBuilder vals = new StringBuilder();
+            for (int col = 0; col < this.cols; col++) {
+                if (col > 1) { vals.Append(" | "); }
+                if (col > 0) { vals.Append(DocChartPanel.Quote(this.cells[col - 1].GetText()) + ":"); }
+                for (int row = 0; row < this.rows; row++) {
+                    string value = this.cells[(row + 1) * this.cols + col - 1].GetText();
+                    if (col == 0) {
+                        if (row > 0) { cats.Append(","); }
+                        cats.Append(DocChartPanel.Quote(value));
+                    } else {
+                        if (row > 0) { vals.Append(","); }
+                        vals.Append(value.Trim());
+                    }
+                }
+            }
+            this.catsInput.SetText(cats.ToString());
+            this.valsInput.SetText(vals.ToString());
+        }
+        this.gridMode = false;
+        this.basePh = 294;
+        this.extraLabel = "表格输入";
+        this.SyncScale();
+    }
+
+    public override void OnExtra() {
+        this.errorText = "";
+        if (this.gridMode) { this.ToText(); } else { this.ToGrid(); }
+        this.titleInput.Focus();
+    }
+
+    public void RenderGrid(App app, int x, int y, int width) {
+        int step = this.DpiPx(32);
+        int w = width / this.cols;
+        int h = this.DpiPx(28);
+        this.corner.UseApp(app);
+        this.corner.MeasureTree(app);
+        this.corner.Arrange(x + this.DpiPx(8), y, w - this.DpiPx(12), h);
+        this.corner.RenderTree(app);
+        for (int i = 0; i < this.cells.Count; i++) {
+            int row = (i + 1) / this.cols;
+            int col = (i + 1) % this.cols;
+            this.cells[i].Render(app, x + col * w, y + row * step, w - this.DpiPx(4), h);
+        }
+        this.note.Text.Set(this.errorText == "" ? "空白表示缺失值。用 Tab 切换单元格，批量输入可增减行列。" : this.errorText);
+        this.note.UseApp(app);
+        this.note.MeasureTree(app);
+        this.note.Arrange(x, y + (this.rows + 1) * step, width, this.DpiPx(22));
+        this.note.RenderTree(app);
+    }
+
+    public Control GridHit(int x, int y, int pointerType) {
+        for (int i = 0; i < this.cells.Count; i++) {
+            if (this.cells[i].ContainsPoint(x, y, pointerType)) { return this.cells[i]; }
+        }
+        return this;
+    }
+
+    public Control GridFocus(App app) {
+        for (int i = 0; i < this.cells.Count; i++) { if (this.cells[i].IsFocused(app)) { return this.cells[i]; } }
+        return null;
+    }
+
+    public bool Owns(Control control) {
+        if (control == this || control == this.titleInput) { return true; }
+        if (!this.gridMode) { return control == this.catsInput || control == this.valsInput; }
+        for (int i = 0; i < this.cells.Count; i++) { if (this.cells[i] == control) { return true; } }
+        return false;
+    }
+
+    public DocChartPanel(DocShell shell) : base(null) {
+        this.owner = shell;
+        this.basePw = 580;
+        this.SyncScale();
+        this.hint = "示例  受理:10,,0 | 办结:8,9,5    连续逗号表示缺失值，0 会保留";
+    }
+
+    // 用引号保护包含分隔符、引号或首尾空白的标签，数字列从不压缩空项。
+    private static string Quote(string s) {
+        if (s.Contains(",") || s.Contains("，") || s.Contains(":") || s.Contains("：") || s.Contains("|") || s.Contains("｜") || s.Contains("\"") || s != s.Trim()) {
+            return "\"" + s.Replace("\"", "\"\"") + "\"";
+        }
+        return s;
+    }
+
+    private static List<string> Fields(string text, int separator, bool unquote) {
+        List<string> result = new List<string>();
+        int start = 0;
+        bool quoted = false;
+        for (int i = 0; i <= text.Length; i++) {
+            if (i < text.Length && text[i] == 34) { quoted = !quoted; }
+            if (i != text.Length && (quoted || text[i] != separator)) { continue; }
+            string token = text.Substring(start, i - start).Trim();
+            if (unquote && token.Length >= 2 && token.StartsWith("\"") && token.EndsWith("\"")) {
+                token = token.Substring(1, token.Length - 2).Replace("\"\"", "\"");
+            }
+            result.Add(token);
+            start = i + 1;
+        }
+        if (quoted) { result.Clear(); }
+        return result;
+    }
+
+    private static string Normalize(string text) {
+        List<string> parts = text.Split('"');
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < parts.Count; i++) {
+            if (i > 0) { sb.Append("\""); }
+            string part = parts[i];
+            if (i % 2 == 0) { part = part.Replace("，", ",").Replace("：", ":").Replace("｜", "|"); }
+            sb.Append(part);
+        }
+        return sb.ToString();
+    }
+
+    public OfficeChartData ParseData() {
+        this.errorText = "";
+        string catsText = this.catsInput.GetText();
+        string seriesText = this.valsInput.GetText();
+        string titleText = this.titleInput.GetText();
+        if (catsText.Length + seriesText.Length + titleText.Length > 60000) { this.errorText = "图表数据过长，请减少输入"; return null; }
+        List<string> cats = DocChartPanel.Fields(DocChartPanel.Normalize(catsText), 44, true);
+        List<string> chunks = DocChartPanel.Fields(DocChartPanel.Normalize(seriesText), 124, false);
+        if (cats.Count == 0 || cats.Count > 199 || chunks.Count == 0 || chunks.Count > 11) {
+            this.errorText = "请检查引号，最多 199 个分类、11 个系列"; return null;
+        }
+        List<string> names = new List<string>();
+        List<List<string>> values = new List<List<string>>();
+        for (int i = 0; i < chunks.Count; i++) {
+            List<string> pair = DocChartPanel.Fields(chunks[i], 58, true);
+            if (pair.Count < 1 || pair.Count > 2 || chunks[i] == "") { this.errorText = "请按 系列名:数值,数值 填写每个系列"; return null; }
+            string name = pair.Count == 1 ? "系列 " + (i + 1).ToString() : pair[0];
+            List<string> points = DocChartPanel.Fields(pair[pair.Count - 1], 44, false);
+            if (points.Count != cats.Count) {
+                this.errorText = "第 " + (i + 1).ToString() + " 个系列需与分类数量一致，缺失点请留空"; return null;
+            }
+            names.Add(name);
+            values.Add(points);
+        }
+        if (this.chartKind == PptChartKind.Combo && names.Count < 2) { this.errorText = "组合图至少需要两个系列"; return null; }
+        OfficeChartData data = OfficeChartData.Create(this.chartKind, titleText, names, cats, values);
+        if (data != null && !this.inserting && this.target != null && this.target.unit != null) {
+            OfficeChartData original = OfficeChartData.ReadWord(this.target.unit.PartBytes(DocChartEdit.UnitChart));
+            if (original != null) { data.CopySeriesStyle(original.chart.series); }
+        }
+        if (data == null) {
+            this.errorText = this.chartKind == PptChartKind.Pie ? "饼图只支持一个非负数值系列" : "请检查数据，散点图的分类也必须为数字";
+        }
+        return data;
+    }
+
+    public bool Begin(DocEditModel edit, DocChartEdit item, bool insert, int para) {
+        this.model = edit;
+        this.sequence = edit.editSeq;
+        this.target = item;
+        this.inserting = insert;
+        this.paragraph = para;
+        this.gridMode = false;
+        this.ToText();
+        if (insert) { this.OpenDefault(); this.ToGrid(); this.errorText = ""; return true; }
+        OfficeChartData data = OfficeChartData.ReadWord(item.unit.PartBytes(DocChartEdit.UnitChart));
+        if (data == null) { return false; }
+        this.title = "编辑图表数据";
+        this.confirmLabel = "应用";
+        this.chartKind = data.chart.chartKind;
+        this.titleInput.SetText(data.chart.title);
+        StringBuilder cats = new StringBuilder();
+        for (int i = 0; i < data.chart.categories.Count; i++) {
+            if (i > 0) { cats.Append(","); }
+            cats.Append(DocChartPanel.Quote(data.chart.categories[i]));
+        }
+        this.catsInput.SetText(cats.ToString());
+        StringBuilder vals = new StringBuilder();
+        for (int i = 0; i < data.columns.Count; i++) {
+            if (i > 0) { vals.Append(" | "); }
+            vals.Append(DocChartPanel.Quote(data.chart.series[i].name) + ":");
+            for (int j = 0; j < data.columns[i].Count; j++) {
+                if (j > 0) { vals.Append(","); }
+                vals.Append(data.columns[i][j]);
+            }
+        }
+        this.valsInput.SetText(vals.ToString());
+        this.ToGrid();
+        this.errorText = "";
+        this.visible = true;
+        this.titleInput.Focus();
+        this.titleInput.SelectAll();
+        return true;
+    }
+
+    public override void OnConfirm() {
+        DocShell shell = this.owner;
+        DocEditModel edit = this.model;
+        if (shell == null || edit == null || !this.visible) { return; }
+        if (shell.edit != edit || edit.doc.trackChanges || edit.editSeq != this.sequence || (shell.collab != null && shell.collab.enabled)) {
+            this.errorText = "文档状态已改变，请关闭后重新打开图表"; return;
+        }
+        bool grid = this.gridMode;
+        if (grid) {
+            for (int i = this.cols - 1; i < this.cells.Count; i++) {
+                if ((i + 1) % this.cols == 0 && this.chartKind != PptChartKind.Scatter) { continue; }
+                string text = this.cells[i].GetText().Trim();
+                if (text == "" && (i + 1) % this.cols != 0) { continue; }
+                double number = 0.0;
+                if (!NumText.TryParse(text, out number) || (this.chartKind == PptChartKind.Pie && number < 0.0)) {
+                    this.errorText = "请检查选中的数值，饼图不支持负数";
+                    this.cells[i].Focus(); this.cells[i].SelectAll(); return;
+                }
+            }
+            this.ToText();
+        }
+        OfficeChartData data = this.ParseData();
+        if (data == null) {
+            if (grid) { this.gridMode = true; this.basePh = 244 + 32 * this.rows; this.extraLabel = "批量输入"; this.SyncScale(); }
+            return;
+        }
+        DocChartEdit change = new DocChartEdit(this.target.number);
+        change.inserted = this.target.inserted;
+        change.unit = DocChartEdit.Build(data);
+        if (!this.inserting && this.target.SameData(change.unit)) {
+            edit.ExitTableCell(); edit.SetCaret(this.paragraph, 0); edit.hasSelection = false;
+            this.Close(); shell.EnsureCaretVisible(); return;
+        }
+        int width = edit.doc.page.ColumnWidthTwips();
+        DocImageAsset original = edit.doc.FindImageByRid("#chart:" + change.rid);
+        byte[] preview = original == null ? DocChartPreview.RenderAt(data, width * 635, (width / 2) * 635) :
+            DocChartPreview.RenderAt(data, original.cxEmu, original.cyEmu);
+        if (change.unit == null || !edit.ApplyChart(change, preview, this.inserting)) {
+            this.errorText = "图表未写入，请检查数据和插入位置"; return;
+        }
+        if (!this.inserting) { edit.ExitTableCell(); edit.SetCaret(this.paragraph, 0); }
+        shell.statusText = this.inserting ? "已插入图表" : "已更新图表及内嵌工作簿，正文表格保持原值";
+        this.Close();
+        shell.RefreshChartImages();
+        shell.AfterEdit();
+    }
+
+    public override void Close() {
+        base.Close();
+        this.target = null;
+        this.cells.Clear();
+        DocShell shell = this.owner;
+        if (shell != null && shell.App != null) { shell.Focus(shell.App); shell.App.RequestRedraw(); }
+    }
+}

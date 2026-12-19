@@ -1,0 +1,291 @@
+using System;
+using System.IO;
+using System.Threading;
+using Zan.Office.Core;
+using Zan.Bitable.Core;
+using Zan.Xlsx;
+using Zan.Office.Collab;
+using Zan.Office.Collab.Net;
+
+class CollabWsGate {
+    static int passed = 0;
+    static int failed = 0;
+
+    static void Check(bool cond, string label) {
+        if (cond) {
+            CollabWsGate.passed = CollabWsGate.passed + 1;
+        } else {
+            CollabWsGate.failed = CollabWsGate.failed + 1;
+            Console.WriteLine("FAIL: " + label);
+        }
+    }
+
+    static BitableBase MakeDemoBase() {
+        BitableBase b = new BitableBase("WS协同测试表");
+        BitableTable tbl = b.AddTable("任务表");
+        FieldDef fTitle = tbl.AddField("标题", FieldKind.Text);
+        FieldDef fOwner = tbl.AddField("负责人", FieldKind.Text);
+        FieldDef fBudget = tbl.AddField("预算", FieldKind.Number);
+        BitableRecord r1 = tbl.AddRecord();
+        r1.SetCell(fTitle.id, CellData.ParseInput(fTitle, "需求评审"));
+        r1.SetCell(fOwner.id, CellData.ParseInput(fOwner, "林夕"));
+        r1.SetCell(fBudget.id, CellData.ParseInput(fBudget, "12000"));
+        return b;
+    }
+
+    static CollabOp MakeBitableSetCellOp(string tableId, string recId, string fieldId, string val) {
+        CollabOp op = new CollabOp();
+        op.opType = "bitable.set_cell";
+        op.targetScope = tableId;
+        op.targetId = recId;
+        op.fieldOrProp = fieldId;
+        op.payloadJson = "{\"value\":\"" + val + "\"}";
+        return op;
+    }
+
+    static CollabOp MakeXlsxSetCellOp(int sheetId, string a1, string text) {
+        CollabOp op = new CollabOp();
+        op.opType = "xlsx.set_cell";
+        op.targetScope = sheetId.ToString();
+        op.targetId = a1;
+        op.payloadJson = "{\"kind\":\"text\",\"text\":\"" + text + "\"}";
+        return op;
+    }
+
+    static CollabOp MakeXlsxInsertRowsOp(int sheetId, int row0, int count) {
+        CollabOp op = new CollabOp();
+        op.opType = "xlsx.insert_rows";
+        op.targetScope = sheetId.ToString();
+        op.targetId = row0.ToString();
+        op.payloadJson = "{\"rowIndex\":" + row0.ToString() + ",\"count\":" + count.ToString() + "}";
+        return op;
+    }
+
+    static async bool PumpUntil(WsCollabTransport t1, WsCollabTransport t2, int maxMs, bool wantJoined1, CollabClientSession s1, bool wantJoined2, CollabClientSession s2) {
+        int elapsed = 0;
+        while (elapsed < maxMs) {
+            if (t1 != null) { t1.PollIncoming(); }
+            if (t2 != null) { t2.PollIncoming(); }
+            bool ok1 = !wantJoined1 || (s1 != null && s1.joined);
+            bool ok2 = !wantJoined2 || (s2 != null && s2.joined);
+            if (ok1 && ok2) { return true; }
+            await Task.Delay(15);
+            elapsed = elapsed + 15;
+        }
+        return false;
+    }
+
+    static void CleanDir(string dir) {
+        if (!Directory.Exists(dir)) { return; }
+        List<string> files = Directory.GetFiles(dir);
+        for (int i = 0; i < files.Count; i = i + 1) {
+            File.Delete(files[i]);
+        }
+    }
+
+    static string CellDisp(BitableTable tbl, string rid, FieldDef f) {
+        if (tbl == null || f == null) { return ""; }
+        BitableRecord rec = tbl.GetRecord(rid);
+        if (rec == null) { return ""; }
+        CellData c = rec.GetCell(f.id);
+        if (c == null || !c.hasValue) { return ""; }
+        return c.DisplayText(f);
+    }
+
+    static async int RunTests() {
+        string storeDir = "_scratch/wave6/ws_store";
+        CollabWsGate.CleanDir(storeDir);
+        Directory.CreateDirectory(storeDir);
+
+        int port = 19645;
+        CollabWsServer srv = new CollabWsServer("127.0.0.1", port, storeDir);
+        srv.StartBackground();
+        await Task.Delay(80);
+
+        // 1. Bitable: Client A (Owner, seed) + Client B (Editor) + Client C (Viewer)
+        BitableBase baseA = CollabWsGate.MakeDemoBase();
+        BitableCollabDriver drvA = new BitableCollabDriver(baseA);
+        CollabUserCtx ctxA = new CollabUserCtx("u_a", "林夕", CollabPermBits.RoleManager);
+        WsCollabTransport trA = new WsCollabTransport("ws://127.0.0.1:" + port.ToString() + "/ws");
+        CollabClientSession sessA = new CollabClientSession("room_bt_1", "doc_bt_1", "cli_A", ctxA, drvA, trA);
+        sessA.seedSnapshotOnJoin = true;
+        trA.Start();
+
+        bool joinedA = await CollabWsGate.PumpUntil(trA, null, 4000, true, sessA, false, null);
+        CollabWsGate.Check(joinedA && sessA.joined, "client A joined seeded bitable room");
+        CollabWsGate.Check(srv.RoomCount() == 1, "server auto-created seeded room");
+
+        BitableCollabDriver drvB = new BitableCollabDriver(null);
+        CollabUserCtx ctxB = new CollabUserCtx("u_b", "周舟", CollabPermBits.RoleEditor);
+        WsCollabTransport trB = new WsCollabTransport("ws://127.0.0.1:" + port.ToString() + "/ws");
+        CollabClientSession sessB = new CollabClientSession("room_bt_1", "doc_bt_1", "cli_B", ctxB, drvB, trB);
+        trB.Start();
+
+        bool joinedB = await CollabWsGate.PumpUntil(trA, trB, 4000, true, sessA, true, sessB);
+        CollabWsGate.Check(joinedB && sessB.joined, "client B joined existing bitable room");
+        BitableTable tblBInit = drvB.doc.ActiveTable();
+        CollabWsGate.Check(tblBInit != null && tblBInit.records.Count == 1, "client B received snapshot record");
+        CollabWsGate.Check(sessA.remotePeers.Count == 1 && sessB.remotePeers.Count == 1, "both clients see each other in peers");
+
+        // 2. Client A edits cell -> Client B receives via WS
+        BitableTable tblA = drvA.doc.ActiveTable();
+        if (tblA == null) { CollabWsGate.Check(false, "tblA non-null"); return; }
+        string recId = tblA.records[0].id;
+        string titleFld = tblA.fields[0].id;
+        string budgetFld = tblA.fields[2].id;
+        CollabOp edit1 = CollabWsGate.MakeBitableSetCellOp(tblA.id, recId, titleFld, "实时WebSocket联调通过");
+        CollabWsGate.Check(sessA.SubmitLocalOp(edit1), "client A submit op");
+        CollabWsGate.Check(sessA.InFlightCount() == 1 && sessA.PendingBytes() > 0L, "client A tracks submitted edit until ack");
+
+        int w = 0;
+        while (w < 3000) {
+            trA.PollIncoming();
+            trB.PollIncoming();
+            if (sessA.pendingQueue.Count == 0 && sessB.confirmedRev >= 1L) { break; }
+            await Task.Delay(15);
+            w = w + 15;
+        }
+        BitableTable tblB = drvB.doc.ActiveTable();
+        CollabWsGate.Check(sessA.pendingQueue.Count == 0 && sessA.InFlightCount() == 0 && sessA.PendingBytes() == 0L && sessA.confirmedRev == 1L, "client A received OpAck rev=1");
+        CollabWsGate.Check(tblB != null && CollabWsGate.CellDisp(tblB, recId, tblB.fields[0]) == "实时WebSocket联调通过", "client B synced cell text");
+
+        // 3. Client B presence -> Client A sees cursorRef
+        if (tblB != null) { sessB.UpdateLocalPresence(tblB.id, recId + ":" + budgetFld, "", ""); }
+        w = 0;
+        while (w < 2000) {
+            trA.PollIncoming();
+            trB.PollIncoming();
+            if (sessA.remotePeers.Count > 0 && sessA.remotePeers[0].cursorRef != "") { break; }
+            await Task.Delay(15);
+            w = w + 15;
+        }
+        CollabWsGate.Check(sessA.remotePeers.Count == 1 && sessA.remotePeers[0].cursorRef == recId + ":" + budgetFld, "client A received presence cursor");
+
+        // 4. Client C Viewer tries to edit -> server rejects via OpReject
+        BitableCollabDriver drvC = new BitableCollabDriver(null);
+        CollabUserCtx ctxC = new CollabUserCtx("u_c", "访客", CollabPermBits.RoleViewer);
+        WsCollabTransport trC = new WsCollabTransport("ws://127.0.0.1:" + port.ToString() + "/ws");
+        CollabClientSession sessC = new CollabClientSession("room_bt_1", "doc_bt_1", "cli_C", ctxC, drvC, trC);
+        trC.Start();
+        bool joinedC = await CollabWsGate.PumpUntil(trC, trA, 4000, true, sessC, false, null);
+        CollabWsGate.Check(joinedC && sessC.joined, "client C Viewer joined");
+
+        // Bypass client precheck by injecting an op directly via transport to verify server authoritative RBAC
+        CollabOp badOp = CollabWsGate.MakeBitableSetCellOp(tblA.id, recId, titleFld, "越权篡改");
+        badOp.opId = "op_bad_1";
+        badOp.clientId = "cli_C";
+        badOp.userId = "u_c";
+        // A transport-only message has no session queue entry. Only SubmitLocalOp tracks in-flight edits.
+        CollabEnvelope badEnv = new CollabEnvelope();
+        badEnv.kind = CollabMsgKind.OpSubmit;
+        badEnv.roomId = "room_bt_1";
+        badEnv.docId = "doc_bt_1";
+        badEnv.senderClientId = "cli_C";
+        badEnv.senderUserId = "u_c";
+        badEnv.ops.Add(badOp);
+        trC.SendEnvelope(badEnv);
+
+        w = 0;
+        while (w < 2000) {
+            trC.PollIncoming();
+            if (sessC.rejectCount > 0) { break; }
+            await Task.Delay(15);
+            w = w + 15;
+        }
+        CollabWsGate.Check(sessC.rejectCount == 1 && sessC.pendingQueue.Count == 0, "server rejected unauthorized Viewer op over WS");
+
+        // Disconnect C -> A sees C leave
+        trC.Stop();
+        trC.WaitStopped(2000);
+        w = 0;
+        while (w < 2000) {
+            trA.PollIncoming();
+            if (sessA.remotePeers.Count == 1) { break; }
+            await Task.Delay(15);
+            w = w + 15;
+        }
+        CollabWsGate.Check(sessA.remotePeers.Count == 1, "client A received Leave notification when C disconnected");
+
+        // 5. Xlsx room over WS: insert_rows + set_cell OT convergence
+        Workbook wb1 = new Workbook();
+        Sheet sh1 = wb1.SheetAt(0);
+        if (sh1 == null) { CollabWsGate.Check(false, "sh1 non-null"); return; }
+        sh1.SetCellValue(2, 1, CellValue.Text("原始B3"));
+        XlsxCollabDriver xDrv1 = new XlsxCollabDriver(wb1);
+        WsCollabTransport xTr1 = new WsCollabTransport("ws://127.0.0.1:" + port.ToString() + "/ws");
+        CollabClientSession xSess1 = new CollabClientSession("room_xlsx_1", "doc_xlsx_1", "x_1", new CollabUserCtx("u_x1", "甲", CollabPermBits.RoleManager), xDrv1, xTr1);
+        xSess1.seedSnapshotOnJoin = true;
+        xTr1.Start();
+        bool xj1 = await CollabWsGate.PumpUntil(xTr1, null, 4000, true, xSess1, false, null);
+        CollabWsGate.Check(xj1, "xlsx client 1 joined");
+
+        XlsxCollabDriver xDrv2 = new XlsxCollabDriver(null);
+        WsCollabTransport xTr2 = new WsCollabTransport("ws://127.0.0.1:" + port.ToString() + "/ws");
+        CollabClientSession xSess2 = new CollabClientSession("room_xlsx_1", "doc_xlsx_1", "x_2", new CollabUserCtx("u_x2", "乙", CollabPermBits.RoleEditor), xDrv2, xTr2);
+        xTr2.Start();
+        bool xj2 = await CollabWsGate.PumpUntil(xTr1, xTr2, 4000, true, xSess1, true, xSess2);
+        CollabWsGate.Check(xj2, "xlsx client 2 joined");
+
+        // Client 1 inserts 2 rows at row=1; Client 2 sets B3 ("行2列1") before receiving insert -> OT shifts to B5 ("行4列1")
+        Sheet x2Sh = xDrv2.wb.SheetAt(0);
+        int x2ShId = x2Sh != null ? x2Sh.id : sh1.id;
+        xSess1.SubmitLocalOp(CollabWsGate.MakeXlsxInsertRowsOp(sh1.id, 1, 2));
+        xSess2.SubmitLocalOp(CollabWsGate.MakeXlsxSetCellOp(x2ShId, "B3", "乙写入"));
+        w = 0;
+        while (w < 3000) {
+            xTr1.PollIncoming();
+            xTr2.PollIncoming();
+            if (xSess1.pendingQueue.Count == 0 && xSess2.pendingQueue.Count == 0 && xSess1.confirmedRev >= 2L && xSess2.confirmedRev >= 2L) { break; }
+            await Task.Delay(15);
+            w = w + 15;
+        }
+        Sheet s1Final = xDrv1.wb.SheetAt(0);
+        Sheet s2Final = xDrv2.wb.SheetAt(0);
+        CollabWsGate.Check(s1Final != null && s2Final != null && s1Final.GetCellValue(4, 1).text == "乙写入" && s2Final.GetCellValue(4, 1).text == "乙写入", "xlsx OT convergence across real WS at B5");
+
+        // Stop clients and server 1
+        trA.Stop(); trB.Stop(); xTr1.Stop(); xTr2.Stop();
+        trA.WaitStopped(2000); trB.WaitStopped(2000); xTr1.WaitStopped(2000); xTr2.WaitStopped(2000);
+        srv.Stop();
+        await Task.Delay(100);
+
+        // 6. Restart server on same storeDir -> verify WAL + Snapshot replay
+        int port2 = 19646;
+        CollabWsServer srv2 = new CollabWsServer("127.0.0.1", port2, storeDir);
+        CollabWsGate.Check(srv2.RoomCount() == 2, "restarted server loaded 2 persisted rooms");
+        CollabWsGate.Check(srv2.RoomServerRev("room_bt_1") == 1L, "restarted bitable room rev=1 from WAL");
+        CollabWsGate.Check(srv2.RoomServerRev("room_xlsx_1") == 2L, "restarted xlsx room rev=2 from WAL");
+        srv2.StartBackground();
+        await Task.Delay(80);
+
+        BitableCollabDriver drvD = new BitableCollabDriver(null);
+        WsCollabTransport trD = new WsCollabTransport("ws://127.0.0.1:" + port2.ToString() + "/ws");
+        CollabClientSession sessD = new CollabClientSession("room_bt_1", "doc_bt_1", "cli_D", new CollabUserCtx("u_d", "新人", CollabPermBits.RoleEditor), drvD, trD);
+        trD.Start();
+        bool joinedD = await CollabWsGate.PumpUntil(trD, null, 4000, true, sessD, false, null);
+        CollabWsGate.Check(joinedD && sessD.confirmedRev == 1L, "fresh client D synced rev=1 after server restart");
+        BitableTable tblD = drvD.doc.ActiveTable();
+        CollabWsGate.Check(tblD != null && CollabWsGate.CellDisp(tblD, recId, tblD.fields[0]) == "实时WebSocket联调通过", "replayed WAL op visible to client D");
+
+        trD.Stop();
+        trD.WaitStopped(2000);
+        srv2.Stop();
+        await Task.Delay(80);
+
+        CollabWsGate.CleanDir(storeDir);
+
+        Console.WriteLine("COLLAB_WS_GATE passed=" + CollabWsGate.passed.ToString() + " failed=" + CollabWsGate.failed.ToString());
+        if (CollabWsGate.failed == 0) {
+            Console.WriteLine("COLLAB_WS_GATE_PASS");
+            return 0;
+        }
+        return 1;
+    }
+
+    static void Main() {
+        int code = await CollabWsGate.RunTests();
+        if (code != 0) {
+            throw new Exception("collab_ws_gate failed");
+        }
+    }
+}

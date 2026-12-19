@@ -1,0 +1,333 @@
+using System;
+using System.Collections.Generic;
+using Zan.Docx;
+using Zan.Office.Pdf;
+using Zan.TextLayout;
+
+namespace Office.UI;
+
+// 固定行距图文要在单元格边界和段落行框两层裁切。重复表头可将同一行放到不同页。
+class DocCellContent {
+    public DocPdfCellLayout cell;
+    public DocInlineLine line;
+    public double offset;
+    public int paragraph;
+    public List<LayoutLine> textLines;
+    public int nestedId = -1;
+    public double left;
+    public double width;
+
+    public void Paint(DocTablePdf plan, PdfCanvas canvas, double x, double y, double height, int total, string day, string clock) {
+        DocPdfCellLayout cl = this.cell;
+        if (cl.spanH > 0.0) { height = cl.spanH; }
+        if (cl.suppressMerged || cl.w <= 2.0 || height <= 2.0) { return; }
+        double extra = height - cl.totalHeight;
+        double shift = 0.0;
+        if (extra > 0.5 && cl.vAlign == "center") { shift = extra * 0.5; }
+        else if (extra > 0.5 && cl.vAlign == "bottom") { shift = extra; }
+        double inset = Math.Min(1.0, this.left);
+        double right = Math.Min(1.0, Math.Max(0.0, cl.w - this.left - this.width));
+        double vertical = plan.nested ? 0.0 : 1.0;
+        canvas.PushClip(x + cl.x + inset, y + vertical, cl.w - inset - right, height - 2.0 * vertical);
+        double origin = x + cl.x + this.left;
+        double top = y + cl.topInset + shift + this.offset;
+        if (this.nestedId >= 0) {
+            plan.PaintChild(canvas, this.nestedId, origin, top, total, day, clock);
+        } else if (this.line != null) {
+            DocInlinePdf.PaintContent(canvas, this.line, origin, top,
+                this.width, canvas.PageCount() - 1, total, day, clock);
+        } else {
+            int pi = this.paragraph;
+            double size = cl.paraFontPts[pi];
+            for (int i = 0; i < this.textLines.Count; i++) {
+                DocxPdfExporter.DrawLayoutLine(canvas, origin, top + size * 0.85, this.textLines[i],
+                    cl.paraSegs[pi], size, false, this.width, canvas.PageCount(), total, "", day, clock);
+                top += cl.paraLineAdvs[pi];
+            }
+        }
+        canvas.PopClip();
+    }
+}
+
+// 复用 SDK 的网格、边框、行布局和绘制。调整只作用于本次布局，重复表头复用调整后的行。
+public class DocTablePdf {
+    // 子表仅以索引进入父格的绘制队列。共享测量结果，避免复用表头时修改源文档或产生循环引用。
+    List<DocPdfCellNestedTable> arena = new List<DocPdfCellNestedTable>();
+    List<List<List<DocCellContent>>> children = new List<List<List<DocCellContent>>>();
+    DocPageBands bands;
+    public bool nested;
+
+    // 跨页单元格按磅断行，避免缩放后整数像素字宽的累计误差改变断页。
+    public static List<LayoutLine> TextLines(DocDocument doc, DocParaFormat pf, DocPdfParaSegment seg, double width) {
+        double pt = 11.0;
+        PdfFontMetrics fm = DocxPdfExporter.DominantFontMetrics(doc, pf.styleId, seg.spans, out pt);
+        ParagraphStyle style = DocxPdfExporter.BuildParaStyle(pf, pt);
+        List<TextMetricSpan> spans = DocxPdfExporter.BuildPdfMetricSpans(seg, pt, fm);
+        if (spans == null) { return TextLayoutEngine.LayoutParagraph(seg.text, fm, style, width); }
+        return TextLayoutEngine.LayoutParagraphSpans(seg.text, fm, spans, style, width);
+    }
+
+    // 首个需要逐行裁切的图文行之后，同行后续段落和单元格按文档顺序绘制，避免图注先于正文进入 PDF。
+    void QueueText(DocPdfCellLayout cell, int index, List<DocCellContent> pending, bool reflow) {
+        if ((!reflow && pending.Count == 0) || cell.paraLines[index].Count == 0) { return; }
+        DocCellContent entry = new DocCellContent();
+        entry.cell = cell; entry.paragraph = index; entry.offset = cell.paraOffsets[index];
+        entry.textLines = cell.paraLines[index];
+        cell.paraLines[index] = new List<LayoutLine>();
+        pending.Add(entry);
+    }
+
+    bool MeasureCell(DocDocument doc, DocTableCell cell, DocPdfCellLayout cl,
+        double width, double height, List<DocCellContent> clipped, int depth, bool reflow) {
+        if (cell.blocks.Count != cl.paraLines.Count + cl.nestedTableIds.Count) { return false; }
+        double shift = 0.0;
+        int image = 0;
+        int i = 0;
+        int childIndex = 0;
+        for (int block = 0; block < cell.blocks.Count; block++) {
+            DocTable child = cell.blocks[block] as DocTable;
+            if (child != null) {
+                if (childIndex >= cl.nestedTableIds.Count || depth >= 4) { return false; }
+                int id = cl.nestedTableIds[childIndex++];
+                DocPdfCellNestedTable sub = this.arena[id];
+                double oldHeight = sub.totalH;
+                if (!this.MeasureGrid(doc, child, sub, width, height, this.children[id], depth + 1)) { return false; }
+                DocCellContent item = new DocCellContent();
+                item.cell = cl; item.nestedId = id; item.offset = sub.relY + shift;
+                clipped.Add(item);
+                // SDK 预量包含 2 磅的虚拟表后距，正文和编辑器按实际后续段落排版。
+                shift += sub.totalH - oldHeight - 2.0;
+                continue;
+            }
+            DocParagraph p = cell.blocks[block] as DocParagraph;
+            if (p == null || i >= cl.paraLines.Count) { return false; }
+            for (int j = 0; j < p.runs.Count; j++) {
+                DocRun run = p.runs[j];
+                if (run.brType == DocBreakKind.Page || run.brType == DocBreakKind.Column) { return false; }
+            }
+            DocParaFormat pf = DocStyles.EffectivePara(doc.styles, p.paraFormat.styleId, p.paraFormat);
+            double offset = cl.paraOffsets[i] + shift;
+            double step = cl.paraLineAdvs[i];
+            int rows = Math.Max(1, cl.paraLines[i].Count);
+            DocInlineLine pictures = DocInlineLine.Measure(doc, p, pf, width, height);
+            DocInlineWrap wrap = null;
+            if (pictures == null && cl.cellImages.Count > image) {
+                wrap = DocInlineWrap.Build(doc, p, pf, width, height, true);
+                if (wrap != null) {
+                    if (wrap.height > height) { return false; }
+                    pictures = wrap.rows[0];
+                }
+            }
+            if (pictures != null) {
+                double oldHeight = rows * step;
+                double advance = 0.0;
+                int count = wrap == null ? 1 : wrap.rows.Count;
+                cl.paraLines[i].Clear();
+                for (int k = 0; k < count; k++) {
+                    // 为每个物理行保留独立基线。SDK 仅在本次绘制时看到这些切片，文档段落不变。
+                    if (k > 0) {
+                        pictures = wrap.rows[k];
+                        i++;
+                        cl.paraLines.Insert(i, new List<LayoutLine>());
+                        cl.paraSegs.Insert(i, pictures.segment);
+                        cl.paraFontPts.Insert(i, pictures.fontPt);
+                        cl.paraOffsets.Insert(i, 0.0);
+                        cl.paraLineAdvs.Insert(i, 0.0);
+                    }
+                    for (int j = 0; j < pictures.assets.Count; j++) {
+                        if (image >= cl.cellImages.Count) { return false; }
+                        DocPdfCellImage img = cl.cellImages[image];
+                        oldHeight += img.h + 4.0;
+                        if (pictures.exact || reflow) { cl.cellImages.RemoveAt(image); continue; }
+                        img.relX = pictures.xs[j];
+                        img.relY = offset + advance + pictures.ys[j];
+                        img.w = pictures.widths[j];
+                        img.h = pictures.heights[j];
+                        image++;
+                    }
+                    if (pictures.exact || reflow) {
+                        DocCellContent entry = new DocCellContent();
+                        entry.cell = cl; entry.line = pictures; entry.offset = offset + advance;
+                        clipped.Add(entry);
+                    } else if (pictures.segment != null) {
+                        cl.paraSegs[i] = pictures.segment;
+                        cl.paraOffsets[i] = offset + advance + pictures.height - cl.paraFontPts[i] * 0.85;
+                        cl.paraLineAdvs[i] = 0.0;
+                        for (int j = 0; j < pictures.pieces.Count; j++) {
+                            LayoutLine piece = pictures.pieces[j];
+                            piece.startX += pictures.left;
+                            cl.paraLines[i].Add(piece);
+                        }
+                    }
+                    QueueText(cl, i, clipped, reflow);
+                    advance += pictures.advance;
+                }
+                shift += advance - oldHeight;
+            } else {
+                double size = cl.paraFontPts[i];
+                if (reflow || (rows > 1 && cl.paraSegs[i].spans.Count > 1)) {
+                    DocPdfParaSegment seg = cl.paraSegs[i];
+                    cl.paraLines[i] = TextLines(doc, pf, seg, width);
+                    shift += (Math.Max(1, cl.paraLines[i].Count) - rows) * step;
+                    rows = Math.Max(1, cl.paraLines[i].Count);
+                }
+                DocLineMetrics m = DocLineMetrics.FromSegment(cl.paraSegs[i], size);
+                // SDK 表格画笔按 0.85 em 落笔。只平移文字，保留上下边距和段前段后。
+                cl.paraOffsets[i] = offset + m.Baseline(pf, size * 0.85) - size * 0.85;
+                if (m.ascent > 0.0) {
+                    cl.paraLineAdvs[i] = m.Advance(pf);
+                    shift += rows * (cl.paraLineAdvs[i] - step);
+                }
+                QueueText(cl, i, clipped, reflow);
+            }
+            i++;
+        }
+        if (childIndex != cl.nestedTableIds.Count || i != cl.paraLines.Count) { return false; }
+        cl.nestedTableIds.Clear();
+        cl.totalHeight += shift;
+        cl.contentHeight += shift;
+        return image == cl.cellImages.Count;
+    }
+
+    void PaintRow(PdfCanvas canvas, DocPdfCellNestedTable grid, int row, double x, double y,
+        int total, string day, string clock, List<DocCellContent> clipped) {
+        double h = grid.rowHs[row];
+        DocxPdfExporter.PaintPdfTableRow(canvas, grid.rows[row], h, x, y, grid.padX, total, day, clock, this.arena);
+        for (int i = 0; i < clipped.Count; i++) {
+            clipped[i].Paint(this, canvas, x, y, h, total, day, clock);
+        }
+    }
+
+    public void PaintChild(PdfCanvas canvas, int id, double x, double y, int total, string day, string clock) {
+        DocPdfCellNestedTable grid = this.arena[id];
+        for (int r = 0; r < grid.rows.Count; r++) {
+            this.PaintRow(canvas, grid, r, x, y, total, day, clock, this.children[id][r]);
+            y += grid.rowHs[r];
+        }
+    }
+
+    void Paint(PdfCanvas canvas, DocPdfCellNestedTable grid, int row, DocPdfFlowState flow,
+        int total, string day, string clock, List<DocCellContent> clipped) {
+        this.PaintRow(canvas, grid, row, flow.ColX(), flow.curY, total, day, clock, clipped);
+        flow.curY += grid.rowHs[row];
+        flow.RecordUsage(canvas.PageCount() - 1, flow.curY);
+    }
+
+    bool MeasureGrid(DocDocument doc, DocTable table, DocPdfCellNestedTable grid, double available, double full,
+        List<List<DocCellContent>> clipped, int depth) {
+        if (table.grid.Count < 1 || table.grid.Count > 32 || table.rows.Count != grid.rows.Count) { return false; }
+        DocTableInsets margins = DocTableInsets.ForTable(table, this.nested);
+        double shift = this.bands.TableShift(table, margins, this.nested, depth, 0) / 20.0;
+        DocPdfCellLayout[] roots = new DocPdfCellLayout[table.grid.Count];
+        // 父格留白修正后，按实际内容宽重新分配子表列，避免窄格和居中表格沿用预量宽度。
+        double[] edges = new double[table.grid.Count + 1];
+        if (depth > 0) {
+            for (int c = 0; c < table.grid.Count; c++) {
+                double w = table.grid[c] > 0 ? table.grid[c] / 20.0 : available / table.grid.Count;
+                edges[c+1] = edges[c] + w;
+            }
+            double width = edges[table.grid.Count];
+            if (width > available) {
+                for (int c = 1; c <= table.grid.Count; c++) { edges[c] *= available / width; }
+            } else if (table.jc == "center") { shift += (available - width) * 0.5; }
+            else if (table.jc == "right") { shift += available - width; }
+        }
+        grid.totalH = 0.0;
+        for (int ri = 0; ri < grid.rows.Count; ri++) {
+            DocTableRow row = table.rows[ri];
+            if (ri > 0 && table.jc == "right" && depth == 0) {
+                shift = this.bands.TableShift(table, margins, this.nested, depth, ri) / 20.0;
+            }
+            if (row.cells.Count != grid.rows[ri].Count) { return false; }
+            clipped.Add(new List<DocCellContent>());
+            double h = Math.Max(1.0, table.RowHeightTwips(row) / 20.0);
+            double padding = (table.RowMargin(row, false) + table.RowMargin(row, true)) / 20.0;
+            int columns = 0;
+            for (int ci = 0; ci < row.cells.Count; ci++) {
+                DocTableCell cell = row.cells[ci];
+                if (depth == 0 && cell.vMerge != DocVMerge.None) { return false; }
+                columns += Math.Max(1, cell.span);
+                if (columns > table.grid.Count) { return false; }
+                DocPdfCellLayout cl = grid.rows[ri][ci];
+                if (depth > 0) {
+                    cl.x = edges[cl.colIdx];
+                    cl.w = edges[columns] - cl.x;
+                }
+                cl.x += shift;
+                // 续页首行可能只包含上页合并组的最后一个空续格。保留边框，不重复测量标签。
+                if (cell.vMerge == DocVMerge.Continue) { continue; }
+                DocTableInsets inset = margins.ForCell(cell);
+                double left = inset.left / 20.0;
+                double width = Math.Max(4.0, cl.w - left - inset.right / 20.0);
+                // SDK 按全表对称留白预量。只重排实际内容区不同的格，网格与底纹仍由 SDK 绘制。
+                bool reflow = this.nested || inset.left != inset.right || Math.Abs(left - grid.padX) > 0.001;
+                int first = clipped[ri].Count;
+                if (!this.MeasureCell(doc, cell, cl, width, full - padding, clipped[ri], depth, reflow)) { return false; }
+                for (int j = first; j < clipped[ri].Count; j++) {
+                    clipped[ri][j].left = left;
+                    clipped[ri][j].width = width;
+                }
+                if (row.heightRule != "exact" || row.height <= 0) { h = Math.Max(h, cl.totalHeight); }
+            }
+            if (columns != table.grid.Count) { return false; }
+            // 重算行高后同步更新合并格的裁切和垂直对齐范围。
+            for (int ci = 0; ci < row.cells.Count; ci++) {
+                DocPdfCellLayout cl = grid.rows[ri][ci];
+                int col = cl.colIdx;
+                if (cl.suppressMerged) {
+                    if (roots[col] == null) { return false; }
+                    roots[col].spanH += h;
+                } else if (cl.spanH > 0.0) {
+                    roots[col] = cl; cl.spanH = h;
+                } else { roots[col] = null; }
+            }
+            grid.rowHs[ri] = h;
+            grid.totalH += h;
+        }
+        return true;
+    }
+
+    public static bool Draw(PdfCanvas canvas, DocDocument doc, DocTable table, DocPdfFootnoteTracker notes,
+        DocPdfFlowState flow, int total, string day, string clock, DocPageBands bands) {
+        // 外层跨行合并和脚注仍使用 SDK 原有的跨页状态机。校验完全部行后才落笔。
+        if (doc.footnotes.Count > 0 || table.grid.Count < 1 || table.grid.Count > 32) { return false; }
+        DocTablePdf plan = new DocTablePdf();
+        plan.bands = bands;
+        plan.nested = DocPageBands.HasChildTable(table);
+        double full = flow.contentBottom - flow.mTop;
+        DocTable view = table;
+        if (!plan.nested && table.cellMarginX <= 0) {
+            // 顶层表的缺省边距为 4 磅，嵌套测量器缺省为 3 磅。显式传入顶层值。
+            view = new DocTable();
+            view.cellMarginX = 80;
+            view.cellMarginY = table.cellMarginY;
+            view.cellMarginBottom = table.cellMarginBottom;
+            view.grid = table.grid; view.rows = table.rows;
+            view.borders = table.borders; view.shading = table.shading; view.jc = table.jc;
+        }
+        DocPdfCellNestedTable grid = DocxPdfExporter.MeasureNestedTable(doc, view, flow.colW, full, day, clock, 0, plan.arena);
+        if (grid == null) { return false; }
+        for (int i = 0; i < plan.arena.Count; i++) { plan.children.Add(new List<List<DocCellContent>>()); }
+        List<List<DocCellContent>> clipped = new List<List<DocCellContent>>();
+        if (!plan.MeasureGrid(doc, table, grid, flow.colW, full, clipped, 0)) { return false; }
+        int headers = 0;
+        double headH = 0.0;
+        while (headers < table.rows.Count && table.rows[headers].isHeader) {
+            headH += grid.rowHs[headers]; headers++;
+        }
+        for (int ri = 0; ri < grid.rows.Count; ri++) {
+            double h = grid.rowHs[ri];
+            if (ri == 0 && headers > 0 && headers < grid.rows.Count && headH + grid.rowHs[headers] <= full) {
+                h = headH + grid.rowHs[headers];
+            }
+            if (flow.curY + h > flow.contentBottom && flow.curY > flow.mTop + 0.5) {
+                flow.AdvanceColumnOrPage(canvas, notes);
+                if (ri >= headers && headH + h <= full) {
+                    for (int j = 0; j < headers; j++) { plan.Paint(canvas, grid, j, flow, total, day, clock, clipped[j]); }
+                }
+            }
+            plan.Paint(canvas, grid, ri, flow, total, day, clock, clipped[ri]);
+        }
+        return true;
+    }
+}

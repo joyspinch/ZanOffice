@@ -1,0 +1,146 @@
+using System;
+using System.Collections.Generic;
+using Zan.Office.Core;
+using Office.UI;
+
+// 无窗口执行真实表格编辑路径，覆盖稀疏遍历、撤销和筛选。
+public class GridGate {
+    static int failed;
+
+    static void Check(bool ok, string label) {
+        if (!ok) { failed++; Console.WriteLine("FAIL " + label); }
+    }
+
+    static void ExpectNext(Workbook wb, Sheet sh, FindQuery q, int row, int col, int wantRow, int wantCol) {
+        int r = 0;
+        int c = 0;
+        bool found = FindReplace.FindNext(wb, sh, q, row, col, out r, out c);
+        Check(found == (wantRow >= 0) && r == wantRow && c == wantCol,
+            "from (" + row + "," + col + ") expected (" + wantRow + "," + wantCol + ") got (" + r + "," + c + ")");
+    }
+
+    static void SearchAndReplace() {
+        EditorDoc doc = new EditorDoc();
+        Sheet sh = doc.wb.SheetAt(0);
+        if (sh == null) { Check(false, "default sheet"); return; }
+        FindQuery q = new FindQuery();
+        q.text = "cat";
+        ExpectNext(doc.wb, sh, q, 0, 0, -1, -1);
+        sh.SetCellValue(1048575, 16383, CellValue.Text("Cat"));
+        sh.SetCellValue(5, 9, CellValue.Text("CAT cat"));
+        sh.SetCellValue(5, 2, CellValue.Text("cat"));
+        sh.SetCellValue(0, 0, CellValue.Text("other"));
+        sh.SetRowHeightCore(3, 28.0);
+        ExpectNext(doc.wb, sh, q, 5, 2, 5, 9);
+        ExpectNext(doc.wb, sh, q, 5, 9, 1048575, 16383);
+        ExpectNext(doc.wb, sh, q, 1048575, 16383, 5, 2);
+        ExpectNext(doc.wb, sh, q, 4, 10, 5, 2);
+        q.matchCase = true;
+        ExpectNext(doc.wb, sh, q, 5, 9, 5, 2);
+        q.matchCase = false;
+        List<long> keys = new List<long>();
+        FindReplace.CollectCells(sh, keys);
+        Check(keys.Count == 4 && keys[0] == 0L && keys[1] == FindReplace.KeyOf(5, 2) &&
+            keys[3] == FindReplace.KeyOf(1048575, 16383), "sorted snapshot");
+        Check(FindReplace.ReplaceAll(doc, sh.id, q, "dog") == 3, "replace cell count");
+        Check(sh.GetText(5, 9) == "dog dog" && sh.GetText(0, 0) == "other", "preserve key/value pairs");
+        Check(FindReplace.ReplaceAll(doc, sh.id, q, "dog") == 0 && doc.history.UndoDepth == 1, "no-op history");
+        Check(doc.history.Undo(doc.wb) && sh.GetText(5, 9) == "CAT cat" && sh.GetText(1048575, 16383) == "Cat", "undo all");
+        Check(doc.history.Redo(doc.wb) && sh.GetText(5, 2) == "dog", "redo all");
+        sh.SetCellValue(5, 3, CellValue.Text("cat"));
+        ExpectNext(doc.wb, sh, q, 5, 3, 5, 3);
+        sh.SetCellValue(5, 3, CellValue.Blank());
+        ExpectNext(doc.wb, sh, q, 0, 0, -1, -1);
+        q.text = "";
+        ExpectNext(doc.wb, sh, q, 0, 0, -1, -1);
+    }
+
+    // 固定排列打乱写入顺序，每次修改后用独立的稠密数组核对回绕顺序。
+    static void CompareSparseSearch() {
+        Workbook wb = new Workbook();
+        Sheet sh = wb.SheetAt(0);
+        if (sh == null) { Check(false, "sparse sheet"); return; }
+        FindQuery q = new FindQuery();
+        q.text = "needle";
+        int size = 23 * 31;
+        bool[] hits = new bool[size];
+        for (int i = 0; i < size * 2; i++) {
+            int pos = (i * 317 + 43) % size;
+            hits[pos] = i % 7 == 0;
+            if (hits[pos]) { sh.SetCellValue(pos / 31, pos % 31, CellValue.Text("NEEDLE")); }
+            else if (i % 3 == 0) { sh.SetCellValue(pos / 31, pos % 31, CellValue.Blank()); }
+            else { sh.SetCellValue(pos / 31, pos % 31, CellValue.Text("other")); }
+            int start = (i * 109 + 71) % size;
+            int target = -1;
+            for (int step = 1; step <= size; step++) {
+                int at = (start + step) % size;
+                if (hits[at]) { target = at; break; }
+            }
+            if (target < 0) { ExpectNext(wb, sh, q, start / 31, start % 31, -1, -1); }
+            else { ExpectNext(wb, sh, q, start / 31, start % 31, target / 31, target % 31); }
+        }
+    }
+
+    static void Formulas() {
+        EditorDoc doc = new EditorDoc();
+        Sheet sh = doc.wb.SheetAt(0);
+        if (sh == null) { Check(false, "formula sheet"); return; }
+        Check(doc.ApplyCellInput(sh.id, 0, 0, "=1+2"), "formula input");
+        FindQuery q = new FindQuery();
+        q.text = "1+2";
+        q.matchFormula = false;
+        ExpectNext(doc.wb, sh, q, 0, 0, -1, -1);
+        q.matchFormula = true;
+        ExpectNext(doc.wb, sh, q, 0, 0, 0, 0);
+        Check(FindReplace.ReplaceAll(doc, sh.id, q, "2+3") == 1 && sh.GetFormula(0, 0) == "2+3" &&
+            sh.GetNumber(0, 0) == 5, "replace and recalculate");
+        Check(doc.history.Undo(doc.wb) && sh.GetFormula(0, 0) == "1+2" && sh.GetNumber(0, 0) == 3, "undo recalc");
+        CellStyle percent = new CellStyle();
+        percent.numberFormat = "0%";
+        sh.SetCellValue(7, 3, CellValue.Number(0.25));
+        sh.SetCellStyleCore(7, 3, doc.wb.styles.Intern(percent));
+        q.text = "25%";
+        ExpectNext(doc.wb, sh, q, 0, 0, 7, 3);
+    }
+
+    static void Filter() {
+        Workbook wb = new Workbook();
+        Sheet sh = wb.SheetAt(0);
+        if (sh == null) { Check(false, "filter sheet"); return; }
+        SheetFilterState f = new SheetFilterState();
+        sh.SetCellValue(1, 0, CellValue.Text("z"));
+        sh.SetCellValue(2, 0, CellValue.Text("a"));
+        sh.SetCellValue(3, 0, CellValue.Text("A"));
+        sh.SetCellValue(4, 0, CellValue.Text("a"));
+        sh.SetCellValue(4, 220, CellValue.Text("Green"));
+        Check(f.Enable(sh, RangeRef.Rect(0, 0, 5, 220)), "enable filter");
+        List<string> vals = f.UniqueValues(wb, sh, 0);
+        Check(vals.Count == 4 && vals[0] == "A" && vals[1] == "a" && vals[2] == "z" &&
+            vals[3] == SheetFilterState.BlankLabel, "case tie, dedup and blanks last");
+        List<string> allowed = new List<string>();
+        allowed.Add("a");
+        f.SetColFilter(wb, sh, 0, "", allowed, true);
+        allowed.Clear();
+        Check(f.VisibleDataCount() == 2 && !f.IsRowHidden(0) && f.IsRowHidden(3), "exact membership");
+        f.SetColFilter(wb, sh, 220, "REE", null, false);
+        Check(f.VisibleDataCount() == 1 && !f.IsRowHidden(4), "AND and case folding");
+        f.ClearColFilter(wb, sh, 220);
+        Check(f.VisibleDataCount() == 2, "clear condition");
+        f.SetColFilter(wb, sh, 0, "", allowed, true);
+        Check(f.VisibleDataCount() == 0, "empty allowed list");
+        f.ClearAllFilters(wb, sh);
+        Check(f.VisibleDataCount() == 5, "clear filters");
+        for (int i = 1; i <= 500; i++) { sh.SetCellValue(i, 0, CellValue.Number(1500 - i)); }
+        f.Enable(sh, RangeRef.Rect(0, 0, 500, 0));
+        vals = f.UniqueValues(wb, sh, 0);
+        Check(vals.Count == 500 && vals[0] == "1000" && vals[499] == "1499", "reverse order labels");
+    }
+
+    public static int Main(string[] args) {
+        SearchAndReplace();
+        CompareSparseSearch();
+        Formulas();
+        Filter();
+        return failed == 0 ? 0 : 1;
+    }
+}

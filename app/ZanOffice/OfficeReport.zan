@@ -1,0 +1,1271 @@
+using System;
+using System.Collections.Generic;
+using Zan.Office.Core;
+using Zan.Office.Format;
+using Zan.Docx;
+using Zan.Pptx;
+using Zan.Xlsx;
+using Office.UI;
+using Zan.Bitable.Core;
+using Office.Bitable.UI;
+using Zan.Gui;
+using Zan.Gui.Backend;
+using Zan.Gui.Widget;
+
+namespace Office.App;
+
+// 明细与汇总使用同一份可见数据快照。各指标以百分之一为单位累计，不复制源公式或隐藏数据。
+public class ReportRow {
+    public string label;
+    public string sourceKey = "";
+    public long[] amounts;
+    public bool subtotal;
+    public bool titleRow;
+    private int observations;
+
+    public ReportRow(string name, int count) {
+        this.label = name;
+        this.amounts = new long[count];
+    }
+
+    public void Include(ReportRow row, int[] modes) {
+        for (int j = 0; j < this.amounts.Length; j++) {
+            int mode = modes[j];
+            long value = row.amounts[j];
+            if (this.observations == 0) { this.amounts[j] = value; }
+            else if (mode == OfficeReport.Maximum) {
+                if (value > this.amounts[j]) { this.amounts[j] = value; }
+            } else if (mode == OfficeReport.Minimum) {
+                if (value < this.amounts[j]) { this.amounts[j] = value; }
+            } else { this.amounts[j] += value; }
+        }
+        this.observations++;
+    }
+
+    // 在分位上做整数除法，恰好半分时向远离零的方向舍入。
+    public void Finish(int[] modes) {
+        if (this.observations > 0) {
+            long n = this.observations;
+            for (int j = 0; j < this.amounts.Length; j++) {
+                if (modes[j] != OfficeReport.Average) { continue; }
+                long v = this.amounts[j];
+                this.amounts[j] = v < 0L ? -((-v + n / 2L) / n) : (v + n / 2L) / n;
+            }
+        }
+    }
+}
+
+// 只在当前会话中保留来源标识与配置，不把原始记录或外部链接写入文件。
+public class ReportBinding {
+    // 保留生成时每组的来源行坐标或记录 ID，不保存金额或隐藏字段。
+    public Dictionary<string, List<string>> rowKeys = new Dictionary<string, List<string>>();
+    public ReportTemplate mapping;
+    public int tabId;
+    public int sheetId;
+    public RangeRef area;
+    public string tableId = "";
+    public string viewId = "";
+    public List<string> keys = new List<string>();
+    public int metric;
+    public int aggregate;
+    public int[] modes = new int[0];
+    public int kind;
+    public bool details = true;
+    public bool grouped;
+}
+
+public class ReportColumn {
+    public int index;
+    public string heading;
+    public string key;
+    public bool category;
+    public bool measure;
+    public ReportColumn(int pos, string text, string identity, bool group, bool numeric) {
+        this.index = pos; this.heading = text; this.key = identity;
+        this.category = group; this.measure = numeric;
+    }
+}
+
+// 旧表头按明细页序号匹配，续标按分类内的片段序号匹配。重复行始终重新创建。
+public class ReportRepeats {
+    public List<DocTable> pages = new List<DocTable>();
+    public Dictionary<string, List<DocTableRow>> labels = new Dictionary<string, List<DocTableRow>>();
+}
+
+public class OfficeReport {
+    public List<ReportColumn> columns = new List<ReportColumn>();
+    public bool canMap;
+    private Dictionary<string, ReportColumn> visible = new Dictionary<string, ReportColumn>();
+    public const int Sum = 0;
+    public const int Average = 1;
+    public const int Maximum = 2;
+    public const int Minimum = 3;
+    public ReportBinding link = new ReportBinding();
+    private ReportBinding prior;
+    private string title;
+    public string source;
+    public List<string> headings = new List<string>();
+    public List<ReportRow> groups = new List<ReportRow>();
+    private List<ReportRow> records = new List<ReportRow>();
+    private Dictionary<string, int> groupByName = new Dictionary<string, int>();
+    private List<int> groupIndices = new List<int>();
+    public ReportRow total;
+    private OfficeChartData drawing;
+
+    public ReportTemplate Template() {
+        ReportTemplate item = new ReportTemplate();
+        if (this.total == null) { return item; }
+        item.category = this.headings[0];
+        for (int i = 0; i < this.link.modes.Length; i++) {
+            item.measures.Add(new ReportMeasure(this.headings[i + 1], this.link.modes[i]));
+        }
+        item.metric = this.link.metric;
+        item.kind = this.link.kind;
+        item.layout = this.link.details ? (this.link.grouped ? 2 : 1) : 0;
+        return item;
+    }
+
+    private bool Register(ReportColumn col) {
+        if (!ReportTemplate.Label(col.heading) || this.visible.ContainsKey(col.heading)) { return false; }
+        this.visible[col.heading] = col;
+        this.columns.Add(col);
+        return true;
+    }
+
+    public string Match(ReportTemplate item) {
+        string issue = item.Validate();
+        if (issue != "") { return issue; }
+        for (int i = 0; i <= item.measures.Count; i++) {
+            string name = item.Heading(i);
+            ReportColumn col = null;
+            if (!this.visible.TryGetValue(name, out col)) { return "字段缺失或已隐藏，请重新指定「" + name + "」"; }
+            if (i == 0 && !col.category) { return "请选择文本或单选分类"; }
+            if (i > 0 && !col.measure) { return name + " 需要可汇总的数字字段"; }
+        }
+        return "";
+    }
+
+    private string SelectFields(ReportTemplate item, bool sheet) {
+        this.canMap = this.columns.Count >= 2;
+        if (item != null) {
+            string issue = this.Match(item);
+            if (issue != "") { return issue; }
+            for (int i = 0; i <= item.measures.Count; i++) { this.headings.Add(item.Heading(i)); }
+        } else {
+            for (int i = 0; i < this.columns.Count; i++) {
+                ReportColumn col = this.columns[i];
+                if (!sheet && i == 0 && !col.category) { return "请指定文本或单选分类"; }
+                if (!sheet && i > 0 && col.category) { continue; }
+                if (!sheet && i > 0 && !col.measure) { return "请排除日期或百分比字段"; }
+                this.headings.Add(col.heading);
+            }
+        }
+        if (this.headings.Count < 2 || this.headings.Count > 5) { return "请选择一个分类列和 1～4 个数值指标"; }
+        for (int i = 0; i < this.headings.Count; i++) {
+            this.link.keys.Add(this.visible[this.headings[i]].key);
+        }
+        return "";
+    }
+
+    private static bool Additive(string fmt) {
+        if (fmt == null || fmt == "") { return true; }
+        if (fmt.Contains("%")) { return false; }
+        FmtCodeModel model = FmtParse.Parse(fmt);
+        for (int i = 0; i < model.sections.Count; i++) {
+            if (model.sections[i].isDate) { return false; }
+        }
+        return true;
+    }
+
+    public string Read(OfficeTabHost host, ReportBinding previous) {
+        return this.Bind(host, previous, previous == null ? null : previous.mapping);
+    }
+
+    public string Bind(OfficeTabHost host, ReportBinding previous, ReportTemplate item) {
+        string error = "";
+        if (host == null || (previous != null && host.tabId != previous.tabId)) { return "请保持来源标签打开"; }
+        if (!host.CanExportDocument(true, out error)) { return error; }
+        this.link.tabId = host.tabId;
+        if (host.tableShell != null) { error = this.ReadArea(host.tableShell, previous, item); }
+        else if (host.bitableShell != null) { error = this.ReadView(host.bitableShell, previous, item); }
+        else { return "请选择表格或多维表格"; }
+        if (error != "") { return error; }
+        if (this.records.Count == 0) { return "没有可见明细"; }
+        this.source += "    /    " + this.records.Count.ToString() + " 条可见明细    /    " + this.groups.Count.ToString() + " 个分类";
+        if (previous != null) {
+            if (previous.keys.Count != this.link.keys.Count) { return "来源字段数量已变化，请重新设计报表"; }
+            for (int i = 0; i < this.link.keys.Count; i++) {
+                if (previous.keys[i] != this.link.keys[i]) { return "来源字段已变化，请重新设计报表"; }
+            }
+            this.prior = previous;
+            this.link.mapping = previous.mapping;
+            this.link.grouped = previous.grouped;
+            return this.Apply(previous.metric, previous.kind, previous.details, previous.modes);
+        }
+        if (item != null) {
+            int[] modes = new int[item.measures.Count];
+            for (int i = 0; i < modes.Length; i++) { modes[i] = item.measures[i].mode; }
+            this.link.grouped = item.layout == 2;
+            string issue = this.Apply(item.metric, item.kind, item.layout != 0, modes);
+            if (issue == "") { this.link.mapping = this.Template(); }
+            return issue;
+        }
+        return this.Apply(0, PptChartKind.Bar, true, new int[this.headings.Count - 1]);
+    }
+
+    private string ReadArea(EditorShell editor, ReportBinding previous, ReportTemplate item) {
+        Sheet sheet = editor.doc.ActiveSheet();
+        if (sheet == null || editor.model.editing) { return "请先完成单元格编辑，再选择报表数据"; }
+        if (previous != null && (previous.tableId != "" || previous.sheetId != sheet.id)) { return "请切回生成报表时的工作表"; }
+        RangeRef area = previous == null ? editor.model.Selection().Normalized() : previous.area;
+        this.link.area = area;
+        this.link.sheetId = sheet.id;
+        if (area.RowCount() < 2 || area.ColCount() < 2 || area.RowCount() > 10001 || area.ColCount() > 256) {
+            return "请选择含表头的明细区域，首列为分类，其余 1～4 列为可求和数值";
+        }
+        if (editor.model.IsRowHidden(sheet, area.minRow)) { return "请从可见表头开始选择"; }
+        List<int> fields = new List<int>();
+        for (int c = area.minCol; c <= area.maxCol; c++) {
+            if (editor.model.IsColumnHidden(sheet, c)) { continue; }
+            string heading = sheet.GetText(area.minRow, c).Trim();
+            if (sheet.GetKind(area.minRow, c) != CellValueKind.Text ||
+                !this.Register(new ReportColumn(c, heading, c.ToString() + "/" + heading, true, true))) {
+                return "请使用不重复的简短文字表头";
+            }
+        }
+        string selection = this.SelectFields(item, true);
+        if (selection != "") { return selection; }
+        for (int i = 0; i < this.headings.Count; i++) { fields.Add(this.visible[this.headings[i]].index); }
+        int count = fields.Count - 1;
+        for (int r = area.minRow + 1; r <= area.maxRow; r++) {
+            if (editor.model.IsRowHidden(sheet, r)) { continue; }
+            string name = sheet.GetText(r, fields[0]).Trim();
+            string where = "第 " + (r + 1).ToString() + " 行";
+            if (sheet.GetKind(r, fields[0]) != CellValueKind.Text || !ReportTemplate.Label(name)) { return where + "需要简短的文字分类"; }
+            ReportRow row = new ReportRow(name, count);
+            for (int j = 0; j < count; j++) {
+                int c = fields[j + 1];
+                string pos = A1.ColumnName(c) + (r + 1).ToString();
+                if (sheet.GetKind(r, c) != CellValueKind.Number) { return pos + " 需要数值，空白或错误值不能按零汇总"; }
+                CellStyle style = editor.doc.wb.styles.Get(sheet.EffectiveStyleIdAt(r, c));
+                if (style != null && !Additive(style.numberFormat)) { return pos + " 含日期或百分比，请选择可求和的数值"; }
+                string problem = SetAmount(row, j, sheet.GetNumber(r, c), pos);
+                if (problem != "") { return problem; }
+            }
+            row.sourceKey = r.ToString();
+            string issue = this.AppendRow(row, where);
+            if (issue != "") { return issue; }
+        }
+        this.title = sheet.name + " · 分类报表";
+        this.source = A1.RangeName(area);
+        return "";
+    }
+
+    private string ReadView(BitableShell shell, ReportBinding previous, ReportTemplate item) {
+        if (shell.gridView.editing || (shell.workflowView != null && shell.workflowView.mode != 0)) { return "请完成编辑并切回多维表格视图"; }
+        BitableTable table = shell.model.ActiveTable();
+        BitableView view = table == null ? null : table.ActiveView();
+        BitableQueryResult query = shell.CurrentQueryResult();
+        if (table == null || view == null || query == null) { return "当前没有可用视图"; }
+        if (previous != null && (previous.tableId != table.id || previous.viewId != view.id)) { return "请切回生成报表时的多维表和视图"; }
+        this.link.tableId = table.id;
+        this.link.viewId = view.id;
+        bool firstUnsupported = false;
+        List<FieldDef> fields = new List<FieldDef>();
+        for (int i = 0; i < table.fields.Count; i++) {
+            FieldDef f = table.fields[i];
+            if (f.hidden || view.IsFieldHidden(f.id)) { continue; }
+            bool category = f.kind == FieldKind.Text || f.kind == FieldKind.SingleSelect;
+            if (!category && f.kind != FieldKind.Number) {
+                if (this.columns.Count == 0) { firstUnsupported = true; }
+                continue;
+            }
+            string heading = f.name.Trim();
+            string key = f.id + "/" + FieldKindUtil.Label(f.kind) + "/" + heading;
+            if (!this.Register(new ReportColumn(i, heading, key, category, !category && Additive(f.numberFormat)))) {
+                return "请使用不重复的简短字段名";
+            }
+        }
+        string selection = this.SelectFields(item, false);
+        if (item == null && firstUnsupported) { return "请指定文本或单选分类"; }
+        if (selection != "") { return selection; }
+        for (int i = 0; i < this.headings.Count; i++) { fields.Add(table.fields[this.visible[this.headings[i]].index]); }
+        int count = fields.Count - 1;
+        for (int i = 0; i < query.recordIndices.Count; i++) {
+            int index = query.recordIndices[i];
+            if (index < 0 || index >= table.records.Count) { return "视图已变化，请重新打开"; }
+            BitableRecord rec = table.records[index];
+            string where = "视图第 " + (i + 1).ToString() + " 条";
+            CellData category = rec.GetCell(fields[0].id);
+            if (category == null || category.err != "") { return where + "分类缺失"; }
+            string name = category.DisplayText(fields[0]).Trim();
+            if (!ReportTemplate.Label(name)) { return where + "需要简短的分类"; }
+            ReportRow row = new ReportRow(name, count);
+            for (int j = 0; j < count; j++) {
+                FieldDef field = fields[j + 1];
+                CellData cell = rec.GetCell(field.id);
+                if (cell == null || !cell.hasValue || cell.err != "" || cell.resultKind > 1) { return where + "的" + field.name + "缺少数值"; }
+                string issue = SetAmount(row, j, cell.number, where + field.name);
+                if (issue != "") { return issue; }
+            }
+            row.sourceKey = rec.id;
+            string problem = this.AppendRow(row, where);
+            if (problem != "") { return problem; }
+        }
+        this.title = table.name + " · 分类报表";
+        this.source = view.name;
+        return "";
+    }
+
+    private static string SetAmount(ReportRow row, int index, double v, string pos) {
+        double units = Math.Round(v * 100.0);
+        if (!(Math.Abs(v) < 10000000000.0) || Math.Abs(v - units / 100.0) > Math.Abs(v) * 0.000000000000001) {
+            return pos + " 请使用绝对值小于 100 亿、最多两位小数的数值";
+        }
+        row.amounts[index] = (long)units;
+        return "";
+    }
+
+    private string AppendRow(ReportRow row, string where) {
+        string name = row.label;
+        int count = this.headings.Count - 1;
+        if (name.EndsWith("合计") || name.EndsWith("总计") || name.EndsWith("小计")) { return where + "含汇总行，请仅选择明细，避免重复计算"; }
+        if (this.records.Count >= 120) { return "请将明细筛选到 120 条以内"; }
+        int index = 0;
+        if (!this.groupByName.TryGetValue(name, out index)) {
+            index = this.groups.Count;
+            this.groupByName[name] = index;
+            if (this.groups.Count >= 12) { return "请将分类筛选到 12 个以内"; }
+            this.groups.Add(new ReportRow(name, count));
+        }
+        if (!this.link.rowKeys.ContainsKey(name)) { this.link.rowKeys[name] = new List<string>(); }
+        this.link.rowKeys[name].Add(row.sourceKey);
+        this.groupIndices.Add(index);
+        this.records.Add(row);
+        return "";
+    }
+
+    public bool HasDetails() { return this.records.Count > this.groups.Count; }
+
+    public bool SameRecords(OfficeReport other) {
+        if (other == null || this.title != other.title || this.source != other.source || this.records.Count != other.records.Count) { return false; }
+        for (int r = 0; r < this.records.Count; r++) {
+            ReportRow a = this.records[r];
+            ReportRow b = other.records[r];
+            if (a.sourceKey != b.sourceKey || a.label != b.label || a.amounts.Length != b.amounts.Length) { return false; }
+            for (int j = 0; j < a.amounts.Length; j++) {
+                if (a.amounts[j] != b.amounts[j]) { return false; }
+            }
+        }
+        return true;
+    }
+
+    public string Summary() {
+        int metric = this.link.metric;
+        string text = "分类" + this.SummaryLabel() + " · " + this.headings[0] + " | " + this.headings[metric + 1];
+        for (int g = 0; g < this.groups.Count; g++) {
+            text += "\n" + this.groups[g].label + " | " + Amount(this.groups[g].amounts[metric]);
+        }
+        return text + "\n" + AggregateLabel(this.link.aggregate) + " | " + Amount(this.total.amounts[metric]);
+    }
+
+    public static string AggregateLabel(int mode) {
+        if (mode == Average) { return "平均值"; }
+        if (mode == Maximum) { return "最大值"; }
+        if (mode == Minimum) { return "最小值"; }
+        return "合计";
+    }
+
+    private string SummaryLabel() {
+        return this.link.aggregate == Sum ? "汇总" : AggregateLabel(this.link.aggregate);
+    }
+
+    public bool Mixed() {
+        for (int i = 1; i < this.link.modes.Length; i++) {
+            if (this.link.modes[i] != this.link.modes[0]) { return true; }
+        }
+        return false;
+    }
+
+    // 一次操作只改一个指标，或明确覆盖全部。保留旧绑定供已生成的副本刷新使用。
+    public string Configure(int metric, int kind, bool details, int action) {
+        int[] modes = new int[this.link.modes.Length];
+        for (int i = 0; i < modes.Length; i++) {
+            modes[i] = this.link.modes[i];
+            if (action == 1) { modes[i] = (this.link.aggregate + 1) % 4; }
+            if (action == 2 && i == metric) { modes[i] = (modes[i] + 1) % 4; }
+        }
+        return this.Apply(metric, kind, details, modes);
+    }
+
+    private string Apply(int metric, int kind, bool details, int[] modes) {
+        if (metric < 0 || metric >= this.headings.Count - 1 || (kind != PptChartKind.Bar && kind != PptChartKind.Line)) { return "不支持的图表配置"; }
+        if (modes.Length != this.headings.Count - 1) { return "指标数量已变化，请重新设计报表"; }
+        bool mixed = false;
+        for (int i = 0; i < modes.Length; i++) {
+            if (modes[i] < Sum || modes[i] > Minimum) { return "不支持的汇总方式"; }
+            if (modes[i] != modes[0]) { mixed = true; }
+        }
+        int mode = modes[metric];
+        // 每次从可见明细计算，整体平均按原始条数加权，切换口径不累计舍入误差。
+        List<ReportRow> computed = new List<ReportRow>();
+        int count = this.headings.Count - 1;
+        ReportRow overall = new ReportRow(mixed ? "汇总" : AggregateLabel(mode), count);
+        for (int g = 0; g < this.groups.Count; g++) { computed.Add(new ReportRow(this.groups[g].label, count)); }
+        for (int i = 0; i < this.records.Count; i++) {
+            ReportRow item = this.records[i];
+            overall.Include(item, modes);
+            computed[this.groupIndices[i]].Include(item, modes);
+        }
+        overall.Finish(modes);
+        string series = this.headings[metric + 1];
+        if (mode != Sum) { series += " · " + AggregateLabel(mode); }
+        List<string> names = new List<string>();
+        names.Add(series);
+        List<string> cats = new List<string>();
+        List<string> points = new List<string>();
+        for (int g = 0; g < computed.Count; g++) {
+            computed[g].Finish(modes);
+            cats.Add(computed[g].label);
+            points.Add(NumText.Encode((double)computed[g].amounts[metric] / 100.0));
+        }
+        List<List<string>> data = new List<List<string>>();
+        data.Add(points);
+        OfficeChartData next = OfficeChartData.Create(kind, series + "（按" + this.headings[0] + "汇总）", names, cats, data);
+        if (next == null) { return "无法生成图表，请检查数据范围"; }
+        next.chart.series[0].color = 0xFF0D766E;
+        next.chart.series[0].explicitColor = true;
+        next.chart.series[0].numberFormat = "#,##0.00";
+        if (kind == PptChartKind.Bar && cats.Count <= 8) {
+            next.chart.series[0].labelFormat = "#,##0.00";
+            next.chart.series[0].showValues = 1;
+        }
+        this.groups = computed;
+        this.total = overall;
+        this.link.modes = modes;
+        this.link.aggregate = mode;
+        this.drawing = next;
+        this.link.metric = metric;
+        this.link.kind = kind;
+        this.link.details = details;
+        return "";
+    }
+
+    public static string Amount(long units) {
+        return FormatCode.Format((double)units / 100.0, "#,##0.00");
+    }
+
+    public void PaintPreview(App app, int x, int y, int w, int h) {
+        Canvas c = app.canvas;
+        Theme t = app.theme;
+        int pad = app.Scale(16);
+        if (w < pad * 10 || h < pad * 6) { return; }
+        int m = this.link.metric;
+        int n = this.groups.Count;
+        int font = app.Scale(12);
+        int split = x + w * 56 / 100;
+        int right = x + w - pad;
+        c.SurfaceRoundRect(x, y, w, h, app.Scale(8), t.bgSecondary, t.borderSecondary, 1);
+        c.DrawLine(split, y + pad, split, y + h - pad, t.divider, 1);
+        int left = x + pad;
+        int span = split - left - pad;
+        c.DrawText(left, y + pad, UiText.Ellipsize(this.headings[m + 1] + AggregateLabel(this.link.aggregate), span, font), t.textSecondary, font);
+        string sum = Amount(this.total.amounts[m]);
+        int large = app.Scale(24);
+        if (Canvas.MeasureText(sum, large) > span) { large = font; }
+        c.DrawTextBold(left, y + pad * 2 + app.Scale(3), sum, t.textPrimary, large);
+        int top = y + pad * 4 + app.Scale(6);
+        int bottom = y + h - pad;
+        int step = Math.Min(app.Scale(56), (h - pad * 2) / (n + 1));
+        int labelX = split + pad;
+        c.DrawTextPair(labelX, y + pad, right - labelX, step, this.headings[0], this.headings[m + 1],
+            t.textSecondary, t.textSecondary, font, pad, false);
+        OfficePlot.Preview(app, this.drawing.chart, left, top, span, bottom - top);
+        c.DrawLine(labelX, y + pad + step, right, y + pad + step, t.divider, 1);
+        for (int i = 0; i < n; i++) {
+            ReportRow row = this.groups[i];
+            int lineY = y + pad + (i + 1) * step;
+            string value = Amount(row.amounts[m]);
+            // 先给完整金额留位，避免省略数字改变读数。
+            int rowFont = font;
+            while (rowFont > app.Scale(9) && Canvas.MeasureText(value, rowFont) > right - labelX) { rowFont--; }
+            int labelW = right - labelX - pad - Canvas.MeasureText(value, rowFont);
+            if (step >= rowFont) {
+                c.DrawTextPair(labelX, lineY, right - labelX, step, UiText.Ellipsize(row.label, labelW, rowFont),
+                    value, t.textPrimary, t.textPrimary, rowFont, pad, false);
+            }
+            if (i + 1 < n && step >= font * 2) {
+                c.DrawLine(labelX, lineY + step, right, lineY + step, t.divider, 1);
+            }
+        }
+    }
+
+    public string DetailLabel() {
+        if (!this.HasDetails()) { return "每类一条，仅汇总"; }
+        if (!this.link.details) { return "仅汇总   ›"; }
+        return this.link.grouped ? "✓ 分组明细与小计   ›" : "✓ 附明细   ›";
+    }
+
+    public void NextDetailMode() {
+        if (!this.HasDetails()) { return; }
+        if (!this.link.details) { this.link.details = true; this.link.grouped = true; }
+        else if (this.link.grouped) { this.link.grouped = false; }
+        else { this.link.details = false; }
+    }
+
+    // Group rows are computed from the original visible records. They are never fed back
+    // into the aggregation, chart or AI sample, even after refreshing a report.
+    private List<List<ReportRow>> DetailPages(int capacity) {
+        List<List<ReportRow>> pages = new List<List<ReportRow>>();
+        if (!this.link.grouped) { pages.Add(this.records); return pages; }
+        List<List<ReportRow>> buckets = new List<List<ReportRow>>();
+        List<int> sizes = new List<int>();
+        for (int g = 0; g < this.groups.Count; g++) { buckets.Add(new List<ReportRow>()); }
+        for (int i = 0; i < this.records.Count; i++) { buckets[this.groupIndices[i]].Add(this.records[i]); }
+        for (int g = 0; g < buckets.Count; g++) { sizes.Add(buckets[g].Count); }
+        List<ReportSection> parts = ReportSection.Paginate(sizes, capacity);
+        string method = this.Mixed() ? "汇总" : (this.link.aggregate == Sum ? "小计" : AggregateLabel(this.link.aggregate));
+        for (int i = 0; i < parts.Count; i++) {
+            ReportSection part = parts[i];
+            if (part.newPage) { pages.Add(new List<ReportRow>()); }
+            List<ReportRow> rows = pages[pages.Count - 1];
+            ReportRow group = this.groups[part.group];
+            string heading = this.headings[0] + "  ·  " + group.label + (part.offset > 0 ? "（续）" : "");
+            ReportRow title = new ReportRow(heading, 0);
+            title.titleRow = true;
+            rows.Add(title);
+            for (int r = 0; r < part.count; r++) { rows.Add(buckets[part.group][part.offset + r]); }
+            if (part.last) {
+                ReportRow result = new ReportRow(group.label + " · " + method, group.amounts.Length);
+                result.subtotal = true;
+                for (int c = 0; c < group.amounts.Length; c++) { result.amounts[c] = group.amounts[c]; }
+                rows.Add(result);
+            }
+        }
+        return pages;
+    }
+
+    private DocTable Grid(bool summary, List<ReportRow> rows, bool includeTotal, List<int> widths, int offset) {
+        bool grouped = !summary && this.link.grouped;
+        DocTable table = new DocTable();
+        int cols = widths == null ? this.headings.Count : widths.Count;
+        int width = 0;
+        for (int c = 0; c < cols; c++) {
+            int size = widths == null ? 9600 / cols : widths[c];
+            table.grid.Add(size);
+            width += size;
+        }
+        bool wide = widths != null && width > 12000;
+        table.cellMarginX = 100; table.cellMarginY = wide ? 45 : 75;
+        table.borders.left.val = "none"; table.borders.right.val = "none";
+        table.borders.top.val = "none"; table.borders.bottom.val = "none";
+        table.borders.insideV.val = "none"; table.borders.insideH.val = "none";
+        for (int i = -1; i < rows.Count + (includeTotal ? 1 : 0); i++) {
+            bool header = i < 0;
+            bool sum = i == rows.Count;
+            bool subtotal = grouped && !header && rows[i].subtotal;
+            bool title = grouped && !header && rows[i].titleRow;
+            bool keepNext = header || title || (includeTotal && i == rows.Count - 1);
+            if (grouped && !header && !subtotal && !title) {
+                keepNext = i + 1 < rows.Count && rows[i + 1].subtotal;
+            }
+            DocTableRow row = null;
+            if (!header && !summary && !sum && !title && !subtotal) {
+                row = new DocBoundRow(rows[i].sourceKey);
+                table.rows.Add(row);
+            } else { row = table.AddRow(); }
+            row.isHeader = header; row.cantSplit = true;
+            row.height = wide ? 420 : 510; row.heightRule = "atLeast";
+            for (int c = 0; c < cols; c++) {
+                int field = c == 0 ? 0 : c + offset;
+                string value = this.headings[field];
+                if (header && (summary || grouped) && c > 0 && this.Mixed()) { value += " · " + AggregateLabel(this.link.modes[field - 1]); }
+                if (!header) {
+                    ReportRow item = sum ? this.total : rows[i];
+                    value = c == 0 ? item.label : Amount(item.amounts[field - 1]);
+                }
+                DocTableCell cell = row.AddCell();
+                if (title) { cell.span = cols; }
+                cell.width = title ? width : table.grid[c];
+                cell.vAlign = "center";
+                cell.shading = Argb.Parse(header ? "144252" : ((sum || subtotal) ? "D2EDE7" : (i % 2 == 0 ? "F0F6F7" : "FFFFFF")));
+                if (title) { cell.shading = Argb.Parse("DFEBF1"); }
+                DocParagraph p = (DocParagraph)cell.blocks[0];
+                p.paraFormat.jc = c == 0 ? "left" : "right";
+                if (keepNext) { p.paraFormat.keepNext = DocTriState.On; }
+                OfficeEditorial.Write(p, value, 21, header || sum || subtotal || title, header ? "FFFFFF" : "133947", 0);
+                if (wide) { p.paraFormat.line = 240; }
+                if (title) { break; }
+            }
+        }
+        return table;
+    }
+
+    // 以实际字体测每列的最大宽度，含合计、负号、千分位和分组小计。各片段共用列边界。
+    private static int Need(string text, bool bold) {
+        double pixels = DocCanvasMetrics.MeasureTextSplit(text, 84, "Calibri", "微软雅黑", bold, false);
+        return 260 + (int)Math.Ceiling(pixels * 2.5);
+    }
+
+    private List<ReportPanel> WordColumns(DocPageSetup page, bool autoRotate) {
+        List<int> preferred = new List<int>();
+        List<int> minimum = new List<int>();
+        int sum = 0;
+        for (int c = 0; c < this.headings.Count; c++) {
+            int need = Need(this.headings[c], true);
+            int amount = c == 0 ? 0 : Need(Amount(this.total.amounts[c - 1]), true);
+            for (int i = 0; i < this.groups.Count; i++) {
+                ReportRow row = this.groups[i];
+                if (c == 0) {
+                    string label = row.label;
+                    if (this.link.grouped && this.link.details) { label += " · " + AggregateLabel(this.link.aggregate); }
+                    need = Math.Max(need, Need(label, true));
+                } else { amount = Math.Max(amount, Need(Amount(row.amounts[c - 1]), true)); }
+            }
+            if (c > 0 && this.link.details) {
+                for (int i = 0; i < this.records.Count; i++) {
+                    amount = Math.Max(amount, Need(Amount(this.records[i].amounts[c - 1]), false));
+                }
+            }
+            minimum.Add(Math.Max(amount, Math.Min(need, 1000)));
+            need = Math.Max(amount, need);
+            preferred.Add(need); sum += need;
+        }
+        if (autoRotate && sum > page.ColumnWidthTwips() && page.pageW < page.pageH) {
+            int old = page.pageW;
+            page.pageW = page.pageH; page.pageH = old; page.orient = "landscape";
+        }
+        return ReportPanel.Columns(preferred, minimum, page.ColumnWidthTwips());
+    }
+
+    private static DocParagraph SectionTitle(DocDocument doc, string name, bool summary, bool newPage) {
+        DocParagraph p = OfficeEditorial.Line(doc, name, summary ? 27 : 32, true, summary ? "10685F" : "113849", summary ? 100 : 160);
+        if (newPage) { p.paraFormat.pageBreakBefore = DocTriState.On; }
+        p.paraFormat.keepNext = DocTriState.On;
+        return p;
+    }
+
+    private DocTableRow Continuation(string label, List<int> widths, DocTableRow style, int offset) {
+        List<ReportRow> single = new List<ReportRow>();
+        ReportRow title = new ReportRow(label + "（续）", 0);
+        title.titleRow = true;
+        single.Add(title);
+        DocTableRow row = this.Grid(false, single, false, widths, offset).rows[1];
+        ReportStyles.WordRow(style, row, false);
+        return row;
+    }
+
+    // 手工删行再插入时，普通表格行没有来源 ID。仅在同一分类恰好缺一个旧 ID、
+    // 恰好一条无绑定明细且其余 ID 完整时恢复对应关系。绝不按显示金额或行号猜测。
+    private string RecreatedKey(List<DocTableRow> rows, string label, bool grouped) {
+        ReportBinding origin = this.prior == null ? this.link : this.prior;
+        if (!origin.rowKeys.ContainsKey(label)) { return ""; }
+        List<string> keys = origin.rowKeys[label];
+        Dictionary<string, bool> missing = new Dictionary<string, bool>();
+        for (int i = 0; i < keys.Count; i++) {
+            if (keys[i] == "" || missing.ContainsKey(keys[i])) { return ""; }
+            missing[keys[i]] = true;
+        }
+        int unbound = 0;
+        int first = grouped ? 1 : 0;
+        for (int i = first; i < rows.Count - first; i++) {
+            DocTableRow row = rows[i];
+            if (LabelOf(row) != label) { continue; }
+            DocBoundRow bound = row as DocBoundRow;
+            if (bound == null) { unbound++; continue; }
+            if (!missing.ContainsKey(bound.sourceKey) || !missing[bound.sourceKey]) { return ""; }
+            missing[bound.sourceKey] = false;
+        }
+        if (unbound != 1) { return ""; }
+        string key = "";
+        for (int i = 0; i < keys.Count; i++) {
+            if (!missing[keys[i]]) { continue; }
+            if (key != "") { return ""; }
+            key = keys[i];
+        }
+        return key;
+    }
+
+    // 先检查重复表头与组边界。分类名本身可以带“（续）”，不能靠去后缀确定是哪一组。
+    private bool RestoreGroups(DocDocument old, DocTable grid, List<ReportRow> rows, List<DocTableRow> repeats, ReportRepeats styles, string section) {
+        ReportBinding origin = this.prior == null ? this.link : this.prior;
+        Dictionary<string, List<DocTableRow>> groups = new Dictionary<string, List<DocTableRow>>();
+        Dictionary<string, List<DocTableRow>> continued = styles.labels;
+        DocTable first = null;
+        string active = "";
+        for (int i = 3; i + 1 < old.blocks.Count; i++) {
+            if (!SectionMatches(old.blocks[i], section)) { continue; }
+            DocTable page = old.blocks[i + 1] as DocTable;
+            if (page == null) { return false; }
+            if (page.rows.Count < 3 || page.grid.Count != grid.grid.Count || !ReportStyles.SameRow(page.rows[0], grid.rows[0])) { return false; }
+            if (first == null) { first = page; }
+            styles.pages.Add(page);
+            for (int r = 1; r < page.rows.Count; r++) {
+                DocTableRow row = page.rows[r];
+                if (row.cells.Count == 0 || row.cells[0].blocks.Count != 1 || !(row.cells[0].blocks[0] is DocParagraph)) { return false; }
+                string label = DocText.ParaText((DocParagraph)row.cells[0].blocks[0]);
+                if (row.cells.Count == 1) {
+                    if (r + 1 >= page.rows.Count) { return false; }
+                    if (active != "") {
+                        if (r != 1 || label != this.headings[0] + "  ·  " + active + "（续）") { return false; }
+                        if (!continued.ContainsKey(active)) { continued[active] = new List<DocTableRow>(); }
+                        continued[active].Add(row);
+                    } else {
+                        string prefix = this.headings[0] + "  ·  ";
+                        if (!label.StartsWith(prefix)) { return false; }
+                        active = label.Substring(prefix.Length);
+                        if (!origin.rowKeys.ContainsKey(active) || groups.ContainsKey(active)) { return false; }
+                        groups[active] = new List<DocTableRow>();
+                        groups[active].Add(row);
+                    }
+                } else {
+                    if (active == "" || r == 1) { return false; }
+                    List<DocTableRow> bucket = groups[active];
+                    bucket.Add(row);
+                    if (bucket.Count == origin.rowKeys[active].Count + 2) {
+                        if (!label.StartsWith(active + " · ")) { return false; }
+                        active = "";
+                    } else if (label != active) { return false; }
+                }
+            }
+        }
+        if (first == null || active != "" || groups.Count != origin.rowKeys.Count) { return false; }
+        int total = 0;
+        int available = 0;
+        for (int c = 0; c < grid.grid.Count; c++) {
+            if (first.grid[c] <= 0) { return false; }
+            total += first.grid[c]; available += grid.grid[c];
+        }
+        bool sameWidth = total <= available;
+        if (sameWidth) { ReportStyles.WordTableFormat(first, grid); }
+        ReportStyles.WordRow(first.rows[0], grid.rows[0], false);
+        bool complete = sameWidth && groups.Count == this.groups.Count;
+        int g = -1;
+        string recovered = "";
+        for (int i = 0; i < rows.Count; i++) {
+            ReportRow item = rows[i];
+            if (item.titleRow) { g++; }
+            string name = this.groups[g].label;
+            if (!groups.ContainsKey(name)) { complete = false; continue; }
+            List<DocTableRow> bucket = groups[name];
+            if (item.titleRow) { recovered = this.RecreatedKey(bucket, name, true); }
+            int index = 0;
+            if (item.subtotal) { index = bucket.Count - 1; }
+            else if (!item.titleRow) {
+                // 同名记录可能已被移行。撤销后依旧按来源键匹配，拒绝丢失或重复的身份。
+                for (int j = 1; j + 1 < bucket.Count; j++) {
+                    DocBoundRow bound = bucket[j] as DocBoundRow;
+                    string key = bound == null ? recovered : bound.sourceKey;
+                    if (key == "" || key != item.sourceKey) { continue; }
+                    if (index != 0) { index = 0; break; }
+                    index = j;
+                }
+                if (index == 0) { complete = false; continue; }
+            }
+            DocTableRow dest = grid.rows[i + 1];
+            if (!ReportStyles.SameRow(bucket[index], dest)) { complete = false; continue; }
+            ReportStyles.WordRow(bucket[index], dest, false);
+            if (item.titleRow) {
+                DocTableRow style = continued.ContainsKey(name) ? continued[name][0] : dest;
+                if (ReportStyles.SameRow(style, repeats[g]) || style == dest) { ReportStyles.WordRow(style, repeats[g], false); }
+            }
+        }
+        return complete;
+    }
+
+    // 生成的报表用最小行高承载混排文字。即使读取器只按首段字号测量，也保留这段空间。
+    private static int GroupHeight(DocDocument doc, DocTable grid, DocTableRow row) {
+        int h = DocShell.PlainRowTwips(doc, grid, row);
+        if (h > grid.RowHeightTwips(row)) {
+            row.height = h - grid.RowInset(row, false);
+            row.heightRule = "atLeast";
+        }
+        return h;
+    }
+
+    private bool GroupedTables(DocDocument doc, ReportPanel panel, DocDocument old, bool reflow, out bool matched) {
+        List<int> widths = panel.widths;
+        string section = "分组明细" + panel.suffix;
+        matched = false;
+        List<ReportRow> rows = this.DetailPages(this.records.Count + this.groups.Count * 2)[0];
+        DocTable grid = this.Grid(false, rows, false, widths, panel.offset);
+        List<DocTableRow> repeats = new List<DocTableRow>();
+        List<int> starts = new List<int>();
+        for (int i = 0; i < rows.Count; i++) {
+            if (!rows[i].titleRow) { continue; }
+            starts.Add(i + 1);
+            repeats.Add(this.Continuation(rows[i].label, widths, grid.rows[i + 1], panel.offset));
+        }
+        ReportRepeats styles = new ReportRepeats();
+        if (old != null) { matched = this.RestoreGroups(old, grid, rows, repeats, styles, section); }
+        if (reflow) { SharedWidths(doc, grid, styles.pages); }
+        int total = 0;
+        for (int c = 0; c < grid.grid.Count; c++) { total += grid.grid[c]; }
+        List<ReportBand> bands = new List<ReportBand>();
+        for (int r = 0; r < grid.rows.Count; r++) {
+            DocTableRow row = grid.rows[r];
+            for (int c = 0; c < row.cells.Count; c++) { row.cells[c].width = row.cells.Count == 1 ? total : grid.grid[c]; }
+            int h = GroupHeight(doc, grid, row);
+            if (r == 0) { continue; }
+            if (rows[r - 1].titleRow) {
+                ReportBand band = new ReportBand();
+                band.heading = h;
+                DocTableRow repeat = repeats[bands.Count];
+                repeat.cells[0].width = total;
+                band.continuation = GroupHeight(doc, grid, repeat);
+                string name = this.groups[bands.Count].label;
+                if (styles.labels.ContainsKey(name)) {
+                    List<DocTableRow> variants = styles.labels[name];
+                    for (int v = 0; v < variants.Count; v++) {
+                        if (!ReportStyles.SameRow(variants[v], repeat)) { matched = false; continue; }
+                        DocTableRow candidate = this.Continuation(rows[r - 1].label, grid.grid, variants[v], panel.offset);
+                        band.continuation = Math.Max(band.continuation, GroupHeight(doc, grid, candidate));
+                    }
+                }
+                bands.Add(band);
+            } else if (rows[r - 1].subtotal) { bands[bands.Count - 1].subtotal = h; }
+            else {
+                bands[bands.Count - 1].details.Add(h);
+            }
+        }
+        int room = TableRoom(doc, grid, section, false);
+        int capacity = room + DocShell.PlainRowTwips(doc, grid, grid.rows[0]);
+        room -= this.ExtraHeader(doc, grid, styles.pages, false, panel.offset);
+        int[] repeatIndex = new int[bands.Count];
+        List<ReportSection> parts = ReportSection.Measured(bands, room);
+        if (parts.Count == 0) { return false; }
+        int pages = 0;
+        for (int i = 0; i < parts.Count; i++) { if (parts[i].newPage) { pages++; } }
+        DocTable page = null;
+        int number = 0;
+        for (int i = 0; i < parts.Count; i++) {
+            ReportSection part = parts[i];
+            if (part.newPage) {
+                if (page != null && number <= styles.pages.Count && !PageWidths(doc, page, styles.pages[number - 1], capacity)) { matched = false; }
+                number++;
+                string heading = section;
+                if (pages > 1) { heading += "    " + number.ToString() + " / " + pages.ToString(); }
+                SectionTitle(doc, heading, false, true);
+                page = this.Grid(false, new List<ReportRow>(), false, grid.grid, panel.offset);
+                ReportStyles.WordTableStyle(grid, page);
+                DocTableRow header = number <= styles.pages.Count ? styles.pages[number - 1].rows[0] : grid.rows[0];
+                ReportStyles.WordRow(header, page.rows[0], false);
+                GroupHeight(doc, page, page.rows[0]);
+                doc.blocks.Add(page);
+            }
+            int start = starts[part.group];
+            if (part.offset == 0) { page.rows.Add(grid.rows[start]); }
+            else {
+                DocTableRow style = repeats[part.group];
+                string name = this.groups[part.group].label;
+                int which = repeatIndex[part.group];
+                repeatIndex[part.group]++;
+                if (styles.labels.ContainsKey(name) && which < styles.labels[name].Count &&
+                    ReportStyles.SameRow(styles.labels[name][which], style)) { style = styles.labels[name][which]; }
+                DocTableRow continuation = this.Continuation(rows[start - 1].label, grid.grid, style, panel.offset);
+                GroupHeight(doc, page, continuation);
+                page.rows.Add(continuation);
+            }
+            int count = part.count + (part.last ? 1 : 0);
+            for (int j = 0; j < count; j++) { page.rows.Add(grid.rows[start + 1 + part.offset + j]); }
+        }
+        if (page != null && number <= styles.pages.Count && !PageWidths(doc, page, styles.pages[number - 1], capacity)) { matched = false; }
+        return true;
+    }
+
+    private static int TableRoom(DocDocument doc, DocTable grid, string name, bool summary) {
+        DocParagraph sample = SectionTitle(doc, name + "    12 / 12", summary, false);
+        doc.blocks.RemoveAt(doc.blocks.Count - 1);
+        int room = doc.page.pageH - doc.page.marginTop - doc.page.marginBottom;
+        room -= DocShell.PlainParagraphTwips(doc, sample, doc.page.ColumnWidthTwips()) + 480;
+        return room - DocShell.PlainRowTwips(doc, grid, grid.rows[0]);
+    }
+
+    private static string LabelOf(DocTableRow row) {
+        if (row.cells.Count == 0 || row.cells[0].blocks.Count != 1) { return ""; }
+        DocParagraph p = row.cells[0].blocks[0] as DocParagraph;
+        return p == null ? "" : DocText.ParaText(p);
+    }
+
+    private static bool SectionMatches(DocBlock block, string section) {
+        DocParagraph heading = block as DocParagraph;
+        if (heading == null) { return false; }
+        string text = DocText.ParaText(heading);
+        return text == section || text.StartsWith(section + "    ");
+    }
+
+    // 先按章节收集旧表，跳过所有重复表头。汇总按分类，合计单独对应，明细按原始记录键。
+    private bool RestoreFlat(DocDocument old, string name, bool summary, DocTable grid, List<DocTable> heads) {
+        List<DocTableRow> body = new List<DocTableRow>();
+        DocTable first = null;
+        for (int i = 3; i + 1 < old.blocks.Count; i++) {
+            if (!SectionMatches(old.blocks[i], name)) { continue; }
+            DocTable table = old.blocks[i + 1] as DocTable;
+            if (table == null || table.grid.Count != grid.grid.Count || table.rows.Count < 2 ||
+                !ReportStyles.SameRow(table.rows[0], grid.rows[0])) { return false; }
+            if (first == null) { first = table; }
+            heads.Add(table);
+            for (int j = 1; j < table.rows.Count; j++) { body.Add(table.rows[j]); }
+        }
+        if (first == null) { return false; }
+        int total = 0; int available = 0;
+        for (int i = 0; i < first.grid.Count; i++) {
+            if (first.grid[i] <= 0) { return false; }
+            total += first.grid[i]; available += grid.grid[i];
+        }
+        bool complete = total <= available && body.Count == grid.rows.Count - 1;
+        if (total <= available) { ReportStyles.WordTableFormat(first, grid); }
+        Dictionary<string, DocTableRow> mapped = new Dictionary<string, DocTableRow>();
+        for (int i = 0; i < body.Count; i++) {
+            DocTableRow row = body[i];
+            string label = LabelOf(row);
+            string key = "";
+            if (summary) { key = i == body.Count - 1 ? "total" : "group/" + label; }
+            else {
+                DocBoundRow bound = row as DocBoundRow;
+                key = bound == null ? this.RecreatedKey(body, label, false) : bound.sourceKey;
+            }
+            if (key == "") { complete = false; continue; }
+            if (mapped.ContainsKey(key)) { mapped[key] = null; complete = false; }
+            else { mapped[key] = row; }
+        }
+        for (int i = 1; i < grid.rows.Count; i++) {
+            DocTableRow dest = grid.rows[i];
+            string key = "";
+            if (summary) { key = i == grid.rows.Count - 1 ? "total" : "group/" + LabelOf(dest); }
+            else { key = this.records[i - 1].sourceKey; }
+            DocTableRow src = null;
+            if (!mapped.TryGetValue(key, out src) || src == null || !ReportStyles.SameRow(src, dest)) { complete = false; continue; }
+            ReportStyles.WordRow(src, dest, false);
+        }
+        return complete;
+    }
+
+    private int ExtraHeader(DocDocument doc, DocTable grid, List<DocTable> heads, bool summary, int offset) {
+        int normal = DocShell.PlainRowTwips(doc, grid, grid.rows[0]);
+        int tallest = normal;
+        for (int h = 0; h < heads.Count; h++) {
+            DocTable sample = this.Grid(summary, new List<ReportRow>(), false, grid.grid, offset);
+            ReportStyles.WordRow(heads[h].rows[0], sample.rows[0], false);
+            tallest = Math.Max(tallest, DocShell.PlainRowTwips(doc, grid, sample.rows[0]));
+        }
+        return tallest - normal;
+    }
+
+    private bool WordTables(DocDocument doc, bool summary, ReportPanel panel, int occupied, DocDocument old, bool reflow, out bool matched) {
+        matched = false;
+        string name = summary ? this.headings[0] + (this.Mixed() ? "汇总" : this.SummaryLabel()) : "明细记录";
+        name += panel.suffix;
+        List<ReportRow> rows = summary ? this.groups : this.records;
+        DocTable grid = this.Grid(summary, rows, summary, panel.widths, panel.offset);
+        List<DocTable> heads = new List<DocTable>();
+        if (old != null) { matched = this.RestoreFlat(old, name, summary, grid, heads); }
+        if (reflow) { SharedWidths(doc, grid, heads); }
+        int room = TableRoom(doc, grid, name, summary);
+        int capacity = room + DocShell.PlainRowTwips(doc, grid, grid.rows[0]);
+        room -= this.ExtraHeader(doc, grid, heads, summary, panel.offset);
+        List<int> heights = new List<int>();
+        for (int r = 1; r < grid.rows.Count; r++) {
+            DocTableRow row = grid.rows[r];
+            for (int c = 0; c < row.cells.Count; c++) { row.cells[c].width = grid.grid[c]; }
+            int h = GroupHeight(doc, grid, row);
+            if (summary && r == grid.rows.Count - 1) { heights[heights.Count - 1] += h; }
+            else { heights.Add(h); }
+        }
+        List<int> ends = ReportSection.Breaks(heights, room - occupied, room);
+        if (ends.Count == 0) { return false; }
+        int skip = ends[0] == 0 ? 1 : 0;
+        int count = ends.Count - skip;
+        int pos = 0;
+        for (int i = 0; i < count; i++) {
+            string heading = name;
+            if (count > 1) { heading += "    " + (i + 1).ToString() + " / " + count.ToString(); }
+            SectionTitle(doc, heading, summary, !summary || panel.offset > 0 || skip > 0 || i > 0);
+            DocTable page = this.Grid(summary, new List<ReportRow>(), false, grid.grid, panel.offset);
+            ReportStyles.WordTableStyle(grid, page);
+            if (heads.Count > 0) { ReportStyles.WordRow(heads[i < heads.Count ? i : 0].rows[0], page.rows[0], false); }
+            GroupHeight(doc, page, page.rows[0]);
+            while (pos < ends[i + skip]) { pos++; page.rows.Add(grid.rows[pos]); }
+            if (summary && i == count - 1) { page.rows.Add(grid.rows[grid.rows.Count - 1]); }
+            int available = capacity - (i == 0 && skip == 0 ? occupied : 0);
+            if (i < heads.Count && !PageWidths(doc, page, heads[i], available)) { matched = false; }
+            doc.blocks.Add(page);
+        }
+        return true;
+    }
+
+    private DocDocument LayoutWord(DocPageSetup previous, DocDocument old, bool reflow, out bool kept) {
+        kept = false;
+        DocDocument doc = new DocDocument();
+        OfficeTemplates.RegisterDocStyles(doc);
+        doc.page.marginLeft = 1153; doc.page.marginRight = 1153;
+        doc.page.marginTop = 1250; doc.page.marginBottom = 1250;
+        if (previous != null) {
+            doc.page.pageW = previous.pageW; doc.page.pageH = previous.pageH; doc.page.orient = previous.orient;
+            doc.page.marginLeft = previous.marginLeft; doc.page.marginRight = previous.marginRight;
+            doc.page.marginTop = previous.marginTop; doc.page.marginBottom = previous.marginBottom;
+        }
+        List<ReportPanel> panels = this.WordColumns(doc.page, previous == null);
+        if (panels.Count == 0) { return null; }
+        doc.footerText = "第 {PAGE} / {NUMPAGES} 页";
+        doc.headerFooterModified = true;
+        int width = doc.page.ColumnWidthTwips();
+        string caption = this.source;
+        if (Need(caption, true) > width) { caption = caption.Replace("    /    ", " / "); }
+        DocParagraph sourceLine = OfficeEditorial.Line(doc, caption, 21, true, "10685F", 60);
+        DocParagraph titleLine = OfficeEditorial.Line(doc, this.title, 42, true, "113849", 90);
+        titleLine.paraFormat.styleId = "Title";
+        if (old != null) { ReportStyles.MatchingHeadings(old, doc); }
+        int top = DocShell.PlainParagraphTwips(doc, sourceLine, width) + DocShell.PlainParagraphTwips(doc, titleLine, width);
+        int height = Math.Min(Math.Max(3600, width / 2), doc.page.pageH - doc.page.marginTop - doc.page.marginBottom - top - 900);
+        if (height < 2000) { return null; }
+        OfficeChartData.DrawAtHeight(doc, 1, height);
+        DocParagraph chart = (DocParagraph)doc.blocks[doc.blocks.Count - 1];
+        chart.paraFormat.keepNext = DocTriState.Off;
+        bool complete = true;
+        for (int i = 0; i < panels.Count; i++) {
+            bool matched = false;
+            int occupied = i == 0 ? top + height + 600 : 0;
+            if (!this.WordTables(doc, true, panels[i], occupied, old, reflow, out matched)) { return null; }
+            if (!matched) { complete = false; }
+        }
+        if (this.link.details && this.HasDetails()) {
+            for (int i = 0; i < panels.Count; i++) {
+                bool matched = false;
+                if (this.link.grouped) {
+                    if (!this.GroupedTables(doc, panels[i], old, reflow, out matched)) { return null; }
+                } else if (!this.WordTables(doc, false, panels[i], 0, old, reflow, out matched)) { return null; }
+                if (!matched) { complete = false; }
+            }
+        }
+        kept = complete;
+        return doc;
+    }
+
+    // 刷新只读取原生图表的格式。源数据、关系和嵌入工作簿均重新构造。
+    public void RestoreChart(DocShell shell) {
+        DocxPackage pkg = shell.state.package;
+        if (shell.edit != null) {
+            DocChartEdit edit = DocChartEdit.Find(shell.edit.chartEdits, "rIdChart1");
+            if (edit != null) { pkg = edit.unit; }
+        }
+        if (pkg == null) { return; }
+        OfficeChartData prior = OfficeChartData.ReadWord(pkg.PartBytes(DocChartEdit.UnitChart));
+        if (prior != null) { ReportStyles.Chart(prior.chart, this.drawing.chart); }
+    }
+
+    private static bool AmountFits(DocTableCell cell, int width) {
+        DocParagraph amount = (DocParagraph)cell.blocks[0];
+        double required = 0.0;
+        for (int k = 0; k < amount.runs.Count; k++) {
+            DocRun run = amount.runs[k];
+            DocRunFormat f = run.runFormat;
+            int font = f.szHalf > 0 ? f.szHalf * 4 : 84;
+            required += DocCanvasMetrics.MeasureTextSplit(run.text, font, f.fontName, f.eastAsia,
+                f.bold == DocTriState.On, f.italic == DocTriState.On) * 2.5;
+        }
+        return required <= width;
+    }
+
+    // 同一章节的所有页都采用相同列宽时，先套用列宽再分页。新增的续页也沿用这些宽度。
+    private static void SharedWidths(DocDocument doc, DocTable grid, List<DocTable> heads) {
+        if (heads.Count == 0 || heads[0].grid.Count != grid.grid.Count) { return; }
+        for (int i = 1; i < heads.Count; i++) {
+            if (heads[i].grid.Count != grid.grid.Count) { return; }
+            for (int c = 0; c < grid.grid.Count; c++) {
+                if (heads[i].grid[c] != heads[0].grid[c]) { return; }
+            }
+        }
+        PageWidths(doc, grid, heads[0], -1);
+    }
+
+    // 分页前只检查列宽及金额。各页单独调宽时，额外检查整页含表头的实际高度，确认后才应用。
+    private static bool PageWidths(DocDocument doc, DocTable page, DocTable original, int capacity) {
+        if (page.grid.Count != original.grid.Count) { return false; }
+        DocTableInsets margins = DocTableInsets.ForTable(page, false);
+        int total = 0;
+        bool changed = false;
+        for (int c = 0; c < page.grid.Count; c++) {
+            int size = original.grid[c];
+            if (size <= 0 || size > doc.page.ColumnWidthTwips() - total) { return false; }
+            total += size;
+            if (size != page.grid[c]) { changed = true; }
+        }
+        if (!changed) { return true; }
+        for (int r = 0; r < page.rows.Count; r++) {
+            DocTableRow row = page.rows[r];
+            int height = (int)Math.Ceiling(page.RowHeightTwips(row));
+            for (int c = 0; c < row.cells.Count; c++) {
+                DocTableCell cell = row.cells[c];
+                DocTableInsets inset = margins.ForCell(cell);
+                int width = (row.cells.Count == 1 ? total : original.grid[c]) - inset.left - inset.right;
+                if (width <= 0) { return false; }
+                if (c > 0 && !row.isHeader && !AmountFits(cell, width)) { return false; }
+                if (capacity >= 0) {
+                    int text = DocShell.PlainParagraphTwips(doc, (DocParagraph)cell.blocks[0], width);
+                    height = Math.Max(height, text + page.RowInset(row, false));
+                }
+            }
+            if (capacity >= 0) {
+                if (height > capacity) { return false; }
+                capacity -= height;
+            }
+        }
+        for (int c = 0; c < page.grid.Count; c++) { page.grid[c] = original.grid[c]; }
+        for (int r = 0; r < page.rows.Count; r++) {
+            DocTableRow row = page.rows[r];
+            for (int c = 0; c < row.cells.Count; c++) { row.cells[c].width = row.cells.Count == 1 ? total : page.grid[c]; }
+            if (capacity >= 0) { GroupHeight(doc, page, row); }
+        }
+        return true;
+    }
+
+    // 旧的手工列宽和行高可能让已经分页的片段溢出，发布前按迁移后的格式复核。
+    private static bool Fits(DocDocument doc) {
+        int height = doc.page.pageH - doc.page.marginTop - doc.page.marginBottom;
+        int used = 0;
+        int width = doc.page.ColumnWidthTwips();
+        for (int i = 0; i < doc.blocks.Count; i++) {
+            DocParagraph p = doc.blocks[i] as DocParagraph;
+            if (p != null) {
+                if (p.paraFormat.pageBreakBefore == DocTriState.On) { used = 0; }
+                used += DocShell.PlainParagraphTwips(doc, p, width);
+                for (int r = 0; r < p.runs.Count; r++) { used += p.runs[r].imgCyEmu / 635; }
+            } else {
+                DocTable t = (DocTable)doc.blocks[i];
+                int totalWidth = 0;
+                for (int c = 0; c < t.grid.Count; c++) { totalWidth += t.grid[c]; }
+                if (totalWidth > width) { return false; }
+                DocTableInsets margins = DocTableInsets.ForTable(t, false);
+                for (int r = 0; r < t.rows.Count; r++) {
+                    DocTableRow row = t.rows[r];
+                    used += DocShell.PlainRowTwips(doc, t, row);
+                    for (int c = 0; c < row.cells.Count; c++) {
+                        DocTableCell cell = row.cells[c];
+                        DocTableInsets inset = margins.ForCell(cell);
+                        int gridWidth = row.cells.Count == 1 ? totalWidth : t.grid[c];
+                        int content = Math.Min(cell.width, gridWidth) - inset.left - inset.right;
+                        if (content <= 0 || (c > 0 && !row.isHeader && !AmountFits(cell, content))) { return false; }
+                    }
+                }
+            }
+            if (used > height - 240) { return false; }
+        }
+        return true;
+    }
+
+    private DocDocument ComposeWord(DocDocument oldDoc, out bool kept) {
+        kept = false;
+        DocPageSetup previous = oldDoc == null ? null : oldDoc.page;
+        if (previous != null && previous.colNum == 1 && previous.ColumnWidthTwips() >= 4000 &&
+            previous.pageH - previous.marginTop - previous.marginBottom >= 5000) {
+            DocDocument styled = this.LayoutWord(previous, oldDoc, true, out kept);
+            if (styled != null && Fits(styled)) { return styled; }
+            // 极窄手调列可能使单条记录连同小计无法装入一页。先保留逐页格式再考虑还原默认样式。
+            styled = this.LayoutWord(previous, oldDoc, false, out kept);
+            if (styled != null && Fits(styled)) { return styled; }
+            DocDocument plain = this.LayoutWord(previous, null, false, out kept);
+            if (plain != null && Fits(plain)) { return plain; }
+        }
+        return this.LayoutWord(null, null, false, out kept);
+    }
+
+    // Word 的原生图表还会预留纵轴刻度和图例。窄纸上只收起放不下的数据标签，
+    // 图表缓存、工作簿和表格始终保留精确值，也不修改后续生成 PPT 使用的系列。
+    private OfficeChartData WordChart(int width) {
+        PptChart chart = this.drawing.chart;
+        int longest = 0;
+        for (int i = 0; i < this.groups.Count; i++) {
+            longest = Math.Max(longest, Need(Amount(this.groups[i].amounts[this.link.metric]), false));
+        }
+        // 纵轴占一列，标签之间另留字距。Word 遇到负号或千分位会在标签内强制换行。
+        int required = longest + 600 + (longest + 300) * this.groups.Count;
+        bool hide = chart.series[0].showValues == 1 && required > width;
+        bool shorten = Need(chart.title, true) * 2 > width;
+        if (!hide && !shorten) { return this.drawing; }
+        OfficeChartData data = new OfficeChartData();
+        data.columns = this.drawing.columns;
+        PptChart copy = new PptChart();
+        copy.title = shorten ? chart.series[0].name : chart.title;
+        copy.chartKind = chart.chartKind; copy.xfrm = chart.xfrm.Clone();
+        for (int i = 0; i < chart.categories.Count; i++) { copy.categories.Add(chart.categories[i]); }
+        copy.SetSeries(chart.series);
+        if (hide) { copy.series[0].showValues = 0; }
+        data.chart = copy;
+        return data;
+    }
+
+    public DocDocument Word(DocDocument oldDoc, out DocxPackage package, out bool kept) {
+        kept = false; package = null;
+        DocDocument result = this.ComposeWord(oldDoc, out kept);
+        if (result == null) { return null; }
+        package = DocChartEdit.Build(this.WordChart(result.page.ColumnWidthTwips()));
+        if (package == null) { return null; }
+        // 同一设计器再次刷新时，行对象已经属于本次生成的文档。
+        this.prior = null;
+        if (!ReportStyles.Comments(oldDoc, result)) { kept = false; }
+        return result;
+    }
+
+    private string TableSlides(OfficeBriefing plan, bool summary) {
+        List<BriefingObject> pages = new List<BriefingObject>();
+        List<List<ReportRow>> sections = new List<List<ReportRow>>();
+        if (summary) { sections.Add(this.groups); }
+        else { sections = this.DetailPages(6); }
+        List<ReportRow> rows = new List<ReportRow>();
+        int sourceIndex = 0;
+        for (int k = 0; k < sections.Count; k++) {
+            DocTable source = this.Grid(summary, sections[k], summary, null, 0);
+            int before = pages.Count;
+            string problem = BriefingObject.Pages(source, pages, true);
+            if (problem != "") { return problem; }
+            if (!summary && this.link.grouped && pages.Count != before + 1) { return "分组文字超出页面，请缩短字段名或减少指标"; }
+            for (int j = 0; j < sections[k].Count; j++) { rows.Add(sections[k][j]); }
+        }
+        for (int i = 0; i < pages.Count; i++) {
+            BriefingSection part = new BriefingSection();
+            part.heading = summary ? this.headings[0] + (this.Mixed() ? "汇总" : this.SummaryLabel()) : (this.link.grouped ? "分组明细" : "明细记录");
+            if (pages.Count > 1) { part.heading += "    " + (i + 1).ToString() + " / " + pages.Count.ToString(); }
+            PptTable grid = pages[i].grid;
+            for (int r = 0; r < grid.rows.Count; r++) {
+                bool sum = false;
+                bool title = false;
+                if (r > 0) {
+                    sum = sourceIndex == rows.Count || rows[sourceIndex].subtotal;
+                    title = sourceIndex < rows.Count && rows[sourceIndex].titleRow;
+                    sourceIndex++;
+                }
+                for (int c = 0; c < grid.colWidths.Count; c++) {
+                    PptTableCell cell = grid.rows[r].cells[c];
+                    if (title) { cell.fillColor = Argb.Parse("DFEBF1"); }
+                    if (sum) { cell.fillColor = Argb.Parse("D2EDE7"); }
+                    PptParagraph p = cell.txBody.paras[0];
+                    if (c > 0) { p.paraFormat.algn = "r"; }
+                    if (grid.colWidths.Count <= 3 && p.runs[0].text.Length <= 21) { p.runs[0].runFormat.SetSz(1500); }
+                    if (sum || title) { p.runs[0].runFormat.SetBold(true); }
+                }
+            }
+            part.objects.Add(pages[i]);
+            plan.sections.Add(part);
+        }
+        return "";
+    }
+
+    public Presentation Slides(out string problem) {
+        OfficeBriefing plan = new OfficeBriefing();
+        plan.title = this.title;
+        plan.subtitle = this.source;
+        BriefingSection overview = new BriefingSection();
+        overview.heading = this.headings[this.link.metric + 1] + AggregateLabel(this.link.aggregate) + "    " + Amount(this.total.amounts[this.link.metric]);
+        overview.notes = this.source;
+        BriefingObject item = new BriefingObject();
+        item.chart = this.drawing.chart;
+        item.chart.xfrm = new PptXfrm(780000, 1730000, 10640000, 4350000);
+        overview.objects.Add(item);
+        plan.sections.Add(overview);
+        problem = this.TableSlides(plan, true);
+        if (problem == "" && this.link.details && this.HasDetails()) { problem = this.TableSlides(plan, false); }
+        if (problem != "") { return null; }
+        return plan.Deck();
+    }
+}

@@ -1,0 +1,1506 @@
+using System;
+using System.IO;
+using Office.UI;
+using Zan.Docx;
+using System.Collections.Generic;
+using System.Text;
+using Zan.Office.Core;
+using Zan.Xlsx;
+using Zan.Pptx;
+using Zan.Gui;
+using Zan.Office.Pdf;
+
+// 用实际编辑器和离屏打印路径验收，不启动窗口或调用 Office。
+class DocLayoutGate {
+    static int failures;
+    static void Check(bool ok, string label) {
+        if (!ok) { failures++; Console.WriteLine("FAIL " + label); }
+    }
+    static void Near(double actual, double expected, string label) {
+        Check(actual > expected - 0.01 && actual < expected + 0.01, label + " got " + actual.ToString());
+    }
+
+    static void Spacing() {
+        DocShell shell = new DocShell("");
+        DocDocument doc = new DocDocument();
+        DocTable table = doc.AddTable(3600);
+        DocTableRow row = table.AddRow();
+        DocTableCell cell = row.AddCell();
+        DocParagraph first = (DocParagraph)cell.blocks[0];
+        first.paraFormat.lineRule = "exact";
+        first.paraFormat.line = 300;
+        first.paraFormat.before = 60;
+        first.paraFormat.after = 120;
+        DocParagraph second = cell.AddParagraph("text");
+        second.paraFormat.lineRule = "exact";
+        second.paraFormat.line = 300;
+        second.paraFormat.before = 180;
+        second.paraFormat.after = 90;
+        shell.state.doc = doc;
+        shell.layoutRenderScale = 1.0;
+        shell.RecomputeLayout(16);
+        if (shell.tableRows.Count != 1) { Check(false, "missing row"); return; }
+        DocScreenTableCell sc = shell.tableRows[0].cells[0];
+        if (sc.paraOffsets.Count != 2) { Check(false, "missing cell paragraphs"); return; }
+        Near(sc.paraOffsets[0], 4.0, "first space before");
+        Near(sc.paraOffsets[1], 36.0, "empty paragraph and larger space before");
+        Near(sc.contentH, 62.0, "last space after");
+        second.paraFormat.before = 30;
+        second.paraFormat.lineRule = "atLeast";
+        second.paraFormat.line = 900;
+        row.heightRule = "exact";
+        row.height = 600;
+        shell.RecomputeLayout(16);
+        sc = shell.tableRows[0].cells[0];
+        Near(sc.paraOffsets[1], 32.0, "larger space after");
+        Near(sc.paraLineAdvs[1], 60.0, "minimum line height");
+        Near(shell.tableRows[0].rowH, 40.0, "fixed row height");
+    }
+
+    static void PdfPages(DocDocument doc, int expected, string name) {
+        PdfExportResult pdf = DocxPdfExporter.Export(doc, "build/gates/layout-" + name + ".pdf");
+        Check(pdf.ok && pdf.pageCount == expected, name + " PDF pages=" + pdf.pageCount.ToString() + " " + pdf.error);
+    }
+
+    // 两个固定行距段落，段间取较大值。行高 3 + 15 + 9 + 15 + 6 + 6 = 54 磅。
+    // 相差一磅的两个页面高度可同时检查漏算和重复计入间距。
+    static void PdfSpacing(bool nested) {
+        DocDocument doc = new DocDocument();
+        DocTable table = doc.AddTable(3600);
+        table.cellMarginY = 60;
+        for (int r = 0; r < 2; r++) {
+            DocTableCell cell = table.AddRow().AddCell();
+            if (nested) {
+                DocTable child = new DocTable();
+                child.grid.Add(3000);
+                child.cellMarginY = 40;
+                cell.blocks.Clear();
+                cell.blocks.Add(child);
+                cell = child.AddRow().AddCell();
+            }
+            DocParagraph first = (DocParagraph)cell.blocks[0];
+            first.paraFormat.line = 300;
+            first.paraFormat.lineRule = "exact";
+            first.paraFormat.before = 60;
+            first.paraFormat.after = 120;
+            DocParagraph second = cell.AddParagraph("row");
+            second.paraFormat.line = 300;
+            second.paraFormat.lineRule = "exact";
+            second.paraFormat.before = 180;
+            second.paraFormat.after = 120;
+        }
+        // 子表设置上下边距各 2 磅，外层各 3 磅，表后间隔 2 磅。
+        string name = nested ? "nested" : "cells";
+        doc.page.pageH = doc.page.marginTop + doc.page.marginBottom + (nested ? 120 : 108) * 20;
+        PdfPages(doc, 1, name + "-fit");
+        doc.page.pageH -= 20;
+        PdfPages(doc, 2, name + "-break");
+    }
+
+    static void Handout() {
+        DocShell shell = new DocShell("examples/Office-speaker.docx");
+        if (!shell.state.loadOk) { Check(false, shell.state.loadError); return; }
+        PdfPages(shell.state.doc, 2, "handout");
+        PdfExportResult actual = DocInlinePdf.Export(shell.state.doc, shell.state.bands, "build/gates/layout-handout-desktop.pdf");
+        Check(actual.ok && actual.pageCount == 2, "desktop handout including repeated header");
+        for (int k = 0; k < 6; k++) {
+            double scale = 0.75 + k * 0.25;
+            shell.layoutRenderScale = scale;
+            shell.RecomputeLayout(12 + k * 4);
+            if (shell.pages.Count != 2 || shell.tableRows.Count != 12) {
+                Check(false, "handout pagination at " + scale.ToString());
+                continue;
+            }
+            DocScreenTableRow header = shell.tableRows[10];
+            DocScreenTableRow last = shell.tableRows[11];
+            Check(shell.tableRows[9].pageIndex == 0 && header.pageIndex == 1 && header.rowIdx == 0
+                && header.cells[0].text == "模块", "repeat header on new page");
+            Check(last.pageIndex == 1 && last.rowIdx == 4 && last.cells[0].text == "客户确认"
+                && last.cells[2].text == "待发送", "last row after repeated header");
+        }
+        // 148% 和 150% 都舍入成 24 px，仍需切换比例并恢复。
+        shell.layoutRenderScale = 1.48;
+        shell.RecomputeLayout(24);
+        double height = shell.tableRows[1].rowH;
+        Check(shell.GetPrintPageCount(24) == 2, "print page count");
+        Near(shell.layoutRenderScale, 1.48, "restore after count");
+        shell.BeginPrintSession(24);
+        Near(shell.layoutRenderScale, 1.5, "print scale");
+        Near(shell.tableRows[1].rowH, height * 1.5 / 1.48, "rescale row for print");
+        shell.EndPrintSession();
+        Near(shell.tableRows[1].rowH, height, "restore row height");
+        bool landscape = false;
+        Canvas page = shell.RenderPrintPage(1, 16, out landscape);
+        Check(!landscape && page.Height() > page.Width(), "portrait print");
+        page.Destroy();
+        Near(shell.layoutRenderScale, 1.48, "restore after printing");
+        Check(shell.layoutFont == 24 && shell.pages.Count == 2, "restore editor");
+    }
+
+    static void HandoutVariant(string name, string rule, int line, int after, int expected) {
+        DocShell shell = new DocShell("examples/Office-speaker.docx");
+        if (!shell.state.loadOk) { Check(false, shell.state.loadError); return; }
+        DocDocument doc = shell.state.doc;
+        for (int i = 0; i < doc.styles.items.Count; i++) {
+            DocParaFormat pf = doc.styles.items[i].paraFormat;
+            if (pf.line == 312) { pf.line = line; pf.lineRule = rule; }
+            if (pf.after == 120) { pf.after = after; }
+        }
+        shell.layoutRenderScale = 1.0;
+        shell.RecomputeLayout(16);
+        Check(shell.pages.Count == expected && shell.GetPrintPageCount(24) == expected, name + " editor and print");
+        PdfPages(doc, expected, name);
+    }
+
+    static void PickerNames() {
+        FilePickerPanel picker = new FilePickerPanel();
+        picker.OpenFor(1, "pptx", "build/gates", "untitled.pptx", "另存为");
+        picker.nameInput.SetText("");
+        picker.OnConfirm();
+        Check(!picker.model.confirmed && picker.model.lastError != "", "empty file name cannot reuse seed");
+        picker.nameInput.SetText("图文 月报.pptx");
+        picker.OnConfirm();
+        Check(picker.model.confirmed && picker.model.resultPath.EndsWith("图文 月报.pptx"), "save uses typed file name");
+        picker.OpenFor(2, "pdf", "build/gates", "untitled.pdf", "导出");
+        picker.nameInput.SetText("图文讲义");
+        picker.OnConfirm();
+        Check(picker.model.confirmed && picker.model.resultPath.EndsWith("图文讲义.pdf"), "export uses typed stem and extension");
+    }
+
+    static bool EqualBytes(byte[] a, byte[] b) {
+        if (a == null || b == null || a.Length != b.Length) { return false; }
+        for (int i = 0; i < a.Length; i++) { if (a[i] != b[i]) { return false; } }
+        return true;
+    }
+
+    static PptChart Chart(int kind) {
+        PptChart ch = new PptChart();
+        ch.chartKind = kind;
+        ch.title = "月报 & 核对";
+        ch.xfrm = new PptXfrm(100000, 250000, 5000000, 3500000);
+        ch.categories.Add("=A1"); ch.categories.Add("五月"); ch.categories.Add("六月");
+        List<double> vals = new List<double>();
+        vals.Add(15.5); vals.Add(0.0); vals.Add(8.25);
+        ch.AddSeries("受理 & 处理", vals);
+        if (kind != PptChartKind.Pie) {
+            vals[1] = -3.5;
+            ch.AddSeries("办结", vals);
+        }
+        return ch;
+    }
+
+    static void PlotSurfaces() {
+        PresDocState state = new PresDocState();
+        Slide page = state.pres.slides[0];
+        PptShape before = page.AddShape("rect", 0, 0, 50000, 50000);
+        PptChart combo = Chart(PptChartKind.Combo);
+        page.shapes.Add(combo);
+        PptChart pie = Chart(PptChartKind.Pie);
+        page.shapes.Add(pie);
+        page.notesText = "讲者备注";
+        Presentation output = OfficePlotSurface.ForPrint(state);
+        Slide projected = output.slides[0];
+        Check(page.shapes.Count == 3 && page.shapes[1] == combo && projected != page && projected.notesText == page.notesText,
+            "chart projection leaves live slide editable and retains notes");
+        Check(projected.shapes.Count > 12 && projected.shapes[0] == before && projected.shapes[projected.shapes.Count - 1] == pie,
+            "vector chart respects z-order and unsupported chart passthrough");
+        bool title = false; bool negative = false;
+        for (int i = 1; i < projected.shapes.Count - 1; i++) {
+            PptShape part = projected.shapes[i];
+            if (part.txBody == null || part.txBody.paras.Count == 0) { continue; }
+            string text = part.txBody.paras[0].PlainText();
+            if (text == combo.title) { title = true; }
+            if (text.StartsWith("-")) { negative = true; }
+        }
+        Check(title && negative, "vector chart title and negative scale remain text");
+        SheetChart sh = new SheetChart();
+        Workbook chartBook = new Workbook();
+        Sheet sheet = chartBook.SheetAt(0);
+        if (sheet == null) { Check(false, "missing chart sheet"); return; }
+        sheet.SetCellText(0, 0, "Day");
+        sheet.SetCellText(0, 1, "Amount");
+        for (int row = 1; row <= 30; row++) {
+            sheet.SetCellText(row, 0, "D" + row.ToString());
+            sheet.SetCellValue(row, 1, CellValue.Number(row * 1.0));
+        }
+        sheet.SetCellValue(25, 1, CellValue.Number(-120.0));
+        sheet.SetCellValue(30, 1, CellValue.Number(140.0));
+        sh.dataRange = RangeRef.Rect(0, 0, 30, 1);
+        SheetChartData full = OfficePlot.SheetData(sheet, sh);
+        Check(full.labels.Count == 30 && full.labels[29] == "D30" && full.series[0].values[24] == -120.0 &&
+            full.series[0].values[29] == 140.0 && full.minV == -120.0 && full.maxV == 140.0,
+            "sheet chart retains both extremes beyond category 24");
+        sheet.charts.Add(sh);
+        for (int pass = 0; pass < 2; pass++) {
+            if (pass == 1) { chartBook.SetPrintAreaCore(sheet, sh.dataRange); }
+            XlsxPrintPageSource printSource = new XlsxPrintPageSource(chartBook, 0);
+            bool land = false;
+            Canvas pageCanvas = printSource.RenderPage(0, out land);
+            if (pageCanvas == null) { Check(false, "sheet print preview"); return; }
+            bool bar = false;
+            for (int y = 0; y < pageCanvas.Height() && !bar; y += 12) {
+                for (int x = 0; x < pageCanvas.Width(); x += 6) {
+                    if ((pageCanvas.GetPixel(x, y) & 0xFFFFFF) == 0x4472C4) { bar = true; break; }
+                }
+            }
+            pageCanvas.Destroy();
+            Check(bar == (pass == 0) && sheet.maxCol == 1, "chart anchored outside data respects explicit print area");
+        }
+        sh.dataRange = RangeRef.Rect(0, 0, Sheet.MaxRows - 1, 1);
+        SheetChartData column = OfficePlot.SheetData(sheet, sh);
+        Check(column.labels.Count == 30 && column.series[0].name == "Amount" && sh.dataRange.maxRow == Sheet.MaxRows - 1,
+            "whole-column chart trims unused tail without modifying its reference");
+        sheet.SetCellValue(258, 1, CellValue.Number(255.5));
+        sh.dataRange = RangeRef.Rect(3, 1, 258, 1);
+        SheetChartData sparse = OfficePlot.SheetData(sheet, sh);
+        Check(sparse.labels.Count == 256 && sparse.series[0].values[28] == 0.0 && sparse.series[0].values[255] == 255.5,
+            "offset single column preserves sparse positions beyond 199");
+        SheetChartData data = new SheetChartData();
+        data.labels = combo.categories;
+        SheetChartSeries item = new SheetChartSeries("季度");
+        item.values = combo.series[1].values;
+        data.series.Add(item);
+        Canvas canvas = new Canvas(540, 320);
+        try {
+            canvas.Clear(0xFF314159);
+            Check(OfficePlot.PaintSheet(canvas, sh, data, 10, 10, 520, 300, 1.5) &&
+                canvas.GetPixel(100, 100) != canvas.GetPixel(0, 0), "sheet draws shared single axis plot");
+            sh.secondaryAxis = true;
+            Check(!OfficePlot.PaintSheet(canvas, sh, data, 10, 10, 520, 300, 1.5), "keep independent secondary axis renderer");
+        } finally { canvas.Destroy(); }
+    }
+
+    static void ChartBooks() {
+        Presentation pres = new Presentation();
+        PptChart first = Chart(PptChartKind.Pie);
+        first.is3D = true; first.rotX = 35; first.rotY = 7;
+        pres.AddSlide().shapes.Add(first);
+        pres.AddSlide().shapes.Add(Chart(PptChartKind.Combo));
+        PptChart scatter = Chart(PptChartKind.Scatter);
+        scatter.categories[0] = "-0.25";
+        pres.AddSlide().shapes.Add(scatter);
+        string error = "";
+        byte[] data = PresChartExport.Save(pres, null, "", out error);
+        if (data == null) { Check(false, "chart export " + error); return; }
+        PptxReader pr = new PptxReader();
+        Presentation loaded = pr.Load(data);
+        if (loaded == null || pr.package == null || loaded.slides.Count != 3) { Check(false, "embedded slides " + pr.error); return; }
+        string path = "ppt/embeddings/ZanChartData";
+        byte[] original = pr.package.PartBytes(path + "1.xlsx");
+        byte[] combo = pr.package.PartBytes(path + "2.xlsx");
+        byte[] xy = pr.package.PartBytes(path + "3.xlsx");
+        if (original == null || combo == null || xy == null) { Check(false, "three distinct chart workbooks"); return; }
+        XlsxReader reader = new XlsxReader();
+        Workbook book = reader.Load(combo);
+        if (book == null) { Check(false, "combo workbook reload"); return; }
+        Sheet sheet = book.SheetAt(0);
+        if (sheet == null) { Check(false, "missing chart worksheet"); return; }
+        Check(sheet.GetCellValue(1, 0).kind == CellValueKind.Text && sheet.GetCellValue(1, 0).text == "=A1" && sheet.GetCellValue(0, 1).text == "受理 & 处理", "category stays literal, title escaped");
+        Check(sheet.GetCellValue(2, 1).kind == CellValueKind.Number && sheet.GetCellValue(2, 1).number == 0.0 && sheet.GetCellValue(2, 2).number == -3.5, "combo series numeric values");
+        Workbook scatterBook = reader.Load(xy);
+        if (scatterBook == null) { Check(false, "scatter workbook"); return; }
+        Sheet xSheet = scatterBook.SheetAt(0);
+        Check(xSheet != null && xSheet.GetCellValue(1, 0).number == -0.25, "numeric scatter axis");
+        PresEditModel edit = new PresEditModel(loaded);
+        Check(edit.SelectShape(0) && edit.SetSelectedChartKind(PptChartKind.Bar), "change chart kind");
+        Check(edit.Undo(), "undo chart change");
+        PptChart old = edit.SelectedShape() as PptChart;
+        Check(old != null && !old.dirty && old.is3D && old.rotX == 35 && old.rotY == 7, "undo restores pass-through and 3D settings");
+        byte[] restored = PresChartExport.Save(edit.pres, pr.package, "", out error);
+        PptxReader verify = new PptxReader();
+        Presentation before = verify.Load(restored);
+        if (before == null || verify.package == null) { Check(false, "undo reload"); return; }
+        Check(EqualBytes(original, verify.package.PartBytes(path + "1.xlsx")) && EqualBytes(pr.package.PartBytes("ppt/charts/chart1.xml"), verify.package.PartBytes("ppt/charts/chart1.xml")), "untouched chart and workbook bytes preserved");
+        Check(edit.Redo(), "redo chart change");
+        byte[] changed = PresChartExport.Save(edit.pres, pr.package, "", out error);
+        Presentation after = verify.Load(changed);
+        if (after == null || verify.package == null) { Check(false, "changed kind reload " + error); return; }
+        PptChart updated = after.slides[0].shapes[0] as PptChart;
+        Check(updated != null && updated.chartKind == PptChartKind.Bar && updated.is3D, "chart type persisted after redo");
+        Check(EqualBytes(combo, verify.package.PartBytes(path + "2.xlsx")) && !verify.package.HasPart(path + "4.xlsx"), "no duplicate workbook or unrelated edits");
+        if (updated == null) { return; }
+        updated.series[0].values[1] = 23.75; updated.dirty = true;
+        byte[] encrypted = PresChartExport.Save(after, verify.package, "chart-test", out error);
+        if (encrypted == null) { Check(false, "chart encryption " + error); return; }
+        PptxReader enc = new PptxReader();
+        Check(enc.Load(encrypted) == null, "encrypted charts require password");
+        Presentation decrypted = enc.LoadWithPassword(encrypted, "chart-test");
+        if (decrypted == null || enc.package == null) { Check(false, "decrypt chart data " + enc.error); return; }
+        Workbook current = reader.Load(enc.package.PartBytes(path + "1.xlsx"));
+        if (current == null) { Check(false, "edited chart workbook reload"); return; }
+        Sheet currentSheet = current.SheetAt(0);
+        PptChart finalChart = decrypted.slides[0].shapes[0] as PptChart;
+        Check(currentSheet != null && currentSheet.GetCellValue(2, 1).number == 23.75 && finalChart != null && finalChart.values[1] == 23.75, "chart cache and workbook synchronized before encryption");
+    }
+
+    static void RibbonBounds() {
+        App app = new App("Office ribbon", 2720, 360, false, true);
+        int[] scales = new int[] { 100, 125, 150, 175, 200, 250 };
+        int[] widths = new int[] { 880, 1060 };
+        int sentinel = 0xFF04DB97;
+        for (int kind = 0; kind < 3; kind++) {
+            List<RibbonTabSpec> tabs = ShellRibbonBuilders.BuildWord();
+            if (kind == UiTheme.AppExcel) { tabs = ShellRibbonBuilders.BuildExcel(); }
+            if (kind == UiTheme.AppPpt) { tabs = ShellRibbonBuilders.BuildPres(); }
+            ShellRibbon ribbon = new ShellRibbon(kind, tabs, null);
+            for (int si = 0; si < scales.Length; si++) {
+                app.dpiScale = scales[si];
+                for (int wi = 0; wi < widths.Length; wi++) {
+                    int width = app.Scale(widths[wi]);
+                    app.canvas.Clear(sentinel);
+                    ribbon.Render(app, 10, 10, width);
+                    int bottom = 10 + ribbon.DesiredHeight(app);
+                    int outside = app.canvas.GetPixel(2, 2);
+                    bool bounded = app.canvas.GetPixel(14, 15) != outside;
+                    int rightCount = 0;
+                    int rightY = 0;
+                    for (int x = 9; x <= width + 10; x++) {
+                        if (app.canvas.GetPixel(x, 9) != outside || app.canvas.GetPixel(x, bottom) != outside) { bounded = false; }
+                    }
+                    for (int y = 10; y < bottom; y++) {
+                        if (app.canvas.GetPixel(9, y) != outside) { bounded = false; }
+                        if (app.canvas.GetPixel(10 + width, y) != outside) { bounded = false; rightCount++; rightY = y; }
+                    }
+                    Check(bounded, "ribbon border pixels " + kind.ToString() + " scale " + scales[si].ToString() + " width " + width.ToString() + " right edge " + rightCount.ToString() + " last y " + rightY.ToString() + " bottom " + bottom.ToString());
+                }
+            }
+        }
+        app.canvas.Destroy();
+    }
+
+    static void TableTools() {
+        ShellRibbon ribbon = new ShellRibbon(UiTheme.AppWord, ShellRibbonBuilders.BuildWord(), null);
+        List<RibbonTabSpec> extra = ShellRibbonBuilders.BuildWordTable();
+        int regular = ribbon.tabs.Count;
+        ribbon.activeTab = 2;
+        ribbon.collapsed = true;
+        ribbon.SetContextTabs(extra);
+        Check(ribbon.tabs.Count == regular + 2 && ribbon.activeTab == regular && ribbon.collapsed, "enter table preserves collapse");
+        ribbon.activeTab = regular + 1;
+        ribbon.SetContextTabs(extra);
+        Check(ribbon.activeTab == regular + 1 && ribbon.tabs.Count == regular + 2, "cell move keeps design tab");
+        ribbon.SetContextTabs(null);
+        Check(ribbon.activeTab == 2 && ribbon.tabs.Count == regular, "exit restores previous tab");
+        ribbon.SetContextTabs(extra);
+        ribbon.activeTab = 0;
+        ribbon.SetContextTabs(extra);
+        ribbon.SetContextTabs(null);
+        Check(ribbon.activeTab == 0, "manual home choice survives exit");
+
+        DocDocState state = new DocDocState();
+        DocTable t = state.doc.AddTable(2400, 3200);
+        for (int n = 0; n < 3; n++) {
+            DocTableRow row = t.AddRow();
+            row.AddCell(); row.AddCell();
+        }
+        DocEditModel edit = new DocEditModel(state.doc);
+        DocCommander cmd = new DocCommander();
+        cmd.edit = edit;
+        Check(!cmd.Run(state, DocCmd.TableColLeft).ok && !edit.CanUndo(), "no cell refuses table operations");
+        Check(edit.EnterTableCellAt(state.doc.blocks.Count - 1, 1, 1, 0, 0), "active cell for table tools");
+        Check(!edit.CanMergeTableCellRight() && edit.CanMergeTableCellDown() && !edit.CanUnmergeTableCell()
+            && !edit.CanUndo(), "merge availability does not mutate");
+        Check(!cmd.Run(state, DocCmd.TableCellVAlign + ":top").changed && !cmd.Run(state, DocCmd.TableCellShading + ":bad").ok
+            && !edit.CanUndo(), "default alignment and bad color preserve history");
+        Check(cmd.Run(state, DocCmd.TableMergeDown).changed && edit.CanUnmergeTableCell() && !edit.CanMergeTableCellDown(), "vertical merged availability");
+        Check(!edit.SetHeaderRows(2) && !edit.EqualizeTableRows(720), "refuse split merge and unequal merge heights");
+        edit.EnterTableCellAt(state.doc.blocks.Count - 1, 2, 1, 0, 0);
+        Check(cmd.Run(state, DocCmd.TableCellShading + ":#BADA55").changed && cmd.Run(state, DocCmd.TableCellVAlign + ":bottom").changed
+            && t.rows[1].cells[1].shading.value == 0xFFBADA55 && t.rows[1].cells[1].vAlign == "bottom", "format merged anchor");
+        Check(edit.Undo() && !cmd.Run(state, DocCmd.TableCellShading + ":BADA55").changed && edit.Redo(), "same shading preserves redo");
+        DocTableCell anchor = edit.ActiveAnchorCell();
+        t = edit.ActiveTable();
+        if (t == null || anchor == null) { Check(false, "redo lost table"); return; }
+        Check(cmd.Run(state, DocCmd.TableCellShading + ":none").changed && anchor.shading.IsNone(), "clear shading");
+        Check(cmd.Run(state, DocCmd.TableSplitCell).changed && cmd.Run(state, DocCmd.TableHeader).changed
+            && t.rows[0].isHeader, "split and repeat first row");
+        Check(cmd.Run(state, DocCmd.TableRowAbove).changed && edit.tblRow == 1 && t.rows.Count == 4,
+            "insert above keeps new row active");
+        Check(cmd.Run(state, DocCmd.TableColLeft).changed && edit.tblCol == 1 && t.grid.Count == 3,
+            "insert left keeps new column active");
+        Check(t.grid[0] == 1600 && t.grid[1] == 1867 && t.grid[2] == 2133 && t.rows[0].cells[1].width == 1867,
+            "insert preserves total width and proportional grid");
+        Check(edit.Undo(), "undo column insertion");
+        t = edit.ActiveTable();
+        Check(t != null && t.grid.Count == 2, "restore column count");
+        state.doc.trackChanges = true;
+        Check(!cmd.Run(state, DocCmd.TableHeader).ok && !cmd.Run(state, "doc.table.style.2").ok
+            && !cmd.Run(state, DocCmd.TableRowAbove).ok && edit.CanRedo(), "tracked document blocks table tools");
+    }
+
+    static void PreciseTableSizes() {
+        DocDocument doc = new DocDocument();
+        doc.AddText("heading");
+        DocTable t = doc.AddTable(2769, 2768, 2769);
+        DocTableRow header = t.AddRow();
+        header.AddCell().span = 2;
+        header.AddCell();
+        DocTableRow row = t.AddRow();
+        row.AddCell(); row.AddCell(); row.AddCell();
+        DocEditModel edit = new DocEditModel(doc);
+        edit.EnterTableCellAt(1, 1, 2, 0, 0);
+        Check(DocSizePanel.ReadCm("4.88", 2769) == 2769 && DocSizePanel.ReadCm("4.88", 2768) == 2768
+            && DocSizePanel.ReadCm("6.35", 0) == 3600 && DocSizePanel.ReadCm("  ", 400) == 0
+            && DocSizePanel.ReadCm("1.2.3", 0) < 0 && DocSizePanel.ReadCm("0", 0) < 0, "cm parsing preserves original precision");
+        Check(!edit.DistributeTableColumns() && !edit.SetTableDimensions(2769, 0) && !edit.CanUndo(), "no-op keeps history empty");
+        Check(!edit.SetTableDimensions(5400, 850) && !edit.SetTableDimensions(3600, 35000)
+            && !edit.CanUndo() && t.grid[2] == 2769 && row.height == 0, "size validation is atomic");
+        Check(edit.SetTableDimensions(3600, 1440) && t.grid[0] == 2769 && t.grid[1] == 1937 && t.grid[2] == 3600
+            && header.cells[0].width == 4706 && row.heightRule == "atLeast", "last column borrows from left");
+        Check(edit.Undo() && !edit.CanUndo(), "both dimensions undo together");
+        DocTable restored = edit.ActiveTable();
+        Check(restored != null && restored.rows[1].height == 0 && restored.grid[2] == 2769, "restore original grid and height");
+        Check(edit.Redo() && edit.DistributeTableColumns(), "distribute after redo");
+        t = edit.ActiveTable();
+        if (t == null) { Check(false, "missing active table"); return; }
+        Check(t.grid[0] == 2769 && t.grid[1] == 2768 && t.grid[2] == 2769 && t.rows[0].cells[0].width == 5537
+            && t.rows[1].height == 1440 && !edit.DistributeTableColumns(), "equal grid conserves remainder and merged cell");
+        Check(edit.SetTableDimensions(0, 0) && t.rows[1].heightRule == "" && t.rows[1].height == 0, "restore automatic height");
+        edit.EnterTableCellAt(1, 0, 0, 0, 0);
+        Check(!edit.SetTableDimensions(3000, 700) && edit.SetTableDimensions(0, 700), "merged cell permits only row adjustment");
+        doc.trackChanges = true;
+        Check(!edit.SetTableDimensions(0, 800) && !edit.DistributeTableColumns(), "track changes blocks dimensions");
+    }
+
+    static void ReportLayout() {
+        DocShell legacy = new DocShell("examples/Office-chart-handout.docx");
+        Check(legacy.state.loadOk && DocChartEdit.Open(legacy.state.package, "rIdChart1") != null, "legacy chart remains editable");
+        byte[] generated = Encoding.GetBytes("<c:lineChart><c:varyColors val=\"0\"/></c:lineChart>");
+        Check(!DocChartEdit.SameChart(Encoding.GetBytes("<c:lineChart><c:varyColors val=\"1\"/></c:lineChart>"), generated)
+            && !DocChartEdit.SameChart(Encoding.GetBytes("<c:lineChart><c:ext/></c:lineChart>"), generated), "explicit chart style protected");
+        Check(PresShell.ChartValLabel(42250.70) == "42250.7" && PresShell.ChartValLabel(-18620.15) == "-18620.15"
+            && PresShell.ChartValLabel(0.0) == "0" && PresShell.ChartValLabel(0.0000001) != "0", "short exact chart labels");
+        DocShell shell = new DocShell("");
+        DocDocument doc = shell.state.doc;
+        DocTable t = doc.AddTable(3000, 3000);
+        for (int i = 0; i < 48; i++) {
+            DocTableRow row = t.AddRow();
+            row.AddCell(); row.AddCell();
+            row.height = i % 2 == 0 ? 600 : 840;
+            row.heightRule = "exact";
+        }
+        shell.RebindDocument();
+        shell.edit.EnterTableCellAt(doc.blocks.Count - 1, 1, 0, 0, 0);
+        shell.RunCommand(DocCmd.TableHeaderThrough);
+        Check(t.rows[0].isHeader && t.rows[1].isHeader && !t.rows[2].isHeader && !shell.edit.SetHeaderRows(48), "two header rows and body required");
+        shell.RunCommand(DocCmd.TableEqualRows);
+        Check(t.rows[0].height == 720 && t.rows[47].height == 720 && t.rows[0].heightRule == "atLeast", "equalize ignoring repeated rows");
+        Check(shell.edit.Undo(), "undo row sizing");
+        DocTable restored = shell.edit.ActiveTable();
+        Check(restored != null && restored.rows[47].height == 840 && shell.edit.Redo(), "single undo for row sizing");
+        DocxWriter writer = new DocxWriter();
+        DocxReader reader = new DocxReader();
+        DocDocument copy = reader.Load(writer.Save(shell.edit.doc));
+        if (copy == null) { Check(false, "DOCX reload"); return; }
+        DocTable saved = copy.blocks[doc.blocks.Count - 1] as DocTable;
+        Check(saved != null && saved.rows[1].isHeader && !saved.rows[2].isHeader && saved.rows[47].height == 720, "DOCX repeating header and height reload");
+        Check(shell.edit.ToggleTableHeader(), "toggle header range");
+        restored = shell.edit.ActiveTable();
+        Check(restored != null && !restored.rows[1].isHeader, "clear header range");
+
+        Presentation pres = new Presentation();
+        pres.AddSlide();
+        PresEditModel edit = new PresEditModel(pres);
+        edit.AddTextBox(100000, 200000, 300000, 400000, "A");
+        edit.AddTextBox(600000, 500000, 700000, 800000, "B");
+        edit.ToggleSelectShape(0);
+        Check(edit.MatchSelectedSize(true, false) == "" && pres.slides[0].shapes[1].xfrm.cy == 800000, "match width only");
+        Check(edit.MatchSelectedSize(false, true) == "" && edit.MatchSelectedSize(true, true) != "", "height and no-op");
+        Check(edit.Undo() && edit.pres.slides[0].shapes[1].xfrm.cy == 800000 && edit.Redo(), "match history");
+        string error = "";
+        PptxReader pr = new PptxReader();
+        Presentation reload = pr.Load(PresChartExport.Save(edit.pres, null, "", out error));
+        if (reload == null) { Check(false, "matched PPTX reload " + error); return; }
+        PptXfrm box = reload.slides[0].shapes[1].xfrm;
+        Check(box.x == 600000 && box.y == 500000 && box.cx == 300000 && box.cy == 400000, "PPTX matched dimensions keep origin");
+    }
+
+    static void RowMargins() {
+        DocDocument doc = new DocDocument();
+        DocTable table = doc.AddTable(4200);
+        table.cellMarginY = 120;
+        table.cellMarginBottom = 60;
+        string[] rules = new string[] { "exact", "atLeast", "auto", "atLeast" };
+        for (int i = 0; i < rules.Length; i++) {
+            DocTableRow row = table.AddRow();
+            row.heightRule = rules[i]; row.height = i == 3 ? 240 : 720;
+            DocTableCell cell = row.AddCell();
+            cell.vAlign = "bottom";
+            DocParagraph p = (DocParagraph)cell.blocks[0];
+            p.paraFormat.lineRule = "exact"; p.paraFormat.line = 240;
+            p.paraFormat.beforeSpecified = true; p.paraFormat.afterSpecified = true;
+            p.AddRun("r" + i.ToString());
+        }
+        DocxReader reader = new DocxReader();
+        DocxWriter writer = new DocxWriter();
+        DocDocument loaded = reader.Load(writer.Save(doc));
+        if (loaded == null) { Check(false, "row margins reload"); return; }
+        DocTable t = (DocTable)loaded.blocks[0];
+        DocParagraph first = (DocParagraph)t.rows[0].cells[0].blocks[0];
+        Check(t.cellMarginY == 120 && t.BottomTwips() == 60 && first.paraFormat.beforeSpecified
+            && first.paraFormat.afterSpecified, "asymmetric margins and explicit zero spacing");
+        DocShell shell = new DocShell("");
+        shell.state.doc = loaded;
+        shell.layoutRenderScale = 1.5;
+        shell.RecomputeLayout(24);
+        Near(shell.tableRows[0].rowH, 78.0, "exact includes bottom only");
+        Near(shell.tableRows[0].cells[0].ContentTop(78.0), 48.0, "bottom aligned text");
+        Near(shell.tableRows[1].rowH, 90.0, "minimum adds both margins");
+        Near(shell.tableRows[2].rowH, 42.0, "auto ignores stale height");
+        Near(shell.tableRows[3].rowH, 42.0, "content and margins counted once");
+        loaded.page.pageH = loaded.page.marginTop + loaded.page.marginBottom + 2520;
+        PdfPages(loaded, 1, "margins-fit");
+        loaded.page.pageH -= 20;
+        PdfPages(loaded, 2, "margins-break");
+        DocDocument mixed = new DocDocument();
+        DocTable pair = mixed.AddTable(2100, 2100);
+        pair.cellMarginY = 200;
+        DocTableRow row = pair.AddRow();
+        row.height = 720; row.heightRule = "atLeast";
+        row.AddCell().marginsXml = "<w:tcMar><w:top w:w='120' w:type='dxa'/><w:left w:w='80' w:type='dxa'/><w:bottom w:w='0' w:type='dxa'/></w:tcMar>";
+        row.AddCell().marginsXml = "<w:tcMar><w:top w:w='40' w:type='dxa'/><w:bottom w:w='60' w:type='dxa'/></w:tcMar>";
+        DocDocument back = reader.Load(writer.Save(mixed));
+        if (back == null) { Check(false, "cell margins reload"); return; }
+        DocTable restored = (DocTable)back.blocks[0];
+        Check(restored.RowHeightTwips(restored.rows[0]) == 900.0 && restored.rows[0].cells[0].marginsXml.Contains("left"), "effective per-side maxima and horizontal margin retention");
+    }
+
+    static void InheritedPositions() {
+        Presentation pres = new Presentation();
+        PptSlideMaster master = new PptSlideMaster();
+        master.id = 2147483648L;
+        pres.masters.Add(master);
+        PptSlideLayout layout = new PptSlideLayout();
+        layout.id = 2147483649L; layout.masterId = master.id;
+        master.layoutIds.Add(layout.id);
+        pres.layouts.Add(layout);
+        Slide slide = pres.AddSlide();
+        slide.layoutId = layout.id;
+        PresEditModel edit = new PresEditModel(pres);
+        for (int i = 0; i < 5; i++) {
+            edit.AddTextBox(120000, 90000, 2000000, 300000, "item" + i.ToString());
+            PptShape sp = slide.shapes[i];
+            if (i == 4) { continue; }
+            sp.ph = new PptPhRef();
+            sp.ph.type = i == 0 ? "title" : "body"; sp.ph.idx = i;
+            if (i == 3) { continue; }
+            PptShape slot = new PptShape();
+            slot.ph = sp.ph.Clone();
+            slot.xfrm = new PptXfrm(400000, 800000 + i * 600000, 6000000, 500000);
+            if (i == 0) {
+                PptShape parent = new PptShape();
+                parent.ph = slot.ph.Clone(); parent.xfrm = slot.xfrm;
+                master.shapes.Add(parent); slot.xfrm = null;
+            }
+            if (i == 2) { sp.cNvSpPrXml = "<a:spLocks noMove=\"1\"/>"; }
+            layout.shapes.Add(slot);
+        }
+        Check(edit.ResetPlaceholderPositions() == 2 && edit.ResetPlaceholderPositions() == 0, "reset inherited slots once");
+        Check(slide.shapes[0].xfrm == null && slide.shapes[1].xfrm == null && slide.shapes[2].xfrm != null
+            && slide.shapes[3].xfrm != null && slide.shapes[4].xfrm != null, "protect locked, unmatched and ordinary shapes");
+        master.shapes[0].xfrm.x = 450000;
+        PptXfrm inherited = PptInherit.EffectiveXfrm(pres, slide, slide.shapes[0]);
+        Check(inherited != null && inherited.x == 450000, "still follows master");
+        Check(edit.Undo() && edit.pres.slides[0].shapes[0].xfrm != null && edit.pres.slides[0].shapes[1].xfrm != null
+            && edit.Redo(), "undo and redo entire slide reset");
+        string error = "";
+        PptxReader reader = new PptxReader();
+        byte[] bytes = PresChartExport.Save(edit.pres, null, "", out error);
+        if (bytes == null) { Check(false, "reset PPTX save " + error); return; }
+        File.WriteAllBytes("build/gates/layout-reset.pptx", bytes);
+        Presentation copy = reader.Load(bytes);
+        if (copy == null) { Check(false, "reset PPTX reload " + error); return; }
+        Slide saved = copy.slides[0];
+        PptXfrm position = PptInherit.EffectiveXfrm(copy, saved, saved.shapes[1]);
+        Check(saved.shapes[0].xfrm == null && saved.shapes[1].xfrm == null
+            && saved.shapes[1].txBody.paras[0].runs[0].text == "item1"
+            && position != null && position.x == 400000, "reset keeps text and layout link on disk");
+    }
+
+    static void TableSizing() {
+        DocDocument doc = new DocDocument();
+        doc.AddText("title");
+        DocTable t = doc.AddTable(1600, 1800, 2000);
+        DocTableRow a = t.AddRow();
+        DocTableCell merged = a.AddCell();
+        merged.span = 2;
+        merged.vMerge = DocVMerge.Restart;
+        a.AddCell();
+        DocTableRow b = t.AddRow();
+        b.height = 380;
+        b.heightRule = "exact";
+        DocTableCell continuation = b.AddCell();
+        continuation.span = 2;
+        continuation.vMerge = DocVMerge.Continue;
+        b.AddCell();
+        DocTableRow c = t.AddRow();
+        c.AddCell(); c.AddCell(); c.AddCell();
+        DocEditModel edit = new DocEditModel(doc);
+        Check(edit.EnterTableCellAt(1, 2, 1, 0, 0), "sizing starts inside table");
+        DocTableResize drag = new DocTableResize();
+        drag.seq = edit.editSeq; drag.column = true; drag.block = 1; drag.index = 1;
+        drag.start = 100; drag.original = 1800; drag.scale = 0.05; drag.minimum = 300; drag.maximum = 3500;
+        drag.Move(101, 0, 3);
+        Check(!drag.Commit(edit) && !edit.dirty && !edit.CanUndo(), "pointer jitter ignored");
+        drag.Move(510, 0, 3);
+        Check(drag.target == 3500 && t.grid[1] == 1800 && !edit.CanUndo(), "preview clamps without mutation");
+        drag.Move(115, 0, 3);
+        Check(drag.Commit(edit) && edit.dirty && !drag.Commit(edit), "one undo step per gesture");
+        Check(t.grid[0] == 1600 && t.grid[1] == 2100 && t.grid[2] == 1700 && merged.width == 3700
+            && continuation.width == 3700 && c.cells[1].width == 2100 && c.cells[2].width == 1700, "merged widths follow logical grid");
+        Check(edit.ResizeTableColumn(1, 0, 1700) && merged.width == 3700 && continuation.width == 3700, "internal divider preserves spanning width");
+        Check(edit.ResizeTableRow(1, 1, 540) && b.heightRule == "exact" && b.height == 540, "exact rule preserved");
+        Check(edit.ResizeTableRow(1, 2, 800) && c.heightRule == "atLeast" && c.height == 800, "auto becomes minimum height");
+        Check(edit.Undo() && edit.Undo() && edit.Undo() && edit.Undo() && !edit.CanUndo(), "undo four independent table sizes");
+        DocTable original = (DocTable)doc.blocks[1];
+        Check(original.grid[1] == 1800 && original.rows[1].height == 380 && original.rows[2].height == 0 && edit.inTable && edit.tblCol == 1, "undo restores grid, row and caret");
+        Check(edit.Redo() && ((DocTable)doc.blocks[1]).rows[1].cells[0].width == 3700, "redo restores continuation width");
+        doc.trackChanges = true;
+        Check(!edit.ResizeTableRow(1, 1, 901) && !edit.ResizeTableColumn(1, 1, 2200), "cannot bypass tracked edits");
+        doc.trackChanges = false;
+        DocShell shell = new DocShell("");
+        shell.state.doc = doc;
+        shell.layoutRenderScale = 1.5;
+        shell.RecomputeLayout(24);
+        DocScreenTableRow first = shell.tableRows[0];
+        Check(first.cells[0].gridEnd == 2 && first.cells[0].mergeBelow && shell.tableRows[1].cells[0].suppressMerged,
+            "vertical and horizontal merge boundaries");
+        Near(first.cells[0].w, 370.0, "scaled merged screen width after redo");
+        Near(first.gridScale, 0.1, "grid to pixel conversion");
+        Check(edit.ResizeTableRow(1, 2, 1600), "minimum row increase");
+        shell.RecomputeLayout(24);
+        Near(shell.tableRows[2].rowH, 160.0, "scaled height");
+        Check(shell.tableRows[2].minH < shell.tableRows[2].rowH, "content minimum independent of manual height");
+        Check(edit.Undo(), "undo height before validation");
+        DocTable invalid = doc.AddTable(1200, 1200);
+        invalid.AddRow().AddCell();
+        Check(!edit.ResizeTableColumn(2, 0, 900) && !edit.ResizeTableColumn(1, 2, 1000)
+            && !edit.ResizeTableRow(1, 3, 700) && edit.CanRedo(), "invalid boundaries preserve history");
+    }
+
+    static void TextSelection() {
+        DocDocument doc = new DocDocument();
+        doc.AddText("Hello  客户服务，Zan_42 📈");
+        doc.AddText("next");
+        DocTableCell cell = doc.AddTable(3600).AddRow().AddCell();
+        DocParagraph cp = (DocParagraph)cell.blocks[0];
+        cp.AddRun("收入 205");
+        cell.AddParagraph("next");
+        DocEditModel edit = new DocEditModel(doc);
+        edit.SetCaret(0, 8);
+        Check(edit.SelectWordAtCaret() && edit.SelectedText() == "客户服务", "CJK token before fullwidth punctuation");
+        edit.MoveToTextPosition(0, 2, false);
+        Check(edit.SelectWordAtCaret() && edit.SelectedText() == "Hello", "Latin selection");
+        edit.MoveToTextPosition(0, 0, false);
+        Check(edit.MoveByWord(true, true) && edit.SelectedText() == "Hello  ", "ctrl shift right consumes trailing space");
+        Check(edit.MoveByWord(true, true) && edit.SelectedText() == "Hello  客户服务", "word extension across scripts");
+        Check(edit.MoveByWord(false, true) && edit.SelectedText() == "Hello  ", "reverse back to word start");
+        edit.MoveToTextPosition(0, 16, false);
+        Check(edit.SelectWordAtCaret() && edit.SelectedText() == "Zan_42", "identifier selection");
+        edit.MoveToTextPosition(0, 20, false);
+        Check(edit.SelectWordAtCaret() && edit.SelectedText() == "📈", "non BMP end selection");
+        edit.MoveToTextPosition(1, 0, false);
+        Check(edit.MoveByWord(false, true) && edit.SelectedText() == "\n", "paragraph boundary");
+        edit.MoveToTextPosition(0, 7, true);
+        Check(edit.SelectedText() == "客户服务，Zan_42 📈\n", "reverse multi paragraph selection");
+        Check(!edit.dirty && !edit.CanUndo(), "selection is not editing");
+        Check(edit.EnterTableCellAt(2, 0, 0, 0, 6), "enter table cell");
+        Check(edit.SelectWordAtCaret() && edit.SelectedText() == "205" && edit.SelEmpty(), "cell double click");
+        edit.MoveToTextPosition(0, 6, false);
+        Check(edit.MoveByWord(false, true) && edit.SelectedText() == "205", "reverse cell word selection");
+        Check(edit.ToggleItalic() && edit.HasTextSelection(), "apply cell format keeps selection");
+        Check(edit.Undo() && edit.Redo(), "undo redo cell format");
+        edit.MoveToTextPosition(0, 3, false);
+        edit.MoveToTextPosition(1, 2, true);
+        Check(edit.SelectedText() == "205\nne", "cell multi paragraph extension");
+        edit.SelectCurrentParagraph();
+        Check(edit.SelectedText() == "next", "triple click stays within current cell paragraph");
+        edit.ExitTableCell();
+        edit.MoveToTextPosition(0, 3, false);
+        edit.SelectCurrentParagraph();
+        Check(edit.SelectedText() == "Hello  客户服务，Zan_42 📈", "triple click selects only the current paragraph");
+        edit.MoveToTextPosition(1, 4, false);
+        edit.InsertText(" 1,231.75");
+        edit.MoveToTextPosition(1, 8, false);
+        Check(edit.SelectWordAtCaret() && edit.SelectedText() == "1,231.75", "decimal and grouping separator");
+        edit.SetSelection(1, 0, 1, 4);
+        edit.ToggleItalic();
+        Check(edit.EffectiveInputFormat().italic == DocTriState.On, "selection shows selected format instead of adjacent run");
+        edit.SetSelection(1, 4, 1, 0);
+        Check(edit.EffectiveInputFormat().italic == DocTriState.On, "reverse selection shows same format");
+    }
+
+    static void EditorFormatting() {
+        DocDocument doc = new DocDocument();
+        doc.AddText("hello");
+        doc.AddText("next");
+        DocEditModel edit = new DocEditModel(doc);
+        edit.SetCaret(0, 5);
+        edit.ApplyParaStyle("Heading1");
+        Check(edit.EffectiveInputFormat().bold == DocTriState.On, "inherited heading bold");
+        edit.SetFontSize(21);
+        edit.ToggleBold();
+        edit.ToggleItalic();
+        edit.InsertText("X");
+        DocxWriter writer = new DocxWriter();
+        DocxReader reader = new DocxReader();
+        DocDocument copy = reader.Load(writer.Save(doc));
+        if (copy == null) { Check(false, "format reload"); return; }
+        DocParagraph p = (DocParagraph)copy.blocks[0];
+        DocRun run = p.runs[p.runs.Count - 1];
+        Check(run.text == "X" && run.runFormat.bold == DocTriState.Off && run.runFormat.italic == DocTriState.On && run.runFormat.szHalf == 21, "format combination survives save");
+        Check(DocShell.SizeLabel(21) == "10.5 pt" && DocShell.SizeLabel(22) == "11 pt", "half-point label");
+        edit.SetCaret(1, 1);
+        Check(edit.pendingFmt == null && edit.EffectiveInputFormat().italic != DocTriState.On, "moving resets pending format");
+        edit.SetSelection(0, 0, 0, 5);
+        edit.ToggleBold();
+        DocParagraph heading = edit.ParaAt(0);
+        Check(heading != null && heading.runs[0].runFormat.bold == DocTriState.Off, "selection toggles inherited bold off");
+        Check(PresShell.AxisTick(150000000000.0, 50000000000.0) == "1500亿" &&
+              PresShell.AxisTick(-50000.0, 10000.0) == "-5万" && PresShell.AxisTick(0.0, 500000000.0) == "0" &&
+              PresShell.AxisTick(0.125, 0.025) == "0.125", "axis labels show exact scale without dangling punctuation");
+        Check(PresShell.ChartStep(204.0) == 50.0 && PresShell.ChartStep(100.0) == 20.0, "chart tick steps");
+        DocShell blank = new DocShell("");
+        blank.state.doc = new DocDocument();
+        blank.state.doc.AddText("new document");
+        blank.RebindDocument();
+        blank.RunCommand(DocCmd.InsertChart);
+        blank.chartPanel.OnConfirm();
+        DocxWriter fresh = new DocxWriter();
+        Check(blank.state.PrepareWriter(fresh, blank.edit) && fresh.package != null, "new document chart package");
+        DocxReader freshReader = new DocxReader();
+        DocDocument reloaded = freshReader.Load(fresh.Save(blank.state.doc));
+        DocChartPreview.Bind(reloaded, freshReader.package);
+        Check(reloaded != null && reloaded.images.Count == 1, "new document native chart reopens");
+        blank.RunCommand(ShellCmd.EditUndo);
+        Check(blank.edit.chartEdits.Count == 0 && blank.state.doc.images.Count == 0, "new document insertion undo");
+    }
+
+    static void ChartEditing(DocShell shell, DocxPackage pkg) {
+        DocEditModel model = shell.edit;
+        DocChartPanel panel = shell.chartPanel;
+        for (int i = 1; i <= 7; i++) {
+            Check(DocChartEdit.Open(pkg, "rIdChart" + i.ToString()) != null, "lossless chart edit " + i.ToString());
+        }
+        model.SetCaret(1, 0);
+        shell.RunCommand(DocCmd.EditChart);
+        if (!panel.visible) { Check(false, "open chart panel " + shell.statusText); return; }
+        Check(panel.valsInput.GetText() == "进度 & 核对:12.5,,0,7.75", "prefill sparse data");
+        if (!panel.gridMode || panel.cells.Count != 9) { Check(false, "short chart opens in grid"); return; }
+        panel.OnConfirm();
+        Check(!model.CanUndo() && !panel.visible && model.chartEdits.Count == 0 && !model.dirty, "unchanged chart is a no-op");
+        shell.RunCommand(DocCmd.EditChart);
+        if (!panel.gridMode || panel.cells.Count != 9) { Check(false, "reopen grid"); return; }
+        panel.cells[4].SetText("bad");
+        panel.OnConfirm();
+        Check(panel.visible && panel.gridMode && panel.errorText != "" && !model.CanUndo(), "bad grid cell blocked");
+        panel.cells[4].SetText("");
+        panel.OnExtra();
+        panel.valsInput.SetText("x:1,2");
+        panel.OnConfirm();
+        Check(panel.visible && panel.errorText != "" && !model.CanUndo(), "unequal categories rejected");
+        panel.valsInput.SetText("x:1,2,3,1e999");
+        panel.OnConfirm();
+        Check(panel.visible && panel.errorText != "" && !model.CanUndo(), "invalid values rejected");
+        panel.OnCancel();
+        Check(!model.CanUndo() && !panel.visible && model.chartEdits.Count == 0, "cancel chart");
+        shell.RunCommand(DocCmd.EditChart);
+        panel.OnExtra();
+        byte[] before = model.doc.images[1].data;
+        panel.titleInput.SetText("编辑 & <复核>");
+        panel.catsInput.SetText("=A1,\"2,月\",3,4");
+        panel.valsInput.SetText("\"业绩|核对\":10,,0,246.25 | 预算:1,2,3,");
+        panel.OnConfirm();
+        if (model.chartEdits.Count != 1) { Check(false, "commit chart: " + panel.errorText); return; }
+        Check(!panel.visible && model.dirty && !EqualBytes(model.doc.images[1].data, before), "preview updated");
+        shell.RunCommand(ShellCmd.EditUndo);
+        Check(model.chartEdits.Count == 0 && EqualBytes(model.doc.images[1].data, before), "undo native chart and preview");
+        shell.RunCommand(ShellCmd.EditRedo);
+        Check(model.chartEdits.Count == 1 && !EqualBytes(model.doc.images[1].data, before), "redo native chart and preview");
+        shell.RunCommand(DocCmd.InsertChart);
+        panel.OnConfirm();
+        if (model.chartEdits.Count != 2) { Check(false, "insert chart: " + panel.errorText); return; }
+        Check(model.doc.images.Count == 8 && model.caretPara == 2, "insert chart after caret");
+        shell.RunCommand(ShellCmd.EditUndo);
+        Check(model.chartEdits.Count == 1 && model.doc.images.Count == 7, "undo insert");
+        shell.RunCommand(ShellCmd.EditRedo);
+        DocxWriter writer = new DocxWriter();
+        if (!shell.state.PrepareWriter(writer, model)) { Check(false, "merge chart parts"); return; }
+        DocxReader reader = new DocxReader();
+        DocDocument copy = reader.LoadWithPassword(writer.SaveEncrypted(model.doc, "charts"), "charts");
+        if (copy == null || reader.package == null) { Check(false, "encrypted changed chart reload " + reader.error); return; }
+        DocxPackage result = reader.package;
+        DocChartPreview.Bind(copy, result);
+        Check(copy.images.Count == 8, "inserted chart relationship resolves");
+        Check(DocChartEdit.Open(result, model.chartEdits[1].rid) != null, "inserted chart re-editable");
+        Check(DocChartEdit.Open(result, "rIdChart2") != null, "changed chart re-editable");
+        Check(EqualBytes(pkg.PartBytes("word/charts/chart1.xml"), result.PartBytes("word/charts/chart1.xml")) && EqualBytes(pkg.PartBytes("word/embeddings/ZanChartData1.xlsx"), result.PartBytes("word/embeddings/ZanChartData1.xlsx")), "untouched sibling chart and workbook");
+        OfficeChartData data = OfficeChartData.ReadWord(result.PartBytes("word/charts/chart2.xml"));
+        if (data == null || data.columns.Count != 2) { Check(false, "two edited series"); return; }
+        Check(data.chart.title == "编辑 & <复核>" && data.chart.categories[1] == "2,月" && data.chart.series[0].name == "业绩|核对", "escaped labels");
+        Check(data.columns[0][1] == "" && data.columns[0][2] == "0" && data.columns[0][3] == "246.25" && data.columns[1][3] == "", "sparse edited chart");
+        XlsxReader books = new XlsxReader();
+        Workbook book = books.Load(result.PartBytes("word/embeddings/ZanChartData2.xlsx"));
+        if (book == null) { Check(false, "edited workbook"); return; }
+        Sheet sheet = book.SheetAt(0);
+        Check(sheet != null && sheet.GetCellValue(2, 1).kind == CellValueKind.Blank && sheet.GetCellValue(3, 1).kind == CellValueKind.Number && sheet.GetCellValue(4, 1).number == 246.25 && sheet.GetCellValue(4, 2).kind == CellValueKind.Blank, "edited workbook aligned");
+    }
+
+    static void InlineRows(DocImageAsset asset) {
+        DocDocument doc = new DocDocument();
+        doc.page.pageW = 6000; doc.page.pageH = 4200;
+        doc.page.marginLeft = 600; doc.page.marginRight = 600;
+        doc.page.marginTop = 600; doc.page.marginBottom = 600;
+        doc.images.Add(new DocImageAsset("pic", "inline.png", "png", asset.data, 0, 0, false));
+        DocParagraph first = doc.AddText("");
+        first.paraFormat.jc = "center";
+        first.paraFormat.indLeft = 400;
+        first.paraFormat.line = 240;
+        DocRun a = first.AddRun(""); a.imageRid = "pic"; a.imgCxEmu = 1270000; a.imgCyEmu = 1016000;
+        DocRun b = first.AddRun(""); b.imageRid = "pic"; b.imgCxEmu = 508000; b.imgCyEmu = 508000;
+        DocParagraph last = doc.AddText("");
+        last.paraFormat.jc = "end";
+        last.paraFormat.indRight = 200;
+        last.paraFormat.lineRule = "atLeast"; last.paraFormat.line = 1800;
+        DocRun c = last.AddRun(""); c.imageRid = "pic"; c.imgCxEmu = 1270000; c.imgCyEmu = 1016000;
+        doc.AddText("AFTER {NUMPAGES}");
+        DocShell shell = new DocShell("");
+        shell.state.doc = doc;
+        shell.RebindDocument();
+        for (int k = 1; k <= 2; k++) {
+            shell.layoutRenderScale = 1.5 * k;
+            shell.RecomputeLayout(24 * k);
+            if (shell.pageImages.Count != 3 || shell.pages.Count != 2) { Check(false, "inline rows and pages"); return; }
+            DocScreenImage left = shell.pageImages[0];
+            DocScreenImage right = shell.pageImages[1];
+            DocScreenImage end = shell.pageImages[2];
+            Check(left.x == 120 * k && left.y == 0 && left.w == 200 * k && left.h == 160 * k,
+                "centered images respect first-line area");
+            Check(right.x == left.x + left.w && right.y + right.h == left.h && right.h == 80 * k,
+                "inline pair shares baseline without overlap");
+            Check(end.pageIndex == 1 && end.x == 260 * k && end.y == 0 &&
+                shell.pages[0].lines.Count == 1 && shell.pages[1].lines[0].paragraphIndex == 1,
+                "image and caret move to next page together");
+            Near(shell.pages[1].lines[0].baselineY, 160.0 * k, "image bottom is caret baseline");
+        }
+        DocPrintPageSource source = new DocPrintPageSource(shell);
+        int pages = 0; string error = "";
+        byte[] pdf = source.BuildVectorPdf(out pages, out error);
+        Check(pages == 2 && pdf != null, "inline vector print " + error);
+        if (pdf != null) { File.WriteAllBytes("build/gates/layout-inline-print.pdf", pdf); }
+        Check(shell.ExportDocumentPdf("build/gates/layout-inline.pdf").ok, "inline PDF file");
+        Check(a.imgWrapMode == "" && b.imgCxEmu == 508000 && first.paraFormat.line == 240 &&
+            doc.images.Count == 1 && doc.blocks.Count == 3, "rendering preserves source runs");
+        c.imgWrapMode = "square";
+        Check(!DocInlineLine.Eligible(last), "floating image excluded");
+        c.imgWrapMode = "inline"; last.AddRun("caption");
+        Check(!DocInlineLine.Eligible(last), "mixed content excluded");
+        shell.EvictImages();
+    }
+
+    static void CellPictures(DocImageAsset asset) {
+        DocDocument doc = new DocDocument();
+        doc.page.pageW = 6000; doc.page.pageH = 4800;
+        doc.page.marginLeft = 600; doc.page.marginRight = 600;
+        doc.page.marginTop = 600; doc.page.marginBottom = 600;
+        doc.images.Add(new DocImageAsset("pic", "inline.png", "png", asset.data, 0, 0, false));
+        DocTable table = doc.AddTable(4200);
+        table.cellMarginX = 100;
+        table.cellMarginY = 60;
+        DocTableCell cell = table.AddRow().AddCell();
+        DocParagraph p = (DocParagraph)cell.blocks[0];
+        p.paraFormat.jc = "center";
+        p.paraFormat.line = 240;
+        p.paraFormat.after = 0;
+        for (int i = 0; i < 3; i++) {
+            DocRun run = p.AddRun("");
+            run.imageRid = "pic";
+            run.imgCxEmu = i == 1 ? 762000 : 1270000;
+            run.imgCyEmu = i == 1 ? 381000 : 762000;
+        }
+        DocParagraph label = cell.AddParagraph("END");
+        label.paraFormat.lineRule = "exact";
+        label.paraFormat.line = 400;
+        label.paraFormat.after = 0;
+        DocShell shell = new DocShell("");
+        shell.state.doc = doc;
+        shell.RebindDocument();
+        for (int scale = 1; scale <= 2; scale++) {
+            shell.layoutRenderScale = scale * 1.5;
+            shell.RecomputeLayout(scale * 24);
+            DocScreenTableCell sc = shell.tableRows[0].cells[0];
+            Check(sc.cellImages.Count == 3, "cell pictures retained");
+            if (sc.cellImages.Count != 3) { break; }
+            Check(sc.cellImages[0].x == 40 * scale && sc.cellImages[1].x == 240 * scale &&
+                sc.cellImages[1].y == 60 * scale && sc.cellImages[2].x == 100 * scale &&
+                sc.cellImages[2].y == 120 * scale, "cell pair baseline and centered wrap");
+            Near(sc.paraOffsets[1], 240.0 * scale, "cell picture rows counted once");
+        }
+        Check(shell.ExportDocumentPdf("build/gates/layout-cell-pictures.pdf").ok, "cell picture export");
+        shell.EvictImages();
+    }
+
+    static void MixedPictures(DocImageAsset asset) {
+        DocDocument doc = new DocDocument();
+        doc.images.Add(new DocImageAsset("pic", "inline.png", "png", asset.data, 0, 0, false));
+        DocParagraph p = doc.AddText("");
+        p.paraFormat.line = 240;
+        DocRun left = p.AddRun("Test");
+        left.runFormat.fontName = "Calibri"; left.runFormat.szHalf = 22;
+        DocRun pic = p.AddRun("");
+        pic.imageRid = "pic"; pic.imgCxEmu = 1524000; pic.imgCyEmu = 457200;
+        DocRun right = p.AddRun("Test");
+        right.runFormat.fontName = "Calibri"; right.runFormat.szHalf = 22;
+        DocShell shell = new DocShell("");
+        shell.state.doc = doc;
+        shell.RebindDocument();
+        for (int k = 1; k <= 2; k++) {
+            shell.layoutRenderScale = 1.5 * k;
+            shell.RecomputeLayout(24 * k);
+            Check(shell.pageImages.Count == 1 && shell.pages[0].lines.Count == 1, "mixed picture line");
+            if (shell.pageImages.Count != 1) { break; }
+            DocScreenImage image = shell.pageImages[0];
+            Near(shell.pages[0].lines[0].baselineY, 72.0 * k, "mixed baseline");
+            double rightX = shell.caretMap.CaretX(0, 0, 4);
+            Check(Math.Abs(rightX - image.x - image.w) < 1.0 && image.y == 0, "text begins at image edge");
+            for (int cp = 0; cp <= 8; cp++) {
+                double x = shell.caretMap.CaretX(0, 0, cp);
+                Check(shell.caretMap.CpAtX(0, 0, x) == cp, "mixed caret round trip");
+            }
+        }
+        Check(shell.ExportDocumentPdf("build/gates/layout-mixed-pictures.pdf").ok, "mixed picture export");
+        Check(DocText.ParaText(p) == "TestTest" && pic.imageRid == "pic", "mixed source text and image preserved");
+        doc.blocks.Clear();
+        DocTable table = doc.AddTable(4200);
+        table.cellMarginX = 100; table.cellMarginY = 60;
+        DocTableCell cell = table.AddRow().AddCell();
+        cell.blocks.Clear();
+        cell.blocks.Add(p);
+        shell.RebindDocument();
+        shell.layoutRenderScale = 1.5;
+        shell.RecomputeLayout(24);
+        DocScreenTableCell sc = shell.tableRows[0].cells[0];
+        Check(sc.cellImages.Count == 1 && sc.cellImages[0].y == 0 && sc.paraInfos[0].mixed != null,
+            "mixed cell keeps image on text baseline");
+        Check(shell.ExportDocumentPdf("build/gates/layout-mixed-cell.pdf").ok, "mixed cell export");
+        table.grid[0] = 3160;
+        cell.width = 3160;
+        p.runs.Clear();
+        for (int i = 0; i < 3; i++) { p.runs.Add(pic); p.runs.Add(right); }
+        DocParagraph tail = new DocParagraph(); tail.AddRun("END"); cell.blocks.Add(tail);
+        shell.RebindDocument(); shell.RecomputeLayout(24);
+        sc = shell.tableRows[0].cells[0];
+        Check(sc.cellImages.Count == 3 && sc.paraLines[0].Count == 3 && sc.paraOffsets[1] > 228.0,
+            "narrow cell flows three image and text pairs before caption");
+        Check(shell.ExportDocumentPdf("build/gates/layout-wrapped-cell.pdf").ok, "wrapped cell export");
+        doc.blocks.Clear(); doc.blocks.Add(p);
+        doc.page.pageW = 5360; doc.page.pageH = 4200;
+        doc.page.marginLeft = 1200; doc.page.marginRight = 1200;
+        doc.page.marginTop = 1200; doc.page.marginBottom = 1200;
+        p.paraFormat.widowControl = DocTriState.Off;
+        shell.RebindDocument();
+        for (int k = 1; k <= 2; k++) {
+            shell.layoutRenderScale = 1.5 * k;
+            shell.RecomputeLayout(24 * k);
+            Check(shell.pages.Count == 2 && shell.pages[0].lines.Count == 2 && shell.pageImages.Count == 3,
+                "wrap image and text across pages");
+            for (int cp = 0; cp <= 12; cp++) {
+                int li = shell.caretMap.LineOfCaret(0, cp);
+                double x = shell.caretMap.CaretX(li, 0, cp);
+                Check(li == Math.Min(2, cp / 4) && shell.caretMap.CpAtX(li, 0, x) == cp && x >= 240.0 * k,
+                    "wrapped caret after image");
+            }
+        }
+        Check(shell.ExportDocumentPdf("build/gates/layout-wrapped-body.pdf").ok, "wrapped paragraph export");
+        p.runs.Clear();
+        for (int i = 0; i < 5; i++) { p.runs.Add(pic); }
+        shell.RebindDocument(); shell.RecomputeLayout(48);
+        Check(shell.pages.Count == 3 && shell.pageImages.Count == 5, "image-only paragraph exceeds page");
+        Check(shell.ExportDocumentPdf("build/gates/layout-wrapped-images.pdf").ok, "image-only overflow export");
+        doc.page.pageH = 6600;
+        p.runs.Clear(); p.runs.Add(pic);
+        DocRun wide = p.AddRun("TestTestTestTestTestTestTestTestTestTestTestTest");
+        wide.runFormat.fontName = "Calibri"; wide.runFormat.szHalf = 22;
+        p.runs.Add(pic); p.runs.Add(right);
+        shell.RebindDocument(); shell.RecomputeLayout(48);
+        Check(shell.pages.Count == 1 && shell.pages[0].lines.Count == 4 && shell.pageImages.Count == 2,
+            "long word occupies two lines between pictures");
+        for (int cp = 0; cp <= 52; cp++) {
+            int li = shell.caretMap.LineOfCaret(0, cp);
+            double x = shell.caretMap.CaretX(li, 0, cp);
+            Check(li == (cp < 33 ? 1 : (cp < 48 ? 2 : 3)) && shell.caretMap.CpAtX(li, 0, x) == cp,
+                "long word caret respects measured line split");
+        }
+        // A direct color change inside the word must not create a new break opportunity.
+        p.runs.Clear(); p.runs.Add(pic);
+        wide.text = "TestTestTest"; p.runs.Add(wide);
+        DocRun blue = p.AddRun("TestTestTestTest");
+        blue.runFormat.fontName = "Calibri"; blue.runFormat.szHalf = 22;
+        blue.runFormat.color = Argb.Parse("004EC0");
+        DocRun endRun = p.AddRun("TestTestTestTestTest");
+        endRun.runFormat.fontName = "Calibri"; endRun.runFormat.szHalf = 22;
+        p.runs.Add(pic); p.runs.Add(right);
+        shell.RebindDocument(); shell.RecomputeLayout(48);
+        Check(shell.pages.Count == 1 && shell.pages[0].lines.Count == 4 && shell.pageImages.Count == 2,
+            "mixed style long word stays between pictures");
+        for (int cp = 0; cp <= 52; cp++) {
+            int li = shell.caretMap.LineOfCaret(0, cp);
+            double x = shell.caretMap.CaretX(li, 0, cp);
+            Check(li == (cp < 33 ? 1 : (cp < 48 ? 2 : 3)) && shell.caretMap.CpAtX(li, 0, x) == cp,
+                "cross-run caret and hit test");
+        }
+        DocInlineWrap splitCell = DocInlineWrap.Build(doc, p, p.paraFormat, 148.0, 210.0, true);
+        Check(splitCell != null && splitCell.rows.Count == 4 && splitCell.rows[1].byteEnd == 33 &&
+            splitCell.rows[2].byteStart == 33 && splitCell.rows[2].cpStart == 33, "cell word split ignores color boundary");
+        blue.runFormat.bold = DocTriState.On;
+        endRun.runFormat.italic = DocTriState.On;
+        DocInlineWrap kerned = DocInlineWrap.Build(doc, p, p.paraFormat, 148.0, 210.0, true);
+        Check(kerned != null && kerned.rows[1].byteEnd == 33 && kerned.rows[1].width <= 148.001 &&
+            kerned.rows[2].caretXs[0] == 0.0, "break uses shaped italic pair without shifting the next line");
+        p.paraFormat.hanging = 20; p.paraFormat.indLeft = 20;
+        DocInlineWrap narrower = DocInlineWrap.Build(doc, p, p.paraFormat, 148.0, 210.0, true);
+        Check(narrower != null && narrower.rows[1].byteEnd == 32 && narrower.rows[1].left == 1.0,
+            "one point hanging indent changes the split after the picture");
+        p.paraFormat.hanging = 0; p.paraFormat.indLeft = 0;
+        doc.page.pageW = 7200;
+        p.runs.Clear(); p.runs.Add(pic);
+        p.paraFormat.lineRule = "exact"; p.paraFormat.line = 360;
+        p.paraFormat.tabStopsTwips = new List<int>(); p.paraFormat.tabStopsTwips.Add(3200);
+        wide.text = "Test\tTest"; p.runs.Add(wide);
+        shell.RebindDocument(); shell.RecomputeLayout(48);
+        Check(shell.pageImages.Count == 1 && shell.pageImages[0].cropTop == 86 && shell.pages[0].lines.Count == 1,
+            "fixed line clips picture above baseline");
+        Near(shell.caretMap.CaretX(0, 0, 5), 640.0, "custom tab follows image and text in one run");
+        for (int cp = 0; cp <= 9; cp++) {
+            double x = shell.caretMap.CaretX(0, 0, cp);
+            Check(shell.caretMap.CpAtX(0, 0, x) == cp, "tab caret round trip");
+        }
+        table.grid[0] = 4600; cell.width = 4600;
+        doc.blocks.Clear(); doc.blocks.Add(table);
+        DocParagraph single = new DocParagraph(); single.runs.Add(pic);
+        single.paraFormat.lineRule = "exact"; single.paraFormat.line = 360;
+        cell.blocks.Insert(0, single);
+        p.runs.Add(pic); p.runs.Add(right);
+        shell.RebindDocument(); shell.RecomputeLayout(48);
+        sc = shell.tableRows[0].cells[0];
+        Check(sc.cellImages.Count == 3 && sc.cellImages[0].cropTop == 86 && sc.cellImages[2].cropTop == 86
+            && sc.paraLines[1].Count == 2, "fixed single and mixed cell pictures use independent clips");
+        Near(sc.paraOffsets[2] - sc.paraOffsets[0], 216.0, "caption follows three fixed cell lines");
+        Check(shell.ExportDocumentPdf("build/gates/layout-fixed-cell.pdf").ok, "fixed cell export");
+        table.tblPrPostJcXml = "<w:tblInd w:type=\"dxa\" w:w=\"-160\"/>";
+        shell.state.bands.legacyTables = true;
+        shell.RecomputeLayout(48);
+        Near(shell.tableRows[0].cells[0].x, -52.0, "legacy table signed indent relative to first content edge");
+        table.jc = "right"; shell.RecomputeLayout(48);
+        Near(shell.tableRows[0].cells[0].x, 60.0, "legacy right last content edge and ignored indent");
+        table.jc = "center"; shell.RecomputeLayout(48);
+        Near(shell.tableRows[0].cells[0].x, 20.0, "center table ignores indent");
+        table.jc = "left"; shell.state.bands.legacyTables = false; shell.RecomputeLayout(48);
+        Near(shell.tableRows[0].cells[0].x, -32.0, "modern table signed indent relative to border");
+        shell.EvictImages();
+    }
+
+    static void WordCharts() {
+        PresShapeView narrow = DocChartPreview.Frame(2540000, 2286000);
+        PresShapeView tall = DocChartPreview.Frame(1270000, 2540000);
+        PresShapeView huge = DocChartPreview.Frame(1524000000, 762000000);
+        Check(narrow.w == 400 && narrow.h == 360 && tall.w == 200 && tall.h == 400 &&
+              huge.w == 1536 && huge.h == 768, "inline chart frame preserves both axes with bounded raster size");
+        List<string> money = PresShell.ChartTicks("#,##0.00", 0.0, 250000000000.0, 50000000000.0, 5, 20, 250);
+        List<string> compact = PresShell.ChartTicks("#,##0.00", 0.0, 250000000000.0, 50000000000.0, 5, 20, 88);
+        List<string> duplicate = PresShell.ChartTicks("0", -0.2, 0.4, 0.1, 4, 20, 200);
+        List<string> percent = PresShell.ChartTicks("0.0%", -0.2, 0.4, 0.1, 4, 20, 200);
+        Check(money.Count == 6 && money[0] == "0.00" && money[5] == "250,000,000,000.00" &&
+              compact[0] == "0" && compact[5] == "2500亿", "full axis and whole-axis fallback");
+        Check(duplicate[2] == "0" && duplicate[3] == "0.1" && percent[0] == "-20.0%" &&
+              percent[2] == "0.0%" && percent[4] == "20.0%", "distinct ticks and signed percentages");
+        List<OfficeChartData> drawings = new List<OfficeChartData>();
+        DocDocument doc = new DocDocument();
+        for (int k = 0; k <= PptChartKind.Combo; k++) {
+            List<string> names = new List<string>();
+            names.Add("进度 & 核对");
+            List<string> cats = new List<string>();
+            cats.Add(k == PptChartKind.Scatter ? "-0.25" : "=A1"); cats.Add("2"); cats.Add("3"); cats.Add("4");
+            List<List<string>> values = new List<List<string>>();
+            List<string> first = new List<string>();
+            first.Add("12.5"); first.Add(k == PptChartKind.Line || k == PptChartKind.Area || k == PptChartKind.Radar ? "" : "2"); first.Add("0"); first.Add("7.75");
+            values.Add(first);
+            if (k == PptChartKind.Combo) { names.Add("合计"); values.Add(first); }
+            OfficeChartData chart = OfficeChartData.Create(k, "月报 <A>", names, cats, values);
+            if (chart == null) { Check(false, "Word data conversion"); return; }
+            drawings.Add(chart);
+            OfficeChartData.Draw(doc, k + 1);
+        }
+        DocxPackage pkg = PresChartExport.WordPackage(drawings);
+        if (pkg == null) { Check(false, "Word chart package"); return; }
+        string custom = Encoding.GetString(pkg.PartBytes("word/charts/chart1.xml"))
+            .Replace("<c:valAx>", "<c:valAx><c:numFmt formatCode=\"0.0%\" sourceLinked=\"0\"/>")
+            .Replace("<c:cat>", "<c:dPt><c:idx val=\"2\"/><c:spPr><a:solidFill><a:srgbClr val=\"007E64\"/></a:solidFill></c:spPr></c:dPt><c:cat>")
+            .Replace("</c:barChart>", "<c:gapWidth val=\"80\"/></c:barChart>")
+            .Replace("<c:legend>", "<c:hiddenLegend>").Replace("</c:legend>", "</c:hiddenLegend>");
+        OfficeChartData parsed = OfficeChartData.ReadWord(Encoding.GetBytes(custom));
+        Check(parsed != null && parsed.style.axisFormat == "0.0%" && parsed.style.gapWidth == 80 && !parsed.style.showLegend &&
+              parsed.style.PointColor(0, 2, 0) == Argb.Parse("007E64").value && parsed.style.PointColor(0, 1, 43) == 43,
+              "axis format, bar gap and omitted legend decoded independently from label style");
+        string manualXml = custom.Replace("<c:valAx>", "<c:valAx><c:majorUnit val=\"2.5\"/>");
+        OfficeChartData scaled = OfficeChartData.ReadWord(Encoding.GetBytes(manualXml));
+        double low = -3.0; double high = 8.0; double unit = 5.0; int ticks = 3;
+        Check(scaled != null && scaled.style.ManualScale(-3.0, 8.0, ref low, ref high, ref unit, ref ticks) &&
+              low == -5.0 && high == 10.0 && unit == 2.5 && ticks == 6, "manual major unit with automatic bounds");
+        OfficeChartData dense = OfficeChartData.ReadWord(Encoding.GetBytes(manualXml.Replace("val=\"2.5\"", "val=\"1e-15\"")));
+        Check(dense != null && !dense.style.ManualScale(-3.0, 8.0, ref low, ref high, ref unit, ref ticks) && unit == 2.5 &&
+              ticks == 6, "excessive tick counts preserve the fallback scale");
+        string markers = Encoding.GetString(pkg.PartBytes("word/charts/chart2.xml"))
+            .Replace("<c:chart>", "<c:roundedCorners val=\"0\"/><c:chart>")
+            .Replace("<c:cat>", "<c:marker><c:symbol val=\"diamond\"/><c:size val=\"12\"/><c:spPr><a:solidFill><a:srgbClr val=\"893EDF\"/></a:solidFill></c:spPr></c:marker>" +
+                "<c:dPt><c:idx val=\"1\"/><c:marker><c:symbol val=\"square\"/><c:size val=\"255\"/></c:marker></c:dPt>" +
+                "<c:dPt><c:idx val=\"2\"/><c:marker><c:size val=\"8\"/><c:spPr><a:solidFill><a:srgbClr val=\"007E64\"/></a:solidFill></c:spPr></c:marker></c:dPt>" +
+                "<c:dPt><c:idx val=\"3\"/><c:marker><c:symbol val=\"none\"/></c:marker></c:dPt><c:cat>")
+            .Replace("<c:legend>", "<c:legend><c:legendEntry><c:idx val=\"0\"/><c:delete val=\"1\"/></c:legendEntry>");
+        OfficeChartData marked = OfficeChartData.ReadWord(Encoding.GetBytes(markers));
+        Check(marked != null && marked.style.MarkerColor(0, 0, 1) == Argb.Parse("893EDF").value &&
+            !marked.style.roundedCorners && marked.style.Symbol(0, 1) == "square" && marked.style.Symbol(0, 2) == "diamond" &&
+            marked.style.Radius(0, 1, 2.0) == 12 && marked.style.Radius(0, 2, 1.5) == 6 &&
+            marked.style.MarkerColor(0, 2, 1) == Argb.Parse("007E64").value &&
+            marked.style.MarkerColor(0, 3, 1) == 0 && !marked.style.LegendVisible(0) && marked.style.LegendVisible(1),
+            "series default, sparse point marker override and independent hidden marker and legend");
+        string firstPoint = markers.Replace("<c:legend>", "<c:legend><c:legendPos val=\"l\"/>")
+            .Replace("<c:dPt><c:idx val=\"2\"/>", "<c:dPt><c:idx val=\"0\"/>");
+        OfficeChartData keys = OfficeChartData.ReadWord(Encoding.GetBytes(firstPoint));
+        Check(keys != null && keys.style.legendPosition == "l" && keys.style.SeriesSymbol(0) == "diamond" &&
+            keys.style.SeriesMarkerColor(0, 1) == Argb.Parse("893EDF").value &&
+            keys.style.MarkerColor(0, 0, 1) == Argb.Parse("007E64").value, "legend ignores first point override");
+        DocxWriter writer = new DocxWriter();
+        writer.package = pkg;
+        DocxReader reader = new DocxReader();
+        DocDocument loaded = reader.Load(writer.Save(doc));
+        if (loaded == null || reader.package == null) { Check(false, "Word chart reopen " + reader.error); return; }
+        DocShell shell = new DocShell("");
+        shell.state.doc = loaded;
+        shell.state.package = reader.package;
+        shell.RebindDocument();
+        Check(loaded.images.Count == 7, "seven chart previews, got " + loaded.images.Count.ToString());
+        if (loaded.images.Count > 0) { InlineRows(loaded.images[0]); CellPictures(loaded.images[0]); MixedPictures(loaded.images[0]); }
+        shell.edit.SetCaret(0, 0);
+        Check(!shell.edit.SetCaretImageWrap("behindText", "center"), "wrap must not replace a native chart");
+        shell.RebindDocument();
+        Check(loaded.images.Count == 7, "preview assets deduplicated");
+        for (int k = 0; k <= PptChartKind.Combo; k++) {
+            OfficeChartData decoded = OfficeChartData.ReadWord(reader.package.PartBytes("word/charts/chart" + (k + 1).ToString() + ".xml"));
+            Check(decoded != null && decoded.chart.chartKind == k && decoded.chart.title == "月报 <A>" && decoded.chart.series[0].name == "进度 & 核对", "cached chart kind and labels " + k.ToString());
+            if (decoded != null && k == PptChartKind.Line) { Check(decoded.columns[0][1] == "" && decoded.columns[0][2] == "0", "sparse line cache"); }
+        }
+        string lineXml = Encoding.GetString(reader.package.PartBytes("word/charts/chart2.xml"));
+        Check(lineXml.Contains("<c:dispBlanksAs val=\"gap\"") && lineXml.Contains("<c:smooth val=\"0\""), "Word explicit gaps and straight lines");
+        string bookPath = "word/embeddings/ZanChartData2.xlsx";
+        XlsxReader xlsx = new XlsxReader();
+        Workbook book = xlsx.Load(reader.package.PartBytes(bookPath));
+        if (book == null) { Check(false, "Word chart workbook"); return; }
+        Sheet sheet = book.SheetAt(0);
+        Check(sheet != null && sheet.GetCellValue(2, 1).kind == CellValueKind.Blank && sheet.GetCellValue(3, 1).kind == CellValueKind.Number && sheet.GetCellValue(3, 1).number == 0.0 && sheet.GetCellValue(4, 1).number == 7.75, "Word workbook blank zero and final point");
+        writer.package = reader.package;
+        byte[] encrypted = writer.SaveEncrypted(loaded, "word-chart");
+        DocxReader reopened = new DocxReader();
+        DocDocument copy = reopened.LoadWithPassword(encrypted, "word-chart");
+        if (copy == null || reopened.package == null) { Check(false, "Word chart encrypted reload"); return; }
+        Check(copy.images.Count == 0 && EqualBytes(reopened.package.PartBytes(bookPath), pkg.PartBytes(bookPath)) && EqualBytes(reopened.package.PartBytes("word/charts/chart2.xml"), pkg.PartBytes("word/charts/chart2.xml")), "preview stays in memory and native data preserved");
+        DocChartPreview.Bind(copy, reopened.package);
+        Check(copy.images.Count == 7, "reopened drawings still resolve");
+        ChartEditing(shell, reader.package);
+        DocDocument hidden = new DocDocument();
+        OfficeChartData.Draw(hidden, 1);
+        DocParagraph para = (DocParagraph)hidden.blocks[0];
+        DocRun run = para.runs[para.runs.Count - 1];
+        run.rawXml = run.rawXml.Replace("<wp:docPr ", "<wp:docPr hidden='1' ");
+        DocChartPreview.Bind(hidden, pkg);
+        Check(hidden.images.Count == 0 && run.imageRid == "", "hidden chart has no preview");
+
+        DocDocument shared = new DocDocument();
+        OfficeChartData.Draw(shared, 1);
+        OfficeChartData.DrawAtHeight(shared, 1, 3600);
+        OfficeChartData.DrawAtHeight(shared, 1, 3600);
+        DocChartPreview.Bind(shared, pkg);
+        DocParagraph second = (DocParagraph)shared.blocks[1];
+        DocParagraph third = (DocParagraph)shared.blocks[2];
+        DocRun small = second.runs[second.runs.Count - 1];
+        if (shared.images.Count != 2) { Check(false, "deduplicate by relationship and frame"); return; }
+        byte[] original = shared.images[1].data;
+        Check(OfficeChartData.PreviewRelation(small) == "rIdChart1" &&
+              small.imageRid == third.runs[third.runs.Count - 1].imageRid && !EqualBytes(shared.images[0].data, original),
+              "multiple aspect ratios share a single native chart");
+        DocEditModel editor = new DocEditModel(shared);
+        DocChartEdit update = new DocChartEdit(1);
+        update.unit = DocChartEdit.Build(drawings[1]);
+        DocImageAsset firstAsset = shared.images[0];
+        Check(editor.ApplyChart(update, DocChartPreview.RenderAt(drawings[1], firstAsset.cxEmu, firstAsset.cyEmu), false) &&
+              !EqualBytes(shared.images[1].data, original), "edit updates all sizes");
+        Check(editor.Undo() && EqualBytes(shared.images[1].data, original) &&
+              editor.Redo() && !EqualBytes(shared.images[1].data, original), "undo and redo restore every size");
+    }
+
+    static void FixedLabel(DocTableCell cell, string label) {
+        DocParagraph p = cell.AddParagraph(label);
+        p.paraFormat.before = 0; p.paraFormat.after = 0;
+        p.paraFormat.lineRule = "exact"; p.paraFormat.line = 240;
+    }
+
+    static void NestedOrder() {
+        DocShell shell = new DocShell("");
+        DocDocument doc = new DocDocument();
+        DocTable outer = doc.AddTable(7000);
+        outer.cellMarginX = 100;
+        outer.tblPrPostJcXml = "<w:tblInd w:type=\"dxa\" w:w=\"240\"/>";
+        DocTableCell cell = outer.AddRow().AddCell();
+        cell.blocks.Clear();
+        FixedLabel(cell, "FIRST");
+        DocTable child = new DocTable();
+        child.grid.Add(3400); child.cellMarginX = 80;
+        child.tblPrPostJcXml = outer.tblPrPostJcXml;
+        cell.blocks.Add(child);
+        DocTableCell mid = child.AddRow().AddCell();
+        mid.blocks.Clear();
+        FixedLabel(mid, "INNER");
+        DocTable deep = new DocTable();
+        deep.grid.Add(2000); deep.cellMarginX = 80;
+        mid.blocks.Add(deep);
+        DocTableCell last = deep.AddRow().AddCell();
+        last.blocks.Clear();
+        FixedLabel(last, "DEEP");
+        FixedLabel(mid, "TAIL");
+        FixedLabel(cell, "LAST");
+        shell.state.doc = doc;
+        shell.state.bands.legacyTables = true;
+        shell.layoutRenderScale = 1.5;
+        shell.RecomputeLayout(24);
+        Check(shell.tableRows.Count == 1, "nested order single row");
+        Near(shell.tableRows[0].rowH, 120.0, "nested subtable adds no synthetic paragraph gaps");
+        Near(shell.tableRows[0].cells[0].x, 14.0, "legacy outer table relative indent");
+        Check(shell.ExportDocumentPdf("build/gates/layout-nested-order.pdf").ok, "nested block order PDF");
+        Check(cell.blocks.Count == 3 && mid.blocks.Count == 3 && mid.blocks[1] == deep,
+            "nested print leaves editable blocks intact");
+    }
+
+    static void NestedFlow() {
+        DocShell shell = new DocShell("");
+        DocDocument doc = new DocDocument();
+        DocTable outer = doc.AddTable(8000);
+        DocTableCell cell = outer.AddRow().AddCell();
+        DocTable inner = new DocTable();
+        inner.grid.Add(3600); inner.grid.Add(3600);
+        cell.blocks.Add(inner);
+        cell.AddParagraph("AFTER");
+        for (int r = 0; r < 36; r++) {
+            DocTableRow row = inner.AddRow();
+            row.heightRule = "atLeast"; row.height = 500;
+            DocTableCell a = row.AddCell(); DocTableCell b = row.AddCell();
+            a.vMerge = r % 2 == 0 ? DocVMerge.Restart : DocVMerge.Continue;
+            a.marginTop = 30; a.marginBottom = 60;
+            b.marginTop = 80; b.marginBottom = 20;
+            ((DocParagraph)b.blocks[0]).AddRun("RECORD-" + (r + 1).ToString());
+        }
+        shell.state.doc = doc;
+        shell.layoutRenderScale = 1.0;
+        shell.RecomputeLayout(16);
+        Check(shell.tableRows.Count == 2 && shell.tableRows[0].cells[0].breaks[shell.tableRows[0].cells[0].flowEnd - 1].rowEnd == 20 && shell.tableRows[1].pageIndex == 1,
+              "nested layout breaks after a complete merged pair");
+        DocDocument view = shell.PdfView();
+        Check(view != doc && ((DocTable)view.blocks[0]).rows.Count == 2 && outer.rows.Count == 1 && inner.rows.Count == 36,
+              "PDF slices are detached from editable nested rows");
+        PdfPages(view, 2, "nested-flow");
+        Check(shell.ExportDocumentPdf("build/gates/layout-nested-desktop.pdf").ok, "nested continuation desktop PDF");
+        // 22 行加前文后还剩 18 twips。分页时不能为虚拟的 40 twips 表后距挪走两行。
+        DocParagraph first = (DocParagraph)cell.blocks[0];
+        first.paraFormat.lineRule = "exact"; first.paraFormat.line = 240;
+        first.paraFormat.before = 0; first.paraFormat.after = 0;
+        first.AddRun("BEFORE");
+        doc.page.pageH = doc.page.marginTop + doc.page.marginBottom + 14338;
+        shell.RecomputeLayout(16);
+        DocScreenTableCell part = shell.tableRows[0].cells[0];
+        Check(part.fragment && part.breaks[part.flowEnd - 1].rowEnd == 22, "trailing gap may collapse at the column edge");
+    }
+
+    static void LongTextRow() {
+        DocShell shell = new DocShell("");
+        DocDocument doc = new DocDocument();
+        doc.page.pageH = doc.page.marginTop + doc.page.marginBottom + 5500;
+        DocTable table = doc.AddTable(2200);
+        table.grid.Add(2200);
+        DocTableRow header = table.AddRow();
+        header.isHeader = true; header.height = 480; header.heightRule = "atLeast";
+        DocTableRow row = table.AddRow();
+        for (int c = 0; c < 2; c++) {
+            ((DocParagraph)header.AddCell().blocks[0]).AddRun(c == 0 ? "LEFT" : "RIGHT");
+            DocParagraph p = (DocParagraph)row.AddCell().blocks[0];
+            p.paraFormat.lineRule = "exact"; p.paraFormat.line = 240;
+            p.paraFormat.before = 0; p.paraFormat.after = 0;
+            p.paraFormat.widowControl = DocTriState.Off;
+            int count = c == 0 ? 93 : 46;
+            for (int i = 0; i < count; i++) {
+                DocRun run = p.AddRun("L" + i.ToString());
+                if (i > 0) { run.brType = DocBreakKind.Line; }
+            }
+        }
+        shell.state.doc = doc;
+        for (int z = 1; z <= 4; z++) {
+            shell.layoutRenderScale = z * 0.5;
+            shell.RecomputeLayout(8 * z);
+            Check(shell.pages.Count == 5 && shell.tableRows.Count == 10, "oversize text row repeats header at every zoom");
+            for (int c = 0; c < 2; c++) {
+                int next = 0;
+                for (int i = 1; i < shell.tableRows.Count; i += 2) {
+                    DocScreenTableCell part = shell.tableRows[i].cells[c];
+                    if (!part.VisibleParagraph(0)) { continue; }
+                    Check(part.FirstLine(0) == next && part.LineLimit(0) > next, "visible source lines are consecutive");
+                    next = part.LineLimit(0);
+                }
+                Check(next == (c == 0 ? 93 : 46), "independent cell continuation without duplication");
+            }
+        }
+        DocDocument view = shell.PdfView();
+        Check(view != doc && ((DocTable)view.blocks[0]).rows.Count == 6 && table.rows.Count == 2 &&
+              ((DocParagraph)row.cells[0].blocks[0]).runs.Count == 93, "printing preserves source paragraph and editable rows");
+    }
+
+    static void ParallelFlow() {
+        DocShell shell = new DocShell("");
+        DocDocument doc = new DocDocument();
+        doc.page.pageH = doc.page.marginTop + doc.page.marginBottom + 5000;
+        DocTable table = doc.AddTable(3400);
+        table.grid.Add(3400); table.grid.Add(1600);
+        DocTableRow header = table.AddRow();
+        header.isHeader = true; header.height = 500; header.heightRule = "atLeast";
+        DocTableRow row = table.AddRow();
+        for (int c = 0; c < 3; c++) {
+            ((DocParagraph)header.AddCell().blocks[0]).AddRun("HEAD" + c.ToString());
+            DocTableCell cell = row.AddCell();
+            if (c == 2) { ((DocParagraph)cell.blocks[0]).AddRun("SHORT"); continue; }
+            cell.blocks.Clear();
+            DocTable child = new DocTable();
+            cell.blocks.Add(child); child.grid.Add(3000);
+            int count = c == 0 ? 16 : 8;
+            for (int j = 0; j < count; j++) {
+                DocTableRow sub = child.AddRow();
+                sub.height = c == 0 ? 700 : 1000;
+                sub.heightRule = "atLeast";
+                ((DocParagraph)sub.AddCell().blocks[0]).AddRun((c == 0 ? "L" : "R") + (j + 1).ToString());
+            }
+        }
+        shell.state.doc = doc; shell.layoutRenderScale = 1.0;
+        shell.RecomputeLayout(16);
+        Check(shell.tableRows.Count == 6, "parallel tables repeat the header on three pages");
+        if (shell.tableRows.Count != 6) { return; }
+        for (int i = 0; i < 3; i++) {
+            DocScreenTableRow head = shell.tableRows[2 * i];
+            DocScreenTableRow body = shell.tableRows[2 * i + 1];
+            Check(head.rowIdx == 0 && head.pageIndex == i && body.pageIndex == i && body.y == head.rowH,
+                  "repeated header precedes each slice");
+            Check(body.cells[0].flowStart == i * 6 && body.cells[0].flowEnd == (i < 2 ? i * 6 + 6 : 16), "left breaks");
+            Check(body.cells[1].flowStart == i * 4 && body.cells[1].flowEnd == (i < 2 ? i * 4 + 4 : 8), "right breaks");
+            Check(body.cells[2].flowStart == (i == 0 ? 0 : 1) && body.cells[2].flowEnd == 1, "paragraph only once");
+        }
+        DocDocument view = shell.PdfView();
+        DocTable result = (DocTable)view.blocks[0];
+        Check(result.rows.Count == 4 && result.rows[3].cells[1].blocks.Count == 0 && table.rows.Count == 2,
+              "PDF retains empty trailing cells without repeating headers in the model");
+        PdfPages(view, 3, "parallel-flow");
+    }
+
+    static void MergedLabelFlow() {
+        DocShell shell = new DocShell("");
+        DocDocument doc = new DocDocument();
+        doc.page.pageH = doc.page.marginTop + doc.page.marginBottom + 5000;
+        DocTableCell cell = doc.AddTable(7500).AddRow().AddCell();
+        cell.blocks.Clear();
+        DocTable child = new DocTable();
+        child.grid.Add(3000); child.grid.Add(3000); cell.blocks.Add(child);
+        for (int i = 0; i < 6; i++) {
+            DocTableRow row = child.AddRow();
+            row.heightRule = "atLeast"; row.height = 1500;
+            DocTableCell label = row.AddCell();
+            label.vMerge = i % 2 == 0 ? DocVMerge.Restart : DocVMerge.Continue;
+            if (i % 2 == 0) { ((DocParagraph)label.blocks[0]).AddRun("GROUP" + i.ToString()); }
+            ((DocParagraph)row.AddCell().blocks[0]).AddRun("ITEM" + i.ToString());
+        }
+        shell.state.doc = doc; shell.layoutRenderScale = 1.0;
+        shell.RecomputeLayout(16);
+        DocDocument view = shell.PdfView();
+        DocTable table = (DocTable)view.blocks[0];
+        Check(table.rows.Count == 2 && ((DocTable)table.rows[0].cells[0].blocks[0]).rows.Count == 3,
+              "short merged labels may finish before a page break");
+        PdfPages(view, 2, "merged-label");
+        child.rows[2].cells[0].vAlign = "center";
+        shell.RecomputeLayout(16);
+        DocScreenTableCell first = shell.tableRows[0].cells[0];
+        Check(first.breaks[first.flowEnd - 1].rowEnd == 2, "centered merged label stays with its continuation");
+    }
+
+    static void LongMergeFlow() {
+        DocShell shell = new DocShell("");
+        DocDocument doc = new DocDocument();
+        doc.page.pageH = doc.page.marginTop + doc.page.marginBottom + 4800;
+        DocTableCell outer = doc.AddTable(7500).AddRow().AddCell();
+        outer.blocks.Clear();
+        DocTable child = new DocTable();
+        child.grid.Add(3200); child.grid.Add(3200); outer.blocks.Add(child);
+        for (int i = 0; i < 9; i++) {
+            DocTableRow row = child.AddRow();
+            row.heightRule = "atLeast"; row.height = 1450;
+            DocTableCell label = row.AddCell();
+            label.vMerge = i == 0 ? DocVMerge.Restart : DocVMerge.Continue;
+            label.shading = Argb.Parse("D7E9ED");
+            if (i == 0) {
+                ((DocParagraph)label.blocks[0]).AddRun("REGION");
+                label.AddParagraph("NORTH");
+            }
+            ((DocParagraph)row.AddCell().blocks[0]).AddRun("LINE" + i.ToString());
+        }
+        shell.state.doc = doc; shell.layoutRenderScale = 1.0; shell.RecomputeLayout(16);
+        DocDocument view = shell.PdfView();
+        DocTable result = (DocTable)view.blocks[0];
+        Check(result.rows.Count == 3 && shell.pages.Count == 3, "nine-row vertical merge flows over three pages");
+        for (int i = 0; i < result.rows.Count; i++) {
+            DocTable fragment = (DocTable)result.rows[i].cells[0].blocks[0];
+            Check(fragment.rows.Count == 3 && fragment.rows[0].cells[0].vMerge == DocVMerge.Restart,
+                "continuation fragments have independent empty roots");
+        }
+        Check(child.rows[3].cells[0].vMerge == DocVMerge.Continue && child.rows[6].cells[0].vMerge == DocVMerge.Continue,
+              "PDF view leaves source merge intact");
+        PdfPages(view, 3, "long-merge");
+    }
+
+    static int Main() {
+        LongMergeFlow();
+        MergedLabelFlow();
+        NestedOrder();
+        NestedFlow();
+        LongTextRow();
+        ParallelFlow();
+        RibbonBounds();
+        TableTools();
+        PreciseTableSizes();
+        ReportLayout();
+        RowMargins();
+        InheritedPositions();
+        TableSizing();
+        TextSelection();
+        EditorFormatting();
+        WordCharts();
+        ChartBooks();
+        PlotSurfaces();
+        PickerNames();
+        Spacing();
+        PdfSpacing(false);
+        PdfSpacing(true);
+        Handout();
+        HandoutVariant("single", "auto", 240, 120, 1);
+        HandoutVariant("exact", "exact", 312, 120, 1);
+        HandoutVariant("noafter", "auto", 312, 0, 2);
+        DocShell review = new DocShell("examples/Office-review.docx");
+        DocShell brief = new DocShell("examples/AI-briefing.docx");
+        Check(review.state.loadOk && review.GetPrintPageCount(24) == 1, "review stays on one page");
+        Check(brief.state.loadOk && brief.GetPrintPageCount(24) == 1, "brief stays on one page");
+        PdfPages(review.state.doc, 1, "review");
+        PdfPages(brief.state.doc, 1, "brief");
+        return failures == 0 ? 0 : 1;
+    }
+}

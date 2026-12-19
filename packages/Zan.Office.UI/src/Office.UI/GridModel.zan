@@ -1,7 +1,7 @@
 using System;
 using System.Collections.Generic;
-using Office;
-using Office.Commands;
+using Zan.Office.Core;
+using Zan.Office.Core.Commands;
 
 namespace Office.UI;
 
@@ -44,10 +44,24 @@ public class GridModel {
     // W12c 视图缩放：显示比例（50..400%）。只改像素口径，不动模型里的
     // 列宽/行高数值——缩放是视图属性，落盘仍是 100% 的真实尺寸。
     public int zoomPct;
+    // 系统 DPI 缩放比例（100=96dpi, 150=144dpi；默认 100 保 headless 探针确定性）。
+    public int dpiScale;
     // 缩放档位（Excel 口径：50/75/100/125/150/200/300/400）。
     int[] zoomSteps;
     // W12e 自动筛选视图状态（筛选隐藏行，不改 Core Workbook）。
     public SheetFilterState filter;
+    // 当前选中的嵌入式图表下标（-1 = 未选中）。
+    public int selectedChartIdx;
+    // Wave 5C：格式刷与多表成组选中状态。
+    public bool formatPainterActive;
+    public int formatPainterStyleId;
+    public List<int> groupedSheetIds;
+    // 内部公式剪贴板快照（表内 Ctrl+C/Ctrl+V 保留公式并按相对偏移量平移引用，外部粘贴仍走纯值 TSV）。
+    int clipSrcRow;
+    int clipSrcCol;
+    string clipTsvSig;
+    List<List<string>> clipRawMatrix;
+    List<int> clipRawSrcRows;
 
     // ---- W6b：滚动条模型（滚动条只是视图；单一事实源在 firstRow/firstCol）----
     // 内容范围缓存（已用区尺寸；编辑/切表/列宽行高变化后 InvalidateExtent）。
@@ -91,6 +105,7 @@ public class GridModel {
         this.posW = 0;
         // W12c 视图缩放：默认 100%（= 模型尺寸原样显示）。
         this.zoomPct = 100;
+        this.dpiScale = 100;
         this.zoomSteps = new int[8];
         this.zoomSteps[0] = 50;
         this.zoomSteps[1] = 75;
@@ -101,6 +116,11 @@ public class GridModel {
         this.zoomSteps[6] = 300;
         this.zoomSteps[7] = 400;
         this.filter = new SheetFilterState();
+        this.selectedChartIdx = 0 - 1;
+        this.formatPainterActive = false;
+        this.formatPainterStyleId = 0;
+        this.groupedSheetIds = new List<int>();
+        this.groupedSheetIds.Add(this.sheetId);
     }
 
     // ---- W12c：视图缩放（显示比例；不改模型里的列宽/行高数值）----
@@ -148,13 +168,25 @@ public class GridModel {
         return this.doc.ActiveSheet();
     }
 
-    // 缩放后的列像素宽 / 行像素高（模型尺寸 × 缩放，四舍五入）。
+    // 逻辑像素（100% 基准）× 视图缩放 × 系统 DPI 缩放，四舍五入。
+    public int ScalePx(int px100) {
+        int dpi = this.dpiScale > 0 ? this.dpiScale : 100;
+        return (int)(((long)px100 * this.zoomPct * dpi + 5000) / 10000);
+    }
+
+    // 缩放后的列像素宽 / 行像素高（模型尺寸 × 缩放 × DPI，四舍五入）。
     public int ColWAt(Sheet sheet, int col) {
+        if (this.IsColumnHidden(sheet, col)) { return 0; }
         int px = GridMetrics.ColWidthPx(sheet, col);
-        return (px * this.zoomPct + 50) / 100;
+        return this.ScalePx(px);
     }
 
     public int ColW(int col) { return this.ColWAt(this.Sheet(), col); }
+
+    public bool IsColumnHidden(Sheet sheet, int col) {
+        Zan.Office.Core.Column column = sheet.GetColumn(col);
+        return column != null && column.hidden;
+    }
 
     public bool IsRowHidden(Sheet sheet, int row) {
         if (this.filter != null && this.filter.IsRowHidden(row)) { return true; }
@@ -168,29 +200,33 @@ public class GridModel {
     public int RowHAt(Sheet sheet, int row) {
         if (this.IsRowHidden(sheet, row)) { return 0; }
         int px = GridMetrics.RowHeightPx(sheet, row);
-        return (px * this.zoomPct + 50) / 100;
+        return this.ScalePx(px);
     }
 
     public int RowH(int row) { return this.RowHAt(this.Sheet(), row); }
 
     // 缩放后的默认行高/列宽（滚动余量估算用——余量按屏显像素算）。
     public int DefaultRowPx() {
-        return (GridMetrics.DEFAULT_ROW_PX * this.zoomPct + 50) / 100;
+        return this.ScalePx(GridMetrics.DEFAULT_ROW_PX);
     }
 
     public int DefaultColPx() {
-        return (GridMetrics.DEFAULT_COL_PX * this.zoomPct + 50) / 100;
+        return this.ScalePx(GridMetrics.DEFAULT_COL_PX);
     }
 
-    // 缩放后的字号（文档面字号随缩放；行列表头不缩放）。
+    // 缩放后的字号（文档面字号随视图缩放与系统 DPI 同步放大）。
     public int FontPx(int basePx) {
-        return (basePx * this.zoomPct + 50) / 100;
+        int px = this.ScalePx(basePx);
+        return px < 6 ? 6 : px;
     }
 
-    // 屏幕像素 → 模型像素（除缩放比例；列宽/行高拖拽与自适应提交用——
+    // 屏幕像素 → 模型像素（除缩放与 DPI 比例；列宽/行高拖拽与自适应提交用——
     // 拖拽量的是屏显尺寸，写回模型必须还原到 100% 口径）。
     public int ScreenPxToModel(int px) {
-        return (px * 100 + this.zoomPct / 2) / this.zoomPct;
+        int dpi = this.dpiScale > 0 ? this.dpiScale : 100;
+        long denom = (long)this.zoomPct * dpi;
+        if (denom <= 0) { denom = 10000; }
+        return (int)(((long)px * 10000 + denom / 2) / denom);
     }
 
     // 切表复位：选区回 A1、滚动归零、退出编辑；冻结位随表同步。
@@ -209,19 +245,178 @@ public class GridModel {
         this.freezeCols = s != null ? s.freezeCols : 0;
         this.extentDirty = true;
         this.posDirty = true;
-        if (this.filter != null) { this.filter.Disable(); }
+        if (this.filter != null) {
+            if (s != null && s.hasAutoFilter) {
+                this.filter.Enable(s, s.autoFilterRange);
+            } else {
+                this.filter.Disable();
+            }
+        }
+        this.selectedChartIdx = 0 - 1;
+        if (!this.IsSheetGrouped(newSheetId)) {
+            this.groupedSheetIds.Clear();
+            this.groupedSheetIds.Add(newSheetId);
+        }
         this.CancelEdit();
     }
 
-    // 归一化选区（含端点）。
-    public RangeRef Selection() {
-        return RangeRef.Rect(this.anchorRow, this.anchorCol,
-            this.activeRow, this.activeCol).Normalized();
+    public bool IsSheetGrouped(int sid) {
+        if (this.groupedSheetIds == null) { return sid == this.sheetId; }
+        for (int i = 0; i < this.groupedSheetIds.Count; i = i + 1) {
+            if (this.groupedSheetIds[i] == sid) { return true; }
+        }
+        return false;
     }
 
-    // 是否多格选区。
+    public List<int> GroupedSheetIdsForEdit() {
+        List<int> res = new List<int>();
+        if (this.groupedSheetIds != null) {
+            for (int i = 0; i < this.groupedSheetIds.Count; i = i + 1) {
+                int sid = this.groupedSheetIds[i];
+                if (this.doc.wb.GetSheet(sid) != null) {
+                    bool dup = false;
+                    for (int j = 0; j < res.Count; j = j + 1) {
+                        if (res[j] == sid) { dup = true; break; }
+                    }
+                    if (!dup) { res.Add(sid); }
+                }
+            }
+        }
+        bool hasCur = false;
+        for (int i = 0; i < res.Count; i = i + 1) {
+            if (res[i] == this.sheetId) { hasCur = true; break; }
+        }
+        if (!hasCur && this.doc.wb.GetSheet(this.sheetId) != null) {
+            res.Insert(0, this.sheetId);
+        }
+        return res;
+    }
+
+    public int GroupedSheetCount() {
+        return this.GroupedSheetIdsForEdit().Count;
+    }
+
+    public void ToggleGroupSheet(int sid) {
+        if (this.doc.wb.GetSheet(sid) == null) { return; }
+        if (this.groupedSheetIds == null) { this.groupedSheetIds = new List<int>(); }
+        if (!this.IsSheetGrouped(this.sheetId)) {
+            this.groupedSheetIds.Add(this.sheetId);
+        }
+        if (sid == this.sheetId) { return; }
+        for (int i = 0; i < this.groupedSheetIds.Count; i = i + 1) {
+            if (this.groupedSheetIds[i] == sid) {
+                this.groupedSheetIds.RemoveAt(i);
+                return;
+            }
+        }
+        this.groupedSheetIds.Add(sid);
+    }
+
+    public void SelectAllGroupSheets() {
+        if (this.groupedSheetIds == null) { this.groupedSheetIds = new List<int>(); }
+        this.groupedSheetIds.Clear();
+        for (int i = 0; i < this.doc.wb.SheetCount; i = i + 1) {
+            Sheet s = this.doc.wb.SheetAt(i);
+            if (s != null) { this.groupedSheetIds.Add(s.id); }
+        }
+    }
+
+    public void UngroupSheets() {
+        if (this.groupedSheetIds == null) { this.groupedSheetIds = new List<int>(); }
+        this.groupedSheetIds.Clear();
+        this.groupedSheetIds.Add(this.sheetId);
+    }
+
+    // 查找包含 (row, col) 的合并区。
+    public bool TryGetMerge(int row, int col, out RangeRef outMerge) {
+        outMerge = RangeRef.Cell(row, col);
+        Sheet sheet = this.Sheet();
+        if (sheet == null || sheet.merges == null) { return false; }
+        for (int i = 0; i < sheet.merges.Count; i = i + 1) {
+            RangeRef m = sheet.merges[i];
+            if (m.Contains(row, col)) {
+                outMerge = m;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // (row, col) 是否合并区内的非主格（即非左上角单元格）。
+    public bool IsMergedSlave(int row, int col) {
+        RangeRef m;
+        if (!this.TryGetMerge(row, col, out m)) { return false; }
+        return row != m.minRow || col != m.minCol;
+    }
+
+    // 活动格所占的跨格矩形（若处于合并区则返回合并区，否则单格）。
+    public RangeRef ActiveCellSpan() {
+        RangeRef m;
+        if (this.TryGetMerge(this.activeRow, this.activeCol, out m)) { return m; }
+        return RangeRef.Cell(this.activeRow, this.activeCol);
+    }
+
+    // 将矩形选区向外扩围到完整包住所有与之相交的合并区（Excel 选区口径）。
+    public RangeRef ExpandSelectionForMerges(RangeRef r) {
+        RangeRef cur = r.Normalized();
+        Sheet sheet = this.Sheet();
+        if (sheet == null || sheet.merges == null || sheet.merges.Count == 0) {
+            return cur;
+        }
+        bool changed = true;
+        int guard = 0;
+        while (changed && guard < 32) {
+            changed = false;
+            guard = guard + 1;
+            for (int i = 0; i < sheet.merges.Count; i = i + 1) {
+                RangeRef m = sheet.merges[i];
+                if (!m.Intersects(cur)) { continue; }
+                int nr0 = m.minRow < cur.minRow ? m.minRow : cur.minRow;
+                int nc0 = m.minCol < cur.minCol ? m.minCol : cur.minCol;
+                int nr1 = m.maxRow > cur.maxRow ? m.maxRow : cur.maxRow;
+                int nc1 = m.maxCol > cur.maxCol ? m.maxCol : cur.maxCol;
+                if (nr0 != cur.minRow || nc0 != cur.minCol
+                    || nr1 != cur.maxRow || nc1 != cur.maxCol) {
+                    cur = RangeRef.Rect(nr0, nc0, nr1, nc1);
+                    changed = true;
+                }
+            }
+        }
+        return cur;
+    }
+
+    // 选中单元格（若命中合并区且非扩展模式，则对齐到主格）。
+    public void SelectCellOrMerge(int row, int col, bool extend) {
+        int r = this.ClampRow(row);
+        int c = this.ClampCol(col);
+        if (extend) {
+            this.activeRow = r;
+            this.activeCol = c;
+            return;
+        }
+        RangeRef m;
+        if (this.TryGetMerge(r, c, out m)) {
+            r = m.minRow;
+            c = m.minCol;
+        }
+        this.anchorRow = r;
+        this.anchorCol = c;
+        this.activeRow = r;
+        this.activeCol = c;
+    }
+
+    // 归一化选区（含端点，自动对齐相交合并区）。
+    public RangeRef Selection() {
+        RangeRef raw = RangeRef.Rect(this.anchorRow, this.anchorCol,
+            this.activeRow, this.activeCol).Normalized();
+        return this.ExpandSelectionForMerges(raw);
+    }
+
+    // 是否多格选区（单个合并区视作单格对象，仅当跨出单合并区外时才视为多格选区）。
     public bool HasRange() {
-        return this.anchorRow != this.activeRow || this.anchorCol != this.activeCol;
+        RangeRef sel = this.Selection();
+        RangeRef span = this.ActiveCellSpan();
+        return !sel.SameAs(span);
     }
 
     // ---- 选区移动 ----
@@ -238,8 +433,16 @@ public class GridModel {
             r = tr;
             c = tc;
         } else {
-            r = r + dRow;
-            c = c + dCol;
+            if (!extend) {
+                RangeRef span = this.ActiveCellSpan();
+                if (dRow > 0) { r = span.maxRow + dRow; }
+                else if (dRow < 0) { r = span.minRow + dRow; }
+                if (dCol > 0) { c = span.maxCol + dCol; }
+                else if (dCol < 0) { c = span.minCol + dCol; }
+            } else {
+                r = r + dRow;
+                c = c + dCol;
+            }
             if (dRow != 0 && dCol == 0) {
                 Sheet s = this.Sheet();
                 int step = dRow > 0 ? 1 : (0 - 1);
@@ -251,6 +454,19 @@ public class GridModel {
         }
         r = this.ClampRow(r);
         c = this.ClampCol(c);
+        if (dCol != 0) {
+            Sheet sh = this.Sheet();
+            int step = dCol > 0 ? 1 : -1;
+            while (c >= 0 && c < Sheet.MaxCols && this.IsColumnHidden(sh, c)) { c += step; }
+            if (c < 0 || c >= Sheet.MaxCols) { c = this.activeCol; }
+        }
+        if (!extend) {
+            RangeRef destMerge;
+            if (this.TryGetMerge(r, c, out destMerge)) {
+                r = destMerge.minRow;
+                c = destMerge.minCol;
+            }
+        }
         if (r == this.activeRow && c == this.activeCol && !extend) { return false; }
         this.activeRow = r;
         this.activeCol = c;
@@ -261,20 +477,42 @@ public class GridModel {
         return true;
     }
 
+    // 沿 dir (+1/-1) 寻找第一个可见行（超出边界返回 -1）。
+    int NextVisibleRow(Sheet sheet, int startRow, int dir) {
+        int r = startRow;
+        while (r >= 0 && r < Sheet.MaxRows) {
+            if (!this.IsRowHidden(sheet, r)) { return r; }
+            r = r + dir;
+        }
+        return 0 - 1;
+    }
+
     // Ctrl+方向的数据区跳边（Office 口径）：
-    //   相邻格有数据 → 一路走到连续数据段的末端；
-    //   相邻格无数据 → 跳到该方向第一个有数据的格；全程无数据走到边界。
+    //   相邻可见格有数据 → 一路走到连续数据段的末端；
+    //   相邻可见格无数据 → 跳到该方向第一个有数据的可见格；全程无数据走到边界。
     void JumpEdge(int dRow, int dCol, out int outRow, out int outCol) {
         Sheet sheet = this.Sheet();
         int r = this.activeRow;
         int c = this.activeCol;
-        bool startHas = sheet.HasCell(this.ClampRow(r + dRow), this.ClampCol(c + dCol));
+        int firstNr = this.ClampRow(r + dRow);
+        int firstNc = this.ClampCol(c + dCol);
+        if (dRow != 0 && dCol == 0) {
+            int visFirst = this.NextVisibleRow(sheet, r + dRow, dRow > 0 ? 1 : (0 - 1));
+            if (visFirst < 0) { outRow = r; outCol = c; return; }
+            firstNr = visFirst;
+        }
+        bool startHas = sheet.HasCell(firstNr, firstNc);
         int guard = 0;
         if (startHas) {
             while (guard < 1048576) {
                 guard = guard + 1;
                 int nr = this.ClampRow(r + dRow);
                 int nc = this.ClampCol(c + dCol);
+                if (dRow != 0 && dCol == 0) {
+                    int vr = this.NextVisibleRow(sheet, r + dRow, dRow > 0 ? 1 : (0 - 1));
+                    if (vr < 0) { break; }
+                    nr = vr;
+                }
                 if (nr == r && nc == c) { break; }
                 if (!sheet.HasCell(nr, nc)) { break; }
                 r = nr;
@@ -285,6 +523,11 @@ public class GridModel {
                 guard = guard + 1;
                 int nr = this.ClampRow(r + dRow);
                 int nc = this.ClampCol(c + dCol);
+                if (dRow != 0 && dCol == 0) {
+                    int vr = this.NextVisibleRow(sheet, r + dRow, dRow > 0 ? 1 : (0 - 1));
+                    if (vr < 0) { break; }
+                    nr = vr;
+                }
                 if (nr == r && nc == c) { break; }
                 r = nr;
                 c = nc;
@@ -326,32 +569,67 @@ public class GridModel {
         this.anchorCol = this.activeCol;
     }
 
-    // PageUp/PageDown：按 rows 行翻页（dir = +1 下 / -1 上）。
+    // PageUp/PageDown：按 rows 可见行翻页（dir = +1 下 / -1 上，自动跳过隐藏行）。
     public void MovePage(int rows, int dir) {
-        this.activeRow = this.ClampRow(this.activeRow + dir * rows);
+        Sheet sheet = this.Sheet();
+        int step = dir >= 0 ? 1 : (0 - 1);
+        int r = this.activeRow;
+        int moved = 0;
+        int guard = 0;
+        while (moved < rows && guard < 1048576) {
+            guard = guard + 1;
+            int nr = r + step;
+            if (nr < 0 || nr >= Sheet.MaxRows) { break; }
+            r = nr;
+            if (!this.IsRowHidden(sheet, r)) { moved = moved + 1; }
+        }
+        if (this.IsRowHidden(sheet, r)) {
+            int vr = this.NextVisibleRow(sheet, r, step);
+            if (vr < 0) { vr = this.NextVisibleRow(sheet, r, 0 - step); }
+            if (vr >= 0) { r = vr; }
+        }
+        this.activeRow = this.ClampRow(r);
         this.anchorRow = this.activeRow;
         this.anchorCol = this.activeCol;
     }
 
     // 选区内循环走格（Office：多格选区中 Enter 下移、Tab 右移，
-    // 越过选区边缘回绕）。单格选区等价普通移动。
+    // 越过选区边缘回绕；自动跳过隐藏行）。单格选区等价普通移动。
     public void MoveWithin(int dRow, int dCol) {
         if (!this.HasRange()) {
             this.MoveActive(dRow, dCol, false, false);
             return;
         }
+        Sheet sheet = this.Sheet();
         RangeRef sel = this.Selection();
-        int r = this.activeRow + dRow;
-        int c = this.activeCol + dCol;
-        if (r > sel.maxRow) {
-            r = sel.minRow;
-            c = c + 1;
-            if (c > sel.maxCol) { c = sel.minCol; }
-        }
-        if (c > sel.maxCol) {
-            c = sel.minCol;
-            r = r + 1;
-            if (r > sel.maxRow) { r = sel.minRow; }
+        int r = this.activeRow;
+        int c = this.activeCol;
+        long maxSteps = sel.Area();
+        if (maxSteps > 65536) { maxSteps = 65536; }
+        for (int step = 0; step < (int)maxSteps; step = step + 1) {
+            r = r + dRow;
+            c = c + dCol;
+            if (r > sel.maxRow) {
+                r = sel.minRow;
+                c = c + 1;
+                if (c > sel.maxCol) { c = sel.minCol; }
+            }
+            if (r < sel.minRow) {
+                r = sel.maxRow;
+                c = c - 1;
+                if (c < sel.minCol) { c = sel.maxCol; }
+            }
+            if (c > sel.maxCol) {
+                c = sel.minCol;
+                r = r + 1;
+                if (r > sel.maxRow) { r = sel.minRow; }
+            }
+            if (c < sel.minCol) {
+                c = sel.maxCol;
+                r = r - 1;
+                if (r < sel.minRow) { r = sel.maxRow; }
+            }
+            if (!this.IsRowHidden(sheet, r)) { break; }
         }
         this.activeRow = this.ClampRow(r);
         this.activeCol = this.ClampCol(c);
@@ -432,61 +710,77 @@ public class GridModel {
         this.ClampScroll();
     }
 
-    // 活动格滚入视口（行向/列向最小滚动；越上/左缘整格对齐，
-    // 越下/右缘推进 first 行/列直到可见；网格体几何由控件注入）。
+    // 活动格滚入视口（行向/列向最小滚动；扣除冻结窗格像素宽/高，
+    // 冻结区内不触发滚动，可滚动区越上/左缘整格对齐、越下/右缘推进 first 行/列直到可见）。
     public void EnsureVisibleIn(int row, int col, int gridW, int gridH) {
         Sheet sheet = this.Sheet();
+        int fr = sheet != null ? sheet.freezeRows : 0;
+        int fc = sheet != null ? sheet.freezeCols : 0;
+        if (fr < 0) { fr = 0; }
+        if (fc < 0) { fc = 0; }
+        int frozenH = 0;
+        for (int i = 0; i < fr; i = i + 1) { frozenH = frozenH + this.RowHAt(sheet, i); }
+        int frozenW = 0;
+        for (int i = 0; i < fc; i = i + 1) { frozenW = frozenW + this.ColWAt(sheet, i); }
+        int availH = gridH - frozenH;
+        if (availH < 16) { availH = 16; }
+        int availW = gridW - frozenW;
+        if (availW < 16) { availW = 16; }
         // ---- 行 ----
-        if (row < this.firstRow) {
-            this.firstRow = row;
-            this.firstRowOff = 0;
-        } else {
-            int top = 0 - this.firstRowOff;
-            int r = this.firstRow;
-            while (r < row) {
-                top = top + this.RowHAt(sheet, r);
-                r = r + 1;
-            }
-            int rowH = this.RowHAt(sheet, row);
-            if (top < 0) {
+        if (row >= fr) {
+            if (this.firstRow < fr) { this.firstRow = fr; this.firstRowOff = 0; }
+            if (row < this.firstRow) {
                 this.firstRow = row;
                 this.firstRowOff = 0;
-            } else if (top + rowH > gridH) {
-                // 底超出：推进 firstRow（每步 x 减去让出的行高），
-                // 过冲（行比视口高）时顶对齐。
-                while (top + rowH > gridH && this.firstRow < row) {
-                    top = top - this.RowHAt(sheet, this.firstRow);
-                    this.firstRow = this.firstRow + 1;
-                    this.firstRowOff = 0;
+            } else {
+                int top = 0 - this.firstRowOff;
+                int r = this.firstRow;
+                while (r < row) {
+                    top = top + this.RowHAt(sheet, r);
+                    r = r + 1;
                 }
-                if (top + rowH > gridH && this.firstRow == row) {
+                int rowH = this.RowHAt(sheet, row);
+                if (top < 0) {
+                    this.firstRow = row;
                     this.firstRowOff = 0;
+                } else if (top + rowH > availH) {
+                    while (top + rowH > availH && this.firstRow < row) {
+                        top = top - this.RowHAt(sheet, this.firstRow);
+                        this.firstRow = this.firstRow + 1;
+                        this.firstRowOff = 0;
+                    }
+                    if (top + rowH > availH && this.firstRow == row) {
+                        this.firstRowOff = 0;
+                    }
                 }
             }
         }
         // ---- 列 ----
-        if (col < this.firstCol) {
-            this.firstCol = col;
-            this.firstColOff = 0;
-        } else {
-            int x = 0 - this.firstColOff;
-            int c = this.firstCol;
-            while (c < col) {
-                x = x + this.ColWAt(sheet, c);
-                c = c + 1;
-            }
-            int cw = this.ColWAt(sheet, col);
-            if (x < 0) {
+        if (col >= fc) {
+            if (this.firstCol < fc) { this.firstCol = fc; this.firstColOff = 0; }
+            if (col < this.firstCol) {
                 this.firstCol = col;
                 this.firstColOff = 0;
-            } else if (x + cw > gridW) {
-                while (x + cw > gridW && this.firstCol < col) {
-                    x = x - this.ColWAt(sheet, this.firstCol);
-                    this.firstCol = this.firstCol + 1;
-                    this.firstColOff = 0;
+            } else {
+                int x = 0 - this.firstColOff;
+                int c = this.firstCol;
+                while (c < col) {
+                    x = x + this.ColWAt(sheet, c);
+                    c = c + 1;
                 }
-                if (x + cw > gridW && this.firstCol == col) {
+                int cw = this.ColWAt(sheet, col);
+                if (x < 0) {
+                    this.firstCol = col;
                     this.firstColOff = 0;
+                } else if (x + cw > availW) {
+                    while (x + cw > availW && this.firstCol < col) {
+                        x = x - this.ColWAt(sheet, this.firstCol);
+                        this.firstCol = this.firstCol + 1;
+                        this.firstColOff = 0;
+                    }
+                    if (x + cw > availW && this.firstCol == col) {
+                        this.firstColOff = 0;
+                    }
                 }
             }
         }
@@ -575,7 +869,7 @@ public class GridModel {
         string text = this.editText;
         int row = this.editRow;
         int col = this.editCol;
-        if (!this.doc.ApplyCellInput(this.sheetId, row, col, text)) {
+        if (!this.doc.ApplyCellInputSheets(this.GroupedSheetIdsForEdit(), row, col, text)) {
             return false;
         }
         this.editing = false;
@@ -596,31 +890,358 @@ public class GridModel {
         this.editCaret = 0;
     }
 
-    // 公式栏提交（无编辑态前提）：对指定格执行 ApplyCellInput。
+    // 公式栏提交（无编辑态前提）：对指定格执行 ApplyCellInputSheets（成组工作表同步）。
     public bool SubmitText(int row, int col, string text) {
-        return this.doc.ApplyCellInput(this.sheetId, row, col, text);
+        return this.doc.ApplyCellInputSheets(this.GroupedSheetIdsForEdit(), row, col, text);
     }
 
-    // Delete 键：清空选区内容（一个撤销单元）。
+    // Ctrl+A：若当前处于数据区内且尚未全选该数据区 → 先选数据区；否则全选整表。
+    public void SelectAllSmart() {
+        Sheet sheet = this.Sheet();
+        RangeRef cur = this.Selection().Normalized();
+        RangeRef region = RangeRef.Cell(0, 0);
+        if (sheet != null && SheetDataOps.DetectRegion(sheet, this.activeRow, this.activeCol, out region)
+            && !cur.SameAs(region)) {
+            this.activeRow = region.minRow;
+            this.activeCol = region.minCol;
+            this.anchorRow = region.maxRow;
+            this.anchorCol = region.maxCol;
+            return;
+        }
+        this.activeRow = 0;
+        this.activeCol = 0;
+        this.anchorRow = Sheet.MaxRows - 1;
+        this.anchorCol = Sheet.MaxCols - 1;
+    }
+
+    // Ctrl+D：向下填充（把首可见行或上一可见行的值/公式/样式复制到选区其余可见行，跳过隐藏行）。
+    public bool FillDownSelection() {
+        if (this.editing) { return false; }
+        Sheet sheet = this.Sheet();
+        if (sheet == null) { return false; }
+        RangeRef sel = this.Selection().Normalized();
+        int srcR = sel.minRow;
+        int dstStartR = sel.minRow + 1;
+        int dstEndR = sel.maxRow;
+        if (sel.RowCount() == 1) {
+            if (sel.minRow <= 0) { return false; }
+            srcR = this.NextVisibleRow(sheet, sel.minRow - 1, 0 - 1);
+            if (srcR < 0) { return false; }
+            dstStartR = sel.minRow;
+            dstEndR = sel.minRow;
+        } else {
+            int visSrc = this.NextVisibleRow(sheet, sel.minRow, 1);
+            if (visSrc < 0 || visSrc >= sel.maxRow) { return false; }
+            srcR = visSrc;
+            dstStartR = visSrc + 1;
+        }
+        long area = (long)(dstEndR - dstStartR + 1) * (long)sel.ColCount();
+        if (area <= 0 || area > EditorDoc.FILL_AREA_CAP) { return false; }
+        if (sheet.IsRangeHasLockedCell(this.doc.wb, RangeRef.Rect(dstStartR, sel.minCol, dstEndR, sel.maxCol))) {
+            this.doc.lastError = "工作表已保护，填充目标包含锁定单元格";
+            return false;
+        }
+        CompositeCommand cmd = new CompositeCommand("向下填充");
+        bool touchesFormula = false;
+        int emitted = 0;
+        for (int c = sel.minCol; c <= sel.maxCol; c = c + 1) {
+            Cell src = sheet.GetCell(srcR, c);
+            int srcStyle = src != null ? src.styleId : 0;
+            for (int r = dstStartR; r <= dstEndR; r = r + 1) {
+                if (sel.RowCount() > 1 && this.IsRowHidden(sheet, r)) { continue; }
+                Cell dst = sheet.GetCell(r, c);
+                int dstStyle = dst != null ? dst.styleId : 0;
+                bool dstHadF = dst != null && dst.HasFormula;
+                if (src != null && src.HasFormula) {
+                    string shifted = Zan.Xlsx.Formula.FormulaShift.Shift(src.formula, srcR, c, r - srcR, 0);
+                    string f = shifted != null ? shifted : src.formula;
+                    cmd.Add(new SetCellFormulaCommand(this.sheetId, r, c, f));
+                    touchesFormula = true;
+                    emitted = emitted + 1;
+                } else {
+                    if (dstHadF) {
+                        cmd.Add(new SetCellFormulaCommand(this.sheetId, r, c, null));
+                        touchesFormula = true;
+                        emitted = emitted + 1;
+                    }
+                    CellValue sv = GridModel.CopyCellValue(sheet, src, srcR, c);
+                    cmd.Add(new SetCellValueCommand(this.sheetId, r, c, sv));
+                    emitted = emitted + 1;
+                }
+                if (srcStyle != dstStyle) {
+                    cmd.Add(new SetCellStyleCommand(this.sheetId, RangeRef.Cell(r, c), srcStyle));
+                    emitted = emitted + 1;
+                }
+            }
+        }
+        if (emitted == 0) { return true; }
+        if (!this.doc.history.Execute(this.doc.wb, cmd)) { return false; }
+        if (touchesFormula) { this.doc.engine.RebuildGraph(); }
+        for (int r = dstStartR; r <= dstEndR; r = r + 1) {
+            if (sel.RowCount() > 1 && this.IsRowHidden(sheet, r)) { continue; }
+            for (int c = sel.minCol; c <= sel.maxCol; c = c + 1) {
+                this.doc.engine.MarkDirty(this.sheetId, r, c);
+            }
+        }
+        this.doc.engine.RecalculateDirty();
+        this.InvalidateExtent();
+        return true;
+    }
+
+    // Ctrl+R：向右填充（把首列或左一列的值/公式/样式复制到选区其余列，多行选区跳过隐藏行）。
+    public bool FillRightSelection() {
+        if (this.editing) { return false; }
+        Sheet sheet = this.Sheet();
+        if (sheet == null) { return false; }
+        RangeRef sel = this.Selection().Normalized();
+        int srcC = sel.minCol;
+        int dstStartC = sel.minCol + 1;
+        int dstEndC = sel.maxCol;
+        if (sel.ColCount() == 1) {
+            if (sel.minCol <= 0) { return false; }
+            srcC = sel.minCol - 1;
+            dstStartC = sel.minCol;
+            dstEndC = sel.minCol;
+        }
+        long area = (long)sel.RowCount() * (long)(dstEndC - dstStartC + 1);
+        if (area <= 0 || area > EditorDoc.FILL_AREA_CAP) { return false; }
+        if (sheet.IsRangeHasLockedCell(this.doc.wb, RangeRef.Rect(sel.minRow, dstStartC, sel.maxRow, dstEndC))) {
+            this.doc.lastError = "工作表已保护，填充目标包含锁定单元格";
+            return false;
+        }
+        CompositeCommand cmd = new CompositeCommand("向右填充");
+        bool touchesFormula = false;
+        int emitted = 0;
+        for (int r = sel.minRow; r <= sel.maxRow; r = r + 1) {
+            if (sel.RowCount() > 1 && this.IsRowHidden(sheet, r)) { continue; }
+            Cell src = sheet.GetCell(r, srcC);
+            int srcStyle = src != null ? src.styleId : 0;
+            for (int c = dstStartC; c <= dstEndC; c = c + 1) {
+                Cell dst = sheet.GetCell(r, c);
+                int dstStyle = dst != null ? dst.styleId : 0;
+                bool dstHadF = dst != null && dst.HasFormula;
+                if (src != null && src.HasFormula) {
+                    string shifted = Zan.Xlsx.Formula.FormulaShift.Shift(src.formula, r, srcC, 0, c - srcC);
+                    string f = shifted != null ? shifted : src.formula;
+                    cmd.Add(new SetCellFormulaCommand(this.sheetId, r, c, f));
+                    touchesFormula = true;
+                    emitted = emitted + 1;
+                } else {
+                    if (dstHadF) {
+                        cmd.Add(new SetCellFormulaCommand(this.sheetId, r, c, null));
+                        touchesFormula = true;
+                        emitted = emitted + 1;
+                    }
+                    CellValue sv = GridModel.CopyCellValue(sheet, src, r, srcC);
+                    cmd.Add(new SetCellValueCommand(this.sheetId, r, c, sv));
+                    emitted = emitted + 1;
+                }
+                if (srcStyle != dstStyle) {
+                    cmd.Add(new SetCellStyleCommand(this.sheetId, RangeRef.Cell(r, c), srcStyle));
+                    emitted = emitted + 1;
+                }
+            }
+        }
+        if (emitted == 0) { return true; }
+        if (!this.doc.history.Execute(this.doc.wb, cmd)) { return false; }
+        if (touchesFormula) { this.doc.engine.RebuildGraph(); }
+        for (int r = sel.minRow; r <= sel.maxRow; r = r + 1) {
+            if (sel.RowCount() > 1 && this.IsRowHidden(sheet, r)) { continue; }
+            for (int c = dstStartC; c <= dstEndC; c = c + 1) {
+                this.doc.engine.MarkDirty(this.sheetId, r, c);
+            }
+        }
+        this.doc.engine.RecalculateDirty();
+        this.InvalidateExtent();
+        return true;
+    }
+
+    static CellValue CopyCellValue(Sheet sheet, Cell src, int r, int c) {
+        if (src == null) { return CellValue.Blank(); }
+        if (src.kind == CellValueKind.Number) { return CellValue.Number(src.number); }
+        if (src.kind == CellValueKind.Bool) { return CellValue.Bool(src.flag); }
+        if (src.kind == CellValueKind.Error) {
+            return CellValue.Error(src.err, sheet.GetErrorInfo(r, c));
+        }
+        if (src.kind == CellValueKind.Text) {
+            return CellValue.Text(sheet.strings.Get(src.textId));
+        }
+        return CellValue.Blank();
+    }
+
+    static bool IsRefTokenChar(int ch) {
+        return (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122)
+            || (ch >= 48 && ch <= 57) || ch == 36;
+    }
+
+    // F4：公式编辑中循环切换光标所在单元格引用的绝对/相对符（A1 -> $A$1 -> A$1 -> $A1 -> A1）。
+    public bool EditCycleRefF4() {
+        if (!this.editing || this.editText == null || !this.editText.StartsWith("=")) {
+            return false;
+        }
+        int len = this.editText.Length;
+        int pos = this.editCaret;
+        if (pos < 0) { pos = 0; }
+        if (pos > len) { pos = len; }
+        bool inQ = false;
+        for (int qi = 0; qi < pos; qi = qi + 1) {
+            if ((int)this.editText[qi] == 34) { inQ = !inQ; }
+        }
+        if (inQ) { return false; }
+        int probe = pos;
+        if (probe > 0 && (probe == len || !GridModel.IsRefTokenChar((int)this.editText[probe]))) {
+            if (GridModel.IsRefTokenChar((int)this.editText[probe - 1])) {
+                probe = probe - 1;
+            } else {
+                return false;
+            }
+        }
+        if (probe >= len || !GridModel.IsRefTokenChar((int)this.editText[probe])) {
+            return false;
+        }
+        int start = probe;
+        while (start > 0 && GridModel.IsRefTokenChar((int)this.editText[start - 1])) {
+            start = start - 1;
+        }
+        int end = probe + 1;
+        while (end < len && GridModel.IsRefTokenChar((int)this.editText[end])) {
+            end = end + 1;
+        }
+        if (end < len && (int)this.editText[end] == 40) { return false; }
+        if (start > 0 && (int)this.editText[start - 1] == 46) { return false; }
+        string tok = this.editText.Substring(start, end - start);
+        int i = 0;
+        bool colAbs = false;
+        if (i < tok.Length && (int)tok[i] == 36) { colAbs = true; i = i + 1; }
+        int colStart = i;
+        while (i < tok.Length) {
+            int ch = (int)tok[i];
+            if ((ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122)) { i = i + 1; }
+            else { break; }
+        }
+        int colEnd = i;
+        if (colEnd <= colStart || colEnd - colStart > 3) { return false; }
+        bool rowAbs = false;
+        if (i < tok.Length && (int)tok[i] == 36) { rowAbs = true; i = i + 1; }
+        int rowStart = i;
+        while (i < tok.Length) {
+            int ch = (int)tok[i];
+            if (ch >= 48 && ch <= 57) { i = i + 1; }
+            else { break; }
+        }
+        if (i != tok.Length || i <= rowStart) { return false; }
+        string colPart = tok.Substring(colStart, colEnd - colStart);
+        string rowPart = tok.Substring(rowStart, tok.Length - rowStart);
+        int tr;
+        int tc;
+        if (!A1.TryParseCell(colPart + rowPart, out tr, out tc)) { return false; }
+        bool nextColAbs = false;
+        bool nextRowAbs = false;
+        if (!colAbs && !rowAbs) { nextColAbs = true; nextRowAbs = true; }
+        else if (colAbs && rowAbs) { nextColAbs = false; nextRowAbs = true; }
+        else if (!colAbs && rowAbs) { nextColAbs = true; nextRowAbs = false; }
+        string nextTok = (nextColAbs ? "$" : "") + colPart + (nextRowAbs ? "$" : "") + rowPart;
+        this.editText = this.editText.Substring(0, start) + nextTok + this.editText.Substring(end);
+        this.editCaret = start + nextTok.Length;
+        return true;
+    }
+
+    // Delete 键：清空选区内容（一个撤销单元，成组工作表同步，跳过隐藏与筛选行）。
     public bool DeleteSelection() {
         if (this.editing) { return false; }
-        return this.doc.ClearCells(this.sheetId, this.Selection());
+        return this.doc.ClearCellsSheetsFiltered(this.GroupedSheetIdsForEdit(), this.Selection(), this.filter);
     }
 
     // ---- W5b：剪贴板与跳转 ----
 
-    // 复制选区为 TSV（公式格给缓存值）。null = 选区超上限（调用方提示）。
+    // 复制选区为 TSV（公式格对系统剪贴板给缓存值；同时在内部记录原公式矩阵供表内粘贴平移引用）。
+    // 多行选区自动跳过隐藏/筛选行，与 ClipboardOps.BuildSelectionTsvFiltered 保持一致。
     public string CopySelectionText() {
-        return ClipboardOps.BuildSelectionTsv(this.doc.wb, this.Sheet(), this.Selection());
+        Sheet sh = this.Sheet();
+        RangeRef sel = this.Selection();
+        string tsv = ClipboardOps.BuildSelectionTsvFiltered(this.doc.wb, sh, sel, this.filter);
+        if (tsv != null && sh != null) {
+            bool skipHidden = sel.RowCount() > 1;
+            this.clipSrcRow = sel.minRow;
+            this.clipSrcCol = sel.minCol;
+            this.clipTsvSig = tsv;
+            List<List<string>> raw = new List<List<string>>();
+            List<int> srcRows = new List<int>();
+            for (int r = sel.minRow; r <= sel.maxRow; r = r + 1) {
+                if (skipHidden && this.IsRowHidden(sh, r)) { continue; }
+                List<string> rowVals = new List<string>();
+                for (int c = sel.minCol; c <= sel.maxCol; c = c + 1) {
+                    Cell cell = sh.GetCell(r, c);
+                    if (cell != null && cell.formula != null && cell.formula.Length > 0) {
+                        rowVals.Add("=" + cell.formula);
+                    } else {
+                        rowVals.Add(GridMetrics.CellDisplay(this.doc.wb, sh, r, c));
+                    }
+                }
+                raw.Add(rowVals);
+                srcRows.Add(r);
+            }
+            this.clipRawMatrix = raw;
+            this.clipRawSrcRows = srcRows;
+        }
+        return tsv;
     }
 
-    // 粘贴 TSV 文本到活动格（矩阵左上角对齐活动格，Office 口径）。
-    // 编辑态拒绝（v1 边界：Office 编辑中粘贴进缓冲，v2）；空文本拒绝。
+    // 复制选区为 HTML <table> 片段（带样式/合并单元格，多行自动跳过隐藏筛选行）。
+    public string CopySelectionHtml() {
+        return ClipboardHtml.BuildExcelTableHtmlFiltered(this.doc.wb, this.Sheet(), this.Selection(), this.filter);
+    }
+
+    // 检查传入的系统剪贴板 TSV 是否匹配本表最近一次内部复制快照（用于保留并平移公式引用）。
+    public bool IsInternalClipMatch(string tsv) {
+        return !this.editing && tsv != null && tsv.Length > 0
+            && this.clipRawMatrix != null && this.clipTsvSig != null
+            && tsv == this.clipTsvSig;
+    }
+
+    // 粘贴 TSV 文本到活动格（矩阵左上角对齐活动格，Office 口径；若命中本表内部复制快照则还原公式并按目标偏移平移引用）。
     public bool PasteText(string tsv) {
         if (this.editing) { return false; }
+        if (tsv != null && this.clipRawMatrix != null && this.clipTsvSig != null && tsv == this.clipTsvSig) {
+            int dc = this.activeCol - this.clipSrcCol;
+            List<int> dstRows = EditorDoc.ResolvePasteTargetRowsFiltered(this.Sheet(), this.activeRow, this.clipRawMatrix.Count, this.filter);
+            List<List<string>> shifted = new List<List<string>>();
+            for (int i = 0; i < this.clipRawMatrix.Count; i = i + 1) {
+                List<string> srcRow = this.clipRawMatrix[i];
+                int origRow = (this.clipRawSrcRows != null && i < this.clipRawSrcRows.Count)
+                    ? this.clipRawSrcRows[i]
+                    : (this.clipSrcRow + i);
+                int dstRowIdx = i < dstRows.Count ? dstRows[i] : (this.activeRow + i);
+                int rowDr = dstRowIdx - origRow;
+                List<string> dstRow = new List<string>();
+                for (int j = 0; j < srcRow.Count; j = j + 1) {
+                    string entry = srcRow[j];
+                    if (entry != null && entry.Length > 1 && entry[0] == 61) {
+                        string f = entry.Substring(1);
+                        string sf = (rowDr != 0 || dc != 0)
+                            ? FormulaShift.Shift(f, origRow, this.clipSrcCol + j, rowDr, dc)
+                            : f;
+                        if (sf == null) { sf = f; }
+                        dstRow.Add("=" + sf);
+                    } else {
+                        dstRow.Add(entry);
+                    }
+                }
+                shifted.Add(dstRow);
+            }
+            return this.doc.ApplyTsvFiltered(this.sheetId, this.activeRow, this.activeCol, shifted, this.filter);
+        }
         List<List<string>> matrix = ClipboardOps.ParseMatrix(tsv);
         if (matrix == null || matrix.Count == 0) { return false; }
-        return this.doc.ApplyTsv(this.sheetId, this.activeRow, this.activeCol, matrix);
+        return this.doc.ApplyTsvFiltered(this.sheetId, this.activeRow, this.activeCol, matrix, this.filter);
+    }
+
+    // 优先解析剪贴板 HTML <table> 并带样式粘贴；无表格结构返回 false 以回退 TSV。
+    public bool PasteHtml(string html) {
+        if (this.editing || html == null || html == "") { return false; }
+        List<List<HtmlClipCell>> matrix = ClipboardHtml.ParseHtmlTable(html);
+        if (matrix == null || matrix.Count == 0) { return false; }
+        return this.doc.ApplyHtmlTable(this.sheetId, this.activeRow, this.activeCol, matrix);
     }
 
     // 跳到指定格（查找命中落点）：收起单格选区、取消编辑态。

@@ -1,0 +1,149 @@
+using System;
+using System.IO;
+using Zan.AppUpdate;
+
+// Zan Office 发布打包工具（Wave 10H）：
+//   用法：pack_release.exe --src <dir> --out-zip <zip> --out-manifest <manifest.json>
+//           [--version 1.0.0] [--changelog "..."] [--package-url "..."]
+//           [--modulus <hex> --private-exp <hex>] [--write-pubkey <path>] [--stage-manifest]
+public static class PackReleaseTool {
+    public static void Main() {
+        string srcDir = "dist/stage";
+        string outZip = "";
+        string outManifest = "";
+        string appName = "Zan Office";
+        string version = "1.0.0";
+        string changelog = "Zan Office desktop release";
+        string packageUrl = "";
+        string modulusHex = Environment.GetEnvironmentVariable("ZAN_OFFICE_SIGN_MODULUS");
+        string privExpHex = Environment.GetEnvironmentVariable("ZAN_OFFICE_SIGN_PRIVATE_EXP");
+        string writePubKeyPath = "";
+        bool stageManifest = false;
+        bool allowUnsigned = false;
+
+        if (modulusHex == null) { modulusHex = ""; }
+        if (privExpHex == null) { privExpHex = ""; }
+
+        int argc = Environment.ArgCount();
+        for (int i = 0; i < argc; i = i + 1) {
+            string a = Environment.ArgAt(i);
+            if (a == "--src" && i + 1 < argc) { i = i + 1; srcDir = Environment.ArgAt(i); }
+            else if (a == "--out-zip" && i + 1 < argc) { i = i + 1; outZip = Environment.ArgAt(i); }
+            else if (a == "--out-manifest" && i + 1 < argc) { i = i + 1; outManifest = Environment.ArgAt(i); }
+            else if (a == "--app-name" && i + 1 < argc) { i = i + 1; appName = Environment.ArgAt(i); }
+            else if (a == "--version" && i + 1 < argc) { i = i + 1; version = Environment.ArgAt(i); }
+            else if (a == "--changelog" && i + 1 < argc) { i = i + 1; changelog = Environment.ArgAt(i); }
+            else if (a == "--package-url" && i + 1 < argc) { i = i + 1; packageUrl = Environment.ArgAt(i); }
+            else if (a == "--modulus" && i + 1 < argc) { i = i + 1; modulusHex = Environment.ArgAt(i); }
+            else if (a == "--private-exp" && i + 1 < argc) { i = i + 1; privExpHex = Environment.ArgAt(i); }
+            else if (a == "--write-pubkey" && i + 1 < argc) { i = i + 1; writePubKeyPath = Environment.ArgAt(i); }
+            else if (a == "--stage-manifest") { stageManifest = true; }
+            else if (a == "--allow-unsigned") { allowUnsigned = true; }
+            else if (a == "--help" || a == "-h") {
+                Console.WriteLine("pack_release --src <dir> --out-zip <zip> --out-manifest <manifest.json> [--version V] [--modulus HEX --private-exp HEX | --allow-unsigned] [--write-pubkey PATH] [--stage-manifest]");
+                return;
+            }
+        }
+
+        if ((modulusHex != "" && privExpHex == "") || (modulusHex == "" && privExpHex != "")) {
+            Console.WriteLine("ERROR: --modulus and --private-exp must both be provided.");
+            Environment.Exit(2);
+            return;
+        }
+        if (modulusHex == "" && !allowUnsigned) {
+            Console.WriteLine("ERROR: refusing unsigned release pack without --modulus/--private-exp (pass --allow-unsigned only for dev).");
+            Environment.Exit(2);
+            return;
+        }
+
+        if (outZip == "") { outZip = "dist/ZanOffice-" + version + ".zip"; }
+        if (outManifest == "") { outManifest = "dist/manifest.json"; }
+        if (packageUrl == "") { packageUrl = Path.GetFileName(outZip); }
+
+        UpdateManifest manifest = ReleasePackager.Pack(
+            srcDir,
+            outZip,
+            outManifest,
+            appName,
+            version,
+            changelog,
+            packageUrl,
+            ConsoleProgressRenderer.Render);
+        if (manifest == null) {
+            Console.WriteLine("ERROR: ReleasePackager.Pack failed.");
+            Environment.Exit(1);
+            return;
+        }
+
+        if (modulusHex != "" && privExpHex != "") {
+            string sig = ReleasePackager.SignManifest(manifest, modulusHex, privExpHex);
+            if (sig == "") {
+                Console.WriteLine("ERROR: ReleasePackager.SignManifest failed (check RSA hex lengths).");
+                Environment.Exit(2);
+                return;
+            }
+            string saveErr = "";
+            if (!PackReleaseTool.AtomicWriteText(outManifest, manifest.ToJson(true), out saveErr)) {
+                Console.WriteLine("ERROR: failed to save signed manifest: " + saveErr);
+                Environment.Exit(3);
+                return;
+            }
+            Console.WriteLine("Signed manifest RSA-SHA256 OK (sig len=" + sig.Length.ToString() + ")");
+            if (writePubKeyPath != "") {
+                string pubErr = "";
+                if (!PackReleaseTool.AtomicWriteText(writePubKeyPath, modulusHex + ":010001", out pubErr)) {
+                    Console.WriteLine("ERROR: failed to write public signer config: " + pubErr);
+                    Environment.Exit(3);
+                    return;
+                }
+                Console.WriteLine("Wrote public signer config: " + writePubKeyPath);
+            }
+        }
+
+        if (stageManifest) {
+            string stagedPath = srcDir + "/manifest.json";
+            string stageErr = "";
+            if (!PackReleaseTool.AtomicWriteText(stagedPath, manifest.ToJson(true), out stageErr)) {
+                Console.WriteLine("ERROR: failed to stage manifest.json into: " + stageErr);
+                Environment.Exit(3);
+                return;
+            }
+            Console.WriteLine("Staged manifest.json into: " + stagedPath);
+        }
+        Console.WriteLine("PACK_OK version=" + manifest.version + " files=" + manifest.files.Count.ToString()
+            + " zip=" + outZip + " manifest=" + outManifest);
+    }
+
+    static bool AtomicWriteText(string path, string content, out string err) {
+        err = "";
+        string tmpPath = path + ".tmp";
+        string bakPath = path + ".bak";
+        bool movedBak = false;
+        try {
+            string dir = Path.GetDirectoryName(path);
+            if (dir != null && dir != "" && !Directory.Exists(dir)) {
+                Directory.CreateDirectoryRecursive(dir);
+            }
+            File.WriteAllText(tmpPath, content == null ? "" : content);
+            if (File.Exists(path)) {
+                if (File.Exists(bakPath)) { File.Delete(bakPath); }
+                File.Move(path, bakPath);
+                movedBak = true;
+            }
+            File.Move(tmpPath, path);
+            if (movedBak && File.Exists(bakPath)) {
+                try { File.Delete(bakPath); } catch (Exception) { }
+            }
+            return true;
+        } catch (Exception ex) {
+            if (movedBak && !File.Exists(path) && File.Exists(bakPath)) {
+                try { File.Move(bakPath, path); } catch (Exception) { }
+            }
+            if (File.Exists(tmpPath)) {
+                try { File.Delete(tmpPath); } catch (Exception) { }
+            }
+            err = path + " (" + ex.Message + ")";
+            return false;
+        }
+    }
+}

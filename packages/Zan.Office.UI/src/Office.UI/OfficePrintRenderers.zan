@@ -1,0 +1,1403 @@
+using System;
+using System.Collections.Generic;
+using Zan.Pdf;
+using Zan.Gui;
+using Zan.Office.Core;
+using Zan.Docx;
+using Zan.Office.Format;
+using Zan.Office.Pdf;
+using Zan.TextLayout;
+
+namespace Office.UI;
+
+// ---- Wave 10C：三端文档离屏打印分页渲染器 + 统一打印入口 ----
+
+class XlsxPrintMerge {
+    public int minRow;
+    public int minCol;
+    public int maxRow;
+    public int maxCol;
+
+    public XlsxPrintMerge(int r0, int c0, int r1, int c1) {
+        this.minRow = r0;
+        this.minCol = c0;
+        this.maxRow = r1;
+        this.maxCol = c1;
+    }
+}
+
+class XlsxPrintTile {
+    public Sheet sheet;
+    public Dictionary<long, XlsxPrintMerge> mergeMap;
+    public bool hasLargeMerge;
+    public double[] colW;
+    public double[] rowH;
+    public int r0;
+    public int r1;
+    public int repR0;
+    public int repCount;
+    public int c0;
+    public int c1;
+    public int repC0;
+    public int repColCount;
+    public int pageW;
+    public int pageH;
+    public int marginL;
+    public int marginR;
+    public int marginT;
+    public int contentW;
+    public int contentH;
+    public double defFontPx;
+    public double fontScale;
+    public int seq;
+    public int totalSheetPages;
+    public bool landscape;
+    public bool emptyPlaceholder;
+    public string emptyLabel;
+}
+
+public class XlsxPrintPageSource : IPrintPageSource, IVectorPdfPrintSource {
+    const double DpiScale = 300.0 / 72.0; // 300 DPI 高清打印（1 pt ≈ 4.1667 px）
+    const double MarginH = 32.0;
+    const double MarginTop = 36.0;
+    const double MarginBottom = 34.0;
+    const double HeaderGap = 16.0;
+
+    Workbook wb;
+    List<XlsxPrintTile> tiles;
+    public bool defaultLandscape;
+    int orientOverride; // -1=跟随工作表, 0=横向, 1=纵向
+
+    public XlsxPrintPageSource(Workbook workbook) {
+        this.wb = workbook;
+        this.tiles = new List<XlsxPrintTile>();
+        this.defaultLandscape = true;
+        this.orientOverride = 0 - 1;
+        this.BuildPlan();
+    }
+
+    public XlsxPrintPageSource(Workbook workbook, int orientOverrideVal) {
+        this.wb = workbook;
+        this.tiles = new List<XlsxPrintTile>();
+        this.defaultLandscape = true;
+        this.orientOverride = orientOverrideVal;
+        this.BuildPlan();
+    }
+
+    public int PageCount() {
+        return this.tiles.Count;
+    }
+
+    public byte[] BuildVectorPdf(out int pageCount, out string error) {
+        pageCount = 0;
+        error = "";
+        if (this.wb == null) {
+            error = "工作簿为空";
+            return null;
+        }
+        PdfExportResult res;
+        byte[] data = XlsxPdfExporter.ExportToBytes(this.wb, out res);
+        if (res != null && res.ok) {
+            pageCount = res.pageCount;
+            return data;
+        }
+        error = res != null ? res.error : "导出矢量 PDF 失败";
+        return null;
+    }
+
+    static double ClampMarginPt(double pt, double maxAllow) {
+        if (pt < 12.0) { return 12.0; }
+        if (pt > maxAllow) { return maxAllow; }
+        return pt;
+    }
+
+    static void ResolveSheetMetrics(Sheet sh, int orientOverrideVal, out int pageW, out int pageH,
+        out int mL, out int mR, out int mT, out int mB, out bool landscape) {
+        PdfPageSize ps = (sh != null && sh.pagePaperSize == 1)
+            ? PdfPageSize.Letter() : PdfPageSize.A4();
+        if (orientOverrideVal == 0) { landscape = true; }
+        else if (orientOverrideVal == 1) { landscape = false; }
+        else { landscape = sh == null || sh.pageOrientation != 1; }
+        double ptW = landscape ? ps.Height : ps.Width;
+        double ptH = landscape ? ps.Width : ps.Height;
+        double mlPt;
+        double mrPt;
+        double mtPt;
+        double mbPt;
+        if (sh != null && sh.pageSetupModified) {
+            double maxH = ptW * 0.35;
+            double maxV = ptH * 0.35;
+            mlPt = XlsxPrintPageSource.ClampMarginPt(sh.marginLeftIn * 72.0, maxH);
+            mrPt = XlsxPrintPageSource.ClampMarginPt(sh.marginRightIn * 72.0, maxH);
+            mtPt = XlsxPrintPageSource.ClampMarginPt(sh.marginTopIn * 72.0, maxV);
+            mbPt = XlsxPrintPageSource.ClampMarginPt(sh.marginBottomIn * 72.0, maxV);
+        } else {
+            mlPt = XlsxPrintPageSource.MarginH;
+            mrPt = XlsxPrintPageSource.MarginH;
+            mtPt = XlsxPrintPageSource.MarginTop;
+            mbPt = XlsxPrintPageSource.MarginBottom;
+        }
+        pageW = Units.RoundHalfUp(ptW * XlsxPrintPageSource.DpiScale);
+        pageH = Units.RoundHalfUp(ptH * XlsxPrintPageSource.DpiScale);
+        mL = Units.RoundHalfUp(mlPt * XlsxPrintPageSource.DpiScale);
+        mR = Units.RoundHalfUp(mrPt * XlsxPrintPageSource.DpiScale);
+        mT = Units.RoundHalfUp(mtPt * XlsxPrintPageSource.DpiScale);
+        mB = Units.RoundHalfUp(mbPt * XlsxPrintPageSource.DpiScale);
+    }
+
+    void BuildPlan() {
+        if (this.wb == null) { return; }
+        double defFontPt = this.wb.defaultFontSize > 0.0 ? this.wb.defaultFontSize : 11.0;
+        double defFontPx = defFontPt * XlsxPrintPageSource.DpiScale;
+        int gapPx = Units.RoundHalfUp(XlsxPrintPageSource.HeaderGap * XlsxPrintPageSource.DpiScale);
+
+        int sheetCount = this.wb.sheets.Count;
+        int renderedSheets = 0;
+        for (int si = 0; si < sheetCount; si = si + 1) {
+            Sheet sh = this.wb.sheets[si];
+            SheetPrintSpec spec = this.wb.ResolvePrintSpec(sh);
+            int maxR = sh.maxRow;
+            int maxC = sh.maxCol;
+            for (int mi = 0; mi < sh.merges.Count; mi = mi + 1) {
+                RangeRef mr = sh.merges[mi];
+                if (mr.maxRow > maxR) { maxR = mr.maxRow; }
+                if (mr.maxCol > maxC) { maxC = mr.maxCol; }
+            }
+            // 图表和图片常放在数据右侧的空白列。只扩展自动打印范围，不改写工作表或显式打印区域。
+            if (spec.areas.Count == 0) {
+                for (int i = 0; sh.charts != null && i < sh.charts.Count; i++) {
+                    SheetChart chart = sh.charts[i];
+                    if (chart == null || chart.anchorRow < 0 || chart.anchorRow > MaxPrintCalcRow ||
+                        chart.anchorCol < 0 || chart.anchorCol >= Sheet.MaxCols) { continue; }
+                    maxR = Math.Max(maxR, chart.anchorRow);
+                    maxC = Math.Max(maxC, chart.anchorCol);
+                }
+                for (int i = 0; sh.pictures != null && i < sh.pictures.Count; i++) {
+                    SheetPicture pic = sh.pictures[i];
+                    if (pic == null || pic.data == null || pic.data.Length == 0 || pic.anchorRow < 0 ||
+                        pic.anchorRow > MaxPrintCalcRow || pic.anchorCol < 0 || pic.anchorCol >= Sheet.MaxCols) { continue; }
+                    maxR = Math.Max(maxR, pic.anchorRow);
+                    maxC = Math.Max(maxC, pic.anchorCol);
+                }
+            }
+            if ((maxR < 0 || maxC < 0) && spec.areas.Count == 0) { continue; }
+            renderedSheets = renderedSheets + 1;
+
+            int pw; int ph; int mL; int mR; int mT; int mB; bool land;
+            XlsxPrintPageSource.ResolveSheetMetrics(sh, this.orientOverride, out pw, out ph, out mL, out mR, out mT, out mB, out land);
+            if (renderedSheets == 1) { this.defaultLandscape = land; }
+            int cw = pw - mL - mR;
+            int ch = ph - mT - mB - gapPx;
+            if (cw < 40) { cw = 40; }
+            if (ch < 40) { ch = 40; }
+
+            this.PlanSheet(sh, spec, maxR, maxC, pw, ph, mL, mR, mT, cw, ch, defFontPx, land);
+        }
+
+        if (renderedSheets == 0) {
+            Sheet sh0 = sheetCount > 0 ? this.wb.sheets[0] : null;
+            int pw; int ph; int mL; int mR; int mT; int mB; bool land;
+            XlsxPrintPageSource.ResolveSheetMetrics(sh0, this.orientOverride, out pw, out ph, out mL, out mR, out mT, out mB, out land);
+            this.defaultLandscape = land;
+            XlsxPrintTile t = new XlsxPrintTile();
+            t.sheet = sh0;
+            t.pageW = pw;
+            t.pageH = ph;
+            t.marginL = mL;
+            t.marginR = mR;
+            t.marginT = mT;
+            t.contentW = pw - mL - mR;
+            t.contentH = ph - mT - mB - gapPx;
+            t.defFontPx = defFontPx;
+            t.fontScale = 1.0;
+            t.landscape = land;
+            t.emptyPlaceholder = true;
+            t.emptyLabel = (sh0 != null ? sh0.name : "Sheet1") + "（空工作表）";
+            this.tiles.Add(t);
+        }
+    }
+
+    const int MaxTotalPrintPages = 5000;
+    const int MaxPrintCalcRow = 50000;
+    const int MaxPrintCalcCol = 16384;
+
+    static int ClampPrintUpper(int bound, int usedBound) {
+        int u = usedBound >= 0 ? usedBound : 0;
+        if (bound < 0) { return 0; }
+        if (bound > u + 200 && bound > 10000) { return u; }
+        return bound;
+    }
+
+    void PlanSheet(Sheet sh, SheetPrintSpec spec, int usedMaxR, int usedMaxC, int pageW, int pageH,
+        int mL, int mR, int mT, int contentW, int contentH, double defFontPx, bool land) {
+        if (this.tiles.Count >= XlsxPrintPageSource.MaxTotalPrintPages) { return; }
+        if (usedMaxR > XlsxPrintPageSource.MaxPrintCalcRow) { usedMaxR = XlsxPrintPageSource.MaxPrintCalcRow; }
+        if (usedMaxC > XlsxPrintPageSource.MaxPrintCalcCol) { usedMaxC = XlsxPrintPageSource.MaxPrintCalcCol; }
+        List<RangeRef> areas = new List<RangeRef>();
+        if (spec != null && spec.areas.Count > 0) {
+            for (int ai = 0; ai < spec.areas.Count; ai = ai + 1) {
+                RangeRef a = spec.areas[ai].Normalized();
+                int r0 = a.minRow < 0 ? 0 : a.minRow;
+                int c0 = a.minCol < 0 ? 0 : a.minCol;
+                int r1 = XlsxPrintPageSource.ClampPrintUpper(a.maxRow, usedMaxR);
+                int c1 = XlsxPrintPageSource.ClampPrintUpper(a.maxCol, usedMaxC);
+                if (r1 > XlsxPrintPageSource.MaxPrintCalcRow) { r1 = XlsxPrintPageSource.MaxPrintCalcRow; }
+                if (c1 > XlsxPrintPageSource.MaxPrintCalcCol) { c1 = XlsxPrintPageSource.MaxPrintCalcCol; }
+                if (r0 > r1) { r0 = r1; }
+                if (c0 > c1) { c0 = c1; }
+                areas.Add(RangeRef.Rect(r0, c0, r1, c1));
+            }
+        } else {
+            areas.Add(RangeRef.Rect(0, 0, usedMaxR, usedMaxC));
+        }
+
+        int calcMaxR = usedMaxR >= 0 ? usedMaxR : 0;
+        int calcMaxC = usedMaxC >= 0 ? usedMaxC : 0;
+        for (int ai = 0; ai < areas.Count; ai = ai + 1) {
+            if (areas[ai].maxRow > calcMaxR) { calcMaxR = areas[ai].maxRow; }
+            if (areas[ai].maxCol > calcMaxC) { calcMaxC = areas[ai].maxCol; }
+        }
+        bool hasRepRows = spec != null && spec.hasRepeatRows && spec.repeatRowStart >= 0 && spec.repeatRowEnd >= spec.repeatRowStart;
+        bool hasRepCols = spec != null && spec.hasRepeatCols && spec.repeatColStart >= 0 && spec.repeatColEnd >= spec.repeatColStart;
+        int repR0 = hasRepRows ? XlsxPrintPageSource.ClampPrintUpper(spec.repeatRowStart, usedMaxR) : 0;
+        int repR1 = hasRepRows ? XlsxPrintPageSource.ClampPrintUpper(spec.repeatRowEnd, usedMaxR) : (0 - 1);
+        int repC0 = hasRepCols ? XlsxPrintPageSource.ClampPrintUpper(spec.repeatColStart, usedMaxC) : 0;
+        int repC1 = hasRepCols ? XlsxPrintPageSource.ClampPrintUpper(spec.repeatColEnd, usedMaxC) : (0 - 1);
+        if (hasRepRows) {
+            if (repR1 > XlsxPrintPageSource.MaxPrintCalcRow) { repR1 = XlsxPrintPageSource.MaxPrintCalcRow; }
+            if (repR0 > repR1 || repR1 - repR0 > 100) { hasRepRows = false; repR1 = 0 - 1; }
+        }
+        if (hasRepCols) {
+            if (repC1 > XlsxPrintPageSource.MaxPrintCalcCol) { repC1 = XlsxPrintPageSource.MaxPrintCalcCol; }
+            if (repC0 > repC1 || repC1 - repC0 > 100) { hasRepCols = false; repC1 = 0 - 1; }
+        }
+        if (hasRepRows && repR1 > calcMaxR) { calcMaxR = repR1; }
+        if (hasRepCols && repC1 > calcMaxC) { calcMaxC = repC1; }
+        if (calcMaxR > XlsxPrintPageSource.MaxPrintCalcRow) { calcMaxR = XlsxPrintPageSource.MaxPrintCalcRow; }
+        if (calcMaxC > XlsxPrintPageSource.MaxPrintCalcCol) { calcMaxC = XlsxPrintPageSource.MaxPrintCalcCol; }
+
+        Dictionary<long, XlsxPrintMerge> mergeMap = null;
+        bool hasLargeMerge = false;
+        XlsxPrintPageSource.BuildMergeMap(sh, out mergeMap, out hasLargeMerge);
+
+        double[] baseColW = new double[calcMaxC + 1];
+        for (int c = 0; c <= calcMaxC; c = c + 1) {
+            Column col = sh.GetColumn(c);
+            if (col != null && col.hidden) {
+                baseColW[c] = 0.0;
+            } else {
+                double chars = sh.GetColWidth(c);
+                double pt = (chars * 7.0 + 5.0) * 72.0 / 96.0;
+                if (pt < 12.0) { pt = 12.0; }
+                double px = pt * XlsxPrintPageSource.DpiScale;
+                baseColW[c] = px;
+            }
+        }
+        double[] baseRowH = new double[calcMaxR + 1];
+        for (int r = 0; r <= calcMaxR; r = r + 1) {
+            Row row = sh.GetRow(r);
+            if (row != null && row.hidden) {
+                baseRowH[r] = 0.0;
+            } else {
+                double pt = sh.GetRowHeight(r);
+                if (pt <= 0.0) { pt = 15.0; }
+                double px = pt * XlsxPrintPageSource.DpiScale;
+                if (row != null && !row.customHeight) {
+                    List<int> cks = row.ColumnIndexes();
+                    for (int ki = 0; ki < cks.Count; ki = ki + 1) {
+                        int c = cks[ki];
+                        if (c < 0 || c > calcMaxC) { continue; }
+                        Cell cell = row.GetCell(c);
+                        if (cell == null || cell.kind == CellValueKind.Blank) { continue; }
+                        XlsxPrintMerge ms = XlsxPrintPageSource.LookupMerge(mergeMap, hasLargeMerge, sh, r, c);
+                        if (ms != null && (ms.minRow != r || ms.minCol != c || ms.maxRow != ms.minRow)) { continue; }
+                        CellStyle st = XlsxPrintPageSource.CellStyleAt(this.wb, sh, r, c);
+                        bool hasWrap = st != null && st.wrapText;
+                        string disp = XlsxPdfExporter.FormatCellDisplay(this.wb, sh, cell);
+                        if (disp == null || disp == "") { continue; }
+                        bool hasNl = disp.IndexOf("\n") >= 0;
+                        if (!hasWrap && !hasNl) { continue; }
+                        double cellW = baseColW[c];
+                        if (ms != null) {
+                            cellW = 0.0;
+                            for (int mc = ms.minCol; mc <= ms.maxCol && mc <= calcMaxC; mc = mc + 1) {
+                                cellW = cellW + baseColW[mc];
+                            }
+                        }
+                        int ind = st != null ? st.indent : 0;
+                        double innerW = cellW - (3.0 + ind * 6.0) * XlsxPrintPageSource.DpiScale
+                            - 3.0 * XlsxPrintPageSource.DpiScale;
+                        if (innerW < 10.0) { innerW = 10.0; }
+                        int fPx = (st != null && st.fontSize > 0.0)
+                            ? Units.RoundHalfUp(st.fontSize * XlsxPrintPageSource.DpiScale)
+                            : Units.RoundHalfUp(defFontPx);
+                        if (fPx < 8) { fPx = 8; }
+                        DocCanvasMetrics fm = new DocCanvasMetrics(fPx);
+                        ParagraphStyle ps = new ParagraphStyle();
+                        ps.lineSpacing = 1.1;
+                        List<LayoutLine> lines = TextLayoutEngine.LayoutParagraph(disp, fm, ps, innerW);
+                        double needH = lines.Count * TextLayoutEngine.LineAdvance(fm, ps)
+                            + 4.0 * XlsxPrintPageSource.DpiScale;
+                        double maxAutoH = contentH * 0.9;
+                        if (needH > maxAutoH) { needH = maxAutoH; }
+                        if (needH > px) { px = needH; }
+                    }
+                }
+                baseRowH[r] = px;
+            }
+        }
+
+        List<XlsxPrintTile> planned = new List<XlsxPrintTile>();
+        for (int ai = 0; ai < areas.Count; ai = ai + 1) {
+            RangeRef ar = areas[ai];
+            double[] colW = new double[calcMaxC + 1];
+            double[] rowH = new double[calcMaxR + 1];
+            for (int c = 0; c <= calcMaxC; c = c + 1) { colW[c] = baseColW[c]; }
+            for (int r = 0; r <= calcMaxR; r = r + 1) { rowH[r] = baseRowH[r]; }
+
+            double totalColW = 0.0;
+            for (int c = ar.minCol; c <= ar.maxCol; c = c + 1) { totalColW = totalColW + colW[c]; }
+            if (hasRepCols && ar.minCol > repC1) {
+                for (int c = repC0; c <= repC1; c = c + 1) { totalColW = totalColW + colW[c]; }
+            }
+            double fontScale = 1.0;
+            if (sh.fitToWidth == 1 && totalColW > contentW && totalColW > 1.0) {
+                fontScale = (double)contentW / totalColW;
+                if (fontScale < 0.25) { fontScale = 0.25; }
+                for (int c = 0; c <= calcMaxC; c = c + 1) {
+                    colW[c] = colW[c] * fontScale;
+                }
+                for (int r = 0; r <= calcMaxR; r = r + 1) {
+                    rowH[r] = rowH[r] * fontScale;
+                }
+            }
+
+            double repColW = 0.0;
+            bool validRepCol = false;
+            if (hasRepCols) {
+                for (int c = repC0; c <= repC1; c = c + 1) { repColW = repColW + colW[c]; }
+                if (repColW > 0.0 && repColW < contentW * 0.65) { validRepCol = true; }
+            }
+            double repRowH = 0.0;
+            bool validRepRow = false;
+            if (hasRepRows) {
+                for (int r = repR0; r <= repR1; r = r + 1) { repRowH = repRowH + rowH[r]; }
+                if (repRowH > 0.0 && repRowH < contentH * 0.65) { validRepRow = true; }
+            }
+
+            List<int> colStarts = new List<int>();
+            List<int> colEnds = new List<int>();
+            int cCur = ar.minCol;
+            while (cCur <= ar.maxCol) {
+                while (cCur <= ar.maxCol && colW[cCur] <= 0.0) { cCur = cCur + 1; }
+                if (cCur > ar.maxCol) { break; }
+                int cStart = cCur;
+                bool useRepCol = validRepCol && cStart > repC1;
+                double availW = useRepCol ? ((double)contentW - repColW) : (double)contentW;
+                double acc = 0.0;
+                int cEnd = cCur;
+                while (cCur <= ar.maxCol) {
+                    double w = colW[cCur];
+                    if (sh.fitToWidth != 1 && cCur > cStart && acc + w > availW) { break; }
+                    acc = acc + w;
+                    cEnd = cCur;
+                    cCur = cCur + 1;
+                }
+                colStarts.Add(cStart);
+                colEnds.Add(cEnd);
+            }
+
+            List<int> rowStarts = new List<int>();
+            List<int> rowEnds = new List<int>();
+            int rCur = ar.minRow;
+            while (rCur <= ar.maxRow) {
+                while (rCur <= ar.maxRow && rowH[rCur] <= 0.0) { rCur = rCur + 1; }
+                if (rCur > ar.maxRow) { break; }
+                int rStart = rCur;
+                bool useRepRow = validRepRow && rStart > repR1;
+                double availH = useRepRow ? ((double)contentH - repRowH) : (double)contentH;
+                double acc = 0.0;
+                int rEnd = rCur;
+                while (rCur <= ar.maxRow) {
+                    double h = rowH[rCur];
+                    if (rCur > rStart && acc + h > availH) { break; }
+                    acc = acc + h;
+                    rEnd = rCur;
+                    rCur = rCur + 1;
+                }
+                rowStarts.Add(rStart);
+                rowEnds.Add(rEnd);
+            }
+
+            int budgetRemain = XlsxPrintPageSource.MaxTotalPrintPages - this.tiles.Count;
+            for (int rp = 0; rp < rowStarts.Count && planned.Count < budgetRemain; rp = rp + 1) {
+                int rCnt = (validRepRow && rowStarts[rp] > repR1) ? (repR1 - repR0 + 1) : 0;
+                for (int cp = 0; cp < colStarts.Count && planned.Count < budgetRemain; cp = cp + 1) {
+                    int cCnt = (validRepCol && colStarts[cp] > repC1) ? (repC1 - repC0 + 1) : 0;
+                    XlsxPrintTile tile = new XlsxPrintTile();
+                    tile.sheet = sh;
+                    tile.mergeMap = mergeMap;
+                    tile.hasLargeMerge = hasLargeMerge;
+                    tile.colW = colW;
+                    tile.rowH = rowH;
+                    tile.r0 = rowStarts[rp];
+                    tile.r1 = rowEnds[rp];
+                    tile.repR0 = repR0;
+                    tile.repCount = rCnt;
+                    tile.c0 = colStarts[cp];
+                    tile.c1 = colEnds[cp];
+                    tile.repC0 = repC0;
+                    tile.repColCount = cCnt;
+                    tile.pageW = pageW;
+                    tile.pageH = pageH;
+                    tile.marginL = mL;
+                    tile.marginR = mR;
+                    tile.marginT = mT;
+                    tile.contentW = contentW;
+                    tile.contentH = contentH;
+                    tile.defFontPx = defFontPx;
+                    tile.fontScale = fontScale;
+                    tile.landscape = land;
+                    tile.emptyPlaceholder = false;
+                    planned.Add(tile);
+                }
+            }
+        }
+
+        if (planned.Count == 0) {
+            XlsxPrintTile emptyT = new XlsxPrintTile();
+            emptyT.sheet = sh;
+            emptyT.pageW = pageW;
+            emptyT.pageH = pageH;
+            emptyT.marginL = mL;
+            emptyT.marginR = mR;
+            emptyT.marginT = mT;
+            emptyT.contentW = contentW;
+            emptyT.contentH = contentH;
+            emptyT.defFontPx = defFontPx;
+            emptyT.fontScale = 1.0;
+            emptyT.landscape = land;
+            emptyT.emptyPlaceholder = true;
+            emptyT.emptyLabel = sh.name + "（全部行列已隐藏）";
+            this.tiles.Add(emptyT);
+            return;
+        }
+
+        int totalSheetPages = planned.Count;
+        for (int ti = 0; ti < totalSheetPages; ti = ti + 1) {
+            XlsxPrintTile tile = planned[ti];
+            tile.seq = ti + 1;
+            tile.totalSheetPages = totalSheetPages;
+            this.tiles.Add(tile);
+        }
+    }
+
+    public Canvas RenderPage(int pageIndex, out bool landscape) {
+        if (pageIndex < 0 || pageIndex >= this.tiles.Count) {
+            landscape = this.defaultLandscape;
+            return null;
+        }
+        XlsxPrintTile t = this.tiles[pageIndex];
+        landscape = t.landscape;
+        Canvas c = new Canvas(t.pageW, t.pageH);
+        c.Clear(0xFFFFFFFF);
+        if (t.emptyPlaceholder) {
+            int ef = Units.RoundHalfUp(11.0 * XlsxPrintPageSource.DpiScale);
+            c.DrawText(t.marginL, t.marginT + Units.RoundHalfUp(4.0 * XlsxPrintPageSource.DpiScale),
+                t.emptyLabel, 0xFF666666, ef);
+            return c;
+        }
+        this.RenderTile(c, t);
+        return c;
+    }
+
+    void RenderTile(Canvas c, XlsxPrintTile t) {
+        Sheet sh = t.sheet;
+        int gridX = t.marginL;
+        int gapPx = Units.RoundHalfUp(XlsxPrintPageSource.HeaderGap * XlsxPrintPageSource.DpiScale);
+        int gridY = t.marginT + gapPx;
+
+        int hdrFont = Units.RoundHalfUp(10.5 * XlsxPrintPageSource.DpiScale);
+        int pgFont = Units.RoundHalfUp(9.0 * XlsxPrintPageSource.DpiScale);
+        int hdrY = t.marginT;
+        c.DrawTextBold(gridX, hdrY, sh.name, 0xFF282828, hdrFont);
+        string pgLabel = "第 " + t.seq.ToString() + " / " + t.totalSheetPages.ToString() + " 页";
+        int pgLabelW = Canvas.MeasureText(pgLabel, pgFont);
+        c.DrawText(t.pageW - t.marginR - pgLabelW, hdrY + 2, pgLabel, 0xFF737373, pgFont);
+
+        int nBodyCols = t.c1 - t.c0 + 1;
+        int nCols = t.repColCount + nBodyCols;
+        int[] tileCols = new int[nCols];
+        for (int ci = 0; ci < t.repColCount; ci = ci + 1) { tileCols[ci] = t.repC0 + ci; }
+        for (int ci = 0; ci < nBodyCols; ci = ci + 1) { tileCols[t.repColCount + ci] = t.c0 + ci; }
+
+        int nBodyRows = t.r1 - t.r0 + 1;
+        int nRows = t.repCount + nBodyRows;
+        int[] tileRows = new int[nRows];
+        for (int ri = 0; ri < t.repCount; ri = ri + 1) { tileRows[ri] = t.repR0 + ri; }
+        for (int ri = 0; ri < nBodyRows; ri = ri + 1) { tileRows[t.repCount + ri] = t.r0 + ri; }
+
+        int[] colX = new int[nCols + 1];
+        colX[0] = gridX;
+        double accX = (double)gridX;
+        for (int ci = 0; ci < nCols; ci = ci + 1) {
+            accX = accX + t.colW[tileCols[ci]];
+            int cx = Units.RoundHalfUp(accX);
+            if (cx - gridX > t.contentW) { cx = gridX + t.contentW; }
+            colX[ci + 1] = cx;
+        }
+        int[] rowY = new int[nRows + 1];
+        rowY[0] = gridY;
+        double accY = (double)gridY;
+        for (int ri = 0; ri < nRows; ri = ri + 1) {
+            accY = accY + t.rowH[tileRows[ri]];
+            int ry = Units.RoundHalfUp(accY);
+            if (ry - gridY > t.contentH) { ry = gridY + t.contentH; }
+            rowY[ri + 1] = ry;
+        }
+
+        int gridColor = 0xFFD8DEE4;
+        int defaultInk = 0xFF1E1E1E;
+
+        // 1. 单元格填充与条件格式底色/数据条。
+        for (int ri = 0; ri < nRows; ri = ri + 1) {
+            int r = tileRows[ri];
+            bool isHdr = ri < t.repCount;
+            int segMinR = isHdr ? t.repR0 : t.r0;
+            int segMaxR = isHdr ? (t.repR0 + t.repCount - 1) : t.r1;
+            int segBaseIdx = isHdr ? 0 : t.repCount;
+            int cy = rowY[ri];
+            int ch = rowY[ri + 1] - cy;
+            if (ch <= 0) { continue; }
+            for (int ci = 0; ci < nCols; ci = ci + 1) {
+                int ccol = tileCols[ci];
+                bool isColHdr = ci < t.repColCount;
+                int segMinC = isColHdr ? t.repC0 : t.c0;
+                int segMaxC = isColHdr ? (t.repC0 + t.repColCount - 1) : t.c1;
+                int segBaseC = isColHdr ? 0 : t.repColCount;
+                int cx = colX[ci];
+                int cw = colX[ci + 1] - cx;
+                if (cw <= 0) { continue; }
+                XlsxPrintMerge ms = XlsxPrintPageSource.LookupMerge(t.mergeMap, t.hasLargeMerge, sh, r, ccol);
+                if (ms != null) {
+                    int anchorR = ms.minRow >= segMinR ? ms.minRow : segMinR;
+                    int anchorC = ms.minCol >= segMinC ? ms.minCol : segMinC;
+                    if (r != anchorR || ccol != anchorC) { continue; }
+                    int endR = ms.maxRow <= segMaxR ? ms.maxRow : segMaxR;
+                    int endC = ms.maxCol <= segMaxC ? ms.maxCol : segMaxC;
+                    int mw = colX[segBaseC + (endC - segMinC) + 1] - cx;
+                    int mh = rowY[segBaseIdx + (endR - segMinR) + 1] - cy;
+                    CellStyle mst = XlsxPrintPageSource.CellStyleAt(this.wb, sh, ms.minRow, ms.minCol);
+                    int cfFill = 0;
+                    int cfFont = 0;
+                    double barRatio = 0.0;
+                    int barColor = 0;
+                    bool hasCf = sh.EvaluateCondFormat(ms.minRow, ms.minCol, out cfFill, out cfFont, out barRatio, out barColor);
+                    if (hasCf && cfFill != 0) {
+                        c.FillRect(cx, cy, mw, mh, XlsxPrintPageSource.OpaqueColor(cfFill, 0xFFFFFFFF));
+                    } else if (mst != null && !mst.fillColor.IsNone()) {
+                        c.FillRect(cx, cy, mw, mh, XlsxPrintPageSource.OpaqueColor(mst.fillColor.value, 0xFFFFFFFF));
+                    }
+                    if (hasCf && barRatio > 0.0 && mw > 6 && mh > 6) {
+                        int bw = Units.RoundHalfUp((mw - 4) * barRatio);
+                        if (bw < 3) { bw = 3; }
+                        c.FillRect(cx + 2, cy + 3, bw, mh - 6, XlsxPrintPageSource.OpaqueColor(barColor, 0xFF638EC6));
+                    }
+                } else {
+                    CellStyle st = XlsxPrintPageSource.CellStyleAt(this.wb, sh, r, ccol);
+                    int cfFill = 0;
+                    int cfFont = 0;
+                    double barRatio = 0.0;
+                    int barColor = 0;
+                    bool hasCf = sh.EvaluateCondFormat(r, ccol, out cfFill, out cfFont, out barRatio, out barColor);
+                    if (hasCf && cfFill != 0) {
+                        c.FillRect(cx, cy, cw, ch, XlsxPrintPageSource.OpaqueColor(cfFill, 0xFFFFFFFF));
+                    } else if (st != null && !st.fillColor.IsNone()) {
+                        c.FillRect(cx, cy, cw, ch, XlsxPrintPageSource.OpaqueColor(st.fillColor.value, 0xFFFFFFFF));
+                    }
+                    if (hasCf && barRatio > 0.0 && cw > 6 && ch > 6) {
+                        int bw = Units.RoundHalfUp((cw - 4) * barRatio);
+                        if (bw < 3) { bw = 3; }
+                        c.FillRect(cx + 2, cy + 3, bw, ch - 6, XlsxPrintPageSource.OpaqueColor(barColor, 0xFF638EC6));
+                    }
+                }
+            }
+        }
+
+        // 2. 浅灰网格线。
+        bool drawGrid = sh.printOptionsModified ? sh.printGridlines : (sh.showGridlines || sh.printGridlines);
+        if (drawGrid) {
+            for (int ri = 0; ri < nRows; ri = ri + 1) {
+                int r = tileRows[ri];
+                bool isHdr = ri < t.repCount;
+                int segMinR = isHdr ? t.repR0 : t.r0;
+                int segMaxR = isHdr ? (t.repR0 + t.repCount - 1) : t.r1;
+                int cy = rowY[ri];
+                int cyBot = rowY[ri + 1];
+                if (cyBot <= cy) { continue; }
+                for (int ci = 0; ci < nCols; ci = ci + 1) {
+                    int ccol = tileCols[ci];
+                    bool isColHdr = ci < t.repColCount;
+                    int segMinC = isColHdr ? t.repC0 : t.c0;
+                    int segMaxC = isColHdr ? (t.repC0 + t.repColCount - 1) : t.c1;
+                    int cx = colX[ci];
+                    int cxRight = colX[ci + 1];
+                    if (cxRight <= cx) { continue; }
+                    XlsxPrintMerge ms = XlsxPrintPageSource.LookupMerge(t.mergeMap, t.hasLargeMerge, sh, r, ccol);
+                    bool drawTop = ms == null || r == ms.minRow || r == segMinR;
+                    bool drawBot = ms == null || r == ms.maxRow || r == segMaxR;
+                    bool drawLeft = ms == null || ccol == ms.minCol || ccol == segMinC;
+                    bool drawRight = ms == null || ccol == ms.maxCol || ccol == segMaxC;
+                    if (drawTop) { c.DrawLine(cx, cy, cxRight, cy, gridColor, 1); }
+                    if (drawBot) { c.DrawLine(cx, cyBot, cxRight, cyBot, gridColor, 1); }
+                    if (drawLeft) { c.DrawLine(cx, cy, cx, cyBot, gridColor, 1); }
+                    if (drawRight) { c.DrawLine(cxRight, cy, cxRight, cyBot, gridColor, 1); }
+                }
+            }
+        }
+
+        // 3. 文本内容。
+        for (int ri = 0; ri < nRows; ri = ri + 1) {
+            int r = tileRows[ri];
+            bool isHdr = ri < t.repCount;
+            int segMinR = isHdr ? t.repR0 : t.r0;
+            int segMaxR = isHdr ? (t.repR0 + t.repCount - 1) : t.r1;
+            int segBaseIdx = isHdr ? 0 : t.repCount;
+            int cy = rowY[ri];
+            int ch = rowY[ri + 1] - cy;
+            if (ch <= 0) { continue; }
+            for (int ci = 0; ci < nCols; ci = ci + 1) {
+                int ccol = tileCols[ci];
+                bool isColHdr = ci < t.repColCount;
+                int segMinC = isColHdr ? t.repC0 : t.c0;
+                int segMaxC = isColHdr ? (t.repC0 + t.repColCount - 1) : t.c1;
+                int segBaseC = isColHdr ? 0 : t.repColCount;
+                int cx = colX[ci];
+                int cw = colX[ci + 1] - cx;
+                if (cw <= 0) { continue; }
+                XlsxPrintMerge ms = XlsxPrintPageSource.LookupMerge(t.mergeMap, t.hasLargeMerge, sh, r, ccol);
+                if (ms != null) {
+                    int anchorR = ms.minRow >= segMinR ? ms.minRow : segMinR;
+                    int anchorC = ms.minCol >= segMinC ? ms.minCol : segMinC;
+                    if (r != anchorR || ccol != anchorC) { continue; }
+                    int endR = ms.maxRow <= segMaxR ? ms.maxRow : segMaxR;
+                    int endC = ms.maxCol <= segMaxC ? ms.maxCol : segMaxC;
+                    int mw = colX[segBaseC + (endC - segMinC) + 1] - cx;
+                    int mh = rowY[segBaseIdx + (endR - segMinR) + 1] - cy;
+                    this.DrawCellText(c, sh, ms.minRow, ms.minCol, cx, cy, mw, mh,
+                        t.defFontPx * t.fontScale, defaultInk);
+                } else {
+                    this.DrawCellText(c, sh, r, ccol, cx, cy, cw, ch,
+                        t.defFontPx * t.fontScale, defaultInk);
+                }
+            }
+        }
+
+        // 4. 显式边框。
+        for (int ri = 0; ri < nRows; ri = ri + 1) {
+            int r = tileRows[ri];
+            bool isHdr = ri < t.repCount;
+            int segMinR = isHdr ? t.repR0 : t.r0;
+            int segMaxR = isHdr ? (t.repR0 + t.repCount - 1) : t.r1;
+            int cy = rowY[ri];
+            int cyBot = rowY[ri + 1];
+            if (cyBot <= cy) { continue; }
+            for (int ci = 0; ci < nCols; ci = ci + 1) {
+                int ccol = tileCols[ci];
+                bool isColHdr = ci < t.repColCount;
+                int segMinC = isColHdr ? t.repC0 : t.c0;
+                int segMaxC = isColHdr ? (t.repC0 + t.repColCount - 1) : t.c1;
+                int cx = colX[ci];
+                int cxRight = colX[ci + 1];
+                if (cxRight <= cx) { continue; }
+                XlsxPrintMerge ms = XlsxPrintPageSource.LookupMerge(t.mergeMap, t.hasLargeMerge, sh, r, ccol);
+                CellStyle st = XlsxPrintPageSource.CellStyleAt(this.wb, sh, r, ccol);
+                CellStyle mst = ms != null ? XlsxPrintPageSource.CellStyleAt(this.wb, sh, ms.minRow, ms.minCol) : null;
+                if (st == null && mst == null) { continue; }
+                bool allowTop = ms == null || r == ms.minRow || r == segMinR;
+                bool allowBot = ms == null || r == ms.maxRow || r == segMaxR;
+                bool allowLeft = ms == null || ccol == ms.minCol || ccol == segMinC;
+                bool allowRight = ms == null || ccol == ms.maxCol || ccol == segMaxC;
+                if (allowTop && st != null && st.borderTop != BorderStyle.None) {
+                    XlsxPrintPageSource.DrawBorderEdge(c, cx, cy, cxRight, cy, st.borderTop, st.borderTopColor);
+                }
+                if (allowBot) {
+                    BorderStyle bsB = (st != null && st.borderBottom != BorderStyle.None) ? st.borderBottom : (mst != null ? mst.borderBottom : BorderStyle.None);
+                    Argb bcB = (st != null && st.borderBottom != BorderStyle.None) ? st.borderBottomColor : (mst != null ? mst.borderBottomColor : Argb.None());
+                    if (bsB != BorderStyle.None) {
+                        XlsxPrintPageSource.DrawBorderEdge(c, cx, cyBot, cxRight, cyBot, bsB, bcB);
+                    }
+                }
+                if (allowLeft && st != null && st.borderLeft != BorderStyle.None) {
+                    XlsxPrintPageSource.DrawBorderEdge(c, cx, cy, cx, cyBot, st.borderLeft, st.borderLeftColor);
+                }
+                if (allowRight) {
+                    BorderStyle bsR = (st != null && st.borderRight != BorderStyle.None) ? st.borderRight : (mst != null ? mst.borderRight : BorderStyle.None);
+                    Argb bcR = (st != null && st.borderRight != BorderStyle.None) ? st.borderRightColor : (mst != null ? mst.borderRightColor : Argb.None());
+                    if (bsR != BorderStyle.None) {
+                        XlsxPrintPageSource.DrawBorderEdge(c, cxRight, cy, cxRight, cyBot, bsR, bcR);
+                    }
+                }
+            }
+        }
+
+        // 5. 嵌入式图表。
+        if (sh.charts != null && sh.charts.Count > 0) {
+            for (int chi = 0; chi < sh.charts.Count; chi = chi + 1) {
+                SheetChart ch = sh.charts[chi];
+                if (ch != null && ch.anchorRow >= t.r0 && ch.anchorRow <= t.r1 && ch.anchorCol >= t.c0 && ch.anchorCol <= t.c1) {
+                    int chX = colX[t.repColCount + (ch.anchorCol - t.c0)];
+                    int chY = rowY[t.repCount + (ch.anchorRow - t.r0)];
+                    int chW = Units.RoundHalfUp(ch.wPx * 0.75 * XlsxPrintPageSource.DpiScale * t.fontScale);
+                    int chH = Units.RoundHalfUp(ch.hPx * 0.75 * XlsxPrintPageSource.DpiScale * t.fontScale);
+                    int minW = Units.RoundHalfUp(150.0 * XlsxPrintPageSource.DpiScale);
+                    int minH = Units.RoundHalfUp(110.0 * XlsxPrintPageSource.DpiScale);
+                    if (chW < minW) { chW = minW; }
+                    if (chH < minH) { chH = minH; }
+                    if (chX + chW > gridX + t.contentW) { chW = gridX + t.contentW - chX; }
+                    if (chY + chH > gridY + t.contentH) { chH = gridY + t.contentH - chY; }
+                    if (chW > 120 && chH > 90) {
+                        this.RenderChartOnCanvas(c, sh, ch, chX, chY, chW, chH);
+                    }
+                }
+            }
+        }
+
+        // 6. 嵌入式图片。
+        if (sh.pictures != null && sh.pictures.Count > 0) {
+            for (int pi = 0; pi < sh.pictures.Count; pi = pi + 1) {
+                SheetPicture pic = sh.pictures[pi];
+                if (pic == null || pic.data == null || pic.data.Length < 4) { continue; }
+                if (pic.anchorRow < t.r0 || pic.anchorRow > t.r1 || pic.anchorCol < t.c0 || pic.anchorCol > t.c1) {
+                    continue;
+                }
+                int px0 = colX[t.repColCount + (pic.anchorCol - t.c0)]
+                    + Units.RoundHalfUp(((double)pic.colOffEmu / 12700.0) * XlsxPrintPageSource.DpiScale * t.fontScale);
+                int py0 = rowY[t.repCount + (pic.anchorRow - t.r0)]
+                    + Units.RoundHalfUp(((double)pic.rowOffEmu / 12700.0) * XlsxPrintPageSource.DpiScale * t.fontScale);
+                int pw = Units.RoundHalfUp(pic.wPx * 0.75 * XlsxPrintPageSource.DpiScale * t.fontScale);
+                int ph = Units.RoundHalfUp(pic.hPx * 0.75 * XlsxPrintPageSource.DpiScale * t.fontScale);
+                if (pic.toCol >= pic.anchorCol && pic.toRow >= pic.anchorRow
+                    && pic.toCol <= t.c1 && pic.toRow <= t.r1) {
+                    int px1 = colX[t.repColCount + (pic.toCol - t.c0)]
+                        + Units.RoundHalfUp(((double)pic.toColOffEmu / 12700.0) * XlsxPrintPageSource.DpiScale * t.fontScale);
+                    int py1 = rowY[t.repCount + (pic.toRow - t.r0)]
+                        + Units.RoundHalfUp(((double)pic.toRowOffEmu / 12700.0) * XlsxPrintPageSource.DpiScale * t.fontScale);
+                    if (px1 - px0 > 8) { pw = px1 - px0; }
+                    if (py1 - py0 > 8) { ph = py1 - py0; }
+                }
+                if (pw <= 8) { pw = Units.RoundHalfUp(120.0 * XlsxPrintPageSource.DpiScale); }
+                if (ph <= 8) { ph = Units.RoundHalfUp(90.0 * XlsxPrintPageSource.DpiScale); }
+                if (px0 + pw > gridX + t.contentW) { pw = gridX + t.contentW - px0; }
+                if (py0 + ph > gridY + t.contentH) { ph = gridY + t.contentH - py0; }
+                if (pw > 8 && ph > 8) {
+                    string pKey = "mem:print:pic:" + pi.ToString();
+                    try {
+                        int iw = Canvas.ImageLoadMem(pKey, pic.data, pic.data.Length);
+                        if (iw > 0) {
+                            c.BlitImage(pKey, px0, py0, pw, ph, 0, 0, 0, 0);
+                        }
+                    } finally {
+                        Canvas.EvictImage(pKey);
+                    }
+                }
+            }
+        }
+    }
+
+    void DrawCellText(Canvas c, Sheet sh, int r, int ccol, int x, int y, int w, int h,
+        double defFontPx, int defaultInk) {
+        Cell cell = sh.GetCell(r, ccol);
+        if (cell == null || cell.kind == CellValueKind.Blank) { return; }
+        string text = XlsxPdfExporter.FormatCellDisplay(this.wb, sh, cell);
+        if (text == null || text == "") { return; }
+
+        CellStyle st = XlsxPrintPageSource.CellStyleAt(this.wb, sh, r, ccol);
+        int fontPx = Units.RoundHalfUp(defFontPx);
+        bool bold = false;
+        bool underline = false;
+        bool strikeout = false;
+        int ink = defaultInk;
+        HAlign hAlign = HAlign.General;
+        VAlign vAlign = VAlign.Bottom;
+        bool wrap = false;
+        int indent = 0;
+
+        if (st != null) {
+            if (st.fontSize > 0.0) { fontPx = Units.RoundHalfUp(st.fontSize * XlsxPrintPageSource.DpiScale); }
+            bold = st.bold;
+            underline = st.underline != UnderlineStyle.None;
+            strikeout = st.strikeout;
+            if (!st.fontColor.IsNone()) {
+                ink = XlsxPrintPageSource.OpaqueColor(st.fontColor.value, defaultInk);
+            }
+            hAlign = st.horizontal;
+            vAlign = st.vertical;
+            wrap = st.wrapText;
+            indent = st.indent;
+        }
+        if (fontPx < 8) { fontPx = 8; }
+        int cfFill = 0;
+        int cfFont = 0;
+        double barRatio = 0.0;
+        int barColor = 0;
+        if (sh.EvaluateCondFormat(r, ccol, out cfFill, out cfFont, out barRatio, out barColor)) {
+            if (cfFont != 0) { ink = XlsxPrintPageSource.OpaqueColor(cfFont, ink); }
+        }
+        if (hAlign == HAlign.General) {
+            if (cell.kind == CellValueKind.Number || cell.kind == CellValueKind.Bool
+                || cell.kind == CellValueKind.Error) {
+                hAlign = HAlign.Right;
+            } else {
+                hAlign = HAlign.Left;
+            }
+        }
+
+        int padX = Units.RoundHalfUp((3.0 + indent * 6.0) * XlsxPrintPageSource.DpiScale);
+        int padR = Units.RoundHalfUp(3.0 * XlsxPrintPageSource.DpiScale);
+        int padY = Units.RoundHalfUp(2.0 * XlsxPrintPageSource.DpiScale);
+        int innerW = w - padX - padR;
+        if (innerW < 4) { innerW = 4; }
+        int innerH = h - padY * 2;
+        if (innerH < 4) { innerH = 4; }
+
+        c.PushClip(x + 1, y + 1, w > 2 ? w - 2 : 1, h > 2 ? h - 2 : 1);
+        DocCanvasMetrics fm = new DocCanvasMetrics(fontPx);
+        int asc = Canvas.FontAscent(fontPx);
+        if (wrap || text.IndexOf("\n") >= 0) {
+            ParagraphStyle ps = new ParagraphStyle();
+            ps.align = hAlign == HAlign.Center ? HAlign.Center
+                : (hAlign == HAlign.Right ? HAlign.Right : HAlign.Left);
+            ps.lineSpacing = 1.1;
+            List<LayoutLine> lines = TextLayoutEngine.LayoutParagraph(text, fm, ps, (double)innerW);
+            double lineAdv = TextLayoutEngine.LineAdvance(fm, ps);
+            double contentH = lines.Count * lineAdv;
+            double vOff = TextLayoutEngine.VerticalOffset(vAlign, contentH, (double)innerH);
+            if (vOff < 0.0) { vOff = 0.0; }
+            for (int li = 0; li < lines.Count; li = li + 1) {
+                LayoutLine ln = lines[li];
+                int topY = y + padY + Units.RoundHalfUp(vOff + ln.baselineY) - asc;
+                if (topY > y + h) { break; }
+                int dx = x + padX + Units.RoundHalfUp(ln.startX);
+                if (bold) { c.DrawTextBold(dx, topY, ln.text, ink, fontPx); }
+                else { c.DrawText(dx, topY, ln.text, ink, fontPx); }
+                if (underline || strikeout) {
+                    int tw = Canvas.MeasureText(ln.text, fontPx);
+                    if (underline) { c.DrawLine(dx, topY + asc + 1, dx + tw, topY + asc + 1, ink, 1); }
+                    if (strikeout) { c.DrawLine(dx, topY + (asc * 2) / 3, dx + tw, topY + (asc * 2) / 3, ink, 1); }
+                }
+            }
+        } else {
+            int tw = Canvas.MeasureText(text, fontPx);
+            int drawX = x + padX;
+            if (hAlign == HAlign.Center) {
+                drawX = x + (w - tw) / 2;
+            } else if (hAlign == HAlign.Right) {
+                drawX = x + w - padR - tw;
+            }
+            double textH = fm.Ascent() + fm.Descent();
+            double vOff = TextLayoutEngine.VerticalOffset(vAlign, textH, (double)innerH);
+            if (vOff < 0.0) { vOff = 0.0; }
+            int topY = y + padY + Units.RoundHalfUp(vOff);
+            if (bold) { c.DrawTextBold(drawX, topY, text, ink, fontPx); }
+            else { c.DrawText(drawX, topY, text, ink, fontPx); }
+            if (underline || strikeout) {
+                if (underline) { c.DrawLine(drawX, topY + asc + 1, drawX + tw, topY + asc + 1, ink, 1); }
+                if (strikeout) { c.DrawLine(drawX, topY + (asc * 2) / 3, drawX + tw, topY + (asc * 2) / 3, ink, 1); }
+            }
+        }
+        c.PopClip();
+    }
+
+    static bool IsFinite(double v) {
+        return !(v != v) && v <= 1.0e308 && v >= -1.0e308;
+    }
+
+    void RenderChartOnCanvas(Canvas c, Sheet sh, SheetChart ch, int x, int y, int w, int h) {
+        SheetChartData cd = OfficePlot.SheetData(sh, ch);
+        if (OfficePlot.PaintSheet(c, ch, cd, x, y, w, h, XlsxPrintPageSource.DpiScale)) { return; }
+        c.FillRoundRect(x, y, w, h, 8, 0xFFFFFFFF);
+        c.DrawRoundRect(x, y, w, h, 8, 0xFFCBD5E1, 1);
+        string title = (ch.title != null && ch.title != "") ? ch.title : "图表";
+        int tFont = Units.RoundHalfUp(9.5 * XlsxPrintPageSource.DpiScale);
+        c.DrawTextBold(x + 18, y + 12, title, 0xFF1E293B, tFont);
+
+        if (cd.series.Count == 0 || cd.labels.Count == 0) { return; }
+
+        int rightPad = cd.hasSecAxis ? 64 : 26;
+        int px = x + 36;
+        int py = y + 48;
+        int pw = w - 36 - rightPad;
+        int ph = h - 74;
+        if (pw <= 16 || ph <= 16) { return; }
+
+        int[] pal = new int[] { 0xFF2563EB, 0xFF10B981, 0xFFF59E0B, 0xFFEF4444, 0xFF8B5CF6, 0xFF06B6D4 };
+        double yMin = cd.minV < 0.0 ? cd.minV : 0.0;
+        double yMax = cd.maxV > 0.0 ? cd.maxV : 0.0;
+        if (!XlsxPrintPageSource.IsFinite(yMin)) { yMin = 0.0; }
+        if (!XlsxPrintPageSource.IsFinite(yMax)) { yMax = 1.0; }
+        double ySpan = yMax - yMin;
+        if (ySpan <= 0.0 || !XlsxPrintPageSource.IsFinite(ySpan)) { yMin = 0.0; yMax = 1.0; ySpan = 1.0; }
+        double maxV = yMax > 0.0 ? yMax : 1.0;
+        int innerH = ph - 6;
+        if (innerH < 6) { innerH = ph; }
+        int zeroY = py + ph - Units.RoundHalfUp(((0.0 - yMin) / ySpan) * innerH);
+        if (zeroY < py) { zeroY = py; }
+        if (zeroY > py + ph) { zeroY = py + ph; }
+        int n = cd.labels.Count;
+        if (n <= 0) { return; }
+        List<double> values = cd.series[0].values;
+        if (values == null || values.Count == 0) { return; }
+
+        if (ch.chartKind == SheetChartKind.Pie) {
+            double total = 0.0;
+            for (int i = 0; i < values.Count; i = i + 1) {
+                double v = values[i];
+                if (XlsxPrintPageSource.IsFinite(v) && v > 0.0) { total = total + v; }
+            }
+            if (total <= 0.0) { return; }
+            int radius = (int)((pw < ph ? pw : ph) * 0.42);
+            int pcx = px + pw / 2;
+            int pcy = py + ph / 2;
+            double acc = 0.0;
+            for (int i = 0; i < values.Count; i = i + 1) {
+                double v = values[i];
+                if (!XlsxPrintPageSource.IsFinite(v) || v <= 0.0) { continue; }
+                double a0 = (acc / total) * 360.0;
+                acc = acc + v;
+                double a1 = (acc / total) * 360.0;
+                OfficePie.Slice(c, pcx, pcy, radius, a0, a1, pal[i % 6]);
+            }
+            return;
+        }
+        if (ch.chartKind == SheetChartKind.Radar && n >= 3) {
+            int radR = (int)((pw < ph ? pw : ph) * 0.42);
+            int rcx = px + pw / 2;
+            int rcy = py + ph / 2;
+            for (int ring = 1; ring <= 3; ring = ring + 1) {
+                int rr = (radR * ring) / 3;
+                List<int> rxs = new List<int>();
+                List<int> rys = new List<int>();
+                for (int k = 0; k <= n; k = k + 1) {
+                    double ang = -1.57079632679 + (6.28318530718 * (k % n)) / (double)n;
+                    rxs.Add(rcx + (int)Math.Round((double)rr * Math.Cos(ang)));
+                    rys.Add(rcy + (int)Math.Round((double)rr * Math.Sin(ang)));
+                }
+                c.DrawPolyline(rxs, rys, 0xFFCBD5E1, 1);
+            }
+            for (int si = 0; si < cd.series.Count; si = si + 1) {
+                List<double> sv = cd.series[si].values;
+                if (sv == null || sv.Count == 0) { continue; }
+                List<int> pxs = new List<int>();
+                List<int> pys = new List<int>();
+                for (int k = 0; k <= n; k = k + 1) {
+                    int idx = k % n;
+                    double rawV = idx < sv.Count ? sv[idx] : 0.0;
+                    double frac = (XlsxPrintPageSource.IsFinite(rawV) && rawV > 0.0) ? (rawV / maxV) : 0.0;
+                    if (frac > 1.0) { frac = 1.0; }
+                    double ang = -1.57079632679 + (6.28318530718 * idx) / (double)n;
+                    pxs.Add(rcx + (int)Math.Round((double)radR * frac * Math.Cos(ang)));
+                    pys.Add(rcy + (int)Math.Round((double)radR * frac * Math.Sin(ang)));
+                }
+                c.DrawPolyline(pxs, pys, pal[si % 6], 2);
+            }
+            return;
+        }
+
+        c.DrawLine(px, py + ph, px + pw, py + ph, 0xFF94A3B8, 2);
+        c.DrawLine(px, py, px, py + ph, 0xFF94A3B8, 2);
+        if (yMin < 0.0 && yMax > 0.0) {
+            c.DrawLine(px, zeroY, px + pw, zeroY, 0xFF94A3B8, 2);
+        }
+        double slot = (double)pw / (double)n;
+        if (ch.chartKind == SheetChartKind.Scatter) {
+            double xSpan = cd.maxX - cd.minX;
+            if (xSpan <= 0.0 || !XlsxPrintPageSource.IsFinite(xSpan)) { xSpan = 1.0; }
+            for (int si = 0; si < cd.series.Count; si = si + 1) {
+                List<double> sv = cd.series[si].values;
+                if (sv == null) { continue; }
+                int cnt = sv.Count;
+                if (cd.xValues != null && cd.xValues.Count < cnt) { cnt = cd.xValues.Count; }
+                for (int i = 0; i < cnt; i = i + 1) {
+                    double xv = cd.xValues != null ? cd.xValues[i] : (double)i;
+                    double yv = sv[i];
+                    if (!XlsxPrintPageSource.IsFinite(xv) || !XlsxPrintPageSource.IsFinite(yv)) { continue; }
+                    int sx = px + Units.RoundHalfUp(((xv - cd.minX) / xSpan) * pw);
+                    int sy = py + ph - Units.RoundHalfUp(((yv - yMin) / ySpan) * innerH);
+                    c.FillCircle(sx, sy, 4, pal[si % 6]);
+                }
+            }
+        } else if (ch.chartKind == SheetChartKind.Bar) {
+            int sc = cd.series.Count;
+            int bw = Units.RoundHalfUp((slot * 0.68) / (double)sc);
+            if (bw < 1) { bw = 1; }
+            for (int si = 0; si < sc; si = si + 1) {
+                List<double> sv = cd.series[si].values;
+                if (sv == null) { continue; }
+                int cnt = n < sv.Count ? n : sv.Count;
+                for (int i = 0; i < cnt; i = i + 1) {
+                    double yv = sv[i];
+                    if (!XlsxPrintPageSource.IsFinite(yv)) { yv = 0.0; }
+                    int vy = py + ph - Units.RoundHalfUp(((yv - yMin) / ySpan) * innerH);
+                    if (vy < py) { vy = py; }
+                    if (vy > py + ph) { vy = py + ph; }
+                    int by = vy < zeroY ? vy : zeroY;
+                    int bh = vy < zeroY ? (zeroY - vy) : (vy - zeroY);
+                    int bx = px + Math.Min(pw - bw, Units.RoundHalfUp((i + 0.16 + si * 0.68 / sc) * slot));
+                    c.FillRect(bx, by, bw, bh, sc == 1 ? pal[i % 6] : pal[si % 6]);
+                }
+            }
+        } else if (ch.chartKind == SheetChartKind.Combo) {
+            int barCnt = cd.series.Count > 1 ? (cd.series.Count - 1) : 1;
+            int bw = Units.RoundHalfUp((slot * 0.64) / (double)barCnt);
+            if (bw < 1) { bw = 1; }
+            for (int si = 0; si < barCnt; si = si + 1) {
+                List<double> sv = cd.series[si].values;
+                if (sv == null) { continue; }
+                int cnt = n < sv.Count ? n : sv.Count;
+                for (int i = 0; i < cnt; i = i + 1) {
+                    double yv = sv[i];
+                    if (!XlsxPrintPageSource.IsFinite(yv)) { yv = 0.0; }
+                    int vy = py + ph - Units.RoundHalfUp(((yv - yMin) / ySpan) * innerH);
+                    if (vy < py) { vy = py; }
+                    if (vy > py + ph) { vy = py + ph; }
+                    int by = vy < zeroY ? vy : zeroY;
+                    int bh = vy < zeroY ? (zeroY - vy) : (vy - zeroY);
+                    int bx = px + Math.Min(pw - bw, Units.RoundHalfUp((i + 0.18 + si * 0.64 / barCnt) * slot));
+                    c.FillRect(bx, by, bw, bh, pal[si % 6]);
+                }
+            }
+            if (cd.series.Count > 1) {
+                int lsi = cd.series.Count - 1;
+                List<double> lsv = cd.series[lsi].values;
+                double sMin = cd.hasSecAxis ? (cd.secMinV < 0.0 ? cd.secMinV : 0.0) : yMin;
+                double sMax = cd.hasSecAxis ? (cd.secMaxV > 0.0 ? cd.secMaxV : 0.0) : yMax;
+                double sSpan = sMax - sMin;
+                if (sSpan <= 0.0 || !XlsxPrintPageSource.IsFinite(sSpan)) { sMin = 0.0; sMax = 1.0; sSpan = 1.0; }
+                if (lsv != null && lsv.Count > 0) {
+                    int lcnt = n < lsv.Count ? n : lsv.Count;
+                    int prevX = 0; int prevY = 0;
+                    for (int i = 0; i < lcnt; i = i + 1) {
+                        double yv = lsv[i];
+                        if (!XlsxPrintPageSource.IsFinite(yv)) { yv = 0.0; }
+                        int lx = px + Units.RoundHalfUp((i + 0.5) * slot);
+                        int ly = py + ph - Units.RoundHalfUp(((yv - sMin) / sSpan) * innerH);
+                        if (ly < py) { ly = py; }
+                        if (ly > py + ph) { ly = py + ph; }
+                        if (i > 0) { c.DrawLine(prevX, prevY, lx, ly, pal[lsi % 6], 2); }
+                        c.FillCircle(lx, ly, 4, pal[lsi % 6]);
+                        prevX = lx; prevY = ly;
+                    }
+                }
+                if (cd.hasSecAxis) {
+                    int secFont = Units.RoundHalfUp(7.0 * XlsxPrintPageSource.DpiScale);
+                    c.DrawLine(px + pw, py, px + pw, py + ph, pal[lsi % 6], 2);
+                    c.DrawText(px + pw + 6, py, ((long)Math.Round(sMax)).ToString(), pal[lsi % 6], secFont);
+                    c.DrawText(px + pw + 6, py + ph - secFont, ((long)Math.Round(sMin)).ToString(), pal[lsi % 6], secFont);
+                }
+            }
+        } else {
+            bool isArea = ch.chartKind == SheetChartKind.Area;
+            for (int si = 0; si < cd.series.Count; si = si + 1) {
+                List<double> sv = cd.series[si].values;
+                if (sv == null || sv.Count == 0) { continue; }
+                List<int> ptsX = new List<int>();
+                List<int> ptsY = new List<int>();
+                for (int i = 0; i < sv.Count; i = i + 1) {
+                    double yv = sv[i];
+                    if (!XlsxPrintPageSource.IsFinite(yv)) { yv = 0.0; }
+                    int cx = px + Units.RoundHalfUp((i + 0.5) * slot);
+                    int cy = py + ph - Units.RoundHalfUp(((yv - yMin) / ySpan) * innerH);
+                    if (cy < py) { cy = py; }
+                    if (cy > py + ph) { cy = py + ph; }
+                    ptsX.Add(cx); ptsY.Add(cy);
+                }
+                if (isArea && ptsX.Count >= 2) {
+                    GridControl.FillAreaUnderPolyline(c, ptsX, ptsY, zeroY, (0x55 << 24) | (pal[si % 6] & 0x00FFFFFF));
+                }
+                if (ptsX.Count >= 2) { c.DrawPolyline(ptsX, ptsY, pal[si % 6], 2); }
+                for (int i = 0; i < ptsX.Count; i = i + 1) { c.FillCircle(ptsX[i], ptsY[i], 3, pal[si % 6]); }
+            }
+        }
+    }
+
+    static void DrawBorderEdge(Canvas c, int x1, int y1, int x2, int y2, BorderStyle bs, Argb argb) {
+        int col = argb.IsNone() ? 0xFF000000 : XlsxPrintPageSource.OpaqueColor(argb.value, 0xFF000000);
+        int lw = 1;
+        if (bs == BorderStyle.Medium) { lw = 2; }
+        else if (bs == BorderStyle.Thick) { lw = 4; }
+        c.DrawLine(x1, y1, x2, y2, col, lw);
+    }
+
+    static int OpaqueColor(int argb, int fallback) {
+        if (argb == 0) { return fallback; }
+        if (((argb >> 24) & 0xFF) == 0) { return unchecked((int)0xFF000000) | (argb & 0x00FFFFFF); }
+        return argb;
+    }
+
+    static CellStyle CellStyleAt(Workbook wb, Sheet sh, int r, int c) {
+        int sid = sh.GetStyleId(r, c);
+        if (sid <= 0) { return null; }
+        return wb.styles.Get(sid);
+    }
+
+    static long MergeCellKey(int r, int c) {
+        return (((long)r) << 32) | ((long)c & 0xFFFFFFFFL);
+    }
+
+    static void BuildMergeMap(Sheet sh, out Dictionary<long, XlsxPrintMerge> outMap, out bool hasLargeMerge) {
+        outMap = null;
+        hasLargeMerge = false;
+        if (sh == null || sh.merges == null || sh.merges.Count == 0) { return; }
+        Dictionary<long, XlsxPrintMerge> map = new Dictionary<long, XlsxPrintMerge>();
+        for (int i = 0; i < sh.merges.Count; i = i + 1) {
+            RangeRef mr = sh.merges[i];
+            long area = (long)(mr.maxRow - mr.minRow + 1) * (long)(mr.maxCol - mr.minCol + 1);
+            if (area <= 0L || area > 65536L) {
+                hasLargeMerge = true;
+                continue;
+            }
+            XlsxPrintMerge xm = new XlsxPrintMerge(mr.minRow, mr.minCol, mr.maxRow, mr.maxCol);
+            for (int r = mr.minRow; r <= mr.maxRow; r = r + 1) {
+                for (int c = mr.minCol; c <= mr.maxCol; c = c + 1) {
+                    map[XlsxPrintPageSource.MergeCellKey(r, c)] = xm;
+                }
+            }
+        }
+        outMap = map;
+    }
+
+    static XlsxPrintMerge LookupMerge(Dictionary<long, XlsxPrintMerge> map, bool hasLargeMerge, Sheet sh, int r, int c) {
+        if (map != null) {
+            XlsxPrintMerge xm = null;
+            if (map.TryGetValue(XlsxPrintPageSource.MergeCellKey(r, c), out xm) && xm != null) {
+                return xm;
+            }
+        }
+        if (hasLargeMerge) {
+            return XlsxPrintPageSource.FindMerge(sh, r, c);
+        }
+        return null;
+    }
+
+    static XlsxPrintMerge FindMerge(Sheet sh, int r, int c) {
+        for (int i = 0; i < sh.merges.Count; i = i + 1) {
+            RangeRef mr = sh.merges[i];
+            if (mr.Contains(r, c)) {
+                return new XlsxPrintMerge(mr.minRow, mr.minCol, mr.maxRow, mr.maxCol);
+            }
+        }
+        return null;
+    }
+}
+
+public class DocPrintPageSource : IPrintPageSource, IVectorPdfPrintSource, IPrintSessionAware {
+    DocShell shell;
+    int printFontPx;
+    int cachedPageCount;
+    int orientOverride; // -1=跟随文档, 0=横向, 1=纵向
+    bool sessionActive;
+    bool sessionSwappedPage;
+    int sessionSavedPgW;
+    int sessionSavedPgH;
+    public bool defaultLandscape;
+
+    public DocPrintPageSource(DocShell docShell) {
+        this.Init(docShell, 0 - 1);
+    }
+
+    public DocPrintPageSource(DocShell docShell, int orientOverrideVal) {
+        this.Init(docShell, orientOverrideVal);
+    }
+
+    void Init(DocShell docShell, int orientOverrideVal) {
+        this.shell = docShell;
+        this.printFontPx = 48; // 288 DPI 高清打印（3.0x BASE_FONT）
+        this.orientOverride = orientOverrideVal;
+        this.sessionActive = false;
+        this.sessionSwappedPage = false;
+        this.sessionSavedPgW = 0;
+        this.sessionSavedPgH = 0;
+        if (docShell == null) {
+            this.defaultLandscape = orientOverrideVal == 0;
+            this.cachedPageCount = 0;
+            return;
+        }
+        bool docLand = docShell.IsPrintLandscape();
+        this.defaultLandscape = orientOverrideVal == 0 ? true : (orientOverrideVal == 1 ? false : docLand);
+        DocPageSetup pg = (docShell.state != null && docShell.state.doc != null) ? docShell.state.doc.page : null;
+        if (pg != null && orientOverrideVal >= 0 && ((orientOverrideVal == 0) != (pg.pageW > pg.pageH))) {
+            int sw = pg.pageW;
+            int sh = pg.pageH;
+            try {
+                pg.pageW = sh;
+                pg.pageH = sw;
+                this.cachedPageCount = docShell.GetPrintPageCount(this.printFontPx);
+            } finally {
+                pg.pageW = sw;
+                pg.pageH = sh;
+            }
+        } else {
+            this.cachedPageCount = docShell.GetPrintPageCount(this.printFontPx);
+        }
+    }
+
+    public void BeginPrintSession() {
+        if (this.shell == null || this.sessionActive) { return; }
+        this.sessionActive = true;
+        this.sessionSwappedPage = false;
+        DocPageSetup pg = (this.shell.state != null && this.shell.state.doc != null) ? this.shell.state.doc.page : null;
+        if (pg != null && this.orientOverride >= 0 && ((this.orientOverride == 0) != (pg.pageW > pg.pageH))) {
+            this.sessionSavedPgW = pg.pageW;
+            this.sessionSavedPgH = pg.pageH;
+            pg.pageW = this.sessionSavedPgH;
+            pg.pageH = this.sessionSavedPgW;
+            this.sessionSwappedPage = true;
+        }
+        this.shell.BeginPrintSession(this.printFontPx);
+    }
+
+    public void EndPrintSession() {
+        if (!this.sessionActive) { return; }
+        this.sessionActive = false;
+        if (this.shell != null) {
+            DocPageSetup pg = (this.shell.state != null && this.shell.state.doc != null) ? this.shell.state.doc.page : null;
+            if (this.sessionSwappedPage && pg != null) {
+                pg.pageW = this.sessionSavedPgW;
+                pg.pageH = this.sessionSavedPgH;
+            }
+            this.sessionSwappedPage = false;
+            this.shell.EndPrintSession();
+        }
+    }
+
+    public int PageCount() {
+        return this.cachedPageCount;
+    }
+
+    public Canvas RenderPage(int pageIndex, out bool landscape) {
+        if (this.shell == null) {
+            landscape = this.defaultLandscape;
+            return null;
+        }
+        if (this.sessionActive) {
+            return this.shell.RenderPrintPage(pageIndex, this.printFontPx, out landscape);
+        }
+        DocPageSetup pg = (this.shell.state != null && this.shell.state.doc != null) ? this.shell.state.doc.page : null;
+        if (pg != null && this.orientOverride >= 0 && ((this.orientOverride == 0) != (pg.pageW > pg.pageH))) {
+            int sw = pg.pageW;
+            int sh = pg.pageH;
+            try {
+                pg.pageW = sh;
+                pg.pageH = sw;
+                return this.shell.RenderPrintPage(pageIndex, this.printFontPx, out landscape);
+            } finally {
+                pg.pageW = sw;
+                pg.pageH = sh;
+            }
+        }
+        return this.shell.RenderPrintPage(pageIndex, this.printFontPx, out landscape);
+    }
+
+    public byte[] BuildVectorPdf(out int pageCount, out string error) {
+        pageCount = 0;
+        error = "";
+        if (this.shell == null || this.shell.state == null || this.shell.state.doc == null) {
+            error = "文档为空";
+            return null;
+        }
+        PdfExportResult res;
+        byte[] data = DocInlinePdf.Bytes(this.shell.PdfView(), this.shell.state.bands, out res);
+        if (res != null && res.ok) {
+            pageCount = res.pageCount;
+            return data;
+        }
+        error = res != null ? res.error : "导出矢量 PDF 失败";
+        return null;
+    }
+}
+
+public class PresPrintPageSource : IPrintPageSource, IVectorPdfPrintSource {
+    PresShell shell;
+    int longEdgePx;
+    public bool defaultLandscape;
+
+    public PresPrintPageSource(PresShell presShell) {
+        this.shell = presShell;
+        this.longEdgePx = 2880; // 约 300 DPI 高清打印
+        this.defaultLandscape = presShell == null || presShell.IsPrintLandscape();
+    }
+
+    public int PageCount() {
+        return this.shell != null ? this.shell.GetPrintPageCount() : 0;
+    }
+
+    public Canvas RenderPage(int pageIndex, out bool landscape) {
+        if (this.shell == null) {
+            landscape = true;
+            return null;
+        }
+        return this.shell.RenderPrintPage(pageIndex, this.longEdgePx, out landscape);
+    }
+
+    public byte[] BuildVectorPdf(out int pageCount, out string error) {
+        pageCount = 0;
+        error = "";
+        if (this.shell == null || this.shell.state == null || this.shell.state.pres == null) {
+            error = "演示文稿为空";
+            return null;
+        }
+        PdfExportResult res;
+        byte[] data = PptxPdfExporter.ExportToBytes(OfficePlotSurface.ForPrint(this.shell.state), out res);
+        if (res != null && res.ok) {
+            pageCount = res.pageCount;
+            return data;
+        }
+        error = res != null ? res.error : "导出矢量 PDF 失败";
+        return null;
+    }
+}
+
+public static class OfficePrint {
+    public static PrintJobResult PrintSource(IPrintPageSource src, string title, nint hwnd, bool defaultLandscape) {
+        return WinPrint.PrintWithDialog(hwnd, title, src, defaultLandscape);
+    }
+
+    public static PrintJobResult PrintSourceRange(IPrintPageSource src, string title, nint hwnd,
+        bool defaultLandscape, int fromPage, int toPage, bool usePageRange) {
+        return WinPrint.PrintWithDialog(hwnd, title, src, defaultLandscape, fromPage, toPage, usePageRange);
+    }
+
+    public static PrintJobResult PrintWorkbook(Workbook wb, string title, nint hwnd) {
+        XlsxPrintPageSource src = new XlsxPrintPageSource(wb);
+        return WinPrint.PrintWithDialog(hwnd, title, src, src.defaultLandscape);
+    }
+
+    public static PrintJobResult PrintDocShell(DocShell doc, string title, nint hwnd) {
+        DocPrintPageSource src = new DocPrintPageSource(doc);
+        return WinPrint.PrintWithDialog(hwnd, title, src, src.defaultLandscape);
+    }
+
+    public static PrintJobResult PrintPresShell(PresShell pres, string title, nint hwnd) {
+        PresPrintPageSource src = new PresPrintPageSource(pres);
+        return WinPrint.PrintWithDialog(hwnd, title, src, src.defaultLandscape);
+    }
+
+    public static PrintJobResult PrintWorkbookToPrinter(Workbook wb, string printerName,
+        string title, string outputPath) {
+        XlsxPrintPageSource src = new XlsxPrintPageSource(wb);
+        return WinPrint.PrintToNamedPrinter(printerName, title, outputPath, src, src.defaultLandscape);
+    }
+
+    public static PrintJobResult PrintDocShellToPrinter(DocShell doc, string printerName,
+        string title, string outputPath) {
+        DocPrintPageSource src = new DocPrintPageSource(doc);
+        return WinPrint.PrintToNamedPrinter(printerName, title, outputPath, src, src.defaultLandscape);
+    }
+
+    public static PrintJobResult PrintPresShellToPrinter(PresShell pres, string printerName,
+        string title, string outputPath) {
+        PresPrintPageSource src = new PresPrintPageSource(pres);
+        return WinPrint.PrintToNamedPrinter(printerName, title, outputPath, src, src.defaultLandscape);
+    }
+}

@@ -1,37 +1,165 @@
 using System;
+using Zan.AppUpdate;
 using Office.App;
-using Gui;
+using Office.UI;
+using Zan.Gui;
+using Zan.Gui.Backend;
+using Zan.Gui.Keymap;
+using Zan.Gui.Core.Input;
+using Zan.Gui.Testing;
+using Zan.Gui.Theme;
+using Zan.Gui.Accessibility;
 
 // Zan Office 产品应用入口：
-//   - 默认打开「开始」页（支持新建表格/文字/演示、打开文件、最近文档、设置）；
-//   - 命令行可传 1..N 个文件路径（.xlsx / .docx / .pptx），逐一作为标签页打开。
+//   - 最先检查 Windows 自更新热替换引导参数（--zan-update-bootstrap-v1）；
+//   - 默认打开「开始」页（支持新建表格/文字/演示/多维表、打开文件、最近文档、设置）；
+//   - 命令行可传 1..N 个文件路径（.xlsx / .docx / .pptx / .zbit），逐一作为标签页打开；
+//   - 协同联机参数：--collab <ws://host:port/ws> --room <roomId> --user <name>
+//     --role <admin|editor|restricted|viewer> --new <table|doc|pres|bitable>。
 public static class ZanOfficeApp {
     static OfficeAppShell shell;
 
     public static void Main() {
-        App app = App.CreateDark("Zan Office", 1240, 800);
-        app.SetBackdropFx(false);
-        app.CenterWindow();
-        OfficeAppShell sh = new OfficeAppShell(OfficeSettings.DefaultConfigPath);
-        ZanOfficeApp.shell = sh;
-        app.SetDark(sh.settings.themeMode == 1);
-        app.SetRootControl(sh);
         int argc = Environment.ArgCount();
+        if (argc > 0) {
+            string[] rawArgs = new string[argc];
+            for (int i = 0; i < argc; i = i + 1) {
+                rawArgs[i] = Environment.ArgAt(i);
+            }
+            int bootExit = UpdateBootstrap.Handle(rawArgs, OfficeUpdateService.BootstrapApply);
+            if (bootExit >= 0) {
+                Environment.Exit(bootExit);
+                return;
+            }
+        }
+        OfficeLogger.Init();
+        OfficeLogger.Info("app", "start version=" + OfficeBuildInfo.AppVersion
+            + " os=" + OfficeBuildInfo.OsName() + " argc=" + argc.ToString());
+        OfficeSettings bootSettings = new OfficeSettings();
+        string defaultCfg = OfficeSettings.ResolveDefaultConfigPath();
+        bootSettings.Load(defaultCfg);
+        OfficeI18n.ApplyLanguage(bootSettings.uiLanguage);
+        int initW = bootSettings.winW;
+        int initH = bootSettings.winH;
+        if (initW < 880) { initW = 880; }
+        if (initH < 560) { initH = 560; }
+        App app = App.CreateDark("Zan Office", initW, initH);
+        app.SetChromeVisible(true);
+        app.SetWindowRoundCorners(true);
+        app.SetMinSize(880, 560);
+        app.CenterWindow();
+        string uiScriptEnv = Environment.GetEnvironmentVariable("ZAN_UI_SCRIPT");
+        if (uiScriptEnv != null && uiScriptEnv != "") {
+            UiDriver.Enable(app);
+        }
+        OfficeAppShell sh = new OfficeAppShell(defaultCfg);
+        sh.A11yRole = "application";
+        sh.A11yLabel = "Zan Office";
+        ZanOfficeApp.shell = sh;
+        ThemeSettings.Enable(app);
+        sh.ApplyConfiguredSkin(app);
+        app.SetRootControl(sh);
+        KeyDispatcher keys = KeyDispatcher.For(app);
+        if (keys != null) {
+            keys.Keymap.Add("mod-shift-j", "office.Ai", "");
+            keys.OnGlobalAction("office.Ai", ZanOfficeApp.OpenAi);
+        }
+        Accessibility a11y = null;
+        try {
+            a11y = Accessibility.Attach(app, "Zan Office");
+        } catch (Exception exA11y) {
+            OfficeLogger.Warn("a11y", "attach failed: " + exA11y.Message);
+        }
+        app.OnCloseGuard(ZanOfficeApp.CloseGuard);
+
+        int newKind = 0 - 1;
+        string cloudServer = "";
+        string cloudTicket = "";
         for (int i = 0; i < argc; i = i + 1) {
             string p = Environment.ArgAt(i);
-            if (p != null && p != "" && !p.StartsWith("-")) {
+            if (p == null || p == "") { continue; }
+            if (p == "--server" && i + 1 < argc) {
+                i = i + 1;
+                cloudServer = Environment.ArgAt(i);
+            } else if (p == "--open-ticket" && i + 1 < argc) {
+                i = i + 1;
+                cloudTicket = Environment.ArgAt(i);
+            } else if (p == "--collab" && i + 1 < argc) {
+                i = i + 1;
+                if (sh.collab != null) {
+                    sh.collab.wsServerUrl = Environment.ArgAt(i);
+                    sh.collab.wsMode = true;
+                    sh.collab.collabEnabled = true;
+                }
+            } else if (p == "--room" && i + 1 < argc) {
+                i = i + 1;
+                if (sh.collab != null) {
+                    sh.collab.roomOverride = Environment.ArgAt(i);
+                }
+            } else if (p == "--user" && i + 1 < argc) {
+                i = i + 1;
+                if (sh.collab != null) {
+                    sh.collab.userNameOverride = Environment.ArgAt(i);
+                }
+            } else if (p == "--role" && i + 1 < argc) {
+                i = i + 1;
+                string r = Environment.ArgAt(i);
+                if (sh.collab != null) {
+                    if (r == "editor") { sh.collab.activeRoleKind = CollabUiState.RoleEditor; }
+                    else if (r == "restricted") { sh.collab.activeRoleKind = CollabUiState.RoleRestricted; }
+                    else if (r == "viewer") { sh.collab.activeRoleKind = CollabUiState.RoleViewer; }
+                    else { sh.collab.activeRoleKind = CollabUiState.RoleAdmin; }
+                }
+            } else if (p == "--new" && i + 1 < argc) {
+                i = i + 1;
+                string k = Environment.ArgAt(i);
+                if (k == "table" || k == "xlsx") { newKind = OfficeTabItem.KindTable; }
+                else if (k == "doc" || k == "docx") { newKind = OfficeTabItem.KindDoc; }
+                else if (k == "pres" || k == "pptx") { newKind = OfficeTabItem.KindPres; }
+                else if (k == "bitable" || k == "zbit") { newKind = OfficeTabItem.KindBitable; }
+                else if (k == "workflow" || k == "zanflow") { newKind = OfficeTabItem.KindWorkflow; }
+            } else if (!p.StartsWith("-")) {
                 sh.OpenFileTab(p);
             }
         }
-        app.RunLoop(ZanOfficeApp.Frame);
+        if (newKind >= 1) {
+            sh.NewDocumentTab(newKind);
+        }
+        if (cloudServer != "" && cloudTicket != "") {
+            OfficeCloudBridge.BeginOpenTicket(cloudServer, cloudTicket);
+        }
+        Action captureAppearance = sh.CaptureAppearance;
+        app.Skin.themeMenuChange.Add(captureAppearance);
+        try {
+            app.RunLoop(ZanOfficeApp.Frame);
+        } catch (Exception exRun) {
+            OfficeLogger.Error("crash", "unhandled main loop exception: " + exRun.Message);
+            throw;
+        } finally {
+            app.Skin.themeMenuChange.Remove(captureAppearance);
+            if (a11y != null) {
+                try { a11y.Detach(); } catch (Exception) { }
+            }
+            sh.ShutdownCollab();
+            OfficeLogger.Info("app", "shutdown");
+        }
+    }
+
+    static void OpenAi(Control sender, KeyActionArgs e) {
+        if (ZanOfficeApp.shell != null) { ZanOfficeApp.shell.OpenAiShortcut(); }
+    }
+
+    static bool CloseGuard() {
+        OfficeAppShell sh = ZanOfficeApp.shell;
+        if (sh == null) { return true; }
+        return sh.OnWindowClosing();
     }
 
     static void Frame() {
         OfficeAppShell sh = ZanOfficeApp.shell;
         if (sh == null) { return; }
         App app = sh.App;
-        if (app == null) { return; }
+        if (app == null || !app.PrepareStandardHostFrame()) { return; }
         sh.Frame(app);
-        app.RenderChrome(sh.WindowTitle());
     }
 }

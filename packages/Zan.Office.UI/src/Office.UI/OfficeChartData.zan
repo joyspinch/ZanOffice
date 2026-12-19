@@ -1,0 +1,488 @@
+using System;
+using System.Collections.Generic;
+using Zan.Docx;
+using Zan.Office.Core;
+using Zan.Pptx;
+using Zan.Xml;
+
+namespace Office.UI;
+
+// 仅接收可见系列的值和名称。空点单独记录，不能把 SDK 补的 0 写回工作簿。
+public class OfficeChartData {
+    public PptChart chart;
+    public List<List<string>> columns;
+    public OfficeChartStyle style = new OfficeChartStyle();
+    public const string ChartNs = "http://schemas.openxmlformats.org/drawingml/2006/chart";
+
+    public static bool IsPreview(DocRun run) {
+        return run.imageRid != null && run.imageRid.StartsWith("#chart:") && run.rawXml != "";
+    }
+
+    public static string PreviewRelation(DocRun run) {
+        if (!IsPreview(run)) { return ""; }
+        int end = run.imageRid.IndexOf("|");
+        return end < 0 ? run.imageRid.Substring(7) : run.imageRid.Substring(7, end - 7);
+    }
+
+    public static void Draw(DocDocument doc, int number) {
+        DrawAtHeight(doc, number, doc.page.ColumnWidthTwips() / 2);
+    }
+
+    public static void DrawAtHeight(DocDocument doc, int number, int heightTwips) {
+        DocParagraph para = doc.AddText("");
+        para.paraFormat.jc = "center";
+        para.paraFormat.keepNext = DocTriState.On;
+        DocRun run = para.AddRun("");
+        run.imgCxEmu = doc.page.ColumnWidthTwips() * 635;
+        run.imgCyEmu = heightTwips * 635;
+        string id = number.ToString();
+        run.rawXml = "<w:drawing><wp:inline xmlns:wp='http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing'>" +
+            "<wp:extent cx='" + run.imgCxEmu.ToString() + "' cy='" + run.imgCyEmu.ToString() + "'/>" +
+            "<wp:docPr id=\"" + id + "\" name='Chart " + id + "'/>" +
+            "<a:graphic xmlns:a='http://schemas.openxmlformats.org/drawingml/2006/main'><a:graphicData uri='" + OfficeChartData.ChartNs + "'>" +
+            "<c:chart xmlns:c='" + OfficeChartData.ChartNs + "' r:id='rIdChart" + id + "'/></a:graphicData></a:graphic></wp:inline></w:drawing>";
+    }
+
+    public static OfficeChartData Create(int kind, string title, List<string> names, List<string> cats, List<List<string>> values) {
+        if (!PptChartKind.IsValid(kind) || values.Count == 0 || values.Count > 11 || values.Count != names.Count) { return null; }
+        if (kind == PptChartKind.Pie && values.Count != 1) { return null; }
+        int rows = cats.Count;
+        for (int i = 0; i < values.Count; i++) { if (values[i].Count > rows) { rows = values[i].Count; } }
+        if (rows < 1 || rows > 199) { return null; }
+        PptChart ch = new PptChart();
+        ch.title = title;
+        ch.chartKind = kind;
+        ch.xfrm = new PptXfrm(0, 0, 5400000, 2700000);
+        for (int i = 0; i < rows; i++) {
+            string label = i < cats.Count ? cats[i] : (i + 1).ToString();
+            double x = 0.0;
+            if (kind == PptChartKind.Scatter && !NumText.TryParse(label, out x)) { return null; }
+            ch.categories.Add(label);
+        }
+        for (int c = 0; c < values.Count; c++) {
+            List<double> numbers = new List<double>();
+            for (int r = 0; r < rows; r++) {
+                string text = r < values[c].Count ? values[c][r] : "";
+                double v = 0.0;
+                if (text != "" && !NumText.TryParse(text, out v)) { return null; }
+                if (kind == PptChartKind.Pie && v < 0.0) { return null; }
+                numbers.Add(v);
+            }
+            ch.AddSeries(names[c], numbers);
+        }
+        ch.SyncLegacyFromSeries();
+        OfficeChartData data = new OfficeChartData();
+        data.chart = ch;
+        data.columns = values;
+        return data;
+    }
+
+    // SDK 的 double 列表将缺失点填成零。打开的文件按缓存 idx 复原空格，绝不解析工作簿或跟随外链。
+    private static List<string> CachedPoints(XmlNode axis) {
+        if (axis == null) { return null; }
+        XmlNode data = axis.Element("numLit");
+        if (data == null) { data = axis.Element("strLit"); }
+        XmlNode numRef = axis.Element("numRef");
+        if (data == null && numRef != null) { data = numRef.Element("numCache"); }
+        XmlNode strRef = axis.Element("strRef");
+        if (data == null && strRef != null) { data = strRef.Element("strCache"); }
+        if (data == null) { return null; }
+        int n = 0;
+        XmlNode count = data.Element("ptCount");
+        if (count != null && (!int.TryParse(count.AttrOr("val", ""), out n) || n < 0 || n > 199)) { return null; }
+        List<XmlNode> pts = data.Elements("pt");
+        if (pts.Count > 199) { return null; }
+        List<string> result = new List<string>();
+        bool[] seen = new bool[199];
+        for (int j = 0; j < n; j++) { result.Add(""); }
+        for (int j = 0; j < pts.Count; j++) {
+            int idx = 0;
+            if (!int.TryParse(pts[j].AttrOr("idx", ""), out idx) || idx < 0 || idx >= 199 || (count != null && idx >= n) || seen[idx]) { return null; }
+            seen[idx] = true;
+            while (result.Count <= idx) { result.Add(""); }
+            XmlNode v = pts[j].Element("v");
+            if (v != null) { result[idx] = v.InnerText(); }
+        }
+        return result;
+    }
+
+    public static bool ReadCache(byte[] bytes, List<string> cats, List<List<string>> values) {
+        if (bytes == null || bytes.Length > 4194304) { return false; }
+        XmlDocument xml = XmlDocument.Parse(bytes.ToStr(0, bytes.Length));
+        XmlNode root = xml.RootElement();
+        if (root == null) { return false; }
+        XmlNode main = root.Element("chart");
+        if (main == null) { return false; }
+        XmlNode plot = main.Element("plotArea");
+        if (plot == null) { return false; }
+        return OfficeChartData.ReadPlot(plot, cats, values);
+    }
+
+    public static bool ReadPlot(XmlNode plot, List<string> cats, List<List<string>> values) {
+        // 组合图按读取器的系列次序排列，避免折线先出现时数据与列名互换。
+        List<XmlNode> groups = plot.ElementChildren();
+        XmlNode bars = plot.Element("barChart");
+        XmlNode lines = plot.Element("lineChart");
+        if (bars != null && lines != null) {
+            groups.Clear(); groups.Add(bars); groups.Add(lines);
+        }
+        for (int i = 0; i < groups.Count; i++) {
+            List<XmlNode> series = groups[i].Elements("ser");
+            for (int j = 0; j < series.Count; j++) {
+                if (values.Count >= 11) { return false; }
+                XmlNode ser = series[j];
+                bool scatter = ser.Element("yVal") != null;
+                List<string> points = OfficeChartData.CachedPoints(ser.Element(scatter ? "yVal" : "val"));
+                if (points == null || points.Count == 0) { return false; }
+                XmlNode axis = ser.Element(scatter ? "xVal" : "cat");
+                if (axis != null) {
+                    List<string> labels = OfficeChartData.CachedPoints(axis);
+                    if (labels == null) { return false; }
+                    if (cats.Count == 0) {
+                        for (int k = 0; k < labels.Count; k++) { cats.Add(labels[k]); }
+                    } else {
+                        if (labels.Count != cats.Count) { return false; }
+                        for (int k = 0; k < labels.Count; k++) { if (labels[k] != cats[k]) { return false; } }
+                    }
+                }
+                values.Add(points);
+            }
+        }
+        return true;
+    }
+
+    private static string Label(XmlNode owner) {
+        if (owner == null) { return ""; }
+        XmlNode tx = owner.Element("tx");
+        if (tx == null) { return ""; }
+        XmlNode refNode = tx.Element("strRef");
+        if (refNode == null) { return tx.InnerText(); }
+        XmlNode cache = refNode.Element("strCache");
+        return cache == null ? "" : cache.InnerText();
+    }
+
+    public void CopySeriesStyle(List<PptChartSeries> source) {
+        for (int i = 0; i < this.chart.series.Count && i < source.Count; i++) {
+            PptChartSeries dest = this.chart.series[i];
+            PptChartSeries style = source[i];
+            dest.numberFormat = style.numberFormat;
+            dest.labelFormat = style.labelFormat;
+            dest.showValues = style.showValues;
+            dest.color = style.color;
+            dest.explicitColor = style.explicitColor;
+            dest.varyColors = style.varyColors;
+        }
+    }
+
+    private static void LabelStyle(PptChartSeries dest, XmlNode labels) {
+        if (labels == null) { return; }
+        XmlNode show = labels.Element("showVal");
+        if (show != null) {
+            string flag = show.AttrOr("val", "1");
+            dest.showValues = flag == "1" || flag == "true" || flag == "on" ? 1 : 0;
+        }
+        XmlNode fmt = labels.Element("numFmt");
+        if (fmt != null) {
+            string linked = fmt.AttrOr("sourceLinked", "0");
+            dest.labelFormat = linked == "1" || linked == "true" ? "" : fmt.AttrOr("formatCode", "");
+        }
+    }
+
+    private static void ReadStyle(PptChartSeries dest, XmlNode group, XmlNode ser) {
+        XmlNode val = ser.Element("val");
+        if (val == null) { val = ser.Element("yVal"); }
+        if (val == null) { return; }
+        XmlNode source = val.Element("numRef");
+        XmlNode cache = source == null ? val.Element("numLit") : source.Element("numCache");
+        XmlNode fmt = cache == null ? null : cache.Element("formatCode");
+        if (fmt != null && fmt.InnerText() != "") { dest.numberFormat = fmt.InnerText(); }
+        XmlNode props = ser.Element("spPr");
+        XmlNode fill = props == null ? null : props.Element("solidFill");
+        XmlNode rgb = fill == null ? null : fill.Element("srgbClr");
+        if (rgb != null) {
+            dest.color = Argb.Parse(rgb.AttrOr("val", "")).value;
+            dest.explicitColor = dest.color != 0;
+        }
+        XmlNode vary = group.Element("varyColors");
+        if (vary != null) {
+            string flag = vary.AttrOr("val", "1");
+            dest.varyColors = flag == "1" || flag == "true" || flag == "on";
+        }
+        LabelStyle(dest, group.Element("dLbls"));
+        LabelStyle(dest, ser.Element("dLbls"));
+    }
+
+    public static OfficeChartData ReadWord(byte[] bytes) {
+        if (bytes == null || bytes.Length > 4194304) { return null; }
+        XmlDocument xml = XmlDocument.Parse(bytes.ToStr(0, bytes.Length));
+        XmlNode root = xml.RootElement();
+        if (root == null) { return null; }
+        XmlNode main = root.Element("chart");
+        if (main == null) { return null; }
+        XmlNode plot = main.Element("plotArea");
+        if (plot == null) { return null; }
+        List<string> cats = new List<string>();
+        List<List<string>> values = new List<List<string>>();
+        if (!OfficeChartData.ReadPlot(plot, cats, values)) { return null; }
+        List<string> names = new List<string>();
+        int kind = -1;
+        string[] tags = new string[] { "barChart", "lineChart", "pieChart", "scatterChart", "areaChart", "radarChart" };
+        for (int i = 0; i < tags.Length; i++) {
+            XmlNode group = plot.Element(tags[i]);
+            if (group == null) { continue; }
+            if (kind < 0) { kind = i; }
+            else if (kind == PptChartKind.Bar && i == PptChartKind.Line) { kind = PptChartKind.Combo; }
+            else { return null; }
+            List<XmlNode> series = group.Elements("ser");
+            for (int j = 0; j < series.Count; j++) { names.Add(OfficeChartData.Label(series[j])); }
+        }
+        OfficeChartData data = OfficeChartData.Create(kind, OfficeChartData.Label(main.Element("title")), names, cats, values);
+        if (data == null) { return null; }
+        data.style.Read(root, main, plot, null, null);
+        int index = 0;
+        for (int i = 0; i < tags.Length; i++) {
+            XmlNode group = plot.Element(tags[i]);
+            if (group == null) { continue; }
+            List<XmlNode> series = group.Elements("ser");
+            for (int j = 0; j < series.Count; j++) { ReadStyle(data.chart.series[index++], group, series[j]); }
+        }
+        return data;
+    }
+}
+
+// 仅供绘制使用。样式读取不重建原生图表、公式或嵌入工作簿。
+public class OfficeChartStyle {
+    public bool roundedCorners = true;
+    public string axisFormat = "";
+    private bool hasLow;
+    private bool hasHigh;
+    private double axisLow;
+    private double axisHigh;
+    private double majorUnit;
+    public bool showLegend = true;
+    public string legendPosition = "b";
+    public int firstSliceAngle;
+
+    public int ComboBars(int count) {
+        if (this.barSeriesCount > 0 && this.barSeriesCount < count) { return this.barSeriesCount; }
+        return Math.Max(1, count - 1);
+    }
+
+    public string SeriesSymbol(int series) {
+        string symbol = "";
+        if (this.symbols != null && this.symbols.TryGetValue(-1 - series, out symbol)) { return symbol; }
+        return "circle";
+    }
+
+    public int SeriesMarkerColor(int series, int fallback) {
+        int color = 0;
+        if (this.markerColors != null && this.markerColors.TryGetValue(series, out color)) { return color; }
+        return fallback;
+    }
+    public bool betweenCategories = true;
+    public int gapWidth = 150;
+    public int barSeriesCount;
+    private Dictionary<int, int> pointColors;
+    private Dictionary<int, int> markerColors;
+    private Dictionary<int, string> symbols;
+    private Dictionary<int, int> sizes;
+    private Dictionary<int, bool> hiddenLegend;
+
+    public bool LegendVisible(int index) {
+        return this.showLegend && (this.hiddenLegend == null || !this.hiddenLegend.ContainsKey(index));
+    }
+
+    public int MarkerColor(int series, int point, int fallback) {
+        if (series < 0 || series >= 256 || point < 0 || point >= 65536) { return fallback; }
+        if (this.Symbol(series, point) == "none") { return 0; }
+        return this.PointColor(series, point, this.SeriesMarkerColor(series, fallback));
+    }
+
+    public string Symbol(int series, int point) {
+        if (this.symbols == null || series < 0 || series >= 256 || point < 0 || point >= 65536) { return "circle"; }
+        string value = "";
+        if (this.symbols.TryGetValue(series * 65536 + point, out value)) { return value; }
+        return this.SeriesSymbol(series);
+    }
+
+    // OOXML 的 size 为直径（磅）。逐点覆盖独立于形状和填充，未指定时沿用原预览尺寸。
+    public int Radius(int series, int point, double scale) {
+        if (this.sizes == null || series < 0 || series >= 256 || point < 0 || point >= 65536) { return 3; }
+        int size = 0;
+        if (!this.sizes.TryGetValue(series * 65536 + point, out size) && !this.sizes.TryGetValue(-1 - series, out size)) { return 3; }
+        return Math.Max(1, Math.Min(128, (int)Math.Round(size * scale * 0.5)));
+    }
+
+    private void ReadMarker(XmlNode marker, int key) {
+        if (marker == null) { return; }
+        XmlNode size = marker.Element("size");
+        int pt = 0;
+        if (size != null && int.TryParse(size.AttrOr("val", ""), out pt) && pt >= 2 && pt <= 72) {
+            if (this.sizes == null) { this.sizes = new Dictionary<int, int>(); }
+            this.sizes[key] = pt;
+        }
+        XmlNode symbol = marker.Element("symbol");
+        XmlNode props = marker.Element("spPr");
+        bool empty = props != null && props.Element("noFill") != null;
+        if (symbol == null && !empty) { return; }
+        if (this.symbols == null) { this.symbols = new Dictionary<int, string>(); }
+        this.symbols[key] = empty ? "none" : symbol.AttrOr("val", "circle");
+    }
+
+    public int PointColor(int series, int point, int fallback) {
+        int color = 0;
+        if (this.pointColors == null || series < 0 || series >= 256 || point < 0 || point >= 65536) { return fallback; }
+        return this.pointColors.TryGetValue(series * 65536 + point, out color) ? color : fallback;
+    }
+
+    public static double ChartStep(double span) {
+        if (!(span > 0.0) || span >= 1e300 || span < 1e-290) { return 0.0; }
+        double target = span / 5.0;
+        double unit = 1.0;
+        while (unit * 10.0 <= target) { unit *= 10.0; }
+        while (unit > target) { unit /= 10.0; }
+        if (target <= unit) { return unit; }
+        if (target <= unit * 2.0) { return unit * 2.0; }
+        if (target <= unit * 5.0) { return unit * 5.0; }
+        return unit * 10.0;
+    }
+
+    private static bool AxisValue(XmlNode node, out double value) {
+        value = 0.0;
+        return node != null && NumText.TryParse(node.AttrOr("val", ""), out value) && Math.Abs(value) < 1e300;
+    }
+
+    private void ReadScale(XmlNode axis) {
+        XmlNode scaling = axis.Element("scaling");
+        if (scaling != null) {
+            XmlNode orientation = scaling.Element("orientation");
+            if (scaling.Element("logBase") != null ||
+                (orientation != null && orientation.AttrOr("val", "minMax") != "minMax")) { return; }
+            double low; double high;
+            this.hasLow = AxisValue(scaling.Element("min"), out low);
+            this.hasHigh = AxisValue(scaling.Element("max"), out high);
+            this.axisLow = low; this.axisHigh = high;
+        }
+        double unit;
+        if (AxisValue(axis.Element("majorUnit"), out unit) && unit > 0.0) { this.majorUnit = unit; }
+    }
+
+    // 主刻度从轴下限起算。上限与末刻度不整除时保留剩余空间，不能拉伸整个序列。
+    public bool ManualScale(double dataLow, double dataHigh, ref double low, ref double high,
+        ref double step, ref int count) {
+        if (!this.hasLow && !this.hasHigh && this.majorUnit <= 0.0) { return false; }
+        double a = this.hasLow ? this.axisLow : low;
+        double b = this.hasHigh ? this.axisHigh : high;
+        if (!(b > a) || a > dataLow || b < dataHigh) { return false; }
+        double unit = this.majorUnit > 0.0 ? this.majorUnit : ChartStep(b - a);
+        if (!(unit > 0.0) || a + unit <= a) { return false; }
+        if (!this.hasLow) { a = Math.Floor(a / unit) * unit; }
+        if (!this.hasHigh) { b = a + Math.Ceiling((b - a) / unit) * unit; }
+        double n = (b - a) / unit;
+        if (!(n >= 1.0 - 1e-9 && n <= 255.0 + 1e-9)) { return false; }
+        low = a; high = b; step = unit; count = (int)Math.Floor(n + 1e-9);
+        return true;
+    }
+
+    public void Read(XmlNode root, XmlNode main, XmlNode plot, Presentation pres, Slide slide) {
+        XmlNode corners = root.Element("roundedCorners");
+        if (corners != null) {
+            string flag = corners.AttrOr("val", "1");
+            this.roundedCorners = flag != "0" && flag != "false" && flag != "off";
+        }
+        XmlNode legend = main.Element("legend");
+        this.showLegend = legend != null;
+        if (legend != null) {
+            XmlNode position = legend.Element("legendPos");
+            string pos = position == null ? "r" : position.AttrOr("val", "r");
+            if (pos == "t" || pos == "b" || pos == "l" || pos == "r" || pos == "tr") { this.legendPosition = pos; }
+            List<XmlNode> entries = legend.Elements("legendEntry");
+            for (int i = 0; i < entries.Count; i++) {
+                XmlNode idx = entries[i].Element("idx");
+                XmlNode deleted = entries[i].Element("delete");
+                int index = 0;
+                if (idx == null || deleted == null || !int.TryParse(idx.AttrOr("val", ""), out index) || index < 0) { continue; }
+                string flag = deleted.AttrOr("val", "1");
+                if (flag == "1" || flag == "true" || flag == "on") {
+                    if (this.hiddenLegend == null) { this.hiddenLegend = new Dictionary<int, bool>(); }
+                    this.hiddenLegend[index] = true;
+                }
+            }
+        }
+        XmlNode axis = plot.Element("valAx");
+        if (axis != null && plot.Elements("valAx").Count == 1) { this.ReadScale(axis); }
+        XmlNode cross = axis == null ? null : axis.Element("crossBetween");
+        this.betweenCategories = cross == null || cross.AttrOr("val", "between") != "midCat";
+        XmlNode fmt = axis == null ? null : axis.Element("numFmt");
+        if (fmt != null) {
+            string linked = fmt.AttrOr("sourceLinked", "0");
+            if (linked != "1" && linked != "true" && linked != "on") {
+                this.axisFormat = fmt.AttrOr("formatCode", "");
+            }
+        }
+        XmlNode bars = plot.Element("barChart");
+        XmlNode gap = bars == null ? null : bars.Element("gapWidth");
+        int percent = 0;
+        if (gap != null && int.TryParse(gap.AttrOr("val", ""), out percent) && percent >= 0 && percent <= 500) {
+            this.gapWidth = percent;
+        }
+        Dictionary<string, string> map = pres == null ? null : PptInherit.EffectiveClrMap(pres, slide);
+        // 顺序与 PptxReader 和 ReadWord 一致。组合图先柱后线，每组内部保留原始分类索引。
+        if (bars != null) {
+            this.barSeriesCount = bars.Elements("ser").Count;
+            this.ReadPoints(bars, 0, false, pres, map);
+        }
+        XmlNode line = plot.Element("lineChart");
+        if (line != null) { this.ReadPoints(line, this.barSeriesCount, true, pres, map); }
+        if (bars != null || line != null) { return; }
+        XmlNode group = plot.Element("pieChart");
+        if (group != null) {
+            XmlNode angle = group.Element("firstSliceAng");
+            int degrees = 0;
+            if (angle != null && int.TryParse(angle.AttrOr("val", ""), out degrees) && degrees >= 0 && degrees <= 360) {
+                this.firstSliceAngle = degrees % 360;
+            }
+        } else { group = plot.Element("pie3DChart"); }
+        if (group != null) { this.ReadPoints(group, 0, false, pres, map); }
+        XmlNode scatter = plot.Element("scatterChart");
+        if (scatter != null) { this.ReadPoints(scatter, 0, true, pres, map); }
+    }
+
+    private void ReadPoints(XmlNode group, int offset, bool markers, Presentation pres, Dictionary<string, string> map) {
+        List<XmlNode> series = group.Elements("ser");
+        for (int si = 0; si < series.Count && si < 256; si++) {
+            int number = offset + si;
+            if (number >= 256) { break; }
+            if (markers) {
+                XmlNode marker = series[si].Element("marker");
+                this.ReadMarker(marker, -1 - number);
+                XmlNode style = marker == null ? null : marker.Element("spPr");
+                if (style != null) {
+                    Argb fill = PptxReader.ResolveSchemeColorWithMap(pres, style.Element("solidFill"), map);
+                    if (!fill.IsNone()) {
+                        if (this.markerColors == null) { this.markerColors = new Dictionary<int, int>(); }
+                        this.markerColors[number] = fill.value;
+                    }
+                }
+            }
+            List<XmlNode> points = series[si].Elements("dPt");
+            for (int j = 0; j < points.Count; j++) {
+                XmlNode idx = points[j].Element("idx");
+                XmlNode props = points[j].Element("spPr");
+                int index = 0;
+                if (idx == null || !int.TryParse(idx.AttrOr("val", ""), out index) || index < 0 || index >= 65536) { continue; }
+                int key = number * 65536 + index;
+                if (markers) {
+                    XmlNode point = points[j].Element("marker");
+                    this.ReadMarker(point, key);
+                    if (point != null && point.Element("spPr") != null) { props = point.Element("spPr"); }
+                }
+                if (props == null) { continue; }
+                Argb color = PptxReader.ResolveSchemeColorWithMap(pres, props.Element("solidFill"), map);
+                if (color.IsNone()) { continue; }
+                if (this.pointColors == null) { this.pointColors = new Dictionary<int, int>(); }
+                this.pointColors[key] = color.value;
+            }
+        }
+    }
+}

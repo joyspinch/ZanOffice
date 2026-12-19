@@ -1,0 +1,127 @@
+using System;
+using Zan.Gui;
+using Zan.Pptx;
+
+namespace Office.UI;
+
+// 报表文字、表格和图表共用的版面检查。距离以 EMU 计，字宽测量使用高分辨率后换算。
+public static class OfficeFrameFit {
+    public static double MeasureTextSplit(string text, int fontPx, string latFam, string eaFam, bool bold, bool italic) {
+        if (text == null || text == "") { return 0.0; }
+        string lf = latFam == null ? "" : latFam;
+        string ef = eaFam == null ? "" : eaFam;
+        if (lf == "" || ef == "" || lf == ef) {
+            string fam = lf != "" ? lf : ef;
+            return (double)Canvas.MeasureTextStyled(text, fontPx, fam, bold, italic);
+        }
+        double total = 0.0;
+        int n = text.Length;
+        int segStart = 0;
+        bool curAscii = (text[0] & 255) < 128;
+        int i = 0;
+        while (i < n) {
+            bool isAscii = (text[i] & 255) < 128;
+            if (isAscii != curAscii && i > segStart) {
+                string chunk = text.Substring(segStart, i - segStart);
+                string cf = curAscii ? lf : ef;
+                double w = (double)Canvas.MeasureTextStyled(chunk, fontPx, cf, bold, italic);
+                if (w > 0.0) { total = total + w; }
+                segStart = i;
+                curAscii = isAscii;
+            }
+            i = i + 1;
+        }
+        if (segStart < n) {
+            string chunk = text.Substring(segStart, n - segStart);
+            string cf = curAscii ? lf : ef;
+            double w = (double)Canvas.MeasureTextStyled(chunk, fontPx, cf, bold, italic);
+            if (w > 0.0) { total = total + w; }
+        }
+        return total;
+    }
+
+    public static bool Inside(PptXfrm box, int width, int height) {
+        return box != null && box.cx > 0 && box.cy > 0 && box.x >= 0 && box.y >= 0 &&
+            box.x <= width - box.cx && box.y <= height - box.cy && box.attrs == "" && box.extraXml == "";
+    }
+
+    public static bool Intersects(PptXfrm a, PptXfrm b) {
+        return a != null && b != null && a.x < (long)b.x + b.cx && b.x < (long)a.x + a.cx &&
+            a.y < (long)b.y + b.cy && b.y < (long)a.y + a.cy;
+    }
+
+    // 从新模板逐个接受位置。任何时刻都要与已接受的对象及尚未迁移的对象保持分离。
+    public static bool Place(Slide page, int index, PptXfrm box, int width, int height) {
+        if (!Inside(box, width, height)) { return false; }
+        for (int i = 0; i < page.shapes.Count; i++) {
+            if (i == index) { continue; }
+            PptXfrm other = page.shapes[i].xfrm;
+            if (other == null || (other.x == 0 && other.y == 0 && other.cx == width && other.cy == height)) { continue; }
+            if (Intersects(box, other)) { return false; }
+        }
+        return true;
+    }
+
+    public static bool Grid(PptTable table) {
+        if (table.xfrm == null) { return false; }
+        long w = 0L; long h = 0L;
+        for (int c = 0; c < table.colWidths.Count; c++) {
+            if (table.colWidths[c] <= 0) { return false; }
+            w += table.colWidths[c];
+        }
+        for (int r = 0; r < table.rows.Count; r++) {
+            if (table.rows[r].heightEmu <= 0) { return false; }
+            h += table.rows[r].heightEmu;
+        }
+        return w == table.xfrm.cx && h == table.xfrm.cy;
+    }
+
+    // 用新值测量拟迁移的格式。更改了的文字采用旧首段字符格式，与迁移逻辑一致。
+    public static bool Text(PptTextBody style, PptTextBody value, int width, int height, bool amount) {
+        if (style == null || value == null || style.paras.Count != value.paras.Count || width <= 0 || height <= 0) { return false; }
+        double used = 0.0;
+        for (int i = 0; i < value.paras.Count; i++) {
+            PptParagraph src = style.paras[i];
+            string text = value.paras[i].PlainText();
+            if (src.runs.Count == 0) { return false; }
+            bool same = src.PlainText() == text;
+            double length = 0.0;
+            double line = 0.0;
+            for (int r = 0; r < (same ? src.runs.Count : 1); r++) {
+                PptRun run = src.runs[r];
+                PptRunFormat fmt = run.runFormat;
+                if (run.isBr || run.isFld || fmt.sz <= 0 || fmt.sz > 40000) { return false; }
+                string part = same ? run.text : text;
+                bool bold = fmt.bold == PptTriState.On;
+                bool italic = fmt.italic == PptTriState.On;
+                double factor = fmt.sz * 127.0 / 192.0;
+                double advance = MeasureTextSplit(part, 192, fmt.fontName, fmt.eastAsia, bold, italic) * factor;
+                if (advance > width && amount) { return false; }
+                length += advance;
+                if (fmt.spc > 0) { length += fmt.spc * 127.0 * part.Length; }
+                string family = part.Length > 0 && (part[0] & 255) >= 128 ? fmt.eastAsia : fmt.fontName;
+                line = Math.Max(line, Canvas.FontHeightStyled(192, family, bold, italic) * factor);
+            }
+            if (amount && length > width) { return false; }
+            used += Math.Max(1.0, Math.Ceiling(length / width)) * line;
+            if (used > height) { return false; }
+        }
+        return true;
+    }
+
+    public static bool Cells(PptTable style, PptTable value, PptTable sizes) {
+        for (int r = 0; r < value.rows.Count; r++) {
+            for (int c = 0; c < value.rows[r].cells.Count; c++) {
+                PptTableCell cell = value.rows[r].cells[c];
+                if (cell.hMerge || cell.vMerge) { continue; }
+                int width = 0;
+                if (cell.gridSpan < 1 || cell.gridSpan > sizes.colWidths.Count - c) { return false; }
+                for (int k = 0; k < cell.gridSpan; k++) { width += sizes.colWidths[c + k]; }
+                bool numeric = c > 0 && r > 0;
+                if (!Text(style.rows[r].cells[c].txBody, cell.txBody, width - cell.marL - cell.marR,
+                    sizes.rows[r].heightEmu - cell.marT - cell.marB, numeric)) { return false; }
+            }
+        }
+        return true;
+    }
+}

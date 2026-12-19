@@ -1,11 +1,11 @@
 using System;
 using System.Collections.Generic;
-using Office;
+using Zan.Office.Core;
 
 namespace Office.UI;
 
 // 剪贴板纯文本 TSV 编解码（W5b，headless）：Ctrl+C 复制选区 / Ctrl+V 粘贴的核心，
-// 无 Gui 依赖（系统剪贴板读写由 Gui 层的 Gui.Backend.Clipboard 承担，M0-6/7 实证
+// 无 Gui 依赖（系统剪贴板读写由 Gui 层的 Zan.Gui.Backend.Clipboard 承担，M0-6/7 实证
 // 纯文本字节级一致；HTML 富格式缺口 = M0-10，本波次只做纯文本）。
 //
 // 复制口径（Office 文本交换惯例）：
@@ -24,37 +24,114 @@ public static class ClipboardOps {
     // 复制/粘贴单次格数上限（65536 = 256 列 × 256 行的量级；超大选区显式拒绝）。
     public const long COPY_CELL_CAP = 65536;
 
+    // Excel 兼容 TSV 字段转义：含制表符/换行/回车/双引号时用双引号包裹并将内部双引号翻倍。
+    public static string EscapeField(string s) {
+        if (s == null || s == "") { return ""; }
+        if (s.IndexOf("\t") >= 0 || s.IndexOf("\n") >= 0
+            || s.IndexOf("\r") >= 0 || s.IndexOf("\"") >= 0) {
+            return "\"" + s.Replace("\"", "\"\"") + "\"";
+        }
+        return s;
+    }
+
     // 选区 → TSV 文本。null = 选区超上限（调用方提示，不产生半截数据）。
+    // 多行选区自动跳过隐藏/筛选行（Office 惯例：复制可见单元格）。
     public static string BuildSelectionTsv(Workbook wb, Sheet sheet, RangeRef sel) {
+        return ClipboardOps.BuildSelectionTsvFiltered(wb, sheet, sel, null);
+    }
+
+    public static string BuildSelectionTsvFiltered(Workbook wb, Sheet sheet, RangeRef sel, SheetFilterState filter) {
         RangeRef r = sel.Normalized();
         if (r.Area() > ClipboardOps.COPY_CELL_CAP) { return null; }
+        bool skipHidden = sheet != null && r.RowCount() > 1;
         StringBuilder sb = new StringBuilder();
+        bool emittedRow = false;
         for (int row = r.minRow; row <= r.maxRow; row = row + 1) {
-            if (row > r.minRow) { sb.Append("\r\n"); }
+            if (skipHidden) {
+                if (filter != null && filter.IsRowHidden(row)) { continue; }
+                Row ro = sheet.GetRow(row);
+                if (ro != null && ro.hidden) { continue; }
+            }
+            if (emittedRow) { sb.Append("\r\n"); }
+            emittedRow = true;
             for (int col = r.minCol; col <= r.maxCol; col = col + 1) {
                 if (col > r.minCol) { sb.Append("\t"); }
-                sb.Append(GridMetrics.CellDisplay(wb, sheet, row, col));
+                sb.Append(ClipboardOps.EscapeField(GridMetrics.CellDisplay(wb, sheet, row, col)));
             }
         }
         return sb.ToString();
     }
 
-    // TSV → 矩阵（行 → 字段）。null 输入 → null；空串 → 0 行矩阵。
+    // TSV → 矩阵（行 → 字段）。兼容 Excel 引号字段（内嵌 \t / \n / \r\n 与 "" 反转义）。
+    // null 输入 → null；空串 → 0 行矩阵。
     public static List<List<string>> ParseMatrix(string tsv) {
         if (tsv == null) { return null; }
         List<List<string>> matrix = new List<List<string>>();
         int n = tsv.Length;
+        if (n == 0) { return matrix; }
         int i = 0;
+        List<string> curRow = new List<string>();
+        StringBuilder field = new StringBuilder();
+        bool inQuotes = false;
+        bool atFieldStart = true;
         while (i < n) {
-            int nl = tsv.IndexOf("\n", i);
-            bool lastRow = nl < 0;
-            string line = lastRow ? tsv.Substring(i) : tsv.Substring(i, nl - i);
-            i = lastRow ? n : nl + 1;
-            if (line.Length > 0 && line[line.Length - 1] == 13) {
-                line = line.Substring(0, line.Length - 1);   // 兼容 "\r\n"
+            int b = tsv[i] & 255;
+            if (inQuotes) {
+                if (b == 34) { // '"'
+                    if (i + 1 < n && (tsv[i + 1] & 255) == 34) {
+                        field.Append("\"");
+                        i = i + 2;
+                    } else {
+                        inQuotes = false;
+                        i = i + 1;
+                    }
+                } else {
+                    int start = i;
+                    while (i < n && (tsv[i] & 255) != 34) { i = i + 1; }
+                    field.Append(tsv.Substring(start, i - start));
+                }
+                continue;
             }
-            if (lastRow && line == "") { break; }            // 尾终结符空行吞掉
-            matrix.Add(ClipboardOps.ParseRow(line));
+            if (atFieldStart && b == 34) {
+                inQuotes = true;
+                atFieldStart = false;
+                i = i + 1;
+                continue;
+            }
+            if (b == 9) { // '\t'
+                curRow.Add(field.ToString());
+                field = new StringBuilder();
+                atFieldStart = true;
+                i = i + 1;
+                continue;
+            }
+            if (b == 13 || b == 10) { // '\r' or '\n'
+                curRow.Add(field.ToString());
+                matrix.Add(curRow);
+                curRow = new List<string>();
+                field = new StringBuilder();
+                atFieldStart = true;
+                if (b == 13 && i + 1 < n && (tsv[i + 1] & 255) == 10) {
+                    i = i + 2;
+                } else {
+                    i = i + 1;
+                }
+                continue;
+            }
+            int chunkStart = i;
+            while (i < n) {
+                int c = tsv[i] & 255;
+                if (c == 9 || c == 13 || c == 10 || (atFieldStart && c == 34)) { break; }
+                atFieldStart = false;
+                i = i + 1;
+            }
+            if (i > chunkStart) {
+                field.Append(tsv.Substring(chunkStart, i - chunkStart));
+            }
+        }
+        if (!atFieldStart || curRow.Count > 0) {
+            curRow.Add(field.ToString());
+            matrix.Add(curRow);
         }
         return matrix;
     }
@@ -72,5 +149,261 @@ public static class ClipboardOps {
         }
         fields.Add(line.Substring(start));
         return fields;
+    }
+}
+
+// RFC 4180 CSV 编解码（headless，零 Gui 依赖）：
+//   - 导出：复用 GridMetrics.CellDisplay（保留日期/货币/百分比等格式呈现），
+//     含逗号/双引号/换行/制表符的字段用双引号包裹，内部引号翻倍（""）；
+//   - 导入：剥离 UTF-8 BOM（EF BB BF），完整支持引号字段内嵌逗号/换行与 "" 反转义。
+public static class CsvOps {
+    public static string EscapeField(string s) {
+        if (s == null || s == "") { return ""; }
+        if (s.IndexOf(",") >= 0 || s.IndexOf("\"") >= 0
+            || s.IndexOf("\n") >= 0 || s.IndexOf("\r") >= 0 || s.IndexOf("\t") >= 0) {
+            return "\"" + s.Replace("\"", "\"\"") + "\"";
+        }
+        return s;
+    }
+
+    public static readonly long MAX_CSV_EXPORT_CELLS = 1000000L;
+
+    public static string BuildSheetCsv(Workbook wb, Sheet sheet) {
+        if (sheet == null || sheet.maxRow < 0 || sheet.maxCol < 0) { return ""; }
+        int effMaxR = 0 - 1;
+        int effMaxC = 0 - 1;
+        List<int> rKeys = sheet.rows.Keys;
+        for (int i = 0; i < rKeys.Count; i = i + 1) {
+            int rk = rKeys[i];
+            Row ro = sheet.GetRow(rk);
+            if (ro == null || ro.cells.Count == 0) { continue; }
+            List<int> cKeys = ro.cells.Keys;
+            for (int j = 0; j < cKeys.Count; j = j + 1) {
+                int ck = cKeys[j];
+                Cell cell = ro.GetCell(ck);
+                if (cell == null || (cell.kind == CellValueKind.Blank && !cell.HasFormula)) { continue; }
+                if (rk > effMaxR) { effMaxR = rk; }
+                if (ck > effMaxC) { effMaxC = ck; }
+            }
+        }
+        if (effMaxR < 0 || effMaxC < 0) { return ""; }
+        long cols = (long)(effMaxC + 1);
+        long rows = (long)(effMaxR + 1);
+        if (cols > 16384L) { cols = 16384L; effMaxC = 16383; }
+        long maxRowsAllowed = CsvOps.MAX_CSV_EXPORT_CELLS / cols;
+        if (maxRowsAllowed < 1L) { maxRowsAllowed = 1L; }
+        if (rows > maxRowsAllowed) { effMaxR = (int)(maxRowsAllowed - 1L); }
+
+        StringBuilder sb = new StringBuilder();
+        for (int r = 0; r <= effMaxR; r = r + 1) {
+            if (r > 0) { sb.Append("\r\n"); }
+            Row ro = sheet.GetRow(r);
+            if (ro == null || ro.cells.Count == 0) {
+                for (int c = 1; c <= effMaxC; c = c + 1) { sb.Append(","); }
+                continue;
+            }
+            for (int c = 0; c <= effMaxC; c = c + 1) {
+                if (c > 0) { sb.Append(","); }
+                string val = GridMetrics.CellDisplay(wb, sheet, r, c);
+                sb.Append(CsvOps.EscapeField(val));
+            }
+        }
+        return sb.ToString();
+    }
+
+    public static List<List<string>> ParseCsv(string raw) {
+        List<List<string>> rows = new List<List<string>>();
+        if (raw == null || raw == "") { return rows; }
+        int i = 0;
+        if (raw.Length >= 3 && (raw[0] & 255) == 0xEF && (raw[1] & 255) == 0xBB && (raw[2] & 255) == 0xBF) {
+            i = 3;
+        }
+        int n = raw.Length;
+        if (i >= n) { return rows; }
+        List<string> curRow = new List<string>();
+        StringBuilder field = new StringBuilder();
+        bool inQuotes = false;
+        bool atFieldStart = true;
+        while (i < n) {
+            int b = raw[i] & 255;
+            if (inQuotes) {
+                if (b == 34) { // '"'
+                    if (i + 1 < n && (raw[i + 1] & 255) == 34) {
+                        field.Append("\"");
+                        i = i + 2;
+                    } else {
+                        inQuotes = false;
+                        i = i + 1;
+                    }
+                } else {
+                    int start = i;
+                    while (i < n && (raw[i] & 255) != 34) { i = i + 1; }
+                    field.Append(raw.Substring(start, i - start));
+                }
+                continue;
+            }
+            if (atFieldStart && b == 34) {
+                inQuotes = true;
+                atFieldStart = false;
+                i = i + 1;
+                continue;
+            }
+            if (b == 44) { // ','
+                curRow.Add(field.ToString());
+                field = new StringBuilder();
+                atFieldStart = true;
+                i = i + 1;
+                continue;
+            }
+            if (b == 13 || b == 10) { // '\r' or '\n'
+                curRow.Add(field.ToString());
+                rows.Add(curRow);
+                curRow = new List<string>();
+                field = new StringBuilder();
+                atFieldStart = true;
+                if (b == 13 && i + 1 < n && (raw[i + 1] & 255) == 10) {
+                    i = i + 2;
+                } else {
+                    i = i + 1;
+                }
+                continue;
+            }
+            int chunkStart = i;
+            while (i < n) {
+                int c = raw[i] & 255;
+                if (c == 44 || c == 13 || c == 10 || (atFieldStart && c == 34)) { break; }
+                atFieldStart = false;
+                i = i + 1;
+            }
+            if (i > chunkStart) {
+                field.Append(raw.Substring(chunkStart, i - chunkStart));
+            }
+        }
+        if (!atFieldStart || curRow.Count > 0) {
+            curRow.Add(field.ToString());
+            rows.Add(curRow);
+        }
+        return rows;
+    }
+
+    // 导出当前活动工作表为制表符分隔 UTF-8 TSV（字段内换行/制表符走引号转义）。
+    public static string BuildSheetTsv(Workbook wb, Sheet sheet) {
+        if (sheet == null || sheet.maxRow < 0 || sheet.maxCol < 0) { return ""; }
+        int effMaxR = 0 - 1;
+        int effMaxC = 0 - 1;
+        List<int> rKeys = sheet.rows.Keys;
+        for (int i = 0; i < rKeys.Count; i = i + 1) {
+            int rk = rKeys[i];
+            Row ro = sheet.GetRow(rk);
+            if (ro == null || ro.cells.Count == 0) { continue; }
+            List<int> cKeys = ro.cells.Keys;
+            for (int j = 0; j < cKeys.Count; j = j + 1) {
+                int ck = cKeys[j];
+                Cell cell = ro.GetCell(ck);
+                if (cell == null || (cell.kind == CellValueKind.Blank && !cell.HasFormula)) { continue; }
+                if (rk > effMaxR) { effMaxR = rk; }
+                if (ck > effMaxC) { effMaxC = ck; }
+            }
+        }
+        if (effMaxR < 0 || effMaxC < 0) { return ""; }
+        long cols = (long)(effMaxC + 1);
+        long rows = (long)(effMaxR + 1);
+        if (cols > 16384L) { cols = 16384L; effMaxC = 16383; }
+        long maxRowsAllowed = CsvOps.MAX_CSV_EXPORT_CELLS / cols;
+        if (maxRowsAllowed < 1L) { maxRowsAllowed = 1L; }
+        if (rows > maxRowsAllowed) { effMaxR = (int)(maxRowsAllowed - 1L); }
+
+        StringBuilder sb = new StringBuilder();
+        for (int r = 0; r <= effMaxR; r = r + 1) {
+            if (r > 0) { sb.Append("\r\n"); }
+            Row ro = sheet.GetRow(r);
+            if (ro == null || ro.cells.Count == 0) {
+                for (int c = 1; c <= effMaxC; c = c + 1) { sb.Append("\t"); }
+                continue;
+            }
+            for (int c = 0; c <= effMaxC; c = c + 1) {
+                if (c > 0) { sb.Append("\t"); }
+                string val = GridMetrics.CellDisplay(wb, sheet, r, c);
+                if (val.IndexOf("\t") >= 0 || val.IndexOf("\"") >= 0 || val.IndexOf("\n") >= 0 || val.IndexOf("\r") >= 0) {
+                    sb.Append("\"" + val.Replace("\"", "\"\"") + "\"");
+                } else {
+                    sb.Append(val);
+                }
+            }
+        }
+        return sb.ToString();
+    }
+
+    // 解析 TSV（剥离 UTF-8 BOM，支持双引号包裹与 "" 转义）。
+    public static List<List<string>> ParseTsv(string raw) {
+        List<List<string>> rows = new List<List<string>>();
+        if (raw == null || raw == "") { return rows; }
+        int i = 0;
+        if (raw.Length >= 3 && (raw[0] & 255) == 0xEF && (raw[1] & 255) == 0xBB && (raw[2] & 255) == 0xBF) {
+            i = 3;
+        }
+        int n = raw.Length;
+        if (i >= n) { return rows; }
+        List<string> curRow = new List<string>();
+        StringBuilder field = new StringBuilder();
+        bool inQuotes = false;
+        bool atFieldStart = true;
+        while (i < n) {
+            int b = raw[i] & 255;
+            if (inQuotes) {
+                if (b == 34) {
+                    if (i + 1 < n && (raw[i + 1] & 255) == 34) {
+                        field.Append("\"");
+                        i = i + 2;
+                    } else {
+                        inQuotes = false;
+                        i = i + 1;
+                    }
+                } else {
+                    int start = i;
+                    while (i < n && (raw[i] & 255) != 34) { i = i + 1; }
+                    field.Append(raw.Substring(start, i - start));
+                }
+                continue;
+            }
+            if (atFieldStart && b == 34) {
+                inQuotes = true;
+                atFieldStart = false;
+                i = i + 1;
+                continue;
+            }
+            if (b == 9) { // '\t'
+                curRow.Add(field.ToString());
+                field = new StringBuilder();
+                atFieldStart = true;
+                i = i + 1;
+                continue;
+            }
+            if (b == 13 || b == 10) {
+                curRow.Add(field.ToString());
+                rows.Add(curRow);
+                curRow = new List<string>();
+                field = new StringBuilder();
+                atFieldStart = true;
+                if (b == 13 && i + 1 < n && (raw[i + 1] & 255) == 10) { i = i + 2; }
+                else { i = i + 1; }
+                continue;
+            }
+            int chunkStart = i;
+            while (i < n) {
+                int c = raw[i] & 255;
+                if (c == 9 || c == 13 || c == 10 || (atFieldStart && c == 34)) { break; }
+                atFieldStart = false;
+                i = i + 1;
+            }
+            if (i > chunkStart) {
+                field.Append(raw.Substring(chunkStart, i - chunkStart));
+            }
+        }
+        if (!atFieldStart || curRow.Count > 0) {
+            curRow.Add(field.ToString());
+            rows.Add(curRow);
+        }
+        return rows;
     }
 }

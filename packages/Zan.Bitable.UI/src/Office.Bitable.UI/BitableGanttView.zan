@@ -1,0 +1,334 @@
+using System;
+using Zan.Office.Core;
+using Zan.Bitable.Core;
+using Office.UI;
+using Zan.Gui;
+using Zan.Gui.Backend;
+
+namespace Office.Bitable.UI;
+
+public class GanttBarHit {
+    public string recordId;
+    public int x;
+    public int y;
+    public int w;
+    public int h;
+    public int startDay;
+    public int endDay;
+}
+
+// 多维表格甘特视图：左侧任务列表 + 右侧时间轴进度条 + 今日红线 + 点击打开详情抽屉。
+public class BitableGanttView {
+    public int scrollX;
+    public int scrollY;
+    public int maxScrollX;
+    public int maxScrollY;
+    public int dayWidthPx;
+    public List<GanttBarHit> barHits;
+    public int zoomInX; public int zoomInY; public int zoomInW; public int zoomInH;
+    public int zoomOutX; public int zoomOutY; public int zoomOutW; public int zoomOutH;
+    // Wave 32B：甘特起止日期缓存（按 BitableQueryResult 引用 + 起止字段，消除滚动/重绘全表日期解析）。
+    weak BitableQueryResult cachedQr;
+    string cachedTableId;
+    string cachedStartId;
+    string cachedEndId;
+    int cachedTodayDay;
+    int[] cachedRecStart;
+    int[] cachedRecEnd;
+    bool[] cachedRecValid;
+    int cachedMinDay;
+    int cachedMaxDay;
+    public CollabUiState collab;
+
+    public BitableGanttView() {
+        this.scrollX = 0;
+        this.scrollY = 0;
+        this.maxScrollX = 0;
+        this.maxScrollY = 0;
+        this.dayWidthPx = 36;
+        this.barHits = new List<GanttBarHit>();
+        this.cachedQr = null;
+        this.cachedTableId = "";
+        this.cachedStartId = "";
+        this.cachedEndId = "";
+        this.cachedTodayDay = 0;
+        this.cachedRecStart = null;
+        this.cachedRecEnd = null;
+        this.cachedRecValid = null;
+        this.cachedMinDay = 0;
+        this.cachedMaxDay = 0;
+        this.collab = null;
+    }
+
+    bool IsFieldHiddenForUser(BitableTable tbl, BitableView view, FieldDef f) {
+        if (f == null || f.hidden) { return true; }
+        if (view != null && view.IsFieldHidden(f.id)) { return true; }
+        if (this.collab != null && tbl != null && this.collab.IsBitableFieldHidden(tbl.id, f.id)) { return true; }
+        return false;
+    }
+
+    public FieldDef ResolveStartDateField(BitableTable tbl, BitableView view) {
+        if (tbl == null) { return null; }
+        if (view != null && view.dateFieldId != "") {
+            FieldDef f = tbl.GetField(view.dateFieldId);
+            if (f != null && f.kind == FieldKind.Date && !this.IsFieldHiddenForUser(tbl, view, f)) { return f; }
+        }
+        for (int i = 0; i < tbl.fields.Count; i = i + 1) {
+            if (tbl.fields[i].kind == FieldKind.Date && !this.IsFieldHiddenForUser(tbl, view, tbl.fields[i])) { return tbl.fields[i]; }
+        }
+        return null;
+    }
+
+    public FieldDef ResolveEndDateField(BitableTable tbl, BitableView view, FieldDef startF) {
+        if (tbl == null) { return null; }
+        if (view != null && view.endDateFieldId != "") {
+            FieldDef f = tbl.GetField(view.endDateFieldId);
+            if (f != null && f.kind == FieldKind.Date && !this.IsFieldHiddenForUser(tbl, view, f)) { return f; }
+        }
+        for (int i = 0; i < tbl.fields.Count; i = i + 1) {
+            if (tbl.fields[i].kind == FieldKind.Date && !this.IsFieldHiddenForUser(tbl, view, tbl.fields[i])
+                && (startF == null || tbl.fields[i].id != startF.id)) {
+                return tbl.fields[i];
+            }
+        }
+        return null;
+    }
+
+    public void Zoom(int delta) {
+        this.dayWidthPx = this.dayWidthPx + delta;
+        if (this.dayWidthPx < 20) { this.dayWidthPx = 20; }
+        if (this.dayWidthPx > 72) { this.dayWidthPx = 72; }
+    }
+
+    public void Paint(App app, BitableTable tbl, BitableView view, BitableQueryResult qr, int x, int y, int w, int h) {
+        Canvas c = app.canvas;
+        Theme t = app.theme;
+        bool dark = UiTheme.IsDark(t.bgPrimary);
+        int accent = UiTheme.AccentInkOf(UiTheme.AppBitable, dark);
+        int font = app.Scale(13);
+        int fSm = app.Scale(11);
+        if (font < 10) { font = 10; }
+        if (fSm < 9) { fSm = 9; }
+
+        this.barHits.Clear();
+        c.FillRect(x, y, w, h, t.bgPrimary);
+        if (tbl == null || qr == null) { return; }
+
+        FieldDef startF = this.ResolveStartDateField(tbl, view);
+        FieldDef endF = this.ResolveEndDateField(tbl, view, startF);
+        int hdrH = app.Scale(42);
+        int leftW = app.Scale(220);
+        if (leftW > w / 2) { leftW = w / 2; }
+        int rowH = app.Scale(36);
+        int dayW = app.Scale(this.dayWidthPx);
+        if (dayW < 18) { dayW = 18; }
+
+        // 顶部栏
+        c.FillRect(x, y, w, hdrH, t.bgSecondary);
+        c.DrawLine(x, y + hdrH - 1, x + w, y + hdrH - 1, t.divider, 1);
+        c.DrawText(x + app.Scale(12), Canvas.CenterTextY(y, hdrH, font), "任务甘特时间轴", t.textPrimary, font);
+
+        int btnH = app.Scale(24);
+        int btnY = y + (hdrH - btnH) / 2;
+        this.zoomOutX = x + leftW - app.Scale(64); this.zoomOutY = btnY; this.zoomOutW = app.Scale(26); this.zoomOutH = btnH;
+        this.zoomInX = x + leftW - app.Scale(34); this.zoomInY = btnY; this.zoomInW = app.Scale(26); this.zoomInH = btnH;
+        c.SurfaceRoundRect(this.zoomOutX, btnY, this.zoomOutW, btnH, app.Scale(4), t.bgPrimary, t.borderSecondary, 1);
+        c.DrawGlyphIn("minus", this.zoomOutX, btnY, this.zoomOutW, btnH, app.Scale(12), t.textPrimary);
+        c.SurfaceRoundRect(this.zoomInX, btnY, this.zoomInW, btnH, app.Scale(4), t.bgPrimary, t.borderSecondary, 1);
+        c.DrawGlyphIn("plus", this.zoomInX, btnY, this.zoomInW, btnH, app.Scale(12), t.textPrimary);
+
+        if (startF == null) {
+            c.DrawTextCentered(x, y + hdrH, w, h - hdrH, "当前数据表没有日期字段，请先添加「日期」列以启用甘特视图", t.textSecondary, font);
+            return;
+        }
+
+        // 计算所有记录的起止 civil day 范围（按 queryResult + 起止日期字段缓存）
+        DateTime now = DateTime.LocalNow();
+        int todayDay = DateTime.DaysFromCivil(now.Year(), now.Month(), now.Day());
+        int recCount = qr.recordIndices.Count;
+        string endId = endF != null ? endF.id : "";
+        if (this.cachedQr != qr || this.cachedTableId != tbl.id
+            || this.cachedStartId != startF.id || this.cachedEndId != endId
+            || this.cachedTodayDay != todayDay
+            || this.cachedRecStart == null || this.cachedRecStart.Length != recCount) {
+            int mMin = todayDay - 3;
+            int mMax = todayDay + 14;
+            bool hasAny = false;
+            int[] rs = new int[recCount];
+            int[] re = new int[recCount];
+            bool[] rv = new bool[recCount];
+            for (int i = 0; i < recCount; i = i + 1) {
+                BitableRecord rec = tbl.records[qr.recordIndices[i]];
+                int sy = 0; int sm = 0; int sd = 0;
+                CellData scd = rec.GetCell(startF.id);
+                if (scd != null && BitableUtil.TryParseYmd(scd.DisplayText(startF), out sy, out sm, out sd)) {
+                    int sDay = DateTime.DaysFromCivil(sy, sm, sd);
+                    int eDay = sDay;
+                    if (endF != null) {
+                        int ey = 0; int em = 0; int ed = 0;
+                        CellData ecd = rec.GetCell(endF.id);
+                        if (ecd != null && BitableUtil.TryParseYmd(ecd.DisplayText(endF), out ey, out em, out ed)) {
+                            eDay = DateTime.DaysFromCivil(ey, em, ed);
+                        }
+                    } else {
+                        // 仅单个截止日期字段时，默认按 3 天周期绘制条形
+                        sDay = eDay - 2;
+                    }
+                    if (eDay < sDay) { eDay = sDay; }
+                    rs[i] = sDay;
+                    re[i] = eDay;
+                    rv[i] = true;
+                    if (!hasAny || sDay - 2 < mMin) { mMin = sDay - 2; }
+                    if (!hasAny || eDay + 5 > mMax) { mMax = eDay + 5; }
+                    hasAny = true;
+                }
+            }
+            this.cachedQr = qr;
+            this.cachedTableId = tbl.id;
+            this.cachedStartId = startF.id;
+            this.cachedEndId = endId;
+            this.cachedTodayDay = todayDay;
+            this.cachedRecStart = rs;
+            this.cachedRecEnd = re;
+            this.cachedRecValid = rv;
+            this.cachedMinDay = mMin;
+            this.cachedMaxDay = mMax;
+        }
+        int minDay = this.cachedMinDay;
+        int maxDay = this.cachedMaxDay;
+        int[] recStart = this.cachedRecStart;
+        int[] recEnd = this.cachedRecEnd;
+        bool[] recValid = this.cachedRecValid;
+
+        int totalDays = maxDay - minDay + 1;
+        if (totalDays < 14) { totalDays = 14; }
+        if (totalDays > 1825) { totalDays = 1825; }
+        int rightW = w - leftW;
+        int totalTimelineW = totalDays * dayW;
+        this.maxScrollX = totalTimelineW - rightW;
+        if (this.maxScrollX < 0) { this.maxScrollX = 0; }
+        if (this.scrollX < 0) { this.scrollX = 0; }
+        if (this.scrollX > this.maxScrollX) { this.scrollX = this.maxScrollX; }
+        int visStartDay = dayW > 0 ? (this.scrollX / dayW) : 0;
+        if (visStartDay < 0) { visStartDay = 0; }
+        int visEndDay = dayW > 0 ? ((this.scrollX + rightW) / dayW + 1) : totalDays;
+        if (visEndDay > totalDays) { visEndDay = totalDays; }
+
+        int bodyTop = y + hdrH;
+        int bodyH = h - hdrH;
+        int totalBodyH = recCount * rowH + app.Scale(20);
+        this.maxScrollY = totalBodyH - bodyH;
+        if (this.maxScrollY < 0) { this.maxScrollY = 0; }
+        if (this.scrollY < 0) { this.scrollY = 0; }
+        if (this.scrollY > this.maxScrollY) { this.scrollY = this.maxScrollY; }
+
+        // 右侧日期刻度表头（仅遍历可视日期窗，O(1) 常数帧耗）
+        c.PushClip(x + leftW, y, rightW, hdrH);
+        for (int d = visStartDay; d < visEndDay; d = d + 1) {
+            int dx = x + leftW + d * dayW - this.scrollX;
+            if (dx + dayW < x + leftW || dx > x + w) { continue; }
+            int cDay = minDay + d;
+            int dy = 0; int dm = 0; int dd = 0;
+            DateTime.CivilFromDays(cDay, out dy, out dm, out dd);
+            bool isToday = cDay == todayDay;
+            if (isToday) {
+                c.FillRect(dx, y, dayW, hdrH - 1, UiTheme.AccentTintOf(UiTheme.AppBitable, dark));
+            }
+            c.DrawLine(dx, y, dx, y + hdrH, t.divider, 1);
+            string lbl = (dd == 1 || d == 0) ? (dm.ToString() + "/" + dd.ToString()) : dd.ToString();
+            c.DrawTextCentered(dx, y, dayW, hdrH, lbl, isToday ? accent : t.textSecondary, fSm);
+        }
+        c.PopClip();
+        c.DrawLine(x + leftW, y, x + leftW, y + h, t.borderSecondary, 1);
+
+        // 查找单选色源与可见标题字段（跳过隐藏/受限字段）
+        FieldDef colorField = null;
+        FieldDef titleField = null;
+        for (int fi = 0; fi < tbl.fields.Count; fi = fi + 1) {
+            FieldDef ff = tbl.fields[fi];
+            if (this.IsFieldHiddenForUser(tbl, view, ff)) { continue; }
+            if (titleField == null) { titleField = ff; }
+            if (colorField == null && ff.kind == FieldKind.SingleSelect) { colorField = ff; }
+        }
+
+        // 绘制主体网格与甘特条
+        c.PushClip(x, bodyTop, w, bodyH);
+        // 先画时间轴竖向网格线与周末底色（仅可视日期窗）
+        c.PushClip(x + leftW, bodyTop, rightW, bodyH);
+        for (int d = visStartDay; d < visEndDay; d = d + 1) {
+            int dx = x + leftW + d * dayW - this.scrollX;
+            if (dx + dayW < x + leftW || dx > x + w) { continue; }
+            int cDay = minDay + d;
+            int dy = 0; int dm = 0; int dd = 0;
+            DateTime.CivilFromDays(cDay, out dy, out dm, out dd);
+            int dow = DateTime.FromDate(dy, dm, dd).DayOfWeek();
+            if (dow == 0 || dow == 6) {
+                c.FillRect(dx, bodyTop, dayW, bodyH, UiTheme.WithAlpha(t.bgSecondary, 140));
+            }
+            c.DrawLine(dx, bodyTop, dx, bodyTop + bodyH, t.divider, 1);
+        }
+        c.PopClip();
+
+        // 逐行绘制任务与甘特条（按 scrollY 直接跳到首个可见行，避免大表 O(N) 空扫）
+        int startIdx = (this.scrollY > 0 && rowH > 0) ? (this.scrollY / rowH) : 0;
+        if (startIdx > 0) { startIdx = startIdx - 1; }
+        for (int i = startIdx; i < recCount; i = i + 1) {
+            int ry = bodyTop + i * rowH - this.scrollY;
+            if (ry + rowH < bodyTop) { continue; }
+            if (ry >= bodyTop + bodyH) { break; }
+            BitableRecord rec = tbl.records[qr.recordIndices[i]];
+            c.DrawLine(x, ry + rowH - 1, x + w, ry + rowH - 1, t.divider, 1);
+
+            // 左侧任务名称
+            string title = rec.id;
+            if (titleField != null) {
+                CellData td = rec.GetCell(titleField.id);
+                if (td != null && td.hasValue && td.DisplayText(titleField) != "") {
+                    title = td.DisplayText(titleField);
+                }
+            }
+            c.PushClip(x + app.Scale(10), ry, leftW - app.Scale(18), rowH);
+            c.DrawText(x + app.Scale(10), Canvas.CenterTextY(ry, rowH, font),
+                UiText.Ellipsize(title, leftW - app.Scale(20), font), t.textPrimary, font);
+            c.PopClip();
+
+            // 右侧甘特条
+            if (recValid[i]) {
+                int barCol = accent;
+                if (colorField != null) {
+                    CellData ccd = rec.GetCell(colorField.id);
+                    if (ccd != null && ccd.hasValue) {
+                        SelectOption opt = colorField.FindOption(ccd.DisplayText(colorField));
+                        if (opt != null) { barCol = opt.color.value; }
+                    }
+                }
+                int bx = x + leftW + (recStart[i] - minDay) * dayW - this.scrollX + app.Scale(2);
+                int spanDays = recEnd[i] - recStart[i] + 1;
+                int bw = spanDays * dayW - app.Scale(4);
+                if (bw < app.Scale(18)) { bw = app.Scale(18); }
+                int bh = app.Scale(22);
+                int by = ry + (rowH - bh) / 2;
+
+                c.PushClip(x + leftW, bodyTop, rightW, bodyH);
+                c.FillRoundRect(bx, by, bw, bh, app.Scale(5), barCol);
+                string barTxt = UiText.Ellipsize(title + " (" + spanDays.ToString() + "天)", bw - app.Scale(10), fSm);
+                c.DrawText(bx + app.Scale(6), Canvas.CenterTextY(by, bh, fSm), barTxt, 0xFFFFFFFF, fSm);
+                c.PopClip();
+
+                GanttBarHit hit = new GanttBarHit();
+                hit.recordId = rec.id;
+                hit.x = bx; hit.y = by; hit.w = bw; hit.h = bh;
+                hit.startDay = recStart[i];
+                hit.endDay = recEnd[i];
+                this.barHits.Add(hit);
+            }
+        }
+
+        // 今日红线
+        int todayX = x + leftW + (todayDay - minDay) * dayW + dayW / 2 - this.scrollX;
+        if (todayX >= x + leftW && todayX < x + w) {
+            c.DrawLine(todayX, bodyTop, todayX, bodyTop + bodyH, 0xFFEF4444, 2);
+        }
+        c.PopClip();
+    }
+}

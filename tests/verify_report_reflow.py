@@ -1,0 +1,284 @@
+"""Check report reflow and nine-row nested merges in Zan Office and optionally Word and PowerPoint."""
+from pathlib import Path
+import runpy
+from shutil import copyfile
+from xml.etree import ElementTree as ET
+from zipfile import ZipFile
+
+import pymupdf
+
+TESTS = Path(__file__).resolve().parent
+refresh = runpy.run_path(str(TESTS / 'verify_report_refresh.py'))
+checks = refresh['checks']
+report = checks['report']
+GATES = refresh['GATES']
+W = '{http://schemas.openxmlformats.org/wordprocessingml/2006/main}'
+
+
+def compact(node):
+    return ''.join(''.join(node.itertext()).split())
+
+
+def fills(page, color):
+    rgb = tuple(bytes.fromhex(color))
+    return [d['rect'] for d in page.get_drawings() if d.get('fill') and
+            tuple(round(c * 255) for c in d['fill']) == rgb]
+
+
+def check_tables(path, pages):
+    refresh['check_pdf'](path, pages)
+    with pymupdf.open(path) as doc:
+        if path.stem.endswith('flat'):
+            count = 0
+            for i in range(3, len(doc)):
+                page = doc[i]
+                boxes = [b for b in fills(page, 'F7D59B') if b.height > 70]
+                for box in boxes:
+                    assert abs(box.height - 80) < 1
+                    amounts = [w[4] for w in page.get_text('words') if w[0] > box.x1 and
+                               box.y0 < w[1] < w[3] < box.y1]
+                    n = 1 + 3 * count
+                    assert amounts == [f'{n}.00', f'{n+200}.00'], (path, i, box, amounts)
+                    count += 1
+            assert count == 13
+        else:
+            for i, header, label in [(2, '793558', 'F8E5CC'), (3, '153759', 'E3E5FF')]:
+                head = max(fills(doc[i], header), key=lambda r: r.width)
+                band = max(fills(doc[i], label), key=lambda r: r.width)
+                assert head.width > 150 and band.width > 470 and abs(head.y1 - band.y0) < 1
+    print('PASS', path.name, 'rendered fills and row placement')
+
+
+def rebuilt(path):
+    with ZipFile(path) as archive:
+        report['check_parts'](archive)
+        root = ET.fromstring(archive.read('word/document.xml'))
+    tables = root.findall('.//{*}tbl')[1:]
+    assert all(t.find('{*}tblPr/{*}tblCellMar/{*}right').get(W+'w') == '260' for t in tables)
+    rows = [row for table in tables for row in table.findall('{*}tr')[1:]
+            if len(row.findall('{*}tc')) == 3 and compact(row.find('{*}tc')) in ('华东', '华南')]
+    assert len(rows) == 38
+    for i, row in enumerate(rows, 1):
+        assert [compact(c) for c in row.findall('{*}tc')][1:] == [f'{i}.00', f'{200+i}.00']
+        assert (b'FFC5A1' in ET.tostring(row)) == (i == 1)
+        override = row.findall('{*}tc')[1].find('{*}tcPr/{*}tcMar/{*}right')
+        assert (override.get(W+'w') if override is not None else None) == ('420' if i == 1 else None)
+    return [compact(t) for t in tables]
+
+
+def check_rebuilt(path, pages):
+    refresh['check_pdf'](path, pages)
+    with pymupdf.open(path) as doc:
+        highlights = [(page.number, box) for page in doc for box in fills(page, 'FFC5A1') if box.height > 25]
+        (index, box), = highlights
+        assert index == 1 and doc[index].get_text('text', clip=box).strip() == '1.00', (path, index, box)
+        amounts = {w[4]: box.x1-w[2] for w in doc[index].get_text('words') if w[4] in ('1.00', '2.00')}
+        assert abs(amounts['1.00']-21) < .2 and abs(amounts['2.00']-13) < .2, (path, amounts)
+        print('PASS', path.name, '21 pt override and 13 pt inherited right margin')
+        print('PASS', path.name, 'recreated row moved back with original style and refreshed amount')
+
+
+def check_narrow(path, pages):
+    refresh['check_pdf'](path, pages)
+    with pymupdf.open(path) as doc:
+        highlights = [(page.number, box) for page in doc for box in fills(page, 'F7D59B') if box.height > 45]
+        (index, box), = highlights
+        assert doc[index].get_text('text', clip=box).strip() == '18.00', (path, index, box)
+        assert abs(box.height - 58.85) < .5, (path, box)
+        print('PASS', path.name, 'highlight on amount 18.00 after reflow, height', round(box.height, 2), 'pt')
+
+
+def narrow(path):
+    with ZipFile(path) as archive:
+        report['check_parts'](archive)
+        root = ET.fromstring(archive.read('word/document.xml'))
+    tables = root.findall('.//{*}tbl')[1:]
+    assert len(tables) >= 3
+    i = 0
+    for table in tables:
+        assert table.find('{*}tblGrid/{*}gridCol').get(W+'w') == '480'
+        for row in table.findall('{*}tr')[1:]:
+            cells = [compact(c) for c in row.findall('{*}tc')]
+            if len(cells) == 1 or cells[0].endswith('小计'):
+                continue
+            i += 1
+            assert cells == ['华东' if i <= 34 else '华南', f'{i}.00', f'{200+i}.00'], cells
+            assert (b'F7D59B' in ET.tostring(row)) == (i == 18)
+    assert i == 38
+    print('PASS', path.name, 'manual widths across', len(tables), 'detail pages, 38 amounts and highlighted row')
+    return [compact(t) for t in tables]
+
+
+def flat(path):
+    with ZipFile(path) as archive, ZipFile(GATES / 'report-flat-again.docx') as again:
+        report['check_parts'](archive)
+        for part in ('word/document.xml', 'word/comments.xml'):
+            assert archive.read(part) == again.read(part), part
+        root = ET.fromstring(archive.read('word/document.xml'))
+        comments = ET.fromstring(archive.read('word/comments.xml'))
+    assert [(c.get(W+'id'), c.get(W+'author'), compact(c)) for c in comments] == [
+        ('5', 'QA', '复核标题'), ('7', 'QA', '核对明细')]
+    anchors = [(c.get(W+'id'), i, compact(p)) for i, p in enumerate(root.findall('{*}body/{*}p'))
+               for c in p.findall('.//{*}commentReference')]
+    assert anchors == [('5', 1, '区域销售·分类报表'), ('7', 5, '明细记录1/4')], anchors
+    tables = root.findall('.//{*}tbl')
+    assert len(tables) == 6
+    rows = [row for table in tables[2:] for row in table.findall('{*}tr')[1:]]
+    assert len(rows) == 38
+    for i, row in enumerate(rows, 1):
+        assert [compact(c) for c in row.findall('{*}tc')] == ['华东' if i <= 34 else '华南', f'{i}.00', f'{200+i}.00']
+        assert (b'F7D59B' in ET.tostring(row)) == (i % 3 == 1)
+        if i % 3 == 1:
+            assert row.find('.//{*}trHeight').get(W+'val') == '1450'
+    assert compact(tables[0]).endswith('华东595.007,395.00')
+    assert compact(tables[1]).endswith('华南146.00946.00合计741.008,341.00')
+    print('PASS two identical refreshes, two relocated comment anchors, 13 manual heights and fills')
+    return [compact(t) for t in tables]
+
+
+def variants(path):
+    pages = refresh['detail_pages'](path)
+    tables = ET.fromstring(refresh['document'](path)).findall('.//{*}tbl')
+    for i, colors in [(2, ['793558', 'F8E5CC']), (3, ['153759', 'E3E5FF'])]:
+        assert [r.find('{*}tc/{*}tcPr/{*}shd').get(W+'fill') for r in tables[i].findall('{*}tr')[:2]] == colors
+    print('PASS independent header and continuation colors')
+    return pages
+
+
+def slides(path):
+    pages = []
+    with ZipFile(path) as z:
+        report['check_parts'](z)
+        size = ET.fromstring(z.read('ppt/presentation.xml')).find('{*}sldSz')
+        width, height = int(size.get('cx')), int(size.get('cy'))
+        for i in range(1, 11):
+            tree = ET.fromstring(z.read(f'ppt/slides/slide{i}.xml')).find('.//{*}spTree')
+            boxes = []
+            for shape in tree:
+                if shape.tag.endswith('}nvGrpSpPr') or shape.tag.endswith('}grpSpPr'):
+                    continue
+                frame = shape.find('.//{*}xfrm')
+                origin, extent = frame.find('{*}off'), frame.find('{*}ext')
+                x, y = int(origin.get('x')), int(origin.get('y'))
+                w, h = int(extent.get('cx')), int(extent.get('cy'))
+                assert 0 <= x < x+w <= width and 0 <= y < y+h <= height, (i, x, y, w, h)
+                if (x, y, w, h) == (0, 0, width, height):
+                    continue
+                for left, top, right, bottom in boxes:
+                    assert x+w <= left or y+h <= top or right <= x or bottom <= y, (i, boxes, x, y, w, h)
+                boxes.append((x, y, x+w, y+h))
+                table = shape.find('.//{*}tbl')
+                if table is not None:
+                    assert sum(int(c.get('w')) for c in table.findall('{*}tblGrid/{*}gridCol')) == w
+                    assert sum(int(r.get('h')) for r in table.findall('{*}tr')) == h
+                    if i == 3:
+                        assert b'F7D59B' in ET.tostring(table)
+                    if i == 4:
+                        assert x == 840000
+            pages.append(compact(tree))
+    assert len(pages) == 10 and '合计741.008,341.00' in pages[2]
+    print('PASS all slide boxes, table dimensions, retained color and valid manual position')
+    return pages
+
+
+def check_slides(path, pages):
+    with pymupdf.open(path) as pdf:
+        assert len(pdf) == len(pages)
+        for i, page in enumerate(pdf):
+            text = ''.join(page.get_text().split())
+            if i == 1:
+                assert all(label in text for label in ['净销售额合计741.00', '595.00', '146.00', '1/9']), text
+                continue
+            if i == 2:
+                assert any(b.width > 270 and b.height > 45 for b in fills(page, 'F7D59B'))
+            assert text == pages[i], (path, i, text, pages[i])
+            words = page.get_text('words')
+            for j, word in enumerate(words):
+                assert page.rect.contains(pymupdf.Rect(word[:4])), (path, i, word)
+                for other in words[j+1:]:
+                    if word[5:7] == other[5:7]:
+                        continue
+                    assert (word[2] <= other[0]+0.5 or other[2] <= word[0]+0.5 or
+                            word[3] <= other[1]+0.5 or other[3] <= word[1]+0.5), (path, i, word, other)
+    print('PASS', path.name, '10 slides, chart labels, summary and details, no title/table text overlap')
+
+
+def merge(path):
+    nested_checks = runpy.run_path(str(TESTS / 'verify_word_nested.py'))
+    p = nested_checks['paragraph']
+    rows = []
+    for i in range(9):
+        label = p('REGION') + p('NORTH') if not i else p('')
+        kind = 'restart' if i == 0 else 'continue'
+        rows.append('<w:tr><w:trPr><w:cantSplit/><w:trHeight w:val="4300" w:hRule="atLeast"/></w:trPr>'
+                    '<w:tc><w:tcPr><w:tcW w:w="3200" w:type="dxa"/>'
+                    f'<w:vMerge w:val="{kind}"/><w:shd w:fill="D7E9ED"/></w:tcPr>{label}</w:tc>'
+                    '<w:tc><w:tcPr><w:tcW w:w="3200" w:type="dxa"/></w:tcPr>' + p(f'LINE{i}') + '</w:tc></w:tr>')
+    nested = ('<w:tbl><w:tblPr><w:tblW w:w="6400" w:type="dxa"/></w:tblPr><w:tblGrid>'
+              '<w:gridCol w:w="3200"/><w:gridCol w:w="3200"/></w:tblGrid>' + ''.join(rows) + '</w:tbl>')
+    outer = ('<w:tbl><w:tblPr><w:tblW w:w="7500" w:type="dxa"/></w:tblPr>'
+             '<w:tblGrid><w:gridCol w:w="7500"/></w:tblGrid><w:tr><w:tc><w:tcPr><w:tcW w:w="7500" w:type="dxa"/>'
+             '</w:tcPr>' + nested + p('AFTER') + '</w:tc></w:tr></w:tbl>')
+    nested_checks['write_document'](path, outer)
+
+
+def check_merge(path):
+    result = {}
+    with pymupdf.open(path) as pdf:
+        assert len(pdf) == 3, (path, len(pdf))
+        for i, page in enumerate(pdf):
+            # The source package contains footer1.xml, but no section references it.
+            assert '页' not in page.get_text(), (path, i, 'unreferenced footer rendered')
+            shades = [b for b in fills(page, 'D7E9ED') if b.width > 150 and b.height > 200]
+            assert all(any(b.y0 <= y <= b.y1 for b in shades) for y in range(63, 708, 5))
+            assert max(b.y1 for b in shades) < 709
+            words = [w for w in page.get_text('words') if w[4].isascii() and w[4][0].isalpha()]
+            expected = (['REGION', 'NORTH'] if not i else []) + [f'LINE{k}' for k in range(3*i, 3*i+3)]
+            if i == 2:
+                expected += ['AFTER', 'END']
+            assert [w[4] for w in words] == expected, (path, i, words)
+            for word in words:
+                result[word[4]] = word[1]
+                assert 60 < word[1] < word[3] < page.rect.height - 60
+            assert all(result[f'LINE{k}'] + 200 < result[f'LINE{k+1}'] for k in range(3*i, 3*i+2))
+            if i == 0:
+                assert result['REGION'] < result['NORTH'] < result['LINE1']
+                assert abs(result['REGION'] - result['LINE0']) < 1
+            if i == 2:
+                assert result['LINE8'] + 200 < result['AFTER'] < result['END']
+    print('PASS', path.name, 'nine-row nested merge, one label, all rows on three pages and both trailing paragraphs')
+    return result
+
+
+def verify(args):
+    args.output.mkdir(parents=True)
+    for name, inspect, compare in [('rebuilt-flat.docx', rebuilt, check_rebuilt),
+                                   ('rebuilt-groups.docx', rebuilt, check_rebuilt),
+                                   ('narrow-flat.docx', narrow, check_narrow),
+                                   ('narrow-groups.docx', narrow, check_narrow),
+                                   ('flat.docx', flat, check_tables),
+                                   ('variants.docx', variants, check_tables),
+                                   ('repaired.pptx', slides, check_slides), ('merge.docx', merge, None)]:
+        path = args.output / name
+        if inspect != merge:
+            copyfile(GATES / ('report-' + name), path)
+        expected = inspect(path)
+        positions = []
+        pdf = report['export'](args.exe, path)
+        for native in [False, True] if args.office else [False]:
+            if native:
+                pdf = args.output / ('office-' + path.stem + '.pdf')
+                checks['native'](path, pdf)
+            if compare:
+                compare(pdf, expected)
+            else:
+                positions.append(check_merge(pdf))
+        if len(positions) == 2:
+            delta = max(abs(y - positions[1][label]) for label, y in positions[0].items())
+            assert delta < 2, (delta, positions)
+            print(f'PASS all 13 merge text positions within {delta:.3f} pt of Word')
+
+
+if __name__ == '__main__':
+    parse = runpy.run_path(str(TESTS / 'verify_word_layout.py'))['desktop_args']
+    verify(parse(__file__, __doc__, office=True))

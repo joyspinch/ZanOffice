@@ -1,7 +1,8 @@
 using System;
-using Office;
-using Office.Commands;
-using Office.Pdf;
+using System.Collections.Generic;
+using Zan.Office.Core;
+using Zan.Office.Core.Commands;
+using Zan.Office.Pdf;
 
 namespace Office.UI;
 
@@ -20,13 +21,16 @@ namespace Office.UI;
 // status= 状态栏反馈（""= 不改文案）；clipboardOut 非空 = 请宿主写入系统
 // 剪贴板（headless 探针直接断言该字段）；overlay = 请求打开的浮层
 // （0 无 / 1 查找 / 2 替换 / 3 单元格格式 / 4 文件选择器-打开 / 5 文件选择器-保存
-// / 6 缩放 / 7 行高 / 8 列宽——W12c / 13 导出PDF）；rebindNew = 壳层需换挂新文档；
+// / 6 缩放 / 7 行高 / 8 列宽——W12c / 9 排序 / 10 筛选 / 13 导出PDF
+// / 14 条件格式 / 15 数据验证 / 16 插入图表 / 17 重命名工作表 / 18 导出CSV
+// / 19 函数向导 / 20 编辑图表）；rebindNew = 壳层需换挂新文档；
 // exit = 退出应用；changed = 文档或选区已变（宿主同步公式栏与滚动范围）。
 public class CmdResult {
     public bool handled;
     public bool ok;
     public string status;
     public string clipboardOut;
+    public string clipboardHtmlOut;
     public int overlay;
     public bool rebindNew;
     public bool exit;
@@ -38,11 +42,45 @@ public class CmdResult {
         r.ok = ok;
         r.status = status == null ? "" : status;
         r.clipboardOut = null;
+        r.clipboardHtmlOut = null;
         r.overlay = 0;
         r.rebindNew = false;
         r.exit = false;
         r.changed = false;
         return r;
+    }
+}
+
+public class FreezePanesCommand : DocumentCommand {
+    int newFreezeRows;
+    int newFreezeCols;
+    int oldFreezeRows;
+    int oldFreezeCols;
+
+    public FreezePanesCommand(int sheetId, int freezeRows, int freezeCols, string label)
+        : base(label, sheetId) {
+        this.newFreezeRows = freezeRows;
+        this.newFreezeCols = freezeCols;
+        this.oldFreezeRows = 0;
+        this.oldFreezeCols = 0;
+    }
+
+    public override bool Execute(Workbook doc) {
+        Sheet s = doc.GetSheet(this.sheetId);
+        if (s == null) { return this.FailWith("sheet not found"); }
+        this.oldFreezeRows = s.freezeRows;
+        this.oldFreezeCols = s.freezeCols;
+        s.freezeRows = this.newFreezeRows < 0 ? 0 : this.newFreezeRows;
+        s.freezeCols = this.newFreezeCols < 0 ? 0 : this.newFreezeCols;
+        this.succeeded = true;
+        return true;
+    }
+
+    public override void Undo(Workbook doc) {
+        Sheet s = doc.GetSheet(this.sheetId);
+        if (s == null) { return; }
+        s.freezeRows = this.oldFreezeRows;
+        s.freezeCols = this.oldFreezeCols;
     }
 }
 
@@ -53,50 +91,134 @@ public class ShellCommandCenter {
     public int quickFill;
     // 菜单模型引用（禁用占位反馈取项标签用；可空——空则给通用文案）。
     public MenuBarModel menus;
+    // 标签右键菜单的目标工作表 id（<0 时回退当前活动表）。
+    public int contextSheetId;
 
     public ShellCommandCenter(EditorDoc d, GridModel m) {
         this.doc = d;
         this.model = m;
         this.quickFill = 0xFFFFFF00;   // 黄（FormatPanel palette[0] 同源）
         this.menus = null;
+        this.contextSheetId = 0 - 1;
     }
 
     // ---- 中央分发：菜单/工具栏/右键/快捷键共用 ----
 
     public CmdResult Run(string id, string pasteTsv) {
+        return this.RunWithHtml(id, pasteTsv, "");
+    }
+
+    public CmdResult RunWithHtml(string id, string pasteTsv, string pasteHtml) {
         if (id == null) { return CmdResult.Of(false, ""); }
         if (id == ShellCmd.FileNew) { return this.NewDocument(); }
         if (id == ShellCmd.FileOpen) { return this.OpenDocument(); }
         if (id == ShellCmd.FileSave) { return this.Save(); }
         if (id == ShellCmd.FileSaveAs) { return this.SaveAs(); }
+        if (id == ShellCmd.FilePrint) { return this.PrintDocument(); }
         if (id == ShellCmd.FileExportPdf) { return this.ExportPdf(); }
+        if (id == ShellCmd.FileExportCsv) { return this.ExportCsv(); }
         if (id == ShellCmd.FileExit) { return this.ExitApp(); }
         if (id == ShellCmd.EditUndo) { return this.Undo(); }
         if (id == ShellCmd.EditRedo) { return this.Redo(); }
         if (id == ShellCmd.EditCut) { return this.Cut(); }
         if (id == ShellCmd.EditCopy) { return this.Copy(); }
-        if (id == ShellCmd.EditPaste) { return this.Paste(pasteTsv); }
+        if (id == ShellCmd.EditPaste) { return this.PasteWithHtml(pasteTsv, pasteHtml); }
         if (id == ShellCmd.EditFindReplace) { return this.FindReplace(false); }
         if (id == ShellCmd.ViewFreezeRow) { return this.FreezeRows(); }
         if (id == ShellCmd.ViewFreezeCol) { return this.FreezeCols(); }
+        if (id == ShellCmd.ViewFreezeAt) { return this.FreezeAtActive(); }
         if (id == ShellCmd.ViewZoom) { return this.ZoomDialog(); }
         if (id == ShellCmd.ViewZoomIn) { return this.ZoomStep(1); }
         if (id == ShellCmd.ViewZoomOut) { return this.ZoomStep(0 - 1); }
         if (id == ShellCmd.ViewZoom100) { return this.ZoomTo(100); }
+        if (id == ShellCmd.ViewGridlines) { return this.ToggleGridlines(); }
         if (id == ShellCmd.InsertRow) { return this.InsertRow(); }
         if (id == ShellCmd.InsertCol) { return this.InsertCol(); }
+        if (id == ShellCmd.RowDelete) { return this.DeleteRow(); }
+        if (id == ShellCmd.ColDelete) { return this.DeleteCol(); }
         if (id == ShellCmd.InsertSheet) { return this.InsertSheet(); }
+        if (id == ShellCmd.InsertFunction) { return this.InsertFunctionDialog(); }
+        if (id == ShellCmd.InsertChart) { return this.InsertChartDialog(); }
+        if (id == ShellCmd.ChartEdit) { return this.EditChartDialog(); }
+        if (id == ShellCmd.ChartDelete) { return this.DeleteChart(); }
+        if (id == ShellCmd.InsertPivotTable) { return this.InsertPivotTableDialog(); }
+        if (id == ShellCmd.PivotEdit) { return this.EditPivotTableDialog(); }
+        if (id == ShellCmd.PivotRefresh) { return this.RefreshPivotTableCmd(); }
+        if (id == ShellCmd.PivotDelete) { return this.DeletePivotTableCmd(); }
+        if (id == ShellCmd.InsertTable) { return this.CreateTableCmd(); }
+        if (id == ShellCmd.TableToggleTotals) { return this.ToggleTableTotalsCmd(); }
+        if (id == ShellCmd.InsertComment) { return this.InsertCommentDialog(); }
+        if (id == ShellCmd.DeleteComment) { return this.DeleteComment(); }
+        if (id == ShellCmd.InsertHyperlink) { return this.InsertHyperlinkDialog(); }
+        if (id == ShellCmd.DeleteHyperlink) { return this.DeleteHyperlink(); }
+        if (id == ShellCmd.NameManager) { return this.NameManagerDialog(); }
+        if (id == ShellCmd.SheetRename) { return this.SheetRenameOverlay(); }
+        if (id == ShellCmd.SheetDuplicate) { return this.DuplicateSheet(); }
+        if (id == ShellCmd.SheetDelete) { return this.DeleteSheet(); }
+        if (id == ShellCmd.SheetMoveLeft) { return this.MoveSheet(0 - 1); }
+        if (id == ShellCmd.SheetMoveRight) { return this.MoveSheet(1); }
+        if (id.StartsWith(ShellCmd.SheetTabColor + ":")) {
+            return this.SetTabColorArg(id.Substring(ShellCmd.SheetTabColor.Length + 1));
+        }
+        if (id == ShellCmd.SheetGroupAll) { return this.GroupAllSheets(); }
+        if (id == ShellCmd.SheetUngroup) { return this.UngroupSheets(); }
+        if (id == ShellCmd.FormatPainter) { return this.ToggleFormatPainter(); }
         if (id == ShellCmd.FormatCell) { return this.CellFormat(); }
+        if (id == ShellCmd.FormatCondFormat) { return this.CondFormatDialog(); }
+        if (id == ShellCmd.FormatCondClear) { return this.ClearCondFormats(); }
         if (id == ShellCmd.FormatRowHeight) { return this.RowHeightDialog(); }
         if (id == ShellCmd.FormatColWidth) { return this.ColWidthDialog(); }
         if (id == ShellCmd.FormatBold) { return this.ToggleBold(); }
         if (id == ShellCmd.FormatItalic) { return this.ToggleItalic(); }
+        if (id == ShellCmd.FormatUnderline) { return this.ToggleUnderline(); }
         if (id == ShellCmd.FormatQuickFill) { return this.ToggleQuickFill(); }
+        if (id == ShellCmd.FormatAlignLeft) { return this.SetAlign(HAlign.Left, "左对齐"); }
+        if (id == ShellCmd.FormatAlignCenter) { return this.SetAlign(HAlign.Center, "居中"); }
+        if (id == ShellCmd.FormatAlignRight) { return this.SetAlign(HAlign.Right, "右对齐"); }
+        if (id == ShellCmd.FormatWrapText) { return this.ToggleWrapText(); }
+        if (id == ShellCmd.FormatMerge) { return this.ToggleMerge(); }
+        if (id.StartsWith(ShellCmd.FormatBorders + ":")) {
+            return this.SetBordersArg(id.Substring(ShellCmd.FormatBorders.Length + 1));
+        }
+        if (id == ShellCmd.FormatBorders) { return this.SetBordersArg("all"); }
+        if (id.StartsWith(ShellCmd.FormatNumFmt + ":")) {
+            return this.SetNumberFormatArg(id.Substring(ShellCmd.FormatNumFmt.Length + 1));
+        }
+        if (id == ShellCmd.FormatNumPercent) { return this.SetNumberFormatArg("0%"); }
+        if (id == ShellCmd.FormatNumComma) { return this.SetNumberFormatArg("#,##0"); }
+        if (id == ShellCmd.FormatNumCurrency) { return this.SetNumberFormatArg("¥#,##0.00"); }
+        if (id == ShellCmd.FormatDecimalInc) { return this.AdjustDecimals(1); }
+        if (id == ShellCmd.FormatDecimalDec) { return this.AdjustDecimals(0 - 1); }
+        if (id == ShellCmd.InsertAutoSum) { return this.InsertAutoSum(); }
+        if (id == ShellCmd.PageSetup) { return this.PageSetupDialog(); }
+        if (id == ShellCmd.PageOrient) { return this.TogglePageOrient(); }
+        if (id == ShellCmd.PageRepeatHeader) { return this.ToggleRepeatHeader(); }
+        if (id == ShellCmd.PagePrintArea || id == ShellCmd.PagePrintAreaSet) { return this.SetPrintArea(); }
+        if (id == ShellCmd.PagePrintAreaClear) { return this.ClearPrintArea(); }
+        if (id == ShellCmd.PagePrintGridlines) { return this.TogglePrintGridlines(); }
+        if (id.StartsWith(ShellCmd.FormatFontSize + ":")) {
+            return this.SetFontSizeArg(id.Substring(ShellCmd.FormatFontSize.Length + 1));
+        }
+        if (id.StartsWith(ShellCmd.FormatFontColor + ":")) {
+            return this.SetFontColorArg(id.Substring(ShellCmd.FormatFontColor.Length + 1));
+        }
+        if (id.StartsWith(ShellCmd.FormatFillColor + ":")) {
+            return this.SetFillColorArg(id.Substring(ShellCmd.FormatFillColor.Length + 1));
+        }
         if (id == ShellCmd.DataSort) { return this.SortDialog(); }
         if (id == ShellCmd.DataFilter) { return this.FilterCommand(); }
         if (id == ShellCmd.DataClearFilter) { return this.ClearFilter(); }
+        if (id == ShellCmd.DataValidation) { return this.DataValidationDialog(); }
+        if (id == ShellCmd.DataValidationClear) { return this.ClearDataValidations(); }
+        if (id == ShellCmd.DataRemoveDuplicates) { return this.RemoveDuplicatesDialog(); }
+        if (id == ShellCmd.DataTextToColumns) { return this.TextToColumnsDialog(); }
+        if (id == ShellCmd.DataGoalSeek) { return this.GoalSeekDialog(); }
+        if (id == ShellCmd.InsertSparkline) { return this.InsertSparklineDialog(); }
+        if (id == ShellCmd.SparklineClear) { return this.ClearSparklines(); }
+        if (id == ShellCmd.ReviewProtectSheet) { return this.ProtectSheetDialog(); }
         if (id == ShellCmd.HelpAbout) { return this.About(); }
         if (id == ShellCmd.CellClear) { return this.ClearContents(); }
+        if (id == ShellCmd.CellClearFormat) { return this.ClearFormats(); }
         CmdResult unknown = CmdResult.Of(false, "未知命令 " + id);
         unknown.handled = false;
         return unknown;
@@ -123,10 +245,10 @@ public class ShellCommandCenter {
         return r;
     }
 
-    // 保存：当前路径；无路径落 untitled.xlsx（与 W3 Ctrl+S 同口径）。
+    // 保存：已有路径直写；未命名新表走另存为选择器，避免静默覆盖当前目录 untitled.xlsx。
     public CmdResult Save() {
         string path = this.doc.filePath;
-        if (path == null || path == "") { path = "untitled.xlsx"; }
+        if (path == null || path == "") { return this.SaveAs(); }
         if (this.doc.SaveTo(path)) {
             return CmdResult.Of(true, "已保存 " + path);
         }
@@ -139,6 +261,13 @@ public class ShellCommandCenter {
     public CmdResult SaveAs() {
         CmdResult r = CmdResult.Of(true, "");
         r.overlay = 5;
+        return r;
+    }
+
+    // 打印：overlay=23，壳层拉起系统打印对话框（Win32 PrintDlgW）。
+    public CmdResult PrintDocument() {
+        CmdResult r = CmdResult.Of(true, "");
+        r.overlay = 23;
         return r;
     }
 
@@ -158,6 +287,20 @@ public class ShellCommandCenter {
         return CmdResult.Of(false, "导出 PDF 失败：" + res.error);
     }
 
+    // 导出 CSV：overlay=18，壳层开"导出"模式选择器（csv 过滤），确认走 ExportCsvToPath。
+    public CmdResult ExportCsv() {
+        CmdResult r = CmdResult.Of(true, "");
+        r.overlay = 18;
+        return r;
+    }
+
+    public CmdResult ExportCsvToPath(string path) {
+        if (this.doc.SaveCsvTo(path)) {
+            return CmdResult.Of(true, "已导出 CSV：" + path);
+        }
+        return CmdResult.Of(false, "导出 CSV 失败：" + this.doc.lastError);
+    }
+
     public CmdResult ExitApp() {
         CmdResult r = CmdResult.Of(true, "");
         r.exit = true;
@@ -166,10 +309,30 @@ public class ShellCommandCenter {
 
     // ---- 编辑 ----
 
+    void SyncViewAfterHistory() {
+        Sheet s = this.model.Sheet();
+        if (s == null) {
+            Sheet act = this.doc.ActiveSheet();
+            if (act != null) {
+                this.model.ResetView(act.id);
+                s = act;
+            }
+        }
+        if (s != null) {
+            this.model.freezeRows = s.freezeRows;
+            this.model.freezeCols = s.freezeCols;
+            this.model.ClampScroll();
+            if (s.charts == null || this.model.selectedChartIdx >= s.charts.Count) {
+                this.model.selectedChartIdx = 0 - 1;
+            }
+        }
+    }
+
     public CmdResult Undo() {
         if (this.doc.history.Undo(this.doc.wb)) {
             this.doc.SyncAfterHistory();
             this.model.InvalidateExtent();
+            this.SyncViewAfterHistory();
             CmdResult r = CmdResult.Of(true, "");
             r.changed = true;
             return r;
@@ -181,6 +344,7 @@ public class ShellCommandCenter {
         if (this.doc.history.Redo(this.doc.wb)) {
             this.doc.SyncAfterHistory();
             this.model.InvalidateExtent();
+            this.SyncViewAfterHistory();
             CmdResult r = CmdResult.Of(true, "");
             r.changed = true;
             return r;
@@ -195,11 +359,13 @@ public class ShellCommandCenter {
         if (tsv == null) {
             return CmdResult.Of(false, "选区过大，剪切取消（上限 65536 格）");
         }
+        string html = this.model.CopySelectionHtml();
         if (!this.model.DeleteSelection()) {
             return CmdResult.Of(false, "剪切失败：" + this.doc.lastError);
         }
         CmdResult r = CmdResult.Of(true, "已剪切（复制+清除，非引用移动）");
         r.clipboardOut = tsv;
+        r.clipboardHtmlOut = html;
         r.changed = true;
         return r;
     }
@@ -209,15 +375,32 @@ public class ShellCommandCenter {
         if (tsv == null) {
             return CmdResult.Of(false, "选区过大，复制取消（上限 65536 格）");
         }
+        string html = this.model.CopySelectionHtml();
         RangeRef sel = this.model.Selection();
         CmdResult r = CmdResult.Of(true, "已复制 " + sel.RowCount().ToString()
             + "×" + sel.ColCount().ToString());
         r.clipboardOut = tsv;
+        r.clipboardHtmlOut = html;
         return r;
     }
 
     // 粘贴：宿主取系统剪贴板文本经 pasteTsv 传入（headless 探针直传 TSV）。
     public CmdResult Paste(string tsv) {
+        return this.PasteWithHtml(tsv, "");
+    }
+
+    public CmdResult PasteWithHtml(string tsv, string html) {
+        // 表内复制→粘贴优先走内部公式矩阵路径，保留并平移相对引用，避免被 HTML 缓存值分支吞掉公式。
+        if (this.model.IsInternalClipMatch(tsv) && this.model.PasteText(tsv)) {
+            CmdResult ri = CmdResult.Of(true, "已粘贴");
+            ri.changed = true;
+            return ri;
+        }
+        if (html != null && html != "" && this.model.PasteHtml(html)) {
+            CmdResult rh = CmdResult.Of(true, "已粘贴（含样式）");
+            rh.changed = true;
+            return rh;
+        }
         if (tsv == null || tsv == "") {
             return CmdResult.Of(false, "剪贴板为空");
         }
@@ -245,28 +428,166 @@ public class ShellCommandCenter {
         return r;
     }
 
+    public CmdResult ClearFormats() {
+        if (this.doc == null || this.model == null) {
+            return CmdResult.Of(false, "无活动工作表");
+        }
+        RangeRef range = this.model.Selection().Normalized();
+        List<int> sids = this.model.GroupedSheetIdsForEdit();
+        CompositeCommand clear = new CompositeCommand("清除格式");
+        int totalCells = 0;
+        for (int si = 0; si < sids.Count; si = si + 1) {
+            int sid = sids[si];
+            Sheet sheet = this.doc.wb.GetSheet(sid);
+            if (sheet == null) { continue; }
+            List<int> rowKeys = sheet.rows.Keys;
+            for (int i = 0; i < rowKeys.Count; i = i + 1) {
+                int r = rowKeys[i];
+                if (r < range.minRow || r > range.maxRow) { continue; }
+                Row row = sheet.GetRow(r);
+                if (row == null) { continue; }
+                List<int> colKeys = row.cells.Keys;
+                for (int j = 0; j < colKeys.Count; j = j + 1) {
+                    int c = colKeys[j];
+                    if (c < range.minCol || c > range.maxCol) { continue; }
+                    Cell cell = sheet.GetCell(r, c);
+                    if (cell != null && cell.styleId != 0) {
+                        clear.Add(new SetCellStyleCommand(sid, RangeRef.Cell(r, c), 0));
+                        totalCells = totalCells + 1;
+                        if (totalCells > EditorDoc.STYLE_AREA_CAP) {
+                            return CmdResult.Of(false, "清除格式失败：选区格式单元格过多（上限 65536 格）");
+                        }
+                    }
+                }
+            }
+        }
+        if (totalCells == 0) {
+            return CmdResult.Of(true, "选区无自定义格式");
+        }
+        if (!this.doc.history.Execute(this.doc.wb, clear)) {
+            return CmdResult.Of(false, "清除格式失败：" + this.doc.lastError);
+        }
+        CmdResult res = CmdResult.Of(true, "已清除格式（一次撤销）");
+        res.changed = true;
+        return res;
+    }
+
+    public CmdResult ToggleFormatPainter() {
+        if (this.doc == null || this.model == null) {
+            return CmdResult.Of(false, "无活动工作表");
+        }
+        if (this.model.formatPainterActive) {
+            this.model.formatPainterActive = false;
+            return CmdResult.Of(true, "已取消格式刷");
+        }
+        Sheet sheet = this.model.Sheet();
+        Cell cell = sheet != null ? sheet.GetCell(this.model.activeRow, this.model.activeCol) : null;
+        this.model.formatPainterStyleId = cell != null ? cell.styleId : 0;
+        this.model.formatPainterActive = true;
+        return CmdResult.Of(true, "格式刷已启用：请点击或拖选目标单元格（Esc 取消）");
+    }
+
+    public CmdResult ApplyFormatPainter(RangeRef target) {
+        if (this.doc == null || this.model == null) {
+            return CmdResult.Of(false, "无活动工作表");
+        }
+        int sid = this.model.formatPainterStyleId;
+        this.model.formatPainterActive = false;
+        if (!this.doc.ApplyStyleIdRangeSheets(this.model.GroupedSheetIdsForEdit(), target, sid)) {
+            return CmdResult.Of(false, "应用格式刷失败：" + this.doc.lastError);
+        }
+        CmdResult r = CmdResult.Of(true, "已应用格式刷（一次撤销）");
+        r.changed = true;
+        return r;
+    }
+
+    public CmdResult GroupAllSheets() {
+        if (this.model == null) { return CmdResult.Of(false, "无活动工作表"); }
+        this.model.SelectAllGroupSheets();
+        return CmdResult.Of(true, "已成组选中全部 " + this.model.GroupedSheetCount().ToString() + " 个工作表");
+    }
+
+    public CmdResult UngroupSheets() {
+        if (this.model == null) { return CmdResult.Of(false, "无活动工作表"); }
+        this.model.UngroupSheets();
+        return CmdResult.Of(true, "已取消工作表成组");
+    }
+
     // ---- 视图 ----
 
-    // 冻结首行/首列切换（W5b 口径：直接写 Sheet 结构位 + 视图同步，不进
-    // 撤销域——Core 无冻结命令，冻结评审位）。
+    // 冻结窗格切换（通过 FreezePanesCommand 进撤销域）。
     public CmdResult FreezeRows() {
         Sheet s = this.model.Sheet();
-        s.freezeRows = s.freezeRows > 0 ? 0 : 1;
+        if (s == null) { return CmdResult.Of(false, "无活动工作表"); }
+        int target = this.model.activeRow > 0 ? this.model.activeRow : 1;
+        int nextR = (s.freezeRows > 0 && (s.freezeRows == target || this.model.activeRow == 0))
+            ? 0 : target;
+        FreezePanesCommand cmd = new FreezePanesCommand(this.model.sheetId, nextR, s.freezeCols,
+            nextR > 0 ? "冻结行" : "取消冻结行");
+        if (!this.doc.history.Execute(this.doc.wb, cmd)) {
+            return CmdResult.Of(false, "冻结失败：" + cmd.message);
+        }
         this.model.freezeRows = s.freezeRows;
+        this.model.freezeCols = s.freezeCols;
         this.model.ClampScroll();
-        CmdResult r = CmdResult.Of(true,
-            s.freezeRows > 0 ? "已冻结首行" : "已取消冻结首行");
+        string msg = nextR == 0 ? "已取消冻结行"
+            : (nextR == 1 ? "已冻结首行" : ("已冻结前 " + nextR.ToString() + " 行"));
+        CmdResult r = CmdResult.Of(true, msg);
         r.changed = true;
         return r;
     }
 
     public CmdResult FreezeCols() {
         Sheet s = this.model.Sheet();
-        s.freezeCols = s.freezeCols > 0 ? 0 : 1;
+        if (s == null) { return CmdResult.Of(false, "无活动工作表"); }
+        int target = this.model.activeCol > 0 ? this.model.activeCol : 1;
+        int nextC = (s.freezeCols > 0 && (s.freezeCols == target || this.model.activeCol == 0))
+            ? 0 : target;
+        FreezePanesCommand cmd = new FreezePanesCommand(this.model.sheetId, s.freezeRows, nextC,
+            nextC > 0 ? "冻结列" : "取消冻结列");
+        if (!this.doc.history.Execute(this.doc.wb, cmd)) {
+            return CmdResult.Of(false, "冻结失败：" + cmd.message);
+        }
+        this.model.freezeRows = s.freezeRows;
         this.model.freezeCols = s.freezeCols;
         this.model.ClampScroll();
-        CmdResult r = CmdResult.Of(true,
-            s.freezeCols > 0 ? "已冻结首列" : "已取消冻结首列");
+        string msg = nextC == 0 ? "已取消冻结列"
+            : (nextC == 1 ? "已冻结首列" : ("已冻结前 " + nextC.ToString() + " 列"));
+        CmdResult r = CmdResult.Of(true, msg);
+        r.changed = true;
+        return r;
+    }
+
+    public CmdResult FreezeAtActive() {
+        Sheet s = this.model.Sheet();
+        if (s == null) { return CmdResult.Of(false, "无活动工作表"); }
+        int targetR = this.model.activeRow;
+        int targetC = this.model.activeCol;
+        int nextR = targetR;
+        int nextC = targetC;
+        if (targetR == 0 && targetC == 0) {
+            if (s.freezeRows > 0 || s.freezeCols > 0) {
+                nextR = 0;
+                nextC = 0;
+            } else {
+                nextR = 1;
+                nextC = 0;
+            }
+        } else if (s.freezeRows == targetR && s.freezeCols == targetC) {
+            nextR = 0;
+            nextC = 0;
+        }
+        FreezePanesCommand cmd = new FreezePanesCommand(this.model.sheetId, nextR, nextC,
+            (nextR == 0 && nextC == 0) ? "取消冻结窗格" : "冻结窗格");
+        if (!this.doc.history.Execute(this.doc.wb, cmd)) {
+            return CmdResult.Of(false, "冻结窗格失败：" + cmd.message);
+        }
+        this.model.freezeRows = s.freezeRows;
+        this.model.freezeCols = s.freezeCols;
+        this.model.ClampScroll();
+        string msg = (nextR == 0 && nextC == 0) ? "已取消冻结窗格"
+            : ("已冻结至 " + A1.CellName(nextR, nextC));
+        CmdResult r = CmdResult.Of(true, msg);
         r.changed = true;
         return r;
     }
@@ -310,11 +631,13 @@ public class ShellCommandCenter {
         return r;
     }
 
-    // ---- 插入（结构命令走 Core 命令层，一个撤销单元）----
-    // 已知边界（Core M2 扩展位）：插入后公式引用不随移（Core 未做引用翻译），
-    // 缓存经 SyncAfterHistory 直写全量重算保证一致，不产生撤销命令。
+    // ---- 插入（结构命令走 Core 命令层，公式/条件格式/验证/图表/图片随移且可完整撤销）----
 
     public CmdResult InsertRow() {
+        Sheet shProt = this.model.Sheet();
+        if (shProt != null && shProt.protection != null && shProt.protection.enabled && !shProt.protection.insertRows) {
+            return CmdResult.Of(false, "工作表受保护，禁止插入行");
+        }
         InsertRowsCommand cmd = new InsertRowsCommand(this.model.sheetId,
             this.model.activeRow, 1);
         if (!this.doc.history.Execute(this.doc.wb, cmd)) {
@@ -323,12 +646,16 @@ public class ShellCommandCenter {
         this.doc.SyncAfterHistory();
         this.model.InvalidateExtent();
         CmdResult r = CmdResult.Of(true, "已在第 " + (this.model.activeRow + 1).ToString()
-            + " 行前插入 1 行（公式引用不随移）");
+            + " 行前插入 1 行");
         r.changed = true;
         return r;
     }
 
     public CmdResult InsertCol() {
+        Sheet shProt = this.model.Sheet();
+        if (shProt != null && shProt.protection != null && shProt.protection.enabled && !shProt.protection.insertColumns) {
+            return CmdResult.Of(false, "工作表受保护，禁止插入列");
+        }
         InsertColumnsCommand cmd = new InsertColumnsCommand(this.model.sheetId,
             this.model.activeCol, 1);
         if (!this.doc.history.Execute(this.doc.wb, cmd)) {
@@ -337,7 +664,59 @@ public class ShellCommandCenter {
         this.doc.SyncAfterHistory();
         this.model.InvalidateExtent();
         CmdResult r = CmdResult.Of(true, "已在第 " + A1.ColumnName(this.model.activeCol)
-            + " 列前插入 1 列（公式引用不随移）");
+            + " 列前插入 1 列");
+        r.changed = true;
+        return r;
+    }
+
+    public CmdResult DeleteRow() {
+        Sheet shProt = this.model.Sheet();
+        if (shProt != null && shProt.protection != null && shProt.protection.enabled && !shProt.protection.deleteRows) {
+            return CmdResult.Of(false, "工作表受保护，禁止删除行");
+        }
+        RangeRef sel = this.model.Selection().Normalized();
+        if (sel.RowCount() >= Sheet.MaxRows) {
+            return CmdResult.Of(false, "不能删除全部行");
+        }
+        int rowIdx = sel.minRow;
+        int count = sel.RowCount();
+        DeleteRowsCommand cmd = new DeleteRowsCommand(this.model.sheetId, rowIdx, count);
+        if (!this.doc.history.Execute(this.doc.wb, cmd)) {
+            string err = (cmd.message != null && cmd.message != "") ? cmd.message : this.doc.lastError;
+            return CmdResult.Of(false, "删除行失败：" + err);
+        }
+        this.doc.SyncAfterHistory();
+        this.model.InvalidateExtent();
+        this.model.JumpTo(rowIdx, this.model.activeCol);
+        string msg = "已删除第 " + (rowIdx + 1).ToString() + " 行"
+            + (count > 1 ? ("起共 " + count.ToString() + " 行") : "");
+        CmdResult r = CmdResult.Of(true, msg);
+        r.changed = true;
+        return r;
+    }
+
+    public CmdResult DeleteCol() {
+        Sheet shProt = this.model.Sheet();
+        if (shProt != null && shProt.protection != null && shProt.protection.enabled && !shProt.protection.deleteColumns) {
+            return CmdResult.Of(false, "工作表受保护，禁止删除列");
+        }
+        RangeRef sel = this.model.Selection().Normalized();
+        if (sel.ColCount() >= Sheet.MaxCols) {
+            return CmdResult.Of(false, "不能删除全部列");
+        }
+        int colIdx = sel.minCol;
+        int count = sel.ColCount();
+        DeleteColumnsCommand cmd = new DeleteColumnsCommand(this.model.sheetId, colIdx, count);
+        if (!this.doc.history.Execute(this.doc.wb, cmd)) {
+            string err = (cmd.message != null && cmd.message != "") ? cmd.message : this.doc.lastError;
+            return CmdResult.Of(false, "删除列失败：" + err);
+        }
+        this.doc.SyncAfterHistory();
+        this.model.InvalidateExtent();
+        this.model.JumpTo(this.model.activeRow, colIdx);
+        string msg = "已删除第 " + A1.ColumnName(colIdx) + " 列"
+            + (count > 1 ? ("起共 " + count.ToString() + " 列") : "");
+        CmdResult r = CmdResult.Of(true, msg);
         r.changed = true;
         return r;
     }
@@ -391,6 +770,41 @@ public class ShellCommandCenter {
         return this.ApplyFontFlags(false, false, true, target, "斜体");
     }
 
+    public CmdResult ToggleUnderline() {
+        Sheet sheet = this.model.Sheet();
+        Cell cell = sheet.GetCell(this.model.activeRow, this.model.activeCol);
+        CellStyle st = cell != null
+            ? GridMetrics.StyleOf(this.doc.wb, cell.styleId) : null;
+        bool target = st == null || st.underline == UnderlineStyle.None;
+        StyleApplySpec spec = new StyleApplySpec();
+        spec.setNumberFormat = false;
+        spec.setAlign = false;
+        spec.setBold = false;
+        spec.setItalic = false;
+        spec.setFill = false;
+        spec.setUnderline = true;
+        spec.underline = target;
+        if (!this.doc.ApplyStyleSheets(this.model.GroupedSheetIdsForEdit(), this.model.Selection(), spec)) {
+            return CmdResult.Of(false, "应用失败：" + this.doc.lastError);
+        }
+        CmdResult r = CmdResult.Of(true,
+            target ? "已下划线（一次撤销）" : "已取消下划线（一次撤销）");
+        r.changed = true;
+        return r;
+    }
+
+    public CmdResult ToggleGridlines() {
+        Sheet s = this.model.Sheet();
+        if (s == null) { return CmdResult.Of(false, "无活动工作表"); }
+        bool next = !s.showGridlines;
+        if (!this.doc.history.Execute(this.doc.wb, new ToggleGridlinesCommand(s.id, next))) {
+            return CmdResult.Of(false, "切换网格线失败");
+        }
+        CmdResult r = CmdResult.Of(true, next ? "已显示网格线" : "已隐藏网格线");
+        r.changed = true;
+        return r;
+    }
+
     // 单字段字体开关应用：只把 set 开关打开的字段落规格值，其余字段按格
     // 保留（StyleApplySpec 保留开关，W7）。一次撤销。
     CmdResult ApplyFontFlags(bool setBold, bool bold, bool setItalic, bool italic,
@@ -403,7 +817,7 @@ public class ShellCommandCenter {
         spec.bold = bold;
         spec.setItalic = setItalic;
         spec.italic = italic;
-        if (!this.doc.ApplyStyle(this.model.sheetId, this.model.Selection(), spec)) {
+        if (!this.doc.ApplyStyleSheets(this.model.GroupedSheetIdsForEdit(), this.model.Selection(), spec)) {
             return CmdResult.Of(false, "应用失败：" + this.doc.lastError);
         }
         string verb = what;
@@ -436,11 +850,435 @@ public class ShellCommandCenter {
         } else {
             spec.fill = new Argb(this.quickFill);
         }
-        if (!this.doc.ApplyStyle(this.model.sheetId, this.model.Selection(), spec)) {
+        if (!this.doc.ApplyStyleSheets(this.model.GroupedSheetIdsForEdit(), this.model.Selection(), spec)) {
             return CmdResult.Of(false, "应用失败：" + this.doc.lastError);
         }
         CmdResult r = CmdResult.Of(true,
             hasQuick ? "已清除填充色（一次撤销）" : "已应用填充色（一次撤销）");
+        r.changed = true;
+        return r;
+    }
+
+    public CmdResult SetAlign(HAlign align, string label) {
+        StyleApplySpec spec = new StyleApplySpec();
+        spec.setNumberFormat = false;
+        spec.setBold = false;
+        spec.setItalic = false;
+        spec.setFill = false;
+        spec.setAlign = true;
+        spec.align = align;
+        if (!this.doc.ApplyStyleSheets(this.model.GroupedSheetIdsForEdit(), this.model.Selection(), spec)) {
+            return CmdResult.Of(false, "应用失败：" + this.doc.lastError);
+        }
+        CmdResult r = CmdResult.Of(true, "已设为" + label + "（一次撤销）");
+        r.changed = true;
+        return r;
+    }
+
+    public CmdResult ToggleWrapText() {
+        Sheet sheet = this.model.Sheet();
+        Cell cell = sheet.GetCell(this.model.activeRow, this.model.activeCol);
+        CellStyle st = cell != null
+            ? GridMetrics.StyleOf(this.doc.wb, cell.styleId) : null;
+        bool target = st == null || !st.wrapText;
+        StyleApplySpec spec = new StyleApplySpec();
+        spec.setNumberFormat = false;
+        spec.setAlign = false;
+        spec.setBold = false;
+        spec.setItalic = false;
+        spec.setFill = false;
+        spec.setWrapText = true;
+        spec.wrapText = target;
+        if (!this.doc.ApplyStyleSheets(this.model.GroupedSheetIdsForEdit(), this.model.Selection(), spec)) {
+            return CmdResult.Of(false, "应用失败：" + this.doc.lastError);
+        }
+        CmdResult r = CmdResult.Of(true,
+            target ? "已开启自动换行（一次撤销）" : "已取消自动换行（一次撤销）");
+        r.changed = true;
+        return r;
+    }
+
+    public CmdResult ToggleMerge() {
+        bool merged = false;
+        if (!this.doc.ToggleMerge(this.model.sheetId, this.model.Selection(), out merged)) {
+            return CmdResult.Of(false, this.doc.lastError);
+        }
+        CmdResult r = CmdResult.Of(true,
+            merged ? "已合并单元格（一次撤销）" : "已取消合并（一次撤销）");
+        r.changed = true;
+        return r;
+    }
+
+    public CmdResult SetFontSizeArg(string arg) {
+        double pt = 0.0;
+        if (arg == null || !NumText.TryParse(arg, out pt) || pt < 6.0 || pt > 72.0) {
+            return CmdResult.Of(false, "无效字号：" + (arg == null ? "" : arg));
+        }
+        StyleApplySpec spec = new StyleApplySpec();
+        spec.setNumberFormat = false;
+        spec.setAlign = false;
+        spec.setBold = false;
+        spec.setItalic = false;
+        spec.setFill = false;
+        spec.setFontSize = true;
+        spec.fontSize = pt;
+        if (!this.doc.ApplyStyleSheets(this.model.GroupedSheetIdsForEdit(), this.model.Selection(), spec)) {
+            return CmdResult.Of(false, "应用失败：" + this.doc.lastError);
+        }
+        CmdResult r = CmdResult.Of(true, "字号已设为 " + arg + "pt（一次撤销）");
+        r.changed = true;
+        return r;
+    }
+
+    public CmdResult SetFontColorArg(string arg) {
+        bool isNone = arg == null || arg == "" || arg == "none" || arg == "auto";
+        Argb col = Argb.None();
+        if (!isNone) {
+            if (!Argb.TryParse(arg, out col)) {
+                return CmdResult.Of(false, "无效字体颜色：" + arg);
+            }
+        }
+        StyleApplySpec spec = new StyleApplySpec();
+        spec.setNumberFormat = false;
+        spec.setAlign = false;
+        spec.setBold = false;
+        spec.setItalic = false;
+        spec.setFill = false;
+        spec.setFontColor = true;
+        if (isNone) { spec.fontColor = Argb.None(); }
+        else { spec.fontColor = col; }
+        if (!this.doc.ApplyStyleSheets(this.model.GroupedSheetIdsForEdit(), this.model.Selection(), spec)) {
+            return CmdResult.Of(false, "应用失败：" + this.doc.lastError);
+        }
+        CmdResult r = CmdResult.Of(true,
+            isNone ? "已恢复自动字体颜色（一次撤销）" : "已应用字体颜色（一次撤销）");
+        r.changed = true;
+        return r;
+    }
+
+    public CmdResult SetFillColorArg(string arg) {
+        bool isNone = arg == null || arg == "" || arg == "none" || arg == "auto";
+        Argb col = Argb.None();
+        if (!isNone) {
+            if (!Argb.TryParse(arg, out col)) {
+                return CmdResult.Of(false, "无效填充颜色：" + arg);
+            }
+            this.quickFill = col.value;
+        }
+        StyleApplySpec spec = new StyleApplySpec();
+        spec.setNumberFormat = false;
+        spec.setAlign = false;
+        spec.setBold = false;
+        spec.setItalic = false;
+        spec.setFill = true;
+        if (isNone) { spec.fill = Argb.None(); }
+        else { spec.fill = col; }
+        if (!this.doc.ApplyStyleSheets(this.model.GroupedSheetIdsForEdit(), this.model.Selection(), spec)) {
+            return CmdResult.Of(false, "应用失败：" + this.doc.lastError);
+        }
+        CmdResult r = CmdResult.Of(true,
+            isNone ? "已清除填充色（一次撤销）" : "已应用填充色（一次撤销）");
+        r.changed = true;
+        return r;
+    }
+
+    public CmdResult SetBordersArg(string preset) {
+        string p = (preset == null || preset == "") ? "all" : preset;
+        StyleApplySpec spec = new StyleApplySpec();
+        spec.setNumberFormat = false;
+        spec.setAlign = false;
+        spec.setBold = false;
+        spec.setItalic = false;
+        spec.setFill = false;
+        spec.setBorders = true;
+        spec.borderPreset = p;
+        spec.borderColor = new Argb(0xFF1E293B);
+        if (!this.doc.ApplyStyleSheets(this.model.GroupedSheetIdsForEdit(), this.model.Selection(), spec)) {
+            return CmdResult.Of(false, "设置边框失败：" + this.doc.lastError);
+        }
+        string msg = p == "none" ? "已清除边框（一次撤销）" : "已应用边框（一次撤销）";
+        CmdResult r = CmdResult.Of(true, msg);
+        r.changed = true;
+        return r;
+    }
+
+    public CmdResult SetNumberFormatArg(string code) {
+        string fmt = (code == null || code == "") ? "General" : code;
+        StyleApplySpec spec = new StyleApplySpec();
+        spec.setNumberFormat = true;
+        spec.numberFormat = fmt;
+        spec.setAlign = false;
+        spec.setBold = false;
+        spec.setItalic = false;
+        spec.setFill = false;
+        if (!this.doc.ApplyStyleSheets(this.model.GroupedSheetIdsForEdit(), this.model.Selection(), spec)) {
+            return CmdResult.Of(false, "设置数字格式失败：" + this.doc.lastError);
+        }
+        CmdResult r = CmdResult.Of(true, "数字格式已设为 " + fmt + "（一次撤销）");
+        r.changed = true;
+        return r;
+    }
+
+    public static string AdjustDecimalFormat(string code, int delta) {
+        if (code == null || code == "" || code == "General") {
+            return delta > 0 ? "0.0" : "0";
+        }
+        if (code == "@" || GridMetrics.IsDateNumberFormat(code)) { return code; }
+        int semi = code.IndexOf(";");
+        string head = semi >= 0 ? code.Substring(0, semi) : code;
+        string tail = semi >= 0 ? code.Substring(semi) : "";
+        bool inQuote = false;
+        int dotPos = 0 - 1;
+        int lastDigitPos = 0 - 1;
+        int decEndPos = 0 - 1;
+        int decCount = 0;
+        for (int i = 0; i < head.Length; i = i + 1) {
+            int ch = (int)head[i];
+            if (ch == 34) { inQuote = !inQuote; continue; }
+            if (inQuote) { continue; }
+            if (ch == 92) { i = i + 1; continue; }
+            if (ch == 46 && dotPos < 0) {
+                dotPos = i;
+                decEndPos = i + 1;
+            } else if (ch == 48 || ch == 35) {
+                lastDigitPos = i;
+                if (dotPos >= 0) {
+                    decCount = decCount + 1;
+                    decEndPos = i + 1;
+                }
+            }
+        }
+        if (lastDigitPos < 0 && dotPos < 0) {
+            return delta > 0 ? "0.0" : "0";
+        }
+        string nextHead = head;
+        if (delta > 0) {
+            if (decCount >= 10) { return code; }
+            if (dotPos >= 0) {
+                nextHead = head.Substring(0, decEndPos) + "0" + head.Substring(decEndPos);
+            } else {
+                nextHead = head.Substring(0, lastDigitPos + 1) + ".0" + head.Substring(lastDigitPos + 1);
+            }
+        } else {
+            if (decCount <= 0 || dotPos < 0) { return code; }
+            if (decCount == 1) {
+                nextHead = head.Substring(0, dotPos) + head.Substring(decEndPos);
+            } else {
+                nextHead = head.Substring(0, decEndPos - 1) + head.Substring(decEndPos);
+            }
+        }
+        return nextHead + tail;
+    }
+
+    public CmdResult AdjustDecimals(int delta) {
+        Sheet sheet = this.model.Sheet();
+        Cell cell = sheet != null ? sheet.GetCell(this.model.activeRow, this.model.activeCol) : null;
+        int sid = cell != null ? cell.styleId : 0;
+        string cur = GridMetrics.NumberFormatOf(this.doc.wb, sid);
+        if (cur == "@" || (cur != "" && GridMetrics.IsDateNumberFormat(cur))) {
+            return CmdResult.Of(false, "当前日期/文本格式不支持增减小数位");
+        }
+        string next = ShellCommandCenter.AdjustDecimalFormat(cur, delta);
+        return this.SetNumberFormatArg(next);
+    }
+
+    static bool IsAutoSumNumberCell(Sheet sheet, int r, int c) {
+        if (sheet == null || r < 0 || c < 0) { return false; }
+        Cell cell = sheet.GetCell(r, c);
+        return cell != null && cell.kind == CellValueKind.Number;
+    }
+
+    static bool IsCellEmpty(Sheet sheet, int r, int c) {
+        if (sheet == null) { return true; }
+        Cell cell = sheet.GetCell(r, c);
+        return cell == null || (cell.kind == CellValueKind.Blank && !cell.HasFormula);
+    }
+
+    public CmdResult InsertAutoSum() {
+        Sheet sheet = this.model.Sheet();
+        if (sheet == null) { return CmdResult.Of(false, "无活动工作表"); }
+        int sid = this.model.sheetId;
+        RangeRef sel = this.model.Selection().Normalized();
+        CompositeCommand batch = new CompositeCommand("自动求和");
+        List<int> dstRows = new List<int>();
+        List<int> dstCols = new List<int>();
+        int firstR = sel.minRow;
+        int firstC = sel.minCol;
+        if (sel.Area() > 1) {
+            if (sel.RowCount() > 1) {
+                bool lastRowBlank = true;
+                for (int c = sel.minCol; c <= sel.maxCol; c = c + 1) {
+                    if (!ShellCommandCenter.IsCellEmpty(sheet, sel.maxRow, c)) {
+                        lastRowBlank = false;
+                        break;
+                    }
+                }
+                int dstR = lastRowBlank ? sel.maxRow : (sel.maxRow + 1);
+                int srcEndR = lastRowBlank ? (sel.maxRow - 1) : sel.maxRow;
+                if (dstR >= Sheet.MaxRows || srcEndR < sel.minRow) {
+                    return CmdResult.Of(false, "无法在此区域下方写入自动求和");
+                }
+                firstR = dstR;
+                firstC = sel.minCol;
+                for (int c = sel.minCol; c <= sel.maxCol; c = c + 1) {
+                    string f = "SUM(" + A1.RangeName(RangeRef.Rect(sel.minRow, c, srcEndR, c)) + ")";
+                    batch.Add(new SetCellFormulaCommand(sid, dstR, c, f));
+                    dstRows.Add(dstR);
+                    dstCols.Add(c);
+                }
+            } else {
+                bool lastColBlank = ShellCommandCenter.IsCellEmpty(sheet, sel.minRow, sel.maxCol);
+                int dstC = lastColBlank ? sel.maxCol : (sel.maxCol + 1);
+                int srcEndC = lastColBlank ? (sel.maxCol - 1) : sel.maxCol;
+                if (dstC >= Sheet.MaxCols || srcEndC < sel.minCol) {
+                    return CmdResult.Of(false, "无法在此区域右侧写入自动求和");
+                }
+                firstR = sel.minRow;
+                firstC = dstC;
+                string f = "SUM(" + A1.RangeName(RangeRef.Rect(sel.minRow, sel.minCol, sel.minRow, srcEndC)) + ")";
+                batch.Add(new SetCellFormulaCommand(sid, sel.minRow, dstC, f));
+                dstRows.Add(sel.minRow);
+                dstCols.Add(dstC);
+            }
+        } else {
+            int ar = this.model.activeRow;
+            int ac = this.model.activeCol;
+            if (ar > 0 && ShellCommandCenter.IsAutoSumNumberCell(sheet, ar - 1, ac)) {
+                int top = ar - 1;
+                while (top > 0 && ShellCommandCenter.IsAutoSumNumberCell(sheet, top - 1, ac)) {
+                    top = top - 1;
+                }
+                string f = "SUM(" + A1.RangeName(RangeRef.Rect(top, ac, ar - 1, ac)) + ")";
+                batch.Add(new SetCellFormulaCommand(sid, ar, ac, f));
+                dstRows.Add(ar);
+                dstCols.Add(ac);
+                firstR = ar;
+                firstC = ac;
+            } else if (ac > 0 && ShellCommandCenter.IsAutoSumNumberCell(sheet, ar, ac - 1)) {
+                int left = ac - 1;
+                while (left > 0 && ShellCommandCenter.IsAutoSumNumberCell(sheet, ar, left - 1)) {
+                    left = left - 1;
+                }
+                string f = "SUM(" + A1.RangeName(RangeRef.Rect(ar, left, ar, ac - 1)) + ")";
+                batch.Add(new SetCellFormulaCommand(sid, ar, ac, f));
+                dstRows.Add(ar);
+                dstCols.Add(ac);
+                firstR = ar;
+                firstC = ac;
+            } else {
+                return CmdResult.Of(false, "附近未检测到连续数值单元格，请先框选要求和的区域");
+            }
+        }
+        if (dstRows.Count == 0) {
+            return CmdResult.Of(false, "未生成求和公式");
+        }
+        if (!this.doc.history.Execute(this.doc.wb, batch)) {
+            return CmdResult.Of(false, "自动求和失败：" + this.doc.lastError);
+        }
+        this.doc.engine.RebuildGraph();
+        for (int i = 0; i < dstRows.Count; i = i + 1) {
+            this.doc.engine.MarkDirty(sid, dstRows[i], dstCols[i]);
+        }
+        this.doc.engine.RecalculateDirty();
+        this.model.JumpTo(firstR, firstC);
+        CmdResult res = CmdResult.Of(true, "已插入自动求和（一次撤销）");
+        res.changed = true;
+        return res;
+    }
+
+    public CmdResult PageSetupDialog() {
+        CmdResult r = CmdResult.Of(true, "");
+        r.overlay = 21;
+        return r;
+    }
+
+    public CmdResult TogglePageOrient() {
+        Sheet s = this.model.Sheet();
+        if (s == null) { return CmdResult.Of(false, "无活动工作表"); }
+        int next = s.pageOrientation == 1 ? 2 : 1;
+        this.doc.history.Execute(this.doc.wb, new SetSheetPageSetupCommand(s.id,
+            next, s.pagePaperSize, s.marginTopIn, s.marginBottomIn,
+            s.marginLeftIn, s.marginRightIn, s.fitToWidth, s.repeatHeaderRows,
+            "切换纸张方向"));
+        CmdResult r = CmdResult.Of(true, next == 1 ? "纸张方向已设为：纵向（PDF 导出生效）" : "纸张方向已设为：横向（PDF 导出生效）");
+        r.changed = true;
+        return r;
+    }
+
+    public CmdResult ToggleRepeatHeader() {
+        Sheet s = this.model.Sheet();
+        if (s == null) { return CmdResult.Of(false, "无活动工作表"); }
+        bool nextRep = !s.repeatHeaderRows;
+        this.doc.history.Execute(this.doc.wb, new SetSheetPageSetupCommand(s.id,
+            s.pageOrientation, s.pagePaperSize, s.marginTopIn, s.marginBottomIn,
+            s.marginLeftIn, s.marginRightIn, s.fitToWidth, nextRep,
+            "切换重复标题行"));
+        if (nextRep && s.freezeRows <= 0) {
+            return CmdResult.Of(true, "已启用每页重复冻结标题行（请先冻结首行）");
+        }
+        CmdResult r = CmdResult.Of(true, nextRep ? "已开启 PDF 每页重复冻结标题行" : "已关闭重复冻结标题行");
+        r.changed = true;
+        return r;
+    }
+
+    static List<DefinedName> UpsertScopedBuiltinName(Workbook wb, string builtinName, int sheetId, string refersTo) {
+        List<DefinedName> nextNames = wb.CloneDefinedNames();
+        string low = builtinName.ToLower();
+        for (int i = nextNames.Count - 1; i >= 0; i = i - 1) {
+            DefinedName dn = nextNames[i];
+            if (dn != null && dn.name != null && dn.name.ToLower() == low && dn.scopeSheetId == sheetId) {
+                nextNames.RemoveAt(i);
+            }
+        }
+        if (refersTo != null && refersTo != "") {
+            nextNames.Add(new DefinedName(builtinName, refersTo, sheetId));
+        }
+        return nextNames;
+    }
+
+    public CmdResult SetPrintArea() {
+        Sheet s = this.model.Sheet();
+        if (s == null || this.doc == null || this.doc.wb == null) {
+            return CmdResult.Of(false, "无活动工作表");
+        }
+        RangeRef sel = this.model.Selection().Normalized();
+        string rf = Workbook.FormatPrintAreaRef(s.name, sel);
+        List<DefinedName> nextNames = ShellCommandCenter.UpsertScopedBuiltinName(this.doc.wb, "_xlnm.Print_Area", s.id, rf);
+        if (!this.doc.ApplyDefinedNames(nextNames, "设置打印区域")) {
+            return CmdResult.Of(false, "设置打印区域失败：" + this.doc.lastError);
+        }
+        CmdResult r = CmdResult.Of(true, "已设置打印区域：" + A1.RangeName(sel));
+        r.changed = true;
+        return r;
+    }
+
+    public CmdResult ClearPrintArea() {
+        Sheet s = this.model.Sheet();
+        if (s == null || this.doc == null || this.doc.wb == null) {
+            return CmdResult.Of(false, "无活动工作表");
+        }
+        DefinedName cur = this.doc.wb.FindScopedPrintDefinedName("_xlnm.Print_Area", s);
+        if (cur == null) {
+            return CmdResult.Of(true, "当前工作表未设置打印区域");
+        }
+        List<DefinedName> nextNames = ShellCommandCenter.UpsertScopedBuiltinName(this.doc.wb, "_xlnm.Print_Area", s.id, "");
+        if (!this.doc.ApplyDefinedNames(nextNames, "清除打印区域")) {
+            return CmdResult.Of(false, "清除打印区域失败：" + this.doc.lastError);
+        }
+        CmdResult r = CmdResult.Of(true, "已清除打印区域");
+        r.changed = true;
+        return r;
+    }
+
+    public CmdResult TogglePrintGridlines() {
+        Sheet s = this.model.Sheet();
+        if (s == null) { return CmdResult.Of(false, "无活动工作表"); }
+        bool next = !s.printGridlines;
+        if (!this.doc.history.Execute(this.doc.wb, new SetSheetPrintGridlinesCommand(s.id, next))) {
+            return CmdResult.Of(false, "切换打印网格线失败");
+        }
+        this.doc.SyncAfterHistory();
+        CmdResult r = CmdResult.Of(true, next ? "已开启打印网格线" : "已关闭打印网格线");
         r.changed = true;
         return r;
     }
@@ -450,6 +1288,9 @@ public class ShellCommandCenter {
     // 排序对话框（overlay=9）：预检可排序区域与公式限制。
     public CmdResult SortDialog() {
         Sheet sheet = this.model.Sheet();
+        if (sheet != null && sheet.protection != null && sheet.protection.enabled && !sheet.protection.sort) {
+            return CmdResult.Of(false, "工作表受保护，禁止排序");
+        }
         RangeRef range;
         string err;
         if (!SheetSort.ResolveSortRange(sheet, this.model.Selection(),
@@ -468,6 +1309,9 @@ public class ShellCommandCenter {
     // 筛选（overlay=10）：未开启时探测当前数据区并启用筛选；再开当前列筛选浮层。
     public CmdResult FilterCommand() {
         Sheet sheet = this.model.Sheet();
+        if (sheet != null && sheet.protection != null && sheet.protection.enabled && !sheet.protection.autoFilter) {
+            return CmdResult.Of(false, "工作表受保护，禁止自动筛选");
+        }
         if (!this.model.filter.active) {
             RangeRef region;
             if (!SheetDataOps.DetectRegion(sheet, this.model.activeRow,
@@ -475,6 +1319,9 @@ public class ShellCommandCenter {
                 return CmdResult.Of(false, "未找到可筛选的数据区域");
             }
             this.model.filter.Enable(sheet, region);
+            sheet.hasAutoFilter = true;
+            sheet.autoFilterRange = region.Normalized();
+            sheet.autoFilterModified = true;
         }
         CmdResult r = CmdResult.Of(true, "已开启筛选（表头列点击可筛选）");
         r.overlay = 10;
@@ -483,14 +1330,422 @@ public class ShellCommandCenter {
 
     // 清除筛选（关闭视图隐藏行并刷新滚动范围）。
     public CmdResult ClearFilter() {
+        Sheet sheet = this.model.Sheet();
         if (this.model.filter == null || !this.model.filter.active) {
+            if (sheet != null && sheet.hasAutoFilter) {
+                sheet.hasAutoFilter = false;
+                sheet.autoFilterModified = true;
+            }
             return CmdResult.Of(true, "当前未开启筛选");
         }
         this.model.filter.Disable();
+        if (sheet != null) {
+            sheet.hasAutoFilter = false;
+            sheet.autoFilterModified = true;
+        }
         this.model.InvalidateExtent();
         CmdResult r = CmdResult.Of(true, "已清除筛选");
         r.changed = true;
         return r;
+    }
+
+    // ---- Wave 3：工作表标签操作 / 条件格式 / 数据验证 / 内置图表 ----
+
+    int TargetSheetId() {
+        return this.contextSheetId > 0 ? this.contextSheetId : this.model.sheetId;
+    }
+
+    public CmdResult SheetRenameOverlay() {
+        CmdResult r = CmdResult.Of(true, "");
+        r.overlay = 17;
+        return r;
+    }
+
+    public CmdResult DuplicateSheet() {
+        int tid = this.TargetSheetId();
+        int newId = this.doc.DuplicateSheet(tid);
+        if (newId < 0) {
+            return CmdResult.Of(false, "复制工作表失败：" + this.doc.lastError);
+        }
+        int idx = this.doc.wb.IndexOfSheet(newId);
+        this.doc.SetActiveSheet(idx);
+        this.model.ResetView(newId);
+        Sheet ns = this.doc.wb.GetSheet(newId);
+        CmdResult r = CmdResult.Of(true, "已复制工作表 " + (ns != null ? ns.name : ""));
+        r.changed = true;
+        return r;
+    }
+
+    public CmdResult DeleteSheet() {
+        int tid = this.TargetSheetId();
+        if (!this.doc.DeleteSheet(tid)) {
+            return CmdResult.Of(false, this.doc.lastError);
+        }
+        Sheet act = this.doc.ActiveSheet();
+        if (act != null) {
+            this.doc.wb.activeSheetId = act.id;
+            this.model.ResetView(act.id);
+        }
+        CmdResult r = CmdResult.Of(true, "已删除工作表（可撤销）");
+        r.changed = true;
+        return r;
+    }
+
+    public CmdResult MoveSheet(int delta) {
+        int tid = this.TargetSheetId();
+        if (!this.doc.MoveSheetBy(tid, delta)) {
+            return CmdResult.Of(true, delta < 0 ? "已在最左侧" : "已在最右侧");
+        }
+        CmdResult r = CmdResult.Of(true, delta < 0 ? "已左移工作表" : "已右移工作表");
+        r.changed = true;
+        return r;
+    }
+
+    public CmdResult SetTabColorArg(string arg) {
+        int tid = this.TargetSheetId();
+        int colVal = 0;
+        if (arg != null && arg != "" && arg != "none") {
+            Argb c = Argb.None();
+            if (!Argb.TryParse(arg, out c)) {
+                return CmdResult.Of(false, "无效标签颜色：" + arg);
+            }
+            colVal = c.value;
+        }
+        if (!this.doc.SetSheetTabColor(tid, colVal)) {
+            return CmdResult.Of(false, "设置标签颜色失败");
+        }
+        CmdResult r = CmdResult.Of(true, colVal == 0 ? "已清除标签颜色" : "已更新标签颜色");
+        r.changed = true;
+        return r;
+    }
+
+    public CmdResult CondFormatDialog() {
+        CmdResult r = CmdResult.Of(true, "");
+        r.overlay = 14;
+        return r;
+    }
+
+    public CmdResult ClearCondFormats() {
+        int n = this.doc.ClearCondFormats(this.model.sheetId, this.model.Selection());
+        CmdResult r = CmdResult.Of(true, n > 0 ? ("已清除 " + n.ToString() + " 条条件格式规则") : "选区无条件格式规则");
+        r.changed = n > 0;
+        return r;
+    }
+
+    public CmdResult DataValidationDialog() {
+        CmdResult r = CmdResult.Of(true, "");
+        r.overlay = 15;
+        return r;
+    }
+
+    public CmdResult ClearDataValidations() {
+        int n = this.doc.ClearDataValidations(this.model.sheetId, this.model.Selection());
+        CmdResult r = CmdResult.Of(true, n > 0 ? ("已清除 " + n.ToString() + " 条数据验证规则") : "选区无数据验证规则");
+        r.changed = n > 0;
+        return r;
+    }
+
+    public CmdResult InsertFunctionDialog() {
+        CmdResult r = CmdResult.Of(true, "");
+        r.overlay = 19;
+        return r;
+    }
+
+    public CmdResult InsertChartDialog() {
+        CmdResult r = CmdResult.Of(true, "");
+        r.overlay = 16;
+        return r;
+    }
+
+    public CmdResult EditChartDialog() {
+        Sheet s = this.model.Sheet();
+        int idx = this.model.selectedChartIdx;
+        if (s == null || s.charts == null || idx < 0 || idx >= s.charts.Count) {
+            return CmdResult.Of(false, "请先选中一个图表");
+        }
+        CmdResult r = CmdResult.Of(true, "");
+        r.overlay = 20;
+        return r;
+    }
+
+    public CmdResult DeleteChart() {
+        Sheet s = this.model.Sheet();
+        int idx = this.model.selectedChartIdx;
+        if (s == null || s.charts == null || idx < 0 || idx >= s.charts.Count) {
+            return CmdResult.Of(false, "请先选中一个图表");
+        }
+        if (!this.doc.DeleteChart(this.model.sheetId, idx)) {
+            return CmdResult.Of(false, "删除图表失败");
+        }
+        this.model.selectedChartIdx = 0 - 1;
+        CmdResult r = CmdResult.Of(true, "已删除图表");
+        r.changed = true;
+        return r;
+    }
+
+    int ResolveActivePivotIndex(Sheet s) {
+        if (s == null || s.pivotTables == null || s.pivotTables.Count == 0) { return 0 - 1; }
+        int idx = s.FindPivotIndexAt(this.model.activeRow, this.model.activeCol);
+        if (idx >= 0) { return idx; }
+        if (s.pivotTables.Count == 1) { return 0; }
+        return 0 - 1;
+    }
+
+    public CmdResult InsertPivotTableDialog() {
+        CmdResult r = CmdResult.Of(true, "");
+        r.overlay = 26;
+        return r;
+    }
+
+    public CmdResult EditPivotTableDialog() {
+        Sheet s = this.model.Sheet();
+        int idx = this.ResolveActivePivotIndex(s);
+        if (idx < 0) {
+            return CmdResult.Of(false, "请先将光标定位到数据透视表内部");
+        }
+        CmdResult r = CmdResult.Of(true, "");
+        r.overlay = 27;
+        return r;
+    }
+
+    public CmdResult RefreshPivotTableCmd() {
+        Sheet s = this.model.Sheet();
+        int idx = this.ResolveActivePivotIndex(s);
+        if (idx < 0 || s == null) {
+            return CmdResult.Of(false, "请先将光标定位到数据透视表内部");
+        }
+        RangeRef outLoc = RangeRef.Cell(0, 0);
+        string err = "";
+        if (!this.doc.RefreshPivotTable(s.id, idx, out outLoc, out err)) {
+            return CmdResult.Of(false, err != "" ? err : "刷新数据透视表失败");
+        }
+        CmdResult r = CmdResult.Of(true, "已刷新数据透视表");
+        r.changed = true;
+        return r;
+    }
+
+    public CmdResult DeletePivotTableCmd() {
+        Sheet s = this.model.Sheet();
+        int idx = this.ResolveActivePivotIndex(s);
+        if (idx < 0 || s == null) {
+            return CmdResult.Of(false, "请先将光标定位到数据透视表内部");
+        }
+        if (!this.doc.DeletePivotTable(s.id, idx)) {
+            return CmdResult.Of(false, "删除数据透视表失败");
+        }
+        CmdResult r = CmdResult.Of(true, "已删除数据透视表");
+        r.changed = true;
+        return r;
+    }
+
+    public CmdResult CreateTableCmd() {
+        Sheet s = this.model.Sheet();
+        if (s == null) { return CmdResult.Of(false, "无活动工作表"); }
+        RangeRef rng = this.model.Selection().Normalized();
+        if (rng.IsSingleCell()) {
+            // 仅选单格时，向四周探测连续非空数据区域；若四周为空，至少给 2 行 1 列。
+            int r0 = rng.minRow; int r1 = rng.maxRow;
+            int c0 = rng.minCol; int c1 = rng.maxCol;
+            bool expanded = true;
+            int guard = 0;
+            while (expanded && guard < 256) {
+                expanded = false;
+                guard = guard + 1;
+                if (r0 > 0 && ShellCommandCenter.RowHasDataInCols(s, r0 - 1, c0, c1)) { r0 = r0 - 1; expanded = true; }
+                if (r1 + 1 < Sheet.MaxRows && ShellCommandCenter.RowHasDataInCols(s, r1 + 1, c0, c1)) { r1 = r1 + 1; expanded = true; }
+                if (c0 > 0 && ShellCommandCenter.ColHasDataInRows(s, c0 - 1, r0, r1)) { c0 = c0 - 1; expanded = true; }
+                if (c1 + 1 < Sheet.MaxCols && ShellCommandCenter.ColHasDataInRows(s, c1 + 1, r0, r1)) { c1 = c1 + 1; expanded = true; }
+            }
+            if (r1 == r0) { r1 = r0 + 1; }
+            rng = RangeRef.Rect(r0, c0, r1, c1);
+        }
+        if (rng.maxRow <= rng.minRow) {
+            return CmdResult.Of(false, "表格至少需要包含表头行和一行数据");
+        }
+        string tname = this.doc.wb.NextTableName();
+        AddTableCommand cmd = new AddTableCommand(s.id, rng, tname, "TableStyleMedium9");
+        if (!this.doc.history.Execute(this.doc.wb, cmd)) {
+            return CmdResult.Of(false, cmd.message != null && cmd.message != "" ? cmd.message : "创建表格失败");
+        }
+        if (s.hasAutoFilter == false) {
+            // 结构化表格自带筛选，同步 GridModel 筛选状态以显示筛选按钮。
+            TableDef tb = s.FindTableByName(tname);
+            if (tb != null && tb.hasAutoFilter && this.model.filter != null && !this.model.filter.active) {
+                this.model.filter.Enable(s, tb.range);
+            }
+        }
+        this.doc.engine.RebuildGraph();
+        this.doc.engine.RecalculateAll();
+        CmdResult res = CmdResult.Of(true, "已创建表格 " + tname);
+        res.changed = true;
+        return res;
+    }
+
+    public CmdResult ToggleTableTotalsCmd() {
+        Sheet s = this.model.Sheet();
+        if (s == null) { return CmdResult.Of(false, "无活动工作表"); }
+        TableDef tb = s.FindTableAt(this.model.activeRow, this.model.activeCol);
+        if (tb == null) { return CmdResult.Of(false, "请先将光标定位到结构化表格内部"); }
+        ToggleTableTotalsCommand cmd = new ToggleTableTotalsCommand(s.id, tb.name);
+        if (!this.doc.history.Execute(this.doc.wb, cmd)) {
+            return CmdResult.Of(false, cmd.message != null && cmd.message != "" ? cmd.message : "切换汇总行失败");
+        }
+        this.doc.engine.RebuildGraph();
+        this.doc.engine.RecalculateAll();
+        CmdResult res = CmdResult.Of(true, "已切换表格汇总行");
+        res.changed = true;
+        return res;
+    }
+
+    private static bool RowHasDataInCols(Sheet s, int row, int c0, int c1) {
+        Row r = s.GetRow(row);
+        if (r == null) { return false; }
+        for (int c = c0; c <= c1; c = c + 1) {
+            Cell cell = r.GetCell(c);
+            if (cell != null && (cell.kind != CellValueKind.Blank || cell.HasFormula)) { return true; }
+        }
+        return false;
+    }
+
+    private static bool ColHasDataInRows(Sheet s, int col, int r0, int r1) {
+        for (int r = r0; r <= r1; r = r + 1) {
+            Cell cell = s.GetCell(r, col);
+            if (cell != null && (cell.kind != CellValueKind.Blank || cell.HasFormula)) { return true; }
+        }
+        return false;
+    }
+
+    public CmdResult InsertCommentDialog() {
+        CmdResult r = CmdResult.Of(true, "");
+        r.overlay = 22;
+        return r;
+    }
+
+    public CmdResult DeleteComment() {
+        Sheet s = this.model.Sheet();
+        if (s == null) { return CmdResult.Of(false, "无活动工作表"); }
+        int r0 = this.model.activeRow;
+        int c0 = this.model.activeCol;
+        CellComment cm = s.FindComment(r0, c0);
+        if (cm == null) {
+            return CmdResult.Of(false, "当前单元格无批注");
+        }
+        if (!this.doc.SetCellComment(this.model.sheetId, r0, c0, "", "")) {
+            return CmdResult.Of(false, "删除批注失败");
+        }
+        CmdResult r = CmdResult.Of(true, "已删除 " + A1.CellName(r0, c0) + " 批注");
+        r.changed = true;
+        return r;
+    }
+
+    public CmdResult InsertHyperlinkDialog() {
+        CmdResult r = CmdResult.Of(true, "");
+        r.overlay = 24;
+        return r;
+    }
+
+    public CmdResult DeleteHyperlink() {
+        Sheet s = this.model.Sheet();
+        if (s == null) { return CmdResult.Of(false, "无活动工作表"); }
+        int r0 = this.model.activeRow;
+        int c0 = this.model.activeCol;
+        SheetHyperlink hl = s.FindHyperlink(r0, c0);
+        if (hl == null) {
+            return CmdResult.Of(false, "当前单元格无超链接");
+        }
+        if (!this.doc.SetCellHyperlink(this.model.sheetId, r0, c0, "", "", "", "")) {
+            return CmdResult.Of(false, "取消超链接失败");
+        }
+        CmdResult r = CmdResult.Of(true, "已取消 " + A1.CellName(r0, c0) + " 超链接");
+        r.changed = true;
+        return r;
+    }
+
+    public CmdResult NameManagerDialog() {
+        CmdResult r = CmdResult.Of(true, "");
+        r.overlay = 25;
+        return r;
+    }
+
+    public CmdResult ProtectSheetDialog() {
+        CmdResult r = CmdResult.Of(true, "");
+        r.overlay = 28;
+        return r;
+    }
+
+    public CmdResult RemoveDuplicatesDialog() {
+        Sheet s = this.model.Sheet();
+        if (s != null && s.IsRangeHasLockedCell(this.doc.wb, this.model.Selection().Normalized())) {
+            return CmdResult.Of(false, "工作表受保护，选区包含锁定单元格");
+        }
+        CmdResult r = CmdResult.Of(true, "");
+        r.overlay = 29;
+        return r;
+    }
+
+    public CmdResult TextToColumnsDialog() {
+        Sheet s = this.model.Sheet();
+        if (s != null && s.IsRangeHasLockedCell(this.doc.wb, this.model.Selection().Normalized())) {
+            return CmdResult.Of(false, "工作表受保护，选区包含锁定单元格");
+        }
+        CmdResult r = CmdResult.Of(true, "");
+        r.overlay = 30;
+        return r;
+    }
+
+    public CmdResult GoalSeekDialog() {
+        Sheet s = this.model.Sheet();
+        if (s != null && s.protection != null && s.protection.enabled) {
+            return CmdResult.Of(false, "工作表受保护，无法执行单变量求解");
+        }
+        CmdResult r = CmdResult.Of(true, "");
+        r.overlay = 31;
+        return r;
+    }
+
+    public CmdResult InsertSparklineDialog() {
+        CmdResult r = CmdResult.Of(true, "");
+        r.overlay = 32;
+        return r;
+    }
+
+    public CmdResult ClearSparklines() {
+        Sheet s = this.model.Sheet();
+        if (s == null) { return CmdResult.Of(false, "无活动工作表"); }
+        if (s.sparklines == null || s.sparklines.Count == 0) {
+            return CmdResult.Of(true, "当前工作表无迷你图");
+        }
+        RangeRef sel = this.model.Selection().Normalized();
+        List<SparklineGroup> next = new List<SparklineGroup>();
+        int removed = 0;
+        for (int gi = 0; gi < s.sparklines.Count; gi = gi + 1) {
+            SparklineGroup g = s.sparklines[gi];
+            if (g == null) { continue; }
+            SparklineGroup ng = g.Clone();
+            ng.items.Clear();
+            for (int ii = 0; ii < g.items.Count; ii = ii + 1) {
+                SparklineItem it = g.items[ii];
+                if (it == null) { continue; }
+                if (sel.Contains(it.row, it.col)) {
+                    removed = removed + 1;
+                } else {
+                    ng.items.Add(it.Clone());
+                }
+            }
+            if (ng.items.Count > 0) {
+                next.Add(ng);
+            }
+        }
+        if (removed == 0) {
+            return CmdResult.Of(true, "选区内无迷你图");
+        }
+        ReplaceSparklinesCommand cmd = new ReplaceSparklinesCommand(s.id, next, "清除迷你图");
+        if (!this.doc.history.Execute(this.doc.wb, cmd)) {
+            return CmdResult.Of(false, "清除迷你图失败");
+        }
+        CmdResult res = CmdResult.Of(true, "已清除 " + removed.ToString() + " 个迷你图（可撤销）");
+        res.changed = true;
+        return res;
     }
 
     // 占位反馈（保留供未知扩展用）。

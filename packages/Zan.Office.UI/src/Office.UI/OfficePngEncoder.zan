@@ -1,0 +1,136 @@
+using System;
+using Zan.IO.Compression;
+using Zan.Gui;
+using Zan.Gui.Graphics;
+
+namespace Office.UI;
+
+// 纯 Zan 24-bit RGB PNG 编码器（IHDR + zlib IDAT + IEND + IEEE CRC32）。
+// 供 PPT 逐页导出 PNG 图片及离屏 Canvas 截图复用，无任何第三方外部依赖。
+public static class OfficePngEncoder {
+    // 从离屏 Canvas 光栅像素直接编码为 24-bit RGB PNG 字节流。
+    public static byte[] EncodeCanvas(Canvas page) {
+        if (page == null) { return null; }
+        int w = page.Width();
+        int h = page.Height();
+        if (w <= 0 || h <= 0) { return null; }
+        long nPixL = (long)w * (long)h;
+        if (nPixL <= 0 || nPixL > 67108864L) { return null; }
+        nint ptr = GuiRuntime.GetPixels(page.SurfaceId());
+        if (ptr == 0) { return null; }
+        Span<int> argb = new Span<int>(ptr, (int)nPixL);
+        return OfficePngEncoder.EncodeArgbSpan(argb, w, h);
+    }
+
+    public static byte[] EncodeArgbPixels(int[] argb, int w, int h) {
+        if (argb == null || w <= 0 || h <= 0) { return null; }
+        long nPixL = (long)w * (long)h;
+        if (nPixL <= 0 || (long)argb.Length < nPixL) { return null; }
+        int stride = 1 + w * 3;
+        byte[] raw = new byte[stride * h];
+        int pos = 0;
+        for (int y = 0; y < h; y = y + 1) {
+            raw[pos] = 0; // PNG filter type 0 (None)
+            pos = pos + 1;
+            int rowOff = y * w;
+            for (int x = 0; x < w; x = x + 1) {
+                int px = argb[rowOff + x];
+                raw[pos] = (byte)((px >> 16) & 255);
+                raw[pos + 1] = (byte)((px >> 8) & 255);
+                raw[pos + 2] = (byte)(px & 255);
+                pos = pos + 3;
+            }
+        }
+        return OfficePngEncoder.PackPng24(raw, w, h);
+    }
+
+    public static byte[] EncodeArgbSpan(Span<int> argb, int w, int h) {
+        if (w <= 0 || h <= 0) { return null; }
+        long nPixL = (long)w * (long)h;
+        if (nPixL <= 0 || (long)argb.Length < nPixL) { return null; }
+        int stride = 1 + w * 3;
+        byte[] raw = new byte[stride * h];
+        int pos = 0;
+        for (int y = 0; y < h; y = y + 1) {
+            raw[pos] = 0;
+            pos = pos + 1;
+            int rowOff = y * w;
+            for (int x = 0; x < w; x = x + 1) {
+                int px = argb[rowOff + x];
+                raw[pos] = (byte)((px >> 16) & 255);
+                raw[pos + 1] = (byte)((px >> 8) & 255);
+                raw[pos + 2] = (byte)(px & 255);
+                pos = pos + 3;
+            }
+        }
+        return OfficePngEncoder.PackPng24(raw, w, h);
+    }
+
+    static byte[] PackPng24(byte[] scanlines, int w, int h) {
+        byte[] idat = Deflate.ZlibCompress(scanlines, 6);
+        byte[] png = new byte[8 + (12 + 13) + (12 + idat.Length) + 12];
+        int at = 0;
+        png[at] = (byte)137; png[at + 1] = 80; png[at + 2] = 78;
+        png[at + 3] = 71; png[at + 4] = 13; png[at + 5] = 10;
+        png[at + 6] = 26; png[at + 7] = 10;
+        at = at + 8;
+
+        byte[] ihdr = new byte[13];
+        ihdr[0] = (byte)((w >> 24) & 255);
+        ihdr[1] = (byte)((w >> 16) & 255);
+        ihdr[2] = (byte)((w >> 8) & 255);
+        ihdr[3] = (byte)(w & 255);
+        ihdr[4] = (byte)((h >> 24) & 255);
+        ihdr[5] = (byte)((h >> 16) & 255);
+        ihdr[6] = (byte)((h >> 8) & 255);
+        ihdr[7] = (byte)(h & 255);
+        ihdr[8] = 8; // bit depth = 8
+        ihdr[9] = 2; // color type = 2 (Truecolor RGB)
+        ihdr[10] = 0;
+        ihdr[11] = 0;
+        ihdr[12] = 0;
+
+        at = OfficePngEncoder.WriteChunk(png, at, 73, 72, 68, 82, ihdr); // IHDR
+        at = OfficePngEncoder.WriteChunk(png, at, 73, 68, 65, 84, idat); // IDAT
+        byte[] iend = new byte[0];
+        OfficePngEncoder.WriteChunk(png, at, 73, 69, 78, 68, iend);      // IEND
+        return png;
+    }
+
+    static int WriteChunk(byte[] dst, int at, byte t0, byte t1, byte t2, byte t3, byte[] data) {
+        int len = data.Length;
+        dst[at] = (byte)((len >> 24) & 255);
+        dst[at + 1] = (byte)((len >> 16) & 255);
+        dst[at + 2] = (byte)((len >> 8) & 255);
+        dst[at + 3] = (byte)(len & 255);
+        dst[at + 4] = t0;
+        dst[at + 5] = t1;
+        dst[at + 6] = t2;
+        dst[at + 7] = t3;
+        for (int i = 0; i < len; i = i + 1) {
+            dst[at + 8 + i] = data[i];
+        }
+        uint crc = OfficePngEncoder.Crc32(dst, at + 4, 4 + len);
+        int cAt = at + 8 + len;
+        dst[cAt] = (byte)((crc >> 24) & 255);
+        dst[cAt + 1] = (byte)((crc >> 16) & 255);
+        dst[cAt + 2] = (byte)((crc >> 8) & 255);
+        dst[cAt + 3] = (byte)(crc & 255);
+        return cAt + 4;
+    }
+
+    static uint Crc32(byte[] buf, int offset, int count) {
+        uint crc = 0xFFFFFFFFu;
+        for (int i = 0; i < count; i = i + 1) {
+            crc = crc ^ (uint)buf[offset + i];
+            for (int b = 0; b < 8; b = b + 1) {
+                if ((crc & 1u) != 0u) {
+                    crc = (crc >> 1) ^ 0xEDB88320u;
+                } else {
+                    crc = crc >> 1;
+                }
+            }
+        }
+        return crc ^ 0xFFFFFFFFu;
+    }
+}

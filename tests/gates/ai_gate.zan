@@ -1,0 +1,1155 @@
+using System;
+using Office.App;
+using Office.UI;
+using Zan.Json;
+using Office.Workflow.UI;
+using Zan.Workflow;
+using System.IO;
+using System.Text;
+using Zan.Docx;
+using Zan.Pptx;
+using Zan.Xlsx;
+using Zan.Office.Core;
+using System.Collections.Generic;
+using Zan.Office.Workflow;
+using Zan.Bitable.Core;
+
+class OfficeAiGate {
+    static int failures;
+    static void Check(bool ok, string label) {
+        if (!ok) { failures++; Console.WriteLine("FAIL " + label); }
+    }
+    static void BatchChecks() {
+        BitableBase model = BitableCodec.CreateDefaultDemo();
+        BitableTable table = model.ActiveTable();
+        if (table == null) { Check(false, "missing batch fixture"); return; }
+        int n = table.fields.Count;
+        BitableQueryResult query = new BitableQueryResult();
+        query.recordIndices.Add(2);
+        query.recordIndices.Add(0);
+        OfficeAiRows scope = OfficeAiRows.Capture(table, table.ActiveView(), query);
+        Check(scope.text.Contains("R1 | ") && scope.text.Contains("R2 | ") && !scope.text.Contains("R3 | "), "number only sampled rows");
+        string reply = "{\"type\":\"select\",\"name\":\"AI 风险\",\"rows\":[{\"id\":\"R2\",\"value\":\"低\"},{\"id\":\"R1\",\"value\":\"高\"}]}";
+        Check(OfficeAiBatch.Parse(reply.Replace("R2", "R1"), scope, table) == null, "reject duplicate row tokens");
+        Check(OfficeAiBatch.Parse(reply.Replace("R2", "R7"), scope, table) == null, "reject unknown row tokens");
+        Check(OfficeAiBatch.Parse(reply.Replace("AI 风险", table.fields[0].name), scope, table) == null, "no existing column overwritten");
+        Check(OfficeAiBatch.Parse(reply.Replace("低", "=1+2"), scope, table) == null, "reject formula cells");
+        OfficeAiBatch draft = OfficeAiBatch.Parse(reply, scope, table);
+        if (draft == null) { Check(false, "batch draft"); return; }
+        Check(!draft.Apply(model, BitableQuery.Evaluate(table, table.ActiveView())) && table.fields.Count == n, "changed scope leaves table intact");
+        Check(draft.Apply(model, query) && table.fields.Count == n + 1 && model.dirty, "one batch commit");
+        FieldDef f = table.fields[1];
+        Check(f.kind == FieldKind.SingleSelect && f.options.Count == 2 && f.name == "AI 风险", "typed classification");
+        CellData first = table.records[0].GetCell(f.id);
+        CellData third = table.records[2].GetCell(f.id);
+        Check(first != null && first.DisplayText(f) == "低" && third != null && third.DisplayText(f) == "高" && table.records[1].GetCell(f.id) == null, "stable row mapping and untouched rows");
+        Check(model.Undo(), "batch undo");
+        BitableTable original = model.ActiveTable();
+        Check(original != null && original.fields.Count == n && original.FindFieldByName("AI 风险") == null, "batch undo restored schema");
+        Check(model.Redo(), "batch redo");
+        string error = "";
+        BitableBase reloaded = BitableCodec.FromJson(BitableCodec.ToJson(model), out error);
+        if (reloaded == null) { Check(false, "reopen batch"); return; }
+        BitableTable reopened = reloaded.ActiveTable();
+        if (reopened == null) { Check(false, "reopen table"); return; }
+        Check(reopened.fields[1].name == "AI 风险" && reopened.fields[1].options.Count == 2, "batch persisted");
+        OfficeAiBatch text = OfficeAiBatch.Parse(reply.Replace("select", "text").Replace("AI 风险", "AI 摘要"), OfficeAiRows.Capture(reopened, reopened.ActiveView(), query), reopened);
+        Check(text != null && text.Apply(reloaded, query) && reopened.fields[1].kind == FieldKind.Text, "text fill");
+    }
+
+    static string FieldValue(BitableTable table, int index, FieldDef field) {
+        if (table == null) { return ""; }
+        CellData cell = table.records[index].GetCell(field.id);
+        return cell == null ? "" : cell.DisplayText(field);
+    }
+
+    static void FieldChecks() {
+        BitableBase model = new BitableBase("AI 字段");
+        BitableTable table = model.AddTable("任务");
+        FieldDef title = table.AddField("事项", FieldKind.Text);
+        FieldDef hidden = table.AddField("备注", FieldKind.Text);
+        hidden.hidden = true;
+        BitableView view = table.AddView("全部", ViewKind.Grid);
+        for (int i = 0; i < 22; i++) {
+            BitableRecord r = table.AddRecord();
+            r.SetCell(title.id, CellData.FromText("任务" + i.ToString()));
+            r.SetCell(hidden.id, CellData.FromText("不可发送"));
+        }
+        BitableQueryResult query = BitableQuery.Evaluate(table, view);
+        OfficeAiRows first = OfficeAiRows.Collect(table, view, query, true, "");
+        Check(first.ids.Count == 20 && first.more && first.fieldIds.Count == 1 && !first.text.Contains("不可发送"), "first field page, skip hidden");
+        string prompt = "给出风险等级";
+        JsonValue obj = JsonValue.NewObject();
+        obj.PutStr("name", "风险");
+        obj.PutStr("type", "select");
+        JsonValue data = JsonValue.NewArray();
+        for (int i = 0; i < 20; i++) {
+            JsonValue item = JsonValue.NewObject();
+            item.PutStr("id", "R" + (i + 1).ToString());
+            item.PutStr("value", "低");
+            data.Append(item);
+        }
+        obj.Put("rows", data);
+        Check(OfficeAiBatch.ParseForField(obj.ToJson(), first, table, "") == null, "no empty rule");
+        OfficeAiBatch draft = OfficeAiBatch.ParseForField(obj.ToJson(), first, table, prompt);
+        if (draft == null || !draft.Apply(model, query)) { Check(false, "create generated field"); return; }
+        string fid = table.fields[1].id;
+        Check(model.Undo(), "undo field rule");
+        BitableTable undone = model.ActiveTable();
+        Check(undone != null && undone.GetField(fid) == null && model.Redo(), "redo field rule");
+        string error = "";
+        BitableBase restored = BitableCodec.FromJson(BitableCodec.ToJson(model), out error);
+        if (restored == null) { Check(false, "persist generated column"); return; }
+        BitableTable t = restored.ActiveTable();
+        if (t == null) { Check(false, "reopen table"); return; }
+        BitableView active = t.ActiveView();
+        if (active == null) { Check(false, "reopen view"); return; }
+        FieldDef f = t.GetField(fid);
+        if (f == null || f.aiRule == null) { Check(false, "reopen rule metadata"); return; }
+        Check(f.aiRule.prompt == prompt && f.aiRule.sourceIds.Count == 1 && f.aiRule.sourceIds[0] == title.id, "persist rule prompt and bindings");
+        OfficeAiRows next = OfficeAiRows.Collect(t, t.ActiveView(), query, true, fid);
+        Check(next.ids.Count == 2 && next.ids[0] == t.records[20].id && !next.more && !next.text.Contains("不可发送"), "resume after first page");
+        string reply = "{\"rows\":[{\"id\":\"R2\",\"value\":\"低\"},{\"id\":\"R1\",\"value\":\"中\"}]}";
+        Check(OfficeAiBatch.ParseForField(reply, next, t, "另一个任务") == null, "immutable rule prompt");
+        OfficeAiBatch second = OfficeAiBatch.ParseForField(reply, next, t, prompt);
+        if (second == null || !second.Apply(restored, query)) { Check(false, "incremental page"); return; }
+        Check(t.fields.Count == 3 && FieldValue(t, 20, f) == "中" && !second.Apply(restored, query), "in-place update is single use");
+        Check(OfficeAiRows.Collect(t, t.ActiveView(), query, true, fid).ids.Count == 0, "no redundant resubmission");
+        t.records[3].SetCell(fid, CellData.FromSingleSelect("人工保留"));
+        t.records[3].SetCell(title.id, CellData.FromText("人工行"));
+        t.records[4].SetCell(title.id, CellData.FromText("新任务"));
+        t.records[5].SetCell(hidden.id, CellData.FromText("隐藏变化"));
+        OfficeAiRows changed = OfficeAiRows.Collect(t, t.ActiveView(), query, true, fid);
+        Check(changed.ids.Count == 1 && changed.text.Contains("新任务") && !changed.text.Contains("人工行") && !changed.text.Contains("隐藏变化"), "only changed sources; preserve manual edits");
+        string update = "{\"rows\":[{\"id\":\"R1\",\"value\":\"高\"}]}";
+        OfficeAiBatch delta = OfficeAiBatch.ParseForField(update, changed, t, prompt);
+        if (delta == null) { Check(false, "incremental draft"); return; }
+        Check(delta.preview.Contains("低  →  高"), "before after preview");
+        active.SetFieldHidden(title.id, true);
+        Check(!delta.Apply(restored, query) && OfficeAiRows.Collect(t, t.ActiveView(), query, true, fid).text == "", "hidden input blocks refresh");
+        active.SetFieldHidden(title.id, false);
+        Check(delta.Apply(restored, query) && FieldValue(t, 4, f) == "高" && FieldValue(t, 3, f) == "人工保留", "write delta");
+        Check(restored.Undo() && FieldValue(restored.ActiveTable(), 4, f) == "低", "undo delta");
+        Check(restored.Redo(), "redo delta");
+        BitableTable after = restored.ActiveTable();
+        if (after == null) { Check(false, "table after redo"); return; }
+        Check(OfficeAiRows.Collect(after, after.ActiveView(), query, true, fid).ids.Count == 0, "redo preserves fingerprints");
+        after.records[1].SetCell(fid, null);
+        OfficeAiRows empty = OfficeAiRows.Collect(after, after.ActiveView(), query, true, fid);
+        OfficeAiBatch stale = OfficeAiBatch.ParseForField(update, empty, after, prompt);
+        after.records[1].SetCell(fid, CellData.FromSingleSelect("手动"));
+        Check(stale != null && !stale.Apply(restored, query), "manual edit after preview blocks write");
+        after.RemoveField(title.id);
+        Check(OfficeAiRows.Collect(after, after.ActiveView(), query, true, fid).ids.Count == 0, "deleted sources cannot be silently replaced");
+    }
+
+    static string PageReply(OfficeAiRows page, string value) {
+        JsonValue reply = JsonValue.NewObject();
+        JsonValue rows = JsonValue.NewArray();
+        for (int i = page.ids.Count; i > 0; i--) {
+            JsonValue item = JsonValue.NewObject();
+            item.PutStr("id", "R" + i.ToString());
+            item.PutStr("value", value + i.ToString());
+            rows.Append(item);
+        }
+        reply.Put("rows", rows);
+        return reply.ToJson();
+    }
+
+    static void QueueChecks() {
+        BitableBase model = new BitableBase("分批");
+        BitableTable table = model.AddTable("交付");
+        BitableView view = table.AddView("进度", ViewKind.Grid);
+        FieldDef task = table.AddField("任务", FieldKind.Text);
+        FieldDef result = table.AddField("总结", FieldKind.Text);
+        List<string> sources = new List<string>();
+        sources.Add(task.id);
+        result.aiRule = new BitableAiRule("总结任务", sources);
+        for (int i = 0; i < 206; i++) {
+            BitableRecord row = table.AddRecord();
+            row.SetCell(task.id, CellData.FromText("事项" + i.ToString()));
+        }
+        table.records[20].SetCell(result.id, CellData.FromText("人工值"));
+        BitableQueryResult q = BitableQuery.Evaluate(table, view);
+        OfficeAiRows first = OfficeAiRows.Collect(table, view, q, true, result.id);
+        OfficeAiUpdateQueue job = OfficeAiUpdateQueue.Plan(table, q, first);
+        if (job == null || job.pages.Count != 10) { Check(false, "ten page queue"); return; }
+        Check(job.total == 200 && job.pages[9].more && job.pages[1].ids[0] == table.records[21].id, "cap and skip manual boundary");
+        for (int i = 0; i < job.pages.Count; i++) {
+            if (i == 1) {
+                Check(!job.Accept("{}", table) && job.Done() == 1 && !job.Apply(model, q), "failure cannot advance or write partial results");
+                Check(FieldValue(table, 0, result) == "", "first batch buffered");
+            }
+            Check(job.Accept(PageReply(job.pages[i], "批" + i.ToString() + "行"), table), "accept page");
+        }
+        Check(job.Complete() && job.completedRows == job.total && !job.Accept("{}", table), "full job only once");
+        table.records[200].SetCell(task.id, CellData.FromText("新任务"));
+        Check(!job.Apply(model, q) && FieldValue(table, 0, result) == "", "stale last page blocks complete job");
+        table.records[200].SetCell(task.id, CellData.FromText("事项200"));
+        view.SetFieldHidden(task.id, true);
+        Check(!job.Apply(model, q), "permissions rechecked");
+        view.SetFieldHidden(task.id, false);
+        Check(job.Apply(model, q) && !job.Apply(model, q), "atomic write once");
+        Check(FieldValue(table, 0, result) == "批0行1" && FieldValue(table, 20, result) == "人工值" && FieldValue(table, 200, result) == "批9行20", "stable row mapping across pages");
+        Check(model.Undo() && FieldValue(model.ActiveTable(), 0, result) == "" && FieldValue(model.ActiveTable(), 200, result) == "", "one undo for all pages");
+        Check(model.Redo(), "queue redo");
+        table = model.ActiveTable();
+        if (table == null) { Check(false, "missing table after queue redo"); return; }
+        view = table.ActiveView();
+        OfficeAiRows rest = OfficeAiRows.Collect(table, view, q, true, result.id);
+        Check(rest.ids.Count == 5 && rest.ids[0] == table.records[201].id, "remaining rows after capped job");
+        FieldDef summary = table.AddField("长内容汇总", FieldKind.Text);
+        List<string> wide = new List<string>();
+        for (int j = 0; j < 8; j++) {
+            FieldDef col = table.AddField("说明" + j.ToString(), FieldKind.Text);
+            wide.Add(col.id);
+            for (int i = 0; i < 25; i++) { table.records[i].SetCell(col.id, CellData.FromText("01234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789")); }
+        }
+        summary.aiRule = new BitableAiRule("简述", wide);
+        BitableQueryResult subset = new BitableQueryResult();
+        for (int k = 24; k >= 0; k--) { subset.recordIndices.Add(k); }
+        OfficeAiRows head = OfficeAiRows.Collect(table, view, subset, true, summary.id);
+        OfficeAiUpdateQueue small = OfficeAiUpdateQueue.Plan(table, subset, head);
+        if (small == null || small.pages.Count < 3) { Check(false, "split by byte length"); return; }
+        int pos = 24;
+        for (int j = 0; j < small.pages.Count; j++) {
+            OfficeAiRows page = small.pages[j];
+            Check(page.text.Length <= 8000 && page.ids.Count < 20, "per-page byte budget");
+            for (int k = 0; k < page.ids.Count; k++) { Check(page.ids[k] == table.records[pos].id, "respect descending query"); pos--; }
+        }
+        Check(pos == -1 && small.total == 25, "complete subset without skipped rows");
+    }
+
+    static void RuleChecks() {
+        BitableBase model = new BitableBase("规则选择");
+        BitableTable table = model.AddTable("交付");
+        BitableView view = table.AddView("全部", ViewKind.Grid);
+        FieldDef secret = table.AddField("私有备注", FieldKind.Text);
+        FieldDef source = table.AddField("任务", FieldKind.Text);
+        FieldDef state = table.AddField("进度", FieldKind.Text);
+        table.AddField("附件", FieldKind.Attachment);
+        table.AddField("修改", FieldKind.ModifiedTime);
+        for (int i = 0; i < 11; i++) { table.AddField("补充" + i.ToString(), FieldKind.Text); }
+        for (int i = 0; i < 2; i++) {
+            BitableRecord rec = table.AddRecord();
+            rec.SetCell(secret.id, CellData.FromText("不发送"));
+            rec.SetCell(source.id, CellData.FromText("交付" + i.ToString()));
+            rec.SetCell(state.id, CellData.FromText("结束"));
+        }
+        BitableQueryResult query = BitableQuery.Evaluate(table, view);
+        OfficeAiRows initial = OfficeAiRows.Collect(table, view, query, true, "");
+        OfficeAiRuleEdit edit = OfficeAiRuleEdit.Begin(table, initial);
+        if (edit == null) { Check(false, "open picker"); return; }
+        Check(edit.available.Count == 14 && edit.selected.Count == 12 && !edit.Toggle(13), "eligible fields and selection cap");
+        edit.selected.Clear();
+        Check(OfficeAiRows.CollectFields(table, view, query, true, "", edit.selected).text == "", "empty selection must not expand");
+        Check(edit.Toggle(2) && edit.Toggle(1) && edit.Toggle(13) && edit.Toggle(13), "toggle across pages");
+        OfficeAiRows sample = OfficeAiRows.CollectFields(table, view, query, true, "", edit.selected);
+        Check(sample.text.Contains("进度 | 任务") && !sample.text.Contains("私有备注") && !sample.text.Contains("不发送"), "only chosen sources in order");
+        table.records[0].SetCell(secret.id, CellData.FromText("其他变化"));
+        string request = "提炼重点";
+        string reply = "{\"type\":\"text\",\"name\":\"概括\",\"rows\":[{\"id\":\"R1\",\"value\":\"结束\"},{\"id\":\"R2\",\"value\":\"完工\"}]}";
+        OfficeAiBatch draft = OfficeAiBatch.ParseForField(reply, sample, table, request);
+        if (draft == null || !draft.Apply(model, query)) { Check(false, "custom sources survive write"); return; }
+        FieldDef field = table.fields[1];
+        Check(field.aiRule != null && field.aiRule.sourceIds[0] == state.id && field.aiRule.sourceIds.Count == 2, "custom field bindings");
+        table.records[1].SetCell(field.id, CellData.FromText("手动"));
+        OfficeAiRows clean = OfficeAiRows.Collect(table, view, query, true, field.id);
+        OfficeAiRuleEdit change = OfficeAiRuleEdit.Begin(table, clean);
+        if (change == null) { Check(false, "edit without pending rows"); return; }
+        Check(clean.ids.Count == 0 && !change.available.Contains(field.id) && !change.Save(model, ""), "no circular fields or empty prompt");
+        view.SetFieldHidden(source.id, true);
+        Check(!change.Save(model, "更新要求"), "stale source hidden while editing");
+        view.SetFieldHidden(source.id, false);
+        Check(change.Save(model, "更新要求") && !change.Save(model, request), "prompt change and stale editor guard");
+        OfficeAiRows delta = OfficeAiRows.Collect(table, view, query, true, field.id);
+        Check(delta.ids.Count == 1 && delta.previous[0] == "结束" && FieldValue(table, 1, field) == "手动", "only generated values pending after prompt change");
+        Check(model.Undo(), "undo rule edit");
+        BitableTable before = model.ActiveTable();
+        if (before == null) { Check(false, "table after undo"); return; }
+        OfficeAiRows back = OfficeAiRows.Collect(before, before.ActiveView(), query, true, field.id);
+        Check(back.prompt == request && back.ids.Count == 0 && model.Redo(), "undo restores rule and digest");
+        string err = "";
+        BitableBase reloaded = BitableCodec.FromJson(BitableCodec.ToJson(model), out err);
+        if (reloaded == null) { Check(false, "reopen edited rule"); return; }
+        BitableTable t = reloaded.ActiveTable();
+        if (t == null) { Check(false, "missing table"); return; }
+        OfficeAiRows pending = OfficeAiRows.Collect(t, t.ActiveView(), query, true, field.id);
+        Check(pending.prompt == "更新要求" && pending.ids.Count == 1, "redo and persist pending rows");
+        t.RemoveField(state.id);
+        OfficeAiRuleEdit repair = OfficeAiRuleEdit.Begin(t, OfficeAiRows.Collect(t, t.ActiveView(), query, true, field.id));
+        Check(repair != null && repair.unavailable == 1 && repair.selected.Count == 1 && repair.Save(reloaded, "更新要求"), "repair deleted source explicitly");
+        Check(!pending.StillCurrent(t, query) && OfficeAiRows.Collect(t, t.ActiveView(), query, true, field.id).fieldIds.Count == 1, "rule edit invalidates previous preview");
+    }
+
+    static void SchemaChecks() {
+        string raw = "{\"name\":\"项目跟踪\",\"fields\":[{\"name\":\"项目\",\"type\":\"text\"},{\"name\":\"状态\",\"type\":\"select\",\"options\":[\"待办\",\"完成\"]},{\"name\":\"截止\",\"type\":\"date\"}],\"records\":[{}],\"automations\":[{}]}";
+        Check(OfficeAiSchema.Parse(raw.Replace("完成", "待办")) == null, "reject duplicate options");
+        Check(OfficeAiSchema.Parse(raw.Replace("截止", "状态")) == null, "reject duplicate field");
+        Check(OfficeAiSchema.Parse(raw.Replace("date", "formula")) == null, "reject unsupported schema");
+        Check(OfficeAiSchema.Parse(raw.Replace("text", "person")) == null, "text primary field required");
+        OfficeAiSchema schema = OfficeAiSchema.Parse(raw);
+        if (schema == null) { Check(false, "schema result"); return; }
+        string error = "";
+        BitableBase saved = BitableCodec.FromJson(BitableCodec.ToJson(schema.model), out error);
+        if (saved == null) { Check(false, "schema reopen"); return; }
+        BitableTable t = saved.ActiveTable();
+        if (t == null) { Check(false, "schema active table"); return; }
+        Check(schema.model.dirty && saved.automations.Count == 0 && t.records.Count == 0, "blank schema only");
+        Check(t.fields.Count == 3 && t.fields[2].kind == FieldKind.Date && t.fields[1].options.Count == 2, "typed fields and options");
+        Check(t.views.Count == 3 && t.views[0].kind == ViewKind.Grid && t.views[1].kind == ViewKind.Form && t.views[2].kanbanFieldId == t.fields[1].id, "generated views bound to new field IDs");
+    }
+
+    static void GeneratedFlow(OfficeAiDraft draft) {
+        JsonValue graph = JsonValue.Parse(draft.graph);
+        JsonValue nodes = graph.Get("nodes");
+        if (nodes == null || nodes.Count() != 5) { Check(false, "five generated nodes"); return; }
+        string stem = "build/gates/ai_" + Environment.TickCount64.ToString();
+        string csv = stem + ".csv";
+        string word = stem + ".docx";
+        string pdf = stem + ".pdf";
+        File.WriteAllBytes(csv, Encoding.GetBytes("名称,状态\n甲,\n乙,完成\n"));
+        nodes.At(0).Get("params").Set("path", JsonValue.NewStr(csv));
+        nodes.At(3).Get("params").Set("outPath", JsonValue.NewStr(word));
+        nodes.At(4).Get("params").Set("outPath", JsonValue.NewStr(pdf));
+        WorkflowAiRunner ai = new WorkflowAiRunner();
+        string json = graph.ToJson();
+        string waiting = ai.Prepare(json);
+        Check(waiting != "" && ai.pending != null && ai.pending.sample.Contains("甲") && !ai.pending.sample.Contains("乙") && !ai.pending.sample.Contains("状态"), "only selected columns of filtered data enter review");
+        Check(!File.Exists(word) && !File.Exists(pdf), "no output before approval");
+        if (!ai.Approve(ai.pending, "已核对甲项目") || ai.Prepare(json) != "") { Check(false, "approve generated step"); return; }
+        WorkflowRunner runner = OfficeWorkflowEngine.CreateRunner();
+        runner.EnableCache = false;
+        ai.Register(runner);
+        List<WorkflowRunEvent> log = runner.RunJson(json, null);
+        int done = 0;
+        for (int i = 0; i < log.Count; i++) { if (log[i].EventType == "node_done") { done++; } }
+        if (done != 5 || !File.Exists(word) || !File.Exists(pdf)) { Check(false, "complete five-step flow"); return; }
+        DocxReader reader = new DocxReader();
+        DocDocument doc = reader.Load(File.ReadAllBytes(word));
+        string text = "";
+        if (doc != null && doc.blocks.Count > 0 && doc.blocks[0].kind == DocBlockKind.Paragraph) {
+            DocParagraph para = (DocParagraph)doc.blocks[0];
+            for (int i = 0; i < para.runs.Count; i++) { text += para.runs[i].text; }
+        }
+        Check(text == "已核对甲项目", "approved text persisted to Word");
+        byte[] data = File.ReadAllBytes(pdf);
+        Check(data.Length > 100 && data[0] == 37 && data[1] == 80 && data[2] == 68 && data[3] == 70, "generated PDF header");
+        File.Delete(csv);
+        File.Delete(word);
+        File.Delete(pdf);
+    }
+
+    static void InputColumnChecks() {
+        WorkflowRunContext ctx = new WorkflowRunContext();
+        ctx.NodeId = "review";
+        ctx.Kind = "office_ai_text";
+        ctx.Params["prompt"] = "概括";
+        WorkflowAiRunner ai = new WorkflowAiRunner();
+        string raw = "[{\"_recordId\":\"rec1\",\"客户\":\"仅本机\",\"任务\":\"复核\",\"优先级\":2}]";
+        ctx.Inputs["data"] = "[{\"名称\":\"示例\"}]";
+        Check(!ai.Execute(ctx).Ok && ai.pending != null && ai.pending.sample.Contains("示例"), "legacy table rows with no selection");
+        ai.Clear();
+        ctx.Inputs["data"] = raw;
+        Check(ai.Execute(ctx).Error.Contains("指定输入列") && ai.pending == null, "bitable needs explicit columns");
+        ctx.Params["inputColumns"] = "任务， 优先级";
+        Check(!ai.Execute(ctx).Ok && ai.pending != null && ai.pending.sample.EndsWith("[{\"任务\":\"复核\",\"优先级\":2}]")
+            && !ai.pending.sample.Contains("仅本机") && !ai.pending.sample.Contains("_recordId"), "ordered scalar projection");
+        Check(ai.Approve(ai.pending, "已核对"), "approve projected content");
+        string longValue = "长内容";
+        while (longValue.Length < 8100) { longValue += longValue; }
+        ctx.Inputs["data"] = raw.Replace("仅本机", longValue);
+        Check(ai.Execute(ctx).Ok, "excluded changes do not expire approval or count towards byte limit");
+        ctx.Params["inputColumns"] = "优先级,任务";
+        Check(!ai.Execute(ctx).Ok && ai.pending != null && ai.pending.sample.EndsWith("[{\"优先级\":2,\"任务\":\"复核\"}]"), "order change expires approval");
+        ai.Clear();
+        ctx.Inputs["data"] = raw.Replace("复核", longValue);
+        Check(ai.Execute(ctx).Error.Contains("8000") && ai.pending == null, "projected size limit");
+        ctx.Inputs["data"] = raw.Replace("复核\"", "复核\",\"任务\":\"同名\"");
+        Check(ai.Execute(ctx).Error.Contains("同名") && ai.pending == null, "ambiguous row keys blocked");
+        ctx.Inputs["data"] = raw.Replace("2}", "2},{\"任务\":\"新行\"}");
+        Check(ai.Execute(ctx).Error.Contains("第 2 行") && ai.pending == null, "missing column on later row blocked");
+        ctx.Inputs["data"] = raw.Replace("2}", "{\"其他\":1}}");
+        Check(ai.Execute(ctx).Error.Contains("单个值") && ai.pending == null, "nested values blocked");
+        ctx.Inputs["data"] = "malformed";
+        Check(ai.Execute(ctx).Error.Contains("JSON") && ai.pending == null, "malformed rows blocked");
+        ctx.Inputs["data"] = raw;
+        ctx.Params["inputColumns"] = "任务,任务";
+        Check(ai.Execute(ctx).Error.Contains("不重复") && ai.pending == null, "repeated selection blocked");
+        ctx.Params["inputColumns"] = "_recordId";
+        Check(ai.Execute(ctx).Error.Contains("_recordId") && ai.pending == null, "reserved column blocked");
+        ctx.Params["inputColumns"] = "任务";
+        ctx.Inputs["data"] = "[]";
+        Check(!ai.Execute(ctx).Ok && ai.pending != null && ai.pending.sample.EndsWith("[]"), "empty filter result remains empty");
+        ai.Clear();
+        ctx.Inputs["data"] = raw;
+        ctx.Inputs["input"] = "完整行的文本摘要";
+        Check(ai.Execute(ctx).Error.Contains("移除文本") && ai.pending == null, "mixed text cannot bypass selection");
+    }
+
+    static void BriefingChecks() {
+        string raw = "{\"title\":\"交付复盘\",\"sections\":[{\"heading\":\"验收安排\",\"points\":[\"核对清单\",\"安排复测\"],\"notes\":\"请会后核对时间。\"},{\"heading\":\"下一步\",\"points\":[\"向客户确认\"]}]}";
+        Check(OfficeBriefing.Parse(raw.Replace("核对清单", "")) == null, "empty point rejected");
+        Check(OfficeBriefing.Parse(raw.Replace("核对清单", "a\\u0001b")) == null, "control rejected");
+        Check(OfficeBriefing.Parse(raw.Replace("核对清单", "a\\nb")) == null, "multiline point rejected");
+        Check(OfficeBriefing.Parse(raw.Replace("\"安排复测\"", "1")) == null, "non-string rejected");
+        Check(OfficeBriefing.Parse(raw.Replace("\"安排复测\"", "\"a\",\"b\",\"c\",\"d\"")) == null, "point count limit");
+        Check(OfficeBriefing.Parse(raw.Replace("\"title\":", "\"path\":\"out\",\"title\":")) == null, "unexpected destination rejected");
+        OfficeBriefing plan = OfficeBriefing.Parse(raw);
+        if (plan == null) { Check(false, "parse briefing"); return; }
+        Check(plan.preview.Contains("会后核对时间") && plan.preview.Contains("向客户确认"), "complete preview");
+        DocDocument doc = plan.Document();
+        DocxWriter dw = new DocxWriter();
+        DocxReader dr = new DocxReader();
+        DocDocument saved = dr.Load(dw.Save(doc));
+        if (saved == null || saved.blocks.Count != 7) { Check(false, "briefing DOCX reload"); return; }
+        Check(((DocParagraph)saved.blocks[0]).paraFormat.styleId == "Title" && ((DocParagraph)saved.blocks[1]).paraFormat.styleId == "Heading1" && saved.styles.GetById("Heading1") != null, "DOCX heading styles");
+        Check(((DocParagraph)saved.blocks[2]).paraFormat.numId == 1 && DocText.PlainText(saved).Contains("请会后核对时间。"), "DOCX bullet and narrative");
+        OfficeBriefing converted = OfficeBriefing.FromWord(saved);
+        Check(converted.problem == "" && converted.title == "交付复盘" && converted.sections.Count == 2 && converted.sections[0].points.Count == 3, "Word to slides by heading");
+        Presentation pres = plan.Deck();
+        PptxWriter pw = new PptxWriter();
+        PptxReader pr = new PptxReader();
+        Presentation deck = pr.Load(pw.Save(pres));
+        if (deck == null || deck.slides.Count != 3) { Check(false, "briefing PPTX reload"); return; }
+        Check(deck.slides[1].notesText.Contains("会后核对时间") && deck.slides[2].notesText == "", "PPTX speaker notes");
+        Check(deck.slides[1].shapes.Count >= 8 && deck.slides[1].shapes[1].xfrm != null, "native slide shapes");
+        OfficeBriefing handout = OfficeBriefing.FromSlides(deck);
+        Check(handout.sections.Count == 3 && handout.preview.Contains("核对清单") && !handout.preview.Contains("会后核对时间") && !handout.preview.Contains("• 01"), "slides to handout excludes notes and decoration");
+        DocDocument longDoc = new DocDocument();
+        string longText = "";
+        for (int i = 0; i < 110; i++) { longText += "周😀"; }
+        longDoc.AddText(longText);
+        longDoc.AddText("修订删除").runs[0].revType = "del";
+        OfficeBriefing pages = OfficeBriefing.FromWord(longDoc);
+        string joined = "";
+        for (int i = 0; i < pages.sections.Count; i++) {
+            BriefingSection section = pages.sections[i];
+            Check(section.points.Count <= 4, "bounded slide points");
+            for (int j = 0; j < section.points.Count; j++) { joined += section.points[j]; }
+        }
+        Check(joined == longText && pages.sections.Count == 2, "UTF-8 pagination preserves complete visible text");
+        Check(OfficeBriefing.FromWord(new DocDocument()).problem != "" && OfficeBriefing.FromSlides(new Presentation()).problem != "", "empty sources blocked");
+    }
+
+    static DocDocument TableSource() {
+        DocDocument doc = new DocDocument();
+        doc.AddText("验收跟踪").paraFormat.styleId = "Title";
+        doc.AddText("交付清单").paraFormat.styleId = "Heading1";
+        DocTable table = doc.AddTable(2000, 5000, 3000);
+        DocTableRow hdr = table.AddRow();
+        hdr.isHeader = true;
+        hdr.AddCell().AddParagraph("模块");
+        hdr.AddCell().AddParagraph("事项");
+        hdr.AddCell().AddParagraph("状态");
+        for (int r = 1; r <= 9; r++) {
+            DocTableRow row = table.AddRow();
+            DocTableCell label = row.AddCell();
+            if (r == 6) { label.vMerge = DocVMerge.Restart; }
+            if (r == 7) { label.vMerge = DocVMerge.Continue; }
+            label.AddParagraph(r == 7 ? "" : "项目 " + r.ToString());
+            DocTableCell item = row.AddCell();
+            item.AddParagraph("事项 " + r.ToString());
+            if (r == 1) { item.span = 2; }
+            else { row.AddCell().AddParagraph("待复测"); }
+        }
+        doc.AddText("会前确认时间");
+        return doc;
+    }
+
+    static void PictureChecks() {
+        byte[] png = Convert.FromBase64String("iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAYAAAD0In+KAAAAEUlEQVR4nGP4z8Dwn+HEnf8AEgsEoic1KGYAAAAASUVORK5CYII=");
+        DocDocument doc = new DocDocument();
+        doc.AddImageAsset("rIdA", "word/media/pair.png", "png", png, 2000000, 1000000);
+        doc.AddText("图文简报").paraFormat.styleId = "Title";
+        DocParagraph para = doc.AddText("图前");
+        DocRun first = para.AddRun("");
+        first.imageRid = "rIdA";
+        first.imgCxEmu = 2000000;
+        first.imgCyEmu = 1000000;
+        first.imgWrapMode = "square";
+        para.AddRun("图后");
+        DocRun second = doc.AddText("").AddRun("");
+        second.imageRid = "rIdA";
+        second.imgCxEmu = 1000000;
+        second.imgCyEmu = 2000000;
+        doc.AddText("图 1　对比").paraFormat.styleId = "Caption";
+        DocxReader dr = new DocxReader();
+        DocxWriter dw = new DocxWriter();
+        PptxReader pr = new PptxReader();
+        PptxWriter pw = new PptxWriter();
+        DocDocument input = dr.Load(dw.Save(doc));
+        if (input == null) { Check(false, "load Word image source"); return; }
+        OfficeBriefing plan = OfficeBriefing.FromWord(input);
+        if (plan.problem != "" || plan.sections.Count != 4) { Check(false, "image pages " + plan.problem + plan.preview); return; }
+        Check(plan.sections[0].points[0] == "图前" && plan.sections[2].points[0] == "图后" && plan.preview.Contains("图注　图 1"), "floating anchor order and caption");
+        Presentation deck = pr.Load(pw.Save(plan.Deck()));
+        if (deck == null || deck.images.Count != 1 || deck.slides.Count != 5) { Check(false, "PPTX media deduplication"); return; }
+        PptPicture pic = null;
+        Slide page = deck.slides[2];
+        for (int i = 0; i < page.shapes.Count; i++) {
+            if (page.shapes[i] is PptPicture) { pic = (PptPicture)page.shapes[i]; }
+        }
+        if (pic == null || pic.xfrm == null || deck.FindImage(pic.imagePath) == null) { Check(false, "PPTX image reference"); return; }
+        Check(pic.xfrm.cx == 2 * pic.xfrm.cy && pic.xfrm.x >= 0 && pic.xfrm.x + pic.xfrm.cx <= deck.slideW && pic.xfrm.y + pic.xfrm.cy <= 6100000, "slide image size and bounds");
+        OfficeBriefing reverse = OfficeBriefing.FromSlides(deck);
+        DocDocument result = dr.Load(dw.Save(reverse.Document()));
+        if (result == null || result.images.Count != 1) { Check(false, "DOCX image reload " + reverse.problem); return; }
+        int found = 0;
+        bool caption = false;
+        for (int i = 0; i < result.blocks.Count; i++) {
+            DocParagraph block = (DocParagraph)result.blocks[i];
+            if (block.paraFormat.styleId == "Caption" && DocText.ParaText(block) == "图 1　对比") { caption = found == 2; }
+            for (int j = 0; j < block.runs.Count; j++) {
+                DocRun run = block.runs[j];
+                if (run.imageRid == "") { continue; }
+                Check(result.FindImageByRid(run.imageRid) != null && run.imgCxEmu <= result.page.ColumnWidthTwips() * 635, "DOCX picture within page");
+                Check(found == 0 ? run.imgCxEmu > run.imgCyEmu : run.imgCxEmu < run.imgCyEmu, "individual aspect ratios");
+                found++;
+            }
+        }
+        Check(found == 2 && caption && Convert.ToBase64String(result.images[0].data) == Convert.ToBase64String(png), "reused image bytes and caption in Word");
+        Presentation mixed = new Presentation();
+        mixed.AddImage("ppt/media/a.png", "image/png", png);
+        Slide slide = mixed.AddSlide();
+        slide.AddTextBox(0, 0, 30000, 40000, "开始");
+        slide.AddPicture(0, 0, 4000000, 2000000, "ppt/media/a.png");
+        slide.shapes.Add(OfficeBriefing.FromWord(TableSource()).sections[0].objects[0].grid);
+        slide.AddPicture(0, 0, 4000000, 2000000, "ppt/media/a.png");
+        slide.AddTextBox(0, 0, 30000, 40000, "结束");
+        slide.AddPicture(0, 0, 4000000, 2000000, "ppt/media/a.png").cropL = 20000;
+        slide.AddPicture(0, 0, 4000000, 2000000, "ppt/media/a.png").cNvPrAttrs = "hidden='1'";
+        OfficeBriefing ordered = OfficeBriefing.FromSlides(mixed);
+        DocDocument handout = ordered.Document();
+        Check(handout.blocks.Count == 7 && handout.blocks[4] is DocTable && ordered.preview.Contains("跳过 1 张") && ordered.sections[0].objects.Count == 3, "picture table picture order, hidden and cropped pictures omitted");
+        first.revType = "del";
+        second.rawXml = "<a:srcRect l='1000'/>";
+        Check(OfficeBriefing.FromWord(doc).Deck().images.Count == 0, "deleted and cropped images never copied");
+        second.rawXml = "<a:srcRect/>";
+        Check(OfficeBriefing.FromWord(doc).Deck().images.Count == 1, "empty crop is visible");
+        second.imageRid = "missing";
+        Check(OfficeBriefing.FromWord(doc).preview.Contains("跳过 1 张"), "missing relationship reported");
+    }
+
+    static DocDocument ChartSource(int rows, bool multi) {
+        DocDocument doc = new DocDocument();
+        doc.AddText("季度复盘").paraFormat.styleId = "Title";
+        doc.AddText("业务进度").paraFormat.styleId = "Heading1";
+        DocTable t = multi ? doc.AddTable(3200, 3200, 3200) : doc.AddTable(4800, 4800);
+        DocTableRow hdr = t.AddRow();
+        hdr.isHeader = true;
+        hdr.AddCell().AddParagraph("月份");
+        hdr.AddCell().AddParagraph("收入");
+        if (multi) { hdr.AddCell().AddParagraph("净增"); }
+        for (int r = 1; r <= rows; r++) {
+            DocTableRow row = t.AddRow();
+            row.AddCell().AddParagraph(r.ToString() + "月");
+            row.AddCell().AddParagraph((10 * r).ToString());
+            if (multi) { row.AddCell().AddParagraph(r == 1 ? "-2.5" : "0"); }
+        }
+        return doc;
+    }
+
+    static void ChartChecks() {
+        DocDocument rates = ChartSource(3, false);
+        DocTable rateTable = (DocTable)rates.blocks[2];
+        for (int i = 1; i <= 3; i++) {
+            rateTable.rows[i].cells[1].blocks.Clear();
+            rateTable.rows[i].cells[1].AddParagraph(i == 1 ? "-12.50％" : "25%");
+        }
+        OfficeBriefing rateSlides = OfficeBriefing.WordCharts(rates, PptChartKind.Bar);
+        if (rateSlides.sections.Count != 2) { Check(false, "percentage conversion " + rateSlides.problem); return; }
+        PptChart rateChart = rateSlides.sections[1].objects[0].chart;
+        Check(rateChart.series[0].numberFormat == "0.00%" && rateChart.values[0] == -0.125 && rateChart.values[1] == 0.25, "percent values and format");
+        rateTable.rows[1].cells[1].blocks.Clear();
+        rateTable.rows[1].cells[1].AddParagraph("25");
+        Check(OfficeBriefing.WordCharts(rates, PptChartKind.Bar).preview.Contains("混用"), "ambiguous units keep source table");
+        DocDocument grouped = ChartSource(7, false);
+        DocTable rows = (DocTable)grouped.blocks[2];
+        DocParagraph prior = (DocParagraph)rows.rows[4].cells[0].blocks[0];
+        prior.paraFormat.keepNext = DocTriState.On;
+        List<BriefingObject> pages = new List<BriefingObject>();
+        string problem = BriefingObject.Pages(rows, pages, true);
+        Check(problem == "" && pages.Count == 2 && pages[0].grid.RowCount() == 4 && pages[1].grid.RowCount() == 5,
+            "keep a subtotal with its preceding record and repeat table headers");
+        DocDocument source = ChartSource(9, true);
+        OfficeBriefing line = OfficeBriefing.WordCharts(source, PptChartKind.Line);
+        Check(OfficeBriefing.FromWord(source).sections.Count == 2, "no chart by default");
+        if (line.problem != "" || line.sections.Count != 3) { Check(false, "chart appended once after paged table " + line.preview); return; }
+        PptChart ch = line.sections[2].objects[0].chart;
+        if (ch == null || ch.series.Count != 2 || ch.categories.Count != 9) { Check(false, "chart dimensions without repeated header"); return; }
+        Check(ch.chartKind == PptChartKind.Line && ch.categories[6] == "7月" && ch.series[1].values[0] == -2.5 && ch.values[8] == 90.0, "categories and signed series");
+        Check(OfficeBriefing.WordCharts(source, PptChartKind.Pie).preview.Contains("只接受一个"), "no silent series loss for pie");
+        Check(OfficeBriefing.WordCharts(ChartSource(3, false), PptChartKind.Pie).preview.Contains("饼图"), "one-series pie");
+        Check(OfficeBriefing.WordCharts(ChartSource(13, true), PptChartKind.Bar).preview.Contains("未附图"), "too many categories keep table");
+        DocTable t = (DocTable)source.blocks[2];
+        t.rows[0].isHeader = false;
+        OfficeBriefing bars = OfficeBriefing.WordCharts(source, PptChartKind.Bar);
+        Check(bars.sections.Count == 3 && bars.sections[2].objects[0].chart.categories.Count == 9, "first row labels with no repeated header");
+        t.rows[3].cells[1].blocks.Clear();
+        t.rows[3].cells[1].AddParagraph("待确认");
+        OfficeBriefing rejected = OfficeBriefing.WordCharts(source, PptChartKind.Bar);
+        Check(rejected.problem == "" && rejected.sections.Count == 2 && rejected.preview.Contains("非数值") && rejected.preview.Contains("待确认"), "retain invalid table");
+        Presentation deck = new Presentation();
+        Slide slide = deck.AddSlide();
+        slide.shapes.Add(ch);
+        PptxWriter pw = new PptxWriter();
+        PptxReader pr = new PptxReader();
+        Presentation saved = pr.Load(pw.Save(deck));
+        if (saved == null || saved.slides.Count == 0 || saved.slides[0].shapes.Count == 0 || !(saved.slides[0].shapes[0] is PptChart)) { Check(false, "native chart reopen"); return; }
+        OfficeBriefing plan = OfficeBriefing.SlideHandout(saved, false, pr.package);
+        if (plan.problem != "" || plan.sections.Count != 1) { Check(false, "chart-only slide " + plan.problem); return; }
+        DocxReader dr = new DocxReader();
+        DocxWriter dw = new DocxWriter();
+        DocDocument doc = dr.Load(dw.Save(plan.Document()));
+        if (doc == null || doc.blocks.Count < 4 || !(doc.blocks[3] is DocTable)) { Check(false, "native chart to editable table"); return; }
+        DocTable data = (DocTable)doc.blocks[3];
+        Check(data.rows.Count == 10 && data.rows[0].isHeader && DocText.ParaText((DocParagraph)data.rows[1].cells[2].blocks[0]) == "-2.5" && plan.preview.Contains("月份（折线图数据）"), "chart title, labels, negative value");
+        DocxPackage pkg = null;
+        DocDocument rich = plan.WordDocument(out pkg);
+        if (rich == null || pkg == null) { Check(false, "Word chart package"); return; }
+        dw.package = pkg;
+        rich = dr.Load(dw.Save(rich));
+        Check(rich != null && rich.blocks.Count == 5 && rich.blocks[4] is DocTable && dr.package.HasPart("word/charts/chart1.xml") && dr.package.HasPart("word/embeddings/ZanChartData1.xlsx"), "Word chart, workbook and table reopen");
+        if (rich == null) { return; }
+        bool recovered = false;
+        for (int bi = 0; bi < rich.blocks.Count; bi++) {
+            DocParagraph para = rich.blocks[bi] as DocParagraph;
+            if (para == null) { continue; }
+            for (int ri = 0; ri < para.runs.Count; ri++) {
+                if (para.runs[ri].rawXml.Contains("rIdChart1")) { para.runs[ri].imageRid = "#chart:rIdChart1"; }
+            }
+        }
+        OfficeBriefing returned = OfficeBriefing.WordPackage(rich, -1, dr.package, null);
+        for (int i = 0; i < returned.sections.Count; i++) {
+            BriefingSection part = returned.sections[i];
+            for (int j = 0; j < part.objects.Count; j++) {
+                PptChart back = part.objects[j].chart;
+                if (back != null && back.series.Count == 2 && back.series[1].values[0] == -2.5) { recovered = true; }
+            }
+        }
+        Check(recovered && returned.problem == "", "native Word chart returns to slides " + returned.problem);
+        PptChart loaded = (PptChart)saved.slides[0].shapes[0];
+        loaded.series[0].values[0] = 99.5;
+        loaded.dirty = true;
+        Check(OfficeBriefing.SlideHandout(saved, false, pr.package).preview.Contains("99.5"), "unsaved edits win over package");
+        loaded.rawFrameXml = "<graphicFrame><nvGraphicFramePr><cNvPr id='2' hidden='1'/></nvGraphicFramePr></graphicFrame>";
+        Check(OfficeBriefing.FromSlides(saved).problem != "", "hidden chart not exported");
+        loaded.rawFrameXml = "";
+        loaded.series.Clear(); loaded.values.Clear();
+        Check(OfficeBriefing.FromSlides(saved).problem.Contains("图表"), "empty chart diagnostic");
+    }
+
+    static void HeaderChecks() {
+        DocDocument doc = TableSource();
+        DocTable table = (DocTable)doc.blocks[2];
+        table.rows[1].isHeader = true;
+        OfficeBriefing plan = OfficeBriefing.FromWord(doc);
+        if (plan.problem != "" || plan.sections.Count < 2) { Check(false, "two header rows " + plan.problem); return; }
+        PptTable grid = plan.sections[1].objects[0].grid;
+        Check(grid.RowCount() == 6 && grid.rows[1].cells[1].gridSpan == 2 && grid.rows[1].cells[0].PlainText() == "项目 1" && grid.rows[2].cells[0].rowSpan == 2, "repeat complete header and preserve merged rows");
+        for (int i = 0; i < 7; i++) { table.rows[i].isHeader = true; }
+        Check(OfficeBriefing.FromWord(doc).problem.Contains("表头"), "avoid header-only overflow");
+    }
+
+    static void TableChecks() {
+        DocxWriter dw = new DocxWriter();
+        DocxReader dr = new DocxReader();
+        PptxWriter pw = new PptxWriter();
+        PptxReader pr = new PptxReader();
+        DocDocument input = dr.Load(dw.Save(TableSource()));
+        if (input == null) { Check(false, "table input reload"); return; }
+        OfficeBriefing plan = OfficeBriefing.FromWord(input);
+        if (plan.problem != "" || plan.sections.Count != 3) { Check(false, "table pagination " + plan.problem); return; }
+        Check(plan.sections[0].objects[0].grid.RowCount() == 6 && plan.sections[1].objects[0].grid.RowCount() == 5, "move vertical merge to next page and repeat header");
+        Check(plan.sections[2].heading == "交付清单" && plan.sections[2].points[0] == "会前确认时间", "text following table keeps topic");
+        Presentation pres = plan.Deck();
+        Slide first = pres.slides[1];
+        first.notesDirty = true;
+        first.notesText = "内部讲稿\n第二行";
+        first.AddTextBox(1, 1, 10000, 10000, "表后说明");
+        Presentation deck = pr.Load(pw.Save(pres));
+        if (deck == null || deck.slides.Count != 4) { Check(false, "PPTX table reload"); return; }
+        OfficeBriefing normal = OfficeBriefing.FromSlides(deck);
+        OfficeBriefing speaker = OfficeBriefing.Handout(deck, true);
+        Check(!normal.preview.Contains("内部讲稿") && speaker.preview.Contains("内部讲稿") && speaker.preview.Contains("第二行"), "notes explicit opt in");
+        if (normal.problem != "" || normal.sections.Count != 4 || normal.sections[1].objects.Count != 1) { Check(false, "native PPTX table " + normal.problem); return; }
+        Check(normal.sections[1].objects[0].grid.rows[1].cells[1].gridSpan == 2 && normal.sections[2].objects[0].grid.rows[1].cells[0].rowSpan == 2, "PPTX merges");
+        PptTable slideTable = normal.sections[1].objects[0].grid;
+        Check(slideTable.colWidths.Count == 3 && slideTable.colWidths[0] == 2128000 && slideTable.colWidths[1] == 5320000
+            && slideTable.colWidths[2] == 3192000 && normal.sections[2].objects[0].grid.colWidths[1] == 5320000,
+            "nonuniform column widths across slides");
+        DocDocument handout = dr.Load(dw.Save(speaker.Document()));
+        if (handout == null || handout.blocks.Count < 10 || !(handout.blocks[3] is DocTable)) { Check(false, "native Word table position"); return; }
+        DocTable table = (DocTable)handout.blocks[3];
+        int total = handout.page.ColumnWidthTwips();
+        Check(table.grid.Count == 3 && table.grid[0] == Units.RoundHalfUp(total * 0.2)
+            && table.grid[0] + table.grid[1] + table.grid[2] == total, "fit Word columns to page");
+        Check(table.rows[1].cells[1].width == table.grid[1] + table.grid[2], "merged Word cell width");
+        Check(table.rows[0].cells[0].blocks.Count == 1, "no extra paragraph in converted cell" );
+        Check(table.rows[1].cells.Count == 2 && table.rows[1].cells[1].span == 2 && table.rows[0].isHeader, "DOCX header and horizontal merge");
+        Check(DocText.ParaText((DocParagraph)handout.blocks[4]) == "表后说明" && DocText.PlainText(handout).Contains("内部讲稿"), "table then body then notes");
+        int found = 0;
+        for (int i = 0; i < handout.blocks.Count; i++) {
+            if (handout.blocks[i] is DocTable) {
+                found++;
+                if (found == 2) {
+                    DocTable second = (DocTable)handout.blocks[i];
+                    Check(second.rows[1].cells[0].vMerge == DocVMerge.Restart && second.rows[2].cells[0].vMerge == DocVMerge.Continue, "DOCX vertical merge");
+                }
+            }
+        }
+        Check(found == 2, "both tables recovered");
+        DocTable src = (DocTable)input.blocks[2];
+        src.grid[0] = 0;
+        OfficeBriefing fallback = OfficeBriefing.FromWord(input);
+        Check(fallback.problem == "" && fallback.sections[0].objects[0].grid.colWidths[0] == 3546667, "invalid grid falls back to equal widths");
+        src.grid[0] = 1;
+        src.grid[1] = 2000000000;
+        src.grid[2] = 2000000000;
+        OfficeBriefing narrow = OfficeBriefing.FromWord(input);
+        Check(narrow.problem == "" && narrow.sections[0].objects[0].grid.colWidths[0] == 532000, "protect narrow columns without overflow");
+        src.grid[0] = 2000;
+        src.grid[1] = 5000;
+        src.grid[2] = 3000;
+        src.rows[2].cells[0].vMerge = DocVMerge.Continue;
+        Check(OfficeBriefing.FromWord(input).problem != "", "orphan continuation rejected");
+        src.rows[2].cells[0].vMerge = DocVMerge.None;
+        src.rows[2].cells[0].AddParagraph("过长内容过长内容过长内容过长内容过长内容过长内容过长内容过长内容过长内容过长内容");
+        OfficeBriefing tall = OfficeBriefing.FromWord(input);
+        Check(tall.problem == "" && tall.sections[0].objects[0].grid.rows[2].heightEmu > 610000
+            && tall.sections[0].objects[0].grid.xfrm.cy <= 4440000 && tall.preview.Contains("过长内容"), "grow long row within slide");
+        for (int i = 0; i < 28; i++) { src.rows[2].cells[0].AddParagraph("超出一页"); }
+        Check(OfficeBriefing.FromWord(input).problem.Contains("第 3 行"), "oversize cell location");
+        normal.sections[1].objects[0].grid.rows[1].cells[2].hMerge = false;
+        Check(OfficeBriefing.FromSlides(deck).problem != "", "inconsistent PPT merge blocked");
+        Presentation groupDeck = new Presentation();
+        Slide grouped = groupDeck.AddSlide();
+        PptRawShape group = new PptRawShape();
+        group.xml = "<p:grpSp><p:nvGrpSpPr><p:cNvPr id='2'/></p:nvGrpSpPr><p:grpSp><p:nvGrpSpPr><p:cNvPr id='3' hidden='1'/></p:nvGrpSpPr><p:sp><p:nvSpPr><p:cNvPr id='4'/></p:nvSpPr></p:sp></p:grpSp></p:grpSp>";
+        Slide source = new Slide();
+        PptShape secret = source.AddTextBox(0,0,5000,5000,"隐藏子项");
+        secret.id = 4;
+        group.groupChildren.Add(secret);
+        PptShape visible = source.AddTextBox(0,0,5000,5000,"可见组合");
+        visible.id = 5;
+        group.groupChildren.Add(visible);
+        grouped.shapes.Add(group);
+        grouped.AddTextBox(0,0,5000,5000,"隐藏文本").cNvPrAttrs = " hidden = 'true'";
+        OfficeBriefing groupPlan = OfficeBriefing.FromSlides(groupDeck);
+        Check(groupPlan.preview.Contains("可见组合") && !groupPlan.preview.Contains("隐藏"), "flattened group visibility");
+        group.cNvPrAttrs = " hidden='1'";
+        grouped.notesText = "纯讲稿";
+        Check(OfficeBriefing.FromSlides(groupDeck).problem != "" && OfficeBriefing.Handout(groupDeck, true).preview.Contains("纯讲稿"), "hidden parent and notes-only slide");
+    }
+
+    static void BranchChecks() {
+        string report = "{\"steps\":[\"ai_text\",\"docx_template\",\"export_pdf\"],\"prompt\":\"总结风险\",\"inputColumns\":\"任务,说明\",\"outPath\":\"ignored.docx\"}";
+        string actions = "{\"steps\":[\"ai_rows\",\"write_csv\"],\"prompt\":\"提取行动项\",\"inputColumns\":\"任务,进度\",\"columns\":\"任务,建议\"}";
+        string head = "{\"steps\":[\"bitable_read\",\"filter_rows\"],\"field\":\"进度\",\"op\":\"eq\",\"value\":\"受阻\",\"branches\":[";
+        string raw = head + report + "," + actions + "]}";
+        Check(OfficeAiDraft.MakeFlow(head + report + "]}") == null, "reject incomplete fork");
+        Check(OfficeAiDraft.MakeFlow(head + report + "," + actions + "," + report + "," + actions + "]}") == null, "reject fourth branch");
+        Check(OfficeAiDraft.MakeFlow(head + report + "," + actions + "," + actions.Replace("write_csv", "bitable_append") + "]}") != null, "three branch plan");
+        Check(OfficeAiDraft.MakeFlow(raw.Replace("write_csv", "webhook")) == null, "reject external actions in fork");
+        Check(OfficeAiDraft.MakeFlow(raw.Replace("任务,进度", "_recordId")) == null, "reject invalid branch column");
+        Check(OfficeAiDraft.MakeFlow(raw.Replace("ai_rows", "ai_text")) == null, "reject incompatible branch sink");
+        Check(OfficeAiDraft.MakeFlow(raw.Replace("\"branches\":", "\"inputColumns\":\"任务\",\"branches\":")) == null, "no ambiguous shared projection");
+        Check(OfficeAiDraft.MakeFlow(raw.Replace("\"filter_rows\"", "\"write_xlsx\"")) == null, "no writes in shared steps");
+        OfficeAiDraft draft = OfficeAiDraft.MakeFlow(raw);
+        if (draft == null) { Check(false, "generate branches"); return; }
+        JsonValue graph = JsonValue.Parse(draft.graph);
+        JsonValue nodes = graph.Get("nodes");
+        JsonValue edges = graph.Get("edges");
+        if (nodes.Count() != 7 || edges.Count() != 6) { Check(false, "shared nodes emitted once"); return; }
+        Check(!draft.graph.Contains("ignored.docx") && draft.preview.Contains("分支 2") && draft.preview.Contains("任务,进度"), "review both branches, no model destination");
+        Check(edges.At(1).Str("fromNode", "") == "step1" && edges.At(4).Str("fromNode", "") == "step1" && edges.At(4).Str("toPort", "") == "data", "share filtered output");
+        string stem = "build/gates/fork_" + Environment.TickCount64.ToString();
+        string src = stem + ".zbit";
+        string word = stem + ".docx";
+        string csv = stem + ".csv";
+        string pdf = word + ".pdf";
+        string original = File.ReadAllText("examples/AI-fields.zbit");
+        File.WriteAllBytes(src, Encoding.GetBytes(original));
+        nodes.At(0).Get("params").Set("path", JsonValue.NewStr(src));
+        nodes.At(3).Get("params").Set("outPath", JsonValue.NewStr(word));
+        JsonValue dest = nodes.At(6).Get("params");
+        WorkflowAiRunner ai = new WorkflowAiRunner();
+        string json = graph.ToJson();
+        if (ai.Prepare(json) == "" || ai.pending == null || ai.pending.nodeId != "step2") { Check(false, "first branch review"); return; }
+        Check(ai.pending.title.Contains("分支 1") && ai.pending.sample.Contains("验收在明天") && !ai.pending.sample.Contains("受阻") && !ai.pending.sample.Contains("联系客户"), "report projection");
+        Check(ai.Approve(ai.pending, "风险摘要"), "approve first branch");
+        if (ai.Prepare(json) == "" || ai.pending == null || ai.pending.nodeId != "step5") { Check(false, "second branch review"); return; }
+        Check(ai.pending.sample.Contains("受阻") && !ai.pending.sample.Contains("验收在明天") && !ai.pending.sample.Contains("_recordId"), "action projection");
+        Check(!File.Exists(word) && !File.Exists(pdf), "first branch cannot write early");
+        Check(ai.Approve(ai.pending, "{\"rows\":[{\"任务\":\"修复导入格式\",\"建议\":\"复测\"}]}") && ai.ApprovedCount() == 2, "both approved");
+        Check(ai.Prepare(json).Contains("输出路径") && ai.pending == null, "missing second path blocks all output");
+        dest.Set("outPath", JsonValue.NewStr(src));
+        Check(ai.Prepare(graph.ToJson()).Contains("重复"), "cannot overwrite source");
+        dest.Set("outPath", JsonValue.NewStr("./" + word));
+        Check(ai.Prepare(graph.ToJson()).Contains("重复"), "equivalent paths conflict");
+        dest.Set("outPath", JsonValue.NewStr(pdf));
+        Check(ai.Prepare(graph.ToJson()).Contains("重复"), "implicit PDF collision");
+        dest.Set("outPath", JsonValue.NewStr(csv));
+        json = graph.ToJson();
+        File.WriteAllBytes(src, Encoding.GetBytes(original.Replace("验收在明天", "验收在周末")));
+        Check(ai.Prepare(json) != "" && ai.pending != null && ai.pending.nodeId == "step2" && ai.ApprovedCount() == 1, "expire only changed branch");
+        if (!ai.Approve(ai.pending, "周末验收") || ai.Prepare(json) != "") { Check(false, "reuse unaffected branch"); return; }
+        Check(!File.Exists(word) && !File.Exists(csv) && !File.Exists(pdf), "no writes in preflight");
+        WorkflowRunner runner = OfficeWorkflowEngine.CreateRunner();
+        runner.EnableCache = false;
+        ai.Register(runner);
+        List<WorkflowRunEvent> events = runner.RunJson(json, null);
+        Check(events.Count > 0 && events[events.Count - 1].Status == "done", "execute all branches");
+        Check(File.Exists(word) && File.Exists(pdf) && File.Exists(csv) && File.ReadAllText(csv) == "任务,建议\n修复导入格式,复测\n", "word pdf and csv generated");
+        File.Delete(src);
+        File.Delete(word);
+        File.Delete(pdf);
+        File.Delete(csv);
+    }
+
+    static void NodeChecks() {
+        string raw = "{\"steps\":[\"read_csv\",\"filter_rows\",\"ai_text\",\"docx_template\",\"export_pdf\"],\"field\":\"状态\",\"op\":\"empty\",\"prompt\":\"总结问题\",\"inputColumns\":\"名称\"}";
+        OfficeAiDraft draft = OfficeAiDraft.MakeFlow(raw);
+        Check(draft != null && draft.graph.Contains("office_ai_text") && draft.graph.Contains("{{input}}") && draft.preview.Contains("总结问题"), "AI flow with typed docx input");
+        Check(draft != null && draft.preview.Contains("输入列   名称"), "generated flow displays inputs");
+        Check(OfficeAiDraft.MakeFlow(raw.Replace("名称", "名称,名称")) == null, "reject duplicate inputs in draft");
+        Check(OfficeAiDraft.MakeFlow(raw.Replace("名称", "_recordId")) == null, "reject reserved inputs in draft");
+        if (draft != null) { GeneratedFlow(draft); }
+        Check(OfficeAiDraft.MakeFlow(raw.Replace("docx_template", "write_csv")) == null, "reject invalid node downstream");
+        string graph = "{\"nodes\":[{\"id\":\"s\",\"kind\":\"office_text_template\",\"params\":{\"template\":\"sample\"}},{\"id\":\"a\",\"kind\":\"office_ai_text\",\"params\":{\"prompt\":\"概括\",\"answer\":\"untrusted\"}},{\"id\":\"d\",\"kind\":\"office_text_template\",\"params\":{\"template\":\"out:{{input}}\"}}],\"edges\":[{\"fromNode\":\"s\",\"fromPort\":\"text\",\"toNode\":\"a\",\"toPort\":\"input\"},{\"fromNode\":\"a\",\"fromPort\":\"text\",\"toNode\":\"d\",\"toPort\":\"input\"}]}";
+        WorkflowAiRunner ai = new WorkflowAiRunner();
+        Check(ai.Prepare(graph) != "" && ai.pending != null && ai.pending.sample.Contains("sample"), "approval required");
+        WorkflowAiReview stale = ai.pending;
+        Check(ai.Prepare(graph) != "" && !ai.Approve(stale, "stale"), "ignore stale review");
+        Check(ai.Approve(ai.pending, "confirmed") && ai.Prepare(graph) == "", "accepted review reusable");
+        WorkflowRunner runner = OfficeWorkflowEngine.CreateRunner();
+        runner.EnableCache = false;
+        ai.Register(runner);
+        List<WorkflowRunEvent> events = runner.RunJson(graph, null);
+        bool received = false;
+        for (int i = 0; i < events.Count; i++) {
+            if (events[i].NodeId == "d" && events[i].Preview == "out:confirmed") { received = true; }
+        }
+        Check(received, "only approved text reaches downstream");
+        Check(ai.Prepare(graph.Replace("sample", "updated")) != "" && ai.pending != null, "input changes expire approval");
+        Check(ai.Prepare(graph.Replace("office_text_template", "office_webhook")) != "" && ai.pending == null, "no external action in preview");
+        ai.Clear();
+        Check(ai.Prepare(graph) != "", "clear approvals");
+    }
+
+    static void SaveRows(string raw, string reply, string suffix) {
+        OfficeAiDraft draft = OfficeAiDraft.MakeFlow(raw);
+        if (draft == null) { Check(false, "build rows flow " + suffix); return; }
+        JsonValue graph = JsonValue.Parse(draft.graph);
+        JsonValue nodes = graph.Get("nodes");
+        if (nodes == null || nodes.Count() != 3) { Check(false, "expected three steps"); return; }
+        string stem = "build/gates/ai_rows_" + Environment.TickCount64.ToString();
+        string csv = stem + "_input.csv";
+        string target = stem + suffix;
+        string key = suffix == ".zbit" ? "path" : "outPath";
+        JsonValue args = nodes.At(2).Get("params");
+        Check(args.Str(key, "missing") == "", "no model destination");
+        File.WriteAllBytes(csv, Encoding.GetBytes("内容,私有\n整理清单,内部资料\n"));
+        nodes.At(0).Get("params").Set("path", JsonValue.NewStr(csv));
+        args.Set(key, JsonValue.NewStr(target));
+        string json = graph.ToJson();
+        WorkflowAiRunner ai = new WorkflowAiRunner();
+        Check(ai.Prepare(json) != "" && ai.pending != null && ai.pending.columns == "任务,负责人"
+            && ai.pending.sample.Contains("整理清单") && !ai.pending.sample.Contains("内部资料") && !ai.pending.sample.Contains(target), "review schema and input");
+        Check(!ai.Approve(ai.pending, reply.Replace("小林", " =1+1")) && !File.Exists(target), "no formula approval or early output");
+        if (!ai.Approve(ai.pending, reply) || ai.Prepare(json) != "") { Check(false, "approve rows"); return; }
+        Check(ai.ApprovedCount() == 1 && !File.Exists(target), "approval does not execute");
+        WorkflowRunner runner = OfficeWorkflowEngine.CreateRunner();
+        runner.EnableCache = false;
+        ai.Register(runner);
+        List<WorkflowRunEvent> events = runner.RunJson(json, null);
+        Check(events.Count > 0 && events[events.Count - 1].Status == "done", "rows execution " + suffix);
+        if (!File.Exists(target)) { Check(false, "missing rows output"); return; }
+        if (suffix == ".csv") {
+            Check(File.ReadAllText(target) == "任务,负责人\n整理清单,小林\n联系客户,小周\n", "csv column and row order");
+        } else if (suffix == ".xlsx") {
+            XlsxReader reader = new XlsxReader();
+            Workbook wb = reader.Load(File.ReadAllBytes(target));
+            Sheet sheet = wb != null && wb.SheetCount > 0 ? wb.SheetAt(0) : null;
+            Check(sheet != null && sheet.GetText(0, 0) == "任务" && sheet.GetText(2, 1) == "小周", "xlsx cell values");
+        } else {
+            string err = "";
+            BitableBase saved = BitableCodec.LoadFile(target, out err);
+            BitableTable t = saved == null ? null : saved.ActiveTable();
+            if (t != null && t.records.Count == 2) {
+                FieldDef f = t.FindFieldByName("负责人");
+                CellData cell = f == null ? null : t.records[0].GetCell(f.id);
+                Check(cell != null && cell.DisplayText(f) == "小林", "zbit field mapping");
+            } else { Check(false, "zbit row count"); }
+        }
+        Check(ai.Prepare(json.Replace("任务,负责人", "负责人,任务")) != "" && ai.ApprovedCount() == 0, "new order expires approval");
+        ai.Clear();
+        Check(ai.pending == null && ai.Prepare(json) != "", "revocation invalidates rows");
+        File.Delete(target);
+        File.Delete(csv);
+    }
+
+    static void RowsChecks() {
+        string cols = "任务,负责人";
+        string reply = "{\"rows\":[{\"负责人\":\"小林\",\"任务\":\"整理清单\"},{\"任务\":\"联系客户\",\"负责人\":\"小周\"}]}";
+        string raw = "{\"steps\":[\"read_csv\",\"ai_rows\",\"write_csv\"],\"prompt\":\"提取清单\",\"inputColumns\":\"内容\",\"columns\":\"任务， 负责人\",\"path\":\"ignore\",\"outPath\":\"ignore\"}";
+        WorkflowAiRows approved = WorkflowAiRows.Parse("```json\n" + reply + "\n```", cols);
+        Check(approved != null && approved.count == 2 && approved.preview.Contains("小周"), "all rows previewed");
+        Check(WorkflowAiRows.Columns("重复, 重复") == "" && WorkflowAiRows.Columns("a,,b") == "" && WorkflowAiRows.Columns("_recordId") == "", "invalid column names");
+        Check(WorkflowAiRows.Parse(reply, "任务") == null && WorkflowAiRows.Parse(reply, "任务,负责人,状态") == null, "exact schema");
+        Check(WorkflowAiRows.Parse(reply.Replace("小林", ""), cols) == null && WorkflowAiRows.Parse(reply.Replace("小林", "换\\n行"), cols) == null, "invalid cells");
+        Check(WorkflowAiRows.Parse(reply.Replace("\"小林\"", "123"), cols) == null && WorkflowAiRows.Parse("{\"rows\":[]}", cols) == null, "only populated string rows");
+        Check(WorkflowAiRows.Parse(reply.Replace("小林", "\\t小林"), cols) == null, "reject leading controls before trim");
+        Check(WorkflowAiRows.Parse(reply.Replace("\"任务\":\"整理清单\"", "\"任务\":\"整理清单\",\"任务\":\"重复\""), cols) == null, "reject repeated row key");
+        Check(WorkflowAiRows.Parse(reply.Replace("\"rows\":", "\"other\":0,\"rows\":"), cols) == null, "reject extra root field");
+        Check(WorkflowAiRows.Parse("{broken}", cols) == null, "reject broken response");
+        string many = "{\"rows\":[{\"a\":\"b\"}";
+        for (int i = 1; i < 51; i++) { many += ",{\"a\":\"b\"}"; }
+        Check(WorkflowAiRows.Parse(many + "]}", "a") == null, "rows limit");
+        Check(OfficeAiDraft.MakeFlow(raw.Replace("write_csv", "docx_template")) == null && OfficeAiDraft.MakeFlow(raw.Replace("任务， 负责人", "a,a")) == null, "reject incompatible flow");
+        SaveRows(raw, reply, ".csv");
+        SaveRows(raw.Replace("write_csv", "write_xlsx"), reply, ".xlsx");
+        SaveRows(raw.Replace("write_csv", "bitable_append"), reply, ".zbit");
+        WorkflowRunHistory h = new WorkflowRunHistory();
+        for (int i = 0; i < 26; i++) { h.Record(i.ToString(), "", false); }
+        Check(h.entries.Count == 24 && h.entries[0].state == "25" && h.entries[23].state == "2", "bounded newest first");
+        h.Page(12);
+        h.Page(12);
+        Check(h.offset == 12, "no empty history page");
+        h.Clear();
+        Check(h.offset == 0 && h.entries.Count == 0, "clear history");
+        Check(WorkflowRunHistory.RunFailed(new WorkflowRunEvent("run_done", "", "error", 0)), "graph failure without node error");
+    }
+
+    static DocTable StyleFixture(DocDocument doc, string label, string amount) {
+        DocTable grid = doc.AddTable(2000, 3000);
+        for (int i = 0; i < 2; i++) {
+            DocTableRow row = grid.AddRow();
+            DocParagraph first = (DocParagraph)row.AddCell().blocks[0];
+            DocParagraph second = (DocParagraph)row.AddCell().blocks[0];
+            first.AddRun(i == 0 ? "分类" : label);
+            second.AddRun(i == 0 ? "金额" : amount);
+        }
+        return grid;
+    }
+
+    static void RefreshStyleChecks() {
+        DocDocument prev = new DocDocument();
+        DocDocument next = new DocDocument();
+        DocTable a = StyleFixture(prev, "华东", "10");
+        DocTable b = StyleFixture(next, "华东", "15");
+        DocParagraph oldLabel = (DocParagraph)a.rows[1].cells[0].blocks[0];
+        oldLabel.runs[0].text = "华";
+        oldLabel.runs[0].hyperlinkUrl = "https://example.invalid/";
+        oldLabel.AddRun("东").runFormat.SetFont("Arial").SetSizeHalf(23);
+        a.grid[1] = 3200;
+        a.rows[1].cells[1].shading = Argb.Parse("FDEEDD");
+        DocParagraph oldAmount = (DocParagraph)a.rows[1].cells[1].blocks[0];
+        oldAmount.runs[0].runFormat.SetSizeHalf(28);
+        DocParagraph amount = (DocParagraph)b.rows[1].cells[1].blocks[0];
+        Check(ReportStyles.Word(prev, next) && DocText.ParaText(amount) == "15" && b.grid[1] == 3200 &&
+              b.rows[1].cells[1].shading.value == Argb.Parse("FDEEDD").value && amount.runs[0].runFormat.szHalf == 28, "refresh word styles, new numbers");
+        DocParagraph label = (DocParagraph)b.rows[1].cells[0].blocks[0];
+        Check(label.runs.Count == 2 && label.runs[0].hyperlinkUrl == "" && label.runs[1].runFormat.fontName == "Arial" &&
+              label.runs[1].runFormat.szHalf == 23 && DocText.ParaText(label) == "华东", "mixed Word formatting without links");
+        amount.runs[0].runFormat.SetSizeHalf(19);
+        Check(oldAmount.runs[0].runFormat.szHalf == 28 && DocText.ParaText(oldAmount) == "10", "no shared word style");
+        DocDocument changed = new DocDocument();
+        DocTable different = StyleFixture(changed, "华南", "33");
+        Check(!ReportStyles.Word(prev, changed) && different.grid[1] == 3000, "do not apply format to another group");
+        Presentation before = new Presentation();
+        Presentation after = new Presentation();
+        Slide origin = before.AddSlide();
+        Slide target = after.AddSlide();
+        PptShape first = origin.AddTextBox(100, 100, 1000, 1000, "旧值");
+        PptShape second = target.AddTextBox(200, 200, 1000, 1000, "新值");
+        List<BriefingObject> one = new List<BriefingObject>();
+        List<BriefingObject> two = new List<BriefingObject>();
+        BriefingObject.Pages(a, one, true);
+        BriefingObject.Pages(b, two, true);
+        origin.shapes.Add(one[0].grid);
+        target.shapes.Add(two[0].grid);
+        PptTableCell fromCell = one[0].grid.CellAt(1, 1);
+        PptTableCell toCell = two[0].grid.CellAt(1, 1);
+        if (fromCell == null || toCell == null) { Check(false, "missing ppt table cells"); return; }
+        PptParagraph sourceTitle = first.txBody.paras[0];
+        sourceTitle.runs[0].text = "新";
+        sourceTitle.AddRun("值").runFormat.SetSz(2200);
+        PptChart prevChart = new PptChart();
+        PptChart freshChart = new PptChart();
+        List<double> oldValues = new List<double>(); oldValues.Add(10.0);
+        List<double> newValues = new List<double>(); newValues.Add(15.0);
+        PptChartSeries style = prevChart.AddSeries("金额", oldValues);
+        style.color = 0xFF1940A7; style.explicitColor = true; style.labelFormat = "#,##0.00"; style.showValues = 1;
+        freshChart.AddSeries("金额", newValues);
+        origin.shapes.Add(prevChart); target.shapes.Add(freshChart);
+        fromCell.fillColor = Argb.Parse("FFDDCC");
+        Check(ReportStyles.Slides(before, after) && second.xfrm.x == 100 && toCell.PlainText() == "15" &&
+              toCell.fillColor.value == Argb.Parse("FFDDCC").value, "ppt format and geometry, new numbers");
+        Check(second.txBody.paras[0].runs.Count == 2 && second.txBody.paras[0].runs[1].runFormat.sz == 2200,
+              "mixed presentation title formatting");
+        Check(freshChart.series[0].color == style.color && freshChart.series[0].explicitColor && freshChart.series[0].showValues == 1 &&
+              freshChart.series[0].labelFormat == "#,##0.00" && freshChart.series[0].values[0] == 15.0, "chart style with fresh values");
+        second.xfrm.x = 300;
+        Check(first.xfrm.x == 100, "no shared ppt transform");
+        target.AddTextBox(0, 0, 10, 10, "新增");
+        Check(!ReportStyles.Slides(before, after) && second.xfrm.x == 300, "no partial application when slide structure changes");
+    }
+
+    static void TemplateChecks() {
+        string file = "build/gates/templates-" + Guid.New() + ".json";
+        ReportLibrary store = new ReportLibrary();
+        ReportLibrary stale = new ReportLibrary();
+        Check(store.Open(file) == "" && stale.Open(file) == "", "fresh report library");
+        ReportTemplate draft = new ReportTemplate();
+        draft.Assign(0, "区域");
+        draft.Assign(1, "收入");
+        draft.Assign(2, "毛利");
+        draft.metric = 1;
+        draft.kind = PptChartKind.Line;
+        draft.layout = 2;
+        draft.measures[1].mode = 1;
+        Check(draft.Assign(1, "毛利") == "" && draft.metric == 0 && draft.measures[0].mode == 1, "metric follows reorder");
+        Check(draft.Assign(1, "区域") != "" && draft.Assign(3, "收入") != "", "duplicate roles rejected");
+        Check(store.Store("季报", draft) == "" && stale.Store("另存", draft) != "", "first save checks conflicts");
+        draft.Drop(1);
+        Check(stale.Open(file) == "" && stale.items.Count == 1, "load named template");
+        if (stale.items.Count == 1) {
+            ReportTemplate item = stale.items[0];
+            Check(item.name == "季报" && item.kind == PptChartKind.Line && item.layout == 2 && item.Heading(1) == "毛利" &&
+                  item.Heading(2) == "收入" && item.measures[0].mode == 1, "template roundtrip is detached from draft");
+        }
+        Check(store.Store("月报", draft) == "" && stale.Store("季报", null) != "", "stale delete blocked");
+        Check(store.Store("季报", draft) == "" && store.Store("月报", null) == "" && store.items.Count == 1, "overwrite then delete");
+        if (File.Exists(file)) {
+            string data = File.ReadAllText(file);
+            File.WriteAllText(file, data.Replace("\"version\":1", "\"version\":2"));
+            Check(store.Open(file) != "" && store.Store("月报", draft) != "", "unknown library version fails closed");
+            File.WriteAllText(file, data.Replace("\"mode\":0", "\"mode\":0.5"));
+            Check(store.Open(file) != "", "reject nonintegral mode");
+            File.Delete(file);
+        }
+    }
+
+    static int Main() {
+        ChartLabelLayout layout = new ChartLabelLayout();
+        layout.Segment(160, 10, 0, 10);
+        layout.Block(75, 40, 10, 40);
+        layout.Offer("A", 80, 34, 48, 12, false);
+        layout.Offer("B", 81, 34, 48, 12, false);
+        layout.Offer("C", 152, 20, 38, 12, false);
+        layout.Place(0, 0, 160, 80, false);
+        Check(layout.labels.Count == 2 && layout.labels[0].text == "A" && layout.labels[1].text == "C" &&
+              layout.labels[1].y > 20 && layout.labels[1].x + layout.labels[1].w == 160, "labels avoid line, bars, other values and edge");
+        ChartLabelLayout big = new ChartLabelLayout();
+        big.Block(37, 37, 26, 26);
+        big.OfferAt("42", 50, 50, 25, 10, false, 15);
+        big.Place(0, 0, 100, 100, false);
+        Check(big.labels.Count == 1 && big.labels[0].y == 25, "value clears a large marker without disappearing");
+        TemplateChecks();
+        List<int> heights = new List<int>();
+        for (int n = 1; n <= 120; n++) {
+            heights.Add(n % 3 == 0 ? 1100 : 650);
+            for (int space = 0; space <= 7800; space += 650) {
+                List<int> ends = ReportSection.Breaks(heights, space, 7800);
+                int fromRow = 0;
+                for (int k = 0; k < ends.Count; k++) {
+                    int budget = k == 0 ? space : 7800;
+                    int startRow = fromRow;
+                    while (fromRow < ends[k]) { budget -= heights[fromRow]; fromRow++; }
+                    Check(budget >= 0 && (ends[k] == 0 ? k == 0 : n == 1 || fromRow - startRow >= 2), "balanced measured report rows");
+                }
+                Check(fromRow == n, "flat report emits all rows");
+            }
+        }
+        Check(ReportSection.Breaks(heights, 600, 1000).Count == 0, "reject oversized row");
+        RefreshStyleChecks();
+        for (int capacity = 3; capacity <= 22; capacity++) {
+            for (int size = 1; size <= 120; size++) {
+                List<int> sizes = new List<int>();
+                sizes.Add(1); sizes.Add(size); sizes.Add(2);
+                List<ReportSection> parts = ReportSection.Paginate(sizes, capacity);
+                int used = 0; int group = 0; int offset = 0;
+                for (int i = 0; i < parts.Count; i++) {
+                    ReportSection part = parts[i];
+                    if (part.newPage) { used = 0; }
+                    used += 1 + part.count + (part.last ? 1 : 0);
+                    Check(used <= capacity && part.count > 0 && part.group == group && part.offset == offset,
+                          "report page stays within budget and has no orphan");
+                    offset += part.count;
+                    if (part.last) { Check(offset == sizes[group], "one subtotal per complete group"); group++; offset = 0; }
+                }
+                Check(group == 3, "all report records emitted");
+            }
+        }
+        RowsChecks();
+        SchemaChecks();
+        BatchChecks();
+        FieldChecks();
+        RuleChecks();
+        QueueChecks();
+        InputColumnChecks();
+        NodeChecks();
+        BranchChecks();
+        BriefingChecks();
+        PictureChecks();
+        ChartChecks();
+        HeaderChecks();
+        TableChecks();
+        Check(OfficeAi.Clip("中文abc", 4) == "中…", "UTF-8 clipping");
+        Check(OfficeAi.CheckConfig("http://127.0.0.1:11434/v1", "local") == "", "loopback");
+        Check(OfficeAi.CheckConfig("http://example.com/v1", "test") != "", "reject remote cleartext");
+        Check(OfficeAi.CheckConfig("https://example.com/v1", "test") == "", "https");
+        BitableBase model = BitableCodec.CreateDefaultDemo();
+        BitableTable table = model.ActiveTable();
+        if (table == null) { return 1; }
+        BitableView view = table.ActiveView();
+        FieldDef cost = table.FindFieldByName("预算成本");
+        if (view == null || cost == null) { return 1; }
+        view.SetFieldHidden(cost.id, true);
+        BitableQueryResult qr = new BitableQueryResult();
+        qr.recordIndices.Add(0);
+        string sample = OfficeAi.ViewSample(table, view, qr);
+        Check(!sample.Contains("预算成本") && !sample.Contains("7,200.00") && sample.Contains("状态") && sample.Contains("1 条"), "field redaction and row scope");
+        Check(OfficeAiDraft.MakeView("{\"name\":\"x\",\"sort\":\"预算成本\"}", table) == null, "no hidden columns");
+        Check(OfficeAiDraft.MakeView("{\"name\":\"x\",\"sort\":\"无此列\"}", table) == null, "no unknown columns");
+        int n = table.views.Count;
+        string original = table.activeViewId;
+        string raw = "{\"name\":\"长任务\",\"filter\":\"预估工时\",\"op\":\"gt\",\"value\":\"10\",\"sort\":\"预估工时\",\"direction\":\"desc\",\"group\":\"状态\"}";
+        OfficeAiDraft draft = OfficeAiDraft.MakeView(raw, table);
+        if (draft == null) { Console.WriteLine("FAIL view draft"); return 1; }
+        Check(table.views.Count == n && table.activeViewId == original, "preview has no effect");
+        Check(draft.AddView(model) && table.views.Count == n + 1 && model.dirty, "apply new view");
+        BitableView applied = table.ActiveView();
+        if (applied == null) { return 1; }
+        Check(applied.filters.Count == 1 && applied.sorts.Count == 1 && applied.sorts[0].descending && applied.groupByFieldId != "" && applied.IsFieldHidden(cost.id), "applied rules");
+        int hits = BitableQuery.Evaluate(table, applied).recordIndices.Count;
+        Check(hits > 0 && draft.preview.Contains("命中 " + hits.ToString() + " / " + table.records.Count.ToString()), "preview matches applied query");
+        Check(!draft.AddView(model) && table.views.Count == n + 1, "stale draft cannot apply twice");
+        Check(model.Undo(), "undo view");
+        BitableTable undone = model.ActiveTable();
+        Check(undone != null && undone.views.Count == n && undone.activeViewId == original, "undo restores original");
+        Check(model.Redo(), "redo view");
+        string err = "";
+        BitableBase reopened = BitableCodec.FromJson(BitableCodec.ToJson(model), out err);
+        if (reopened == null) { return 1; }
+        BitableTable rt = reopened.ActiveTable();
+        Check(rt != null && rt.views.Count == n + 1 && rt.activeViewId != original, "redo persisted");
+        Check(OfficeAiDraft.MakeFlow("not JSON") == null, "invalid response");
+        Check(OfficeAiDraft.MakeFlow("{\"steps\":[\"read_csv\",\"webhook\"]}") == null, "no webhook");
+        Check(OfficeAiDraft.MakeFlow("{\"steps\":[\"read_csv\",\"export_pdf\"]}") == null, "typed ports");
+        string flow = "{\"steps\":[\"bitable_read\",\"filter_rows\",\"docx_template\",\"export_pdf\"],\"field\":\"状态\",\"op\":\"eq\",\"value\":\"通过\",\"path\":\"ignored.xlsx\",\"outPath\":\"ignored.pdf\"}";
+        OfficeAiDraft plan = OfficeAiDraft.MakeFlow("```json\n" + flow + "\n```");
+        if (plan == null) { Console.WriteLine("FAIL flow draft"); return 1; }
+        JsonValue graph = JsonValue.Parse(plan.graph);
+        JsonValue nodes = graph.Get("nodes");
+        JsonValue edges = graph.Get("edges");
+        if (nodes == null || edges == null) { return 1; }
+        Check(nodes.Count() == 4 && edges.Count() == 3 && !plan.graph.Contains("ignored"), "validated topology");
+        Check(!plan.graph.Contains("project.zbit") && !plan.graph.Contains("report.docx") && !plan.graph.Contains("output.pdf"), "no paths");
+        Check(OfficeAiDraft.MakeFlow("{\"steps\":[\"read_csv\",\"filter_rows\",\"write_xlsx\"],\"op\":\"empty\",\"field\":\"状态\"}") != null, "empty filter needs no target");
+        Console.WriteLine("AI gate failures " + failures.ToString());
+        return failures;
+    }
+}

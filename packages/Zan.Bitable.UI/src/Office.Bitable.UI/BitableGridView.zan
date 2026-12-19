@@ -1,0 +1,938 @@
+using System;
+using Zan.Office.Core;
+using Zan.Bitable.Core;
+using Office.UI;
+using Zan.Gui;
+using Zan.Gui.Widget;
+using Zan.Gui.Backend;
+
+namespace Office.Bitable.UI;
+
+// 网格单元格原位输入框（Enter 提交，Esc 取消，Tab 下一列）。
+public class BitableCellInput : OfficeInput {
+    public weak BitableShell shell;
+
+    public BitableCellInput(BitableShell s) : base("") {
+        this.shell = s;
+    }
+
+    public override void OnKeyDown(RoutedEventArgs e) {
+        if (!e.handled) {
+            BitableShell sh = this.shell;
+            if (sh != null) {
+                if (e.keyCode == 27) { e.Handle(); sh.CancelInlineEdit(); return; }
+                if (e.keyCode == 13) { e.Handle(); sh.CommitInlineEdit(false); return; }
+                if (e.keyCode == 9) { e.Handle(); sh.CommitInlineEdit(true); return; }
+            }
+        }
+        base.OnKeyDown(e);
+    }
+}
+
+// 网格行显示项（普通记录行或分组折叠标题行）。
+public class GridDisplayRow {
+    public bool isGroupHeader;
+    public string groupKey;
+    public string groupLabel;
+    public int groupColor;
+    public int groupCount;
+    public bool collapsed;
+    public int recordIndex;
+    public int displayNum;
+
+    public GridDisplayRow() {
+        this.isGroupHeader = false;
+        this.groupKey = "";
+        this.groupLabel = "";
+        this.groupColor = 0;
+        this.groupCount = 0;
+        this.collapsed = false;
+        this.recordIndex = 0;
+        this.displayNum = 0;
+    }
+}
+
+// 多维表格网格视图渲染与交互控制器。
+public class BitableGridView {
+    public int scrollX;
+    public int scrollY;
+    public int activeRowIdx;    // -1 = 无
+    public int activeColIdx;    // -1 = 无
+    public int selAnchorRow;    // 选区起止（显示行索引 / 可见列索引）
+    public int selAnchorCol;
+    public int selEndRow;
+    public int selEndCol;
+    public bool selectingRange;
+    public bool fillDragging;
+    public int fillTargetRow;
+    public int fillHandleX;
+    public int fillHandleY;
+    public int fillHandleS;
+    public int hoverRowIdx;
+    public int hoverDividerCol; // -1 = 无
+    public int resizingCol;     // -1 = 无
+    public bool editing;
+    public string editRecordId;
+    public string editFieldId;
+
+    // 选项下拉浮层（SingleSelect / MultiSelect）
+    public bool selectPopupOpen;
+    public int popupX;
+    public int popupY;
+    public int popupW;
+    public int popupH;
+    public string popupRecordId;
+    public string popupFieldId;
+
+    // 底部聚合统计方式选择器浮层
+    public bool summaryPopupOpen;
+    public int summaryPopupX;
+    public int summaryPopupY;
+    public int summaryPopupW;
+    public int summaryPopupH;
+    public string summaryPopupFieldId;
+
+    // 分组显示行与折叠状态（脏缓存，避免每帧重建）
+    public List<GridDisplayRow> displayRows;
+    public Dictionary<string, bool> collapsedGroups;
+    int cachedDisplayVersion;
+    string cachedDisplayViewId;
+    string cachedDisplayGroupBy;
+    bool displayDirty;
+
+    // 列汇总模式与缓存（fieldId -> 0..6）
+    int cachedSummaryVersion;
+    string cachedSummaryViewId;
+    bool summaryDirty;
+    Dictionary<string, string> cachedSummaryText;
+
+    // 布局缓存（Paint 与 HitTest 同源）
+    public int viewX;
+    public int viewY;
+    public int viewW;
+    public int viewH;
+    public int gutterW;
+    public int headerH;
+    public int rowH;
+    public int summaryH;
+    public int scrollBarPx;
+    public int maxScrollX;
+    public int maxScrollY;
+    public List<int> visibleColIndices;
+    public List<int> colX;
+    public List<int> colW;
+    public int addFieldColX;
+    public int addFieldColW;
+    public int addRowY;
+    public CollabUiState collab;
+
+    public BitableGridView() {
+        this.scrollX = 0;
+        this.scrollY = 0;
+        this.activeRowIdx = 0 - 1;
+        this.activeColIdx = 0 - 1;
+        this.selAnchorRow = 0 - 1;
+        this.selAnchorCol = 0 - 1;
+        this.selEndRow = 0 - 1;
+        this.selEndCol = 0 - 1;
+        this.selectingRange = false;
+        this.fillDragging = false;
+        this.fillTargetRow = 0 - 1;
+        this.fillHandleX = 0 - 100;
+        this.fillHandleY = 0 - 100;
+        this.fillHandleS = 0;
+        this.hoverRowIdx = 0 - 1;
+        this.hoverDividerCol = 0 - 1;
+        this.resizingCol = 0 - 1;
+        this.editing = false;
+        this.editRecordId = "";
+        this.editFieldId = "";
+        this.selectPopupOpen = false;
+        this.popupRecordId = "";
+        this.popupFieldId = "";
+        this.summaryPopupOpen = false;
+        this.summaryPopupFieldId = "";
+        this.displayRows = new List<GridDisplayRow>();
+        this.collapsedGroups = new Dictionary<string, bool>();
+        this.cachedDisplayVersion = 0 - 1;
+        this.cachedDisplayViewId = "";
+        this.cachedDisplayGroupBy = "";
+        this.displayDirty = true;
+        this.cachedSummaryVersion = 0 - 1;
+        this.cachedSummaryViewId = "";
+        this.summaryDirty = true;
+        this.cachedSummaryText = new Dictionary<string, string>();
+        this.scrollBarPx = 10;
+        this.maxScrollX = 0;
+        this.maxScrollY = 0;
+        this.visibleColIndices = new List<int>();
+        this.colX = new List<int>();
+        this.colW = new List<int>();
+        this.collab = null;
+    }
+
+    public int GetSummaryMode(BitableView view, FieldDef f) {
+        if (f == null) { return 0; }
+        if (view != null) { return view.GetSummaryMode(f); }
+        if (f.kind == FieldKind.Number || f.kind == FieldKind.Formula || f.kind == FieldKind.Rollup) { return 3; }
+        if (f.kind == FieldKind.Text) { return 1; }
+        return 0;
+    }
+
+    public void SetSummaryMode(BitableView view, FieldDef f, int mode) {
+        if (view == null || f == null) { return; }
+        view.SetSummaryMode(f.id, mode);
+        this.summaryDirty = true;
+    }
+
+    public void ToggleGroupCollapsed(string groupKey) {
+        if (groupKey == null) { groupKey = ""; }
+        bool cur = false;
+        this.collapsedGroups.TryGetValue(groupKey, out cur);
+        this.collapsedGroups[groupKey] = !cur;
+        this.displayDirty = true;
+    }
+
+    public void InvalidateDisplayRows() {
+        this.displayDirty = true;
+    }
+
+    public void EnsureDisplayRows(BitableView view, BitableQueryResult qr, int queryVer) {
+        string curVid = view != null ? view.id : "";
+        string curGrp = view != null ? view.groupByFieldId : "";
+        if (!this.displayDirty && this.cachedDisplayVersion == queryVer
+            && this.cachedDisplayViewId == curVid && this.cachedDisplayGroupBy == curGrp) {
+            return;
+        }
+        this.RebuildDisplayRows(view, qr);
+        this.cachedDisplayVersion = queryVer;
+        this.cachedDisplayViewId = curVid;
+        this.cachedDisplayGroupBy = curGrp;
+        this.displayDirty = false;
+    }
+
+    public void RebuildDisplayRows(BitableView view, BitableQueryResult qr) {
+        this.displayRows.Clear();
+        if (qr == null) { return; }
+        if (view != null && view.groupByFieldId != "" && qr.groups.Count > 0) {
+            int seq = 0;
+            for (int gi = 0; gi < qr.groups.Count; gi = gi + 1) {
+                BitableGroup g = qr.groups[gi];
+                if (g.recordIndices.Count == 0) { continue; }
+                bool col = false;
+                this.collapsedGroups.TryGetValue(g.key, out col);
+                GridDisplayRow hdr = new GridDisplayRow();
+                hdr.isGroupHeader = true;
+                hdr.groupKey = g.key;
+                hdr.groupLabel = g.label;
+                hdr.groupColor = g.hasColor ? g.color.value : 0xFF6366F1;
+                hdr.groupCount = g.recordIndices.Count;
+                hdr.collapsed = col;
+                this.displayRows.Add(hdr);
+                if (!col) {
+                    for (int ri = 0; ri < g.recordIndices.Count; ri = ri + 1) {
+                        seq = seq + 1;
+                        GridDisplayRow dr = new GridDisplayRow();
+                        dr.isGroupHeader = false;
+                        dr.recordIndex = g.recordIndices[ri];
+                        dr.displayNum = seq;
+                        this.displayRows.Add(dr);
+                    }
+                }
+            }
+            return;
+        }
+        for (int i = 0; i < qr.recordIndices.Count; i = i + 1) {
+            GridDisplayRow dr = new GridDisplayRow();
+            dr.isGroupHeader = false;
+            dr.recordIndex = qr.recordIndices[i];
+            dr.displayNum = i + 1;
+            this.displayRows.Add(dr);
+        }
+    }
+
+    public void InvalidateSummary() {
+        this.summaryDirty = true;
+        this.displayDirty = true;
+    }
+
+    public void EnsureCellVisible(int rowIdx, int colIdx, int rowCount) {
+        if (this.rowH > 0 && rowIdx >= 0 && rowIdx < rowCount) {
+            int bodyH = this.viewH - this.headerH - this.summaryH;
+            if (bodyH > this.rowH) {
+                int rTop = rowIdx * this.rowH;
+                int rBot = rTop + this.rowH;
+                if (rTop < this.scrollY) { this.scrollY = rTop; }
+                else if (rBot > this.scrollY + bodyH) { this.scrollY = rBot - bodyH; }
+                if (this.scrollY < 0) { this.scrollY = 0; }
+                if (this.scrollY > this.maxScrollY) { this.scrollY = this.maxScrollY; }
+            }
+        }
+        if (colIdx >= 0 && colIdx < this.colW.Count) {
+            int relX = 0;
+            for (int i = 0; i < colIdx; i = i + 1) { relX = relX + this.colW[i]; }
+            int cw = this.colW[colIdx];
+            int dataW = this.viewW - this.gutterW - this.scrollBarPx;
+            if (dataW > 20) {
+                if (relX < this.scrollX) { this.scrollX = relX; }
+                else if (relX + cw > this.scrollX + dataW) { this.scrollX = relX + cw - dataW; }
+                if (this.scrollX < 0) { this.scrollX = 0; }
+                if (this.scrollX > this.maxScrollX) { this.scrollX = this.maxScrollX; }
+            }
+        }
+    }
+
+    public void ComputeColumns(App app, BitableTable tbl, BitableView view, int x, int y, int w, int h) {
+        this.viewX = x;
+        this.viewY = y;
+        this.viewW = w;
+        this.viewH = h;
+        this.gutterW = app.Scale(54);
+        this.headerH = app.Scale(36);
+        int rhBase = 38;
+        if (view != null && view.rowHeightMode == 0) { rhBase = 30; }
+        else if (view != null && view.rowHeightMode == 2) { rhBase = 50; }
+        this.rowH = app.Scale(rhBase);
+        this.summaryH = app.Scale(30);
+        this.scrollBarPx = app.Scale(10);
+        if (this.scrollBarPx < 8) { this.scrollBarPx = 8; }
+
+        this.visibleColIndices.Clear();
+        this.colX.Clear();
+        this.colW.Clear();
+
+        this.addFieldColW = app.Scale(112);
+        int totalColsW = 0;
+        if (tbl != null) {
+            for (int i = 0; i < tbl.fields.Count; i = i + 1) {
+                FieldDef f = tbl.fields[i];
+                if (f.hidden || (view != null && view.IsFieldHidden(f.id))) { continue; }
+                int cw = app.Scale(f.widthPx);
+                if (cw < app.Scale(72)) { cw = app.Scale(72); }
+                this.visibleColIndices.Add(i);
+                this.colW.Add(cw);
+                totalColsW = totalColsW + cw;
+            }
+        }
+        int availW = w - this.gutterW - this.scrollBarPx;
+        if (availW < 40) { availW = 40; }
+        this.maxScrollX = (totalColsW + this.addFieldColW) - availW;
+        if (this.maxScrollX < 0) { this.maxScrollX = 0; }
+        if (this.scrollX < 0) { this.scrollX = 0; }
+        if (this.scrollX > this.maxScrollX) { this.scrollX = this.maxScrollX; }
+
+        int cx = x + this.gutterW - this.scrollX;
+        for (int ci = 0; ci < this.colW.Count; ci = ci + 1) {
+            this.colX.Add(cx);
+            cx = cx + this.colW[ci];
+        }
+        this.addFieldColX = cx;
+    }
+
+    public void Paint(App app, BitableTable tbl, BitableView view, BitableQueryResult qr, BitableCellInput cellInput, Input selectOptInput, int queryVer, int x, int y, int w, int h) {
+        this.ComputeColumns(app, tbl, view, x, y, w, h);
+        Canvas c = app.canvas;
+        Theme t = app.theme;
+        bool dark = UiTheme.IsDark(t.bgPrimary);
+        int accent = UiTheme.AccentInkOf(UiTheme.AppBitable, dark);
+        int font = app.Scale(13);
+        int fSm = app.Scale(12);
+        if (font < 10) { font = 10; }
+        if (fSm < 9) { fSm = 9; }
+
+        int bgMain = t.glass != 0 ? UiTheme.WithAlpha(t.bgPrimary, 215) : t.bgPrimary;
+        int bgSec = t.glass != 0 ? UiTheme.WithAlpha(t.bgSecondary, 210) : t.bgSecondary;
+        c.FillRect(x, y, w, h, bgMain);
+        if (tbl == null || qr == null) { return; }
+
+        this.EnsureDisplayRows(view, qr, queryVer);
+
+        // 1. 数据区域（表头下方到汇总条上方）——严格可视区虚拟化 O(visible_rows)
+        int bodyTop = y + this.headerH;
+        int bodyBottom = y + h - this.summaryH;
+        if (bodyBottom < bodyTop) { bodyBottom = bodyTop; }
+        int bodyH = bodyBottom - bodyTop;
+        int rowCount = this.displayRows.Count;
+        int totalH = (rowCount + 1) * this.rowH;
+        this.maxScrollY = totalH - bodyH;
+        if (this.maxScrollY < 0) { this.maxScrollY = 0; }
+        if (this.scrollY < 0) { this.scrollY = 0; }
+        if (this.scrollY > this.maxScrollY) { this.scrollY = this.maxScrollY; }
+
+        c.PushClip(x, bodyTop, w, bodyH);
+        int firstVi = this.rowH > 0 ? (this.scrollY / this.rowH) : 0;
+        if (firstVi < 0) { firstVi = 0; }
+        int ry = bodyTop - this.scrollY + firstVi * this.rowH;
+        for (int vi = firstVi; vi < rowCount; vi = vi + 1) {
+            if (ry >= bodyBottom) { break; }
+            GridDisplayRow dr = this.displayRows[vi];
+            if (dr.isGroupHeader) {
+                int grpBg = t.glass != 0 ? UiTheme.WithAlpha(t.bgSecondary, 225) : t.bgSecondary;
+                c.FillRect(x, ry, w, this.rowH, grpBg);
+                c.FillRect(x, ry, app.Scale(4), this.rowH, dr.groupColor);
+                c.DrawLine(x, ry + this.rowH - 1, x + w, ry + this.rowH - 1, t.borderSecondary, 1);
+
+                c.DrawGlyphIn(dr.collapsed ? "chevron-right" : "chevron-down",
+                    x + app.Scale(8), ry, app.Scale(22), this.rowH, app.Scale(13), t.textSecondary);
+
+                int gPillW = Canvas.MeasureText(dr.groupLabel, fSm) + app.Scale(16);
+                int gPillH = app.Scale(22);
+                int gPillY = ry + (this.rowH - gPillH) / 2;
+                int gPillX = x + app.Scale(34);
+                c.FillRoundRect(gPillX, gPillY, gPillW, gPillH, gPillH / 2, BitableGridView.MixPillBg(dr.groupColor, dark));
+                c.DrawRoundRect(gPillX, gPillY, gPillW, gPillH, gPillH / 2, dr.groupColor, 1);
+                c.DrawTextCentered(gPillX, gPillY, gPillW, gPillH, dr.groupLabel, dark ? 0xFFF8FAFC : dr.groupColor, fSm);
+                c.DrawText(gPillX + gPillW + app.Scale(10), Canvas.CenterTextY(ry, this.rowH, fSm),
+                    dr.groupCount.ToString() + " 条记录", t.textSecondary, fSm);
+                ry = ry + this.rowH;
+                continue;
+            }
+            int recIdx = dr.recordIndex;
+            BitableRecord rec = tbl.records[recIdx];
+            bool isRowAct = vi == this.activeRowIdx;
+            bool isRowHov = vi == this.hoverRowIdx;
+            int rowBg = isRowAct ? UiTheme.SelectionFillOf(UiTheme.AppBitable, dark)
+                : (isRowHov ? t.bgHover : bgMain);
+            c.FillRect(x, ry, w, this.rowH, rowBg);
+            c.DrawLine(x, ry + this.rowH - 1, x + w, ry + this.rowH - 1, t.divider, 1);
+
+            // 单元格内容
+            string ownerFid = this.collab != null ? this.collab.BitableOwnerFieldId(tbl.id) : "";
+            string rowOwnerVal = "";
+            if (ownerFid != "") {
+                CellData ocd = rec.GetCell(ownerFid);
+                if (ocd != null && ocd.hasValue) { rowOwnerVal = ocd.text; }
+            }
+            for (int ci = 0; ci < this.visibleColIndices.Count; ci = ci + 1) {
+                int fi = this.visibleColIndices[ci];
+                FieldDef f = tbl.fields[fi];
+                int cx = this.colX[ci];
+                int cw = this.colW[ci];
+                if (cx + cw < x + this.gutterW || cx > x + w) { continue; }
+                c.DrawLine(cx + cw - 1, ry, cx + cw - 1, ry + this.rowH, t.divider, 1);
+
+                bool colHidden = this.collab != null && this.collab.IsBitableFieldHidden(tbl.id, f.id);
+                string cellReason = "";
+                bool cellBlocked = this.collab != null && !this.collab.CanEditBitableCell(tbl.id, f.id, rowOwnerVal, out cellReason);
+                if (colHidden) {
+                    c.FillRect(cx + 1, ry + 1, cw - 2, this.rowH - 2, UiTheme.WithAlpha(t.bgTertiary, 180));
+                    c.DrawText(cx + app.Scale(8), Canvas.CenterTextY(ry, this.rowH, fSm), "••• (无权查看)", t.textTertiary, fSm);
+                } else {
+                    if (cellBlocked) {
+                        c.FillRect(cx + 1, ry + 1, cw - 2, this.rowH - 2, UiTheme.WithAlpha(0xFFF59E0B, 24));
+                    }
+                    bool isCellAct = isRowAct && ci == this.activeColIdx;
+                    bool inSel = this.IsInSelection(vi, ci);
+                    if (inSel && !isCellAct) {
+                        c.FillRect(cx + 1, ry + 1, cw - 2, this.rowH - 2, UiTheme.SelectionFillOf(UiTheme.AppBitable, dark));
+                    }
+                    bool inFillPreview = this.fillDragging && this.IsInFillPreview(vi, ci);
+                    if (inFillPreview) {
+                        c.FillRect(cx + 1, ry + 1, cw - 2, this.rowH - 2, UiTheme.WithAlpha(accent, 34));
+                        c.DrawRect(cx, ry, cw, this.rowH, accent, 1);
+                    }
+                    if (isCellAct) {
+                        c.DrawRect(cx, ry, cw, this.rowH, accent, 2);
+                        int fh = app.Scale(7);
+                        if (fh < 6) { fh = 6; }
+                        this.fillHandleX = cx + cw - fh;
+                        this.fillHandleY = ry + this.rowH - fh;
+                        this.fillHandleS = fh;
+                        c.FillRect(this.fillHandleX, this.fillHandleY, fh, fh, accent);
+                        c.DrawRect(this.fillHandleX, this.fillHandleY, fh, fh, 0xFFFFFFFF, 1);
+                    }
+                    bool isInlineEditing = this.editing && this.editRecordId == rec.id && this.editFieldId == f.id;
+                    if (isInlineEditing && cellInput != null) {
+                        cellInput.Render(app, cx + 2, ry + 2, cw - 4, this.rowH - 4);
+                    } else {
+                        this.PaintCell(app, c, t, dark, accent, f, rec.GetCell(f.id), cx, ry, cw, this.rowH, font, fSm);
+                    }
+                }
+
+                if (this.collab != null && this.collab.enabled) {
+                    string cellKey = rec.id + ":" + f.id;
+                    for (int pi = 0; pi < this.collab.peers.Count; pi = pi + 1) {
+                        CollabPeerBadge pb = this.collab.peers[pi];
+                        if (pb.scopeId != "" && pb.scopeId != tbl.id) { continue; }
+                        if (pb.editingLockId == cellKey) {
+                            CollabOverlayPainter.DrawRemoteCellOverlay(c, cx + 1, ry + 1, cw - 2, this.rowH - 2,
+                                pb.colorArgb, pb.userName + " 编辑中", app.Scale(10), true);
+                        } else if (pb.cursorRef == cellKey) {
+                            CollabOverlayPainter.DrawRemoteCellOverlay(c, cx + 1, ry + 1, cw - 2, this.rowH - 2,
+                                pb.colorArgb, pb.userName, app.Scale(10), false);
+                        }
+                    }
+                }
+            }
+
+            // 左侧行号槽（最后画覆盖滚动左溢）
+            int gutterBg = isRowAct ? t.bgTertiary : bgSec;
+            c.FillRect(x, ry, this.gutterW, this.rowH, gutterBg);
+            c.DrawLine(x + this.gutterW - 1, ry, x + this.gutterW - 1, ry + this.rowH, t.borderSecondary, 1);
+            c.DrawLine(x, ry + this.rowH - 1, x + this.gutterW, ry + this.rowH - 1, t.divider, 1);
+            if (isRowHov || isRowAct) {
+                c.DrawTextCentered(x + app.Scale(2), ry, app.Scale(24), this.rowH, dr.displayNum.ToString(), t.textSecondary, fSm);
+                int expX = x + app.Scale(26);
+                int expW = app.Scale(20);
+                int expY = ry + (this.rowH - app.Scale(20)) / 2;
+                c.SurfaceRoundRect(expX, expY, expW, app.Scale(20), app.Scale(4), t.bgPrimary, accent, 1);
+                c.DrawGlyphIn("arrow-up-right", expX, expY, expW, app.Scale(20), app.Scale(12), accent);
+            } else {
+                c.DrawTextCentered(x, ry, this.gutterW, this.rowH, dr.displayNum.ToString(), t.textSecondary, fSm);
+            }
+            ry = ry + this.rowH;
+        }
+
+        // "+ 新增记录" 底部行
+        int addY = bodyTop - this.scrollY + rowCount * this.rowH;
+        this.addRowY = addY;
+        if (addY + this.rowH >= bodyTop && addY < bodyBottom) {
+            c.FillRect(x, addY, w, this.rowH, bgSec);
+            c.DrawLine(x, addY + this.rowH - 1, x + w, addY + this.rowH - 1, t.divider, 1);
+            c.DrawText(x + app.Scale(14), Canvas.CenterTextY(addY, this.rowH, font), "+ 新增记录", accent, font);
+        }
+
+        // 右侧垂直滚动条 & 底部水平滚动条
+        if (this.maxScrollY > 0 && bodyH > 24) {
+            int sbW = this.scrollBarPx;
+            int sbX = x + w - sbW - 2;
+            int thumbH = (int)(((long)bodyH * (long)bodyH) / (long)(totalH > 0 ? totalH : 1));
+            if (thumbH < app.Scale(24)) { thumbH = app.Scale(24); }
+            if (thumbH > bodyH) { thumbH = bodyH; }
+            int trackRange = bodyH - thumbH;
+            int thumbY = bodyTop + (int)(((long)this.scrollY * (long)trackRange) / (long)this.maxScrollY);
+            c.FillRoundRect(sbX, bodyTop + 2, sbW, bodyH - 4, sbW / 2, dark ? 0x1EFFFFFF : 0x14000000);
+            c.FillRoundRect(sbX + 1, thumbY, sbW - 2, thumbH, (sbW - 2) / 2, dark ? 0x55FFFFFF : 0x4C000000);
+        }
+        if (this.maxScrollX > 0 && w - this.gutterW > 40) {
+            int trackX = x + this.gutterW + 4;
+            int trackW = w - this.gutterW - this.scrollBarPx - 8;
+            if (trackW > 32) {
+                int sbH = app.Scale(6);
+                if (sbH < 5) { sbH = 5; }
+                int sbY = bodyBottom - sbH - 2;
+                int totalW = trackW + this.maxScrollX;
+                int thumbW = (int)(((long)trackW * (long)trackW) / (long)(totalW > 0 ? totalW : 1));
+                if (thumbW < app.Scale(28)) { thumbW = app.Scale(28); }
+                if (thumbW > trackW) { thumbW = trackW; }
+                int thumbX = trackX + (int)(((long)this.scrollX * (long)(trackW - thumbW)) / (long)this.maxScrollX);
+                c.FillRoundRect(thumbX, sbY, thumbW, sbH, sbH / 2, dark ? 0x48FFFFFF : 0x40000000);
+            }
+        }
+        c.PopClip();
+
+        // 2. 顶部列头栏
+        c.FillRect(x, y, w, this.headerH, bgSec);
+        c.DrawLine(x, y + this.headerH - 1, x + w, y + this.headerH - 1, t.borderPrimary, 1);
+
+        c.PushClip(x + this.gutterW, y, w - this.gutterW, this.headerH);
+        for (int ci = 0; ci < this.visibleColIndices.Count; ci = ci + 1) {
+            int fi = this.visibleColIndices[ci];
+            FieldDef f = tbl.fields[fi];
+            int cx = this.colX[ci];
+            int cw = this.colW[ci];
+            if (cx + cw < x + this.gutterW || cx > x + w) { continue; }
+            bool divHot = (this.hoverDividerCol == ci || this.resizingCol == ci);
+            c.DrawLine(cx + cw - 1, y, cx + cw - 1, y + this.headerH,
+                divHot ? accent : t.divider, divHot ? 2 : 1);
+            string tag = f.aiRule != null ? "AI" : FieldKindUtil.IconTag(f.kind);
+            int tagW = app.Scale(20);
+            int tagH = app.Scale(18);
+            int tagY = y + (this.headerH - tagH) / 2;
+            c.FillRoundRect(cx + app.Scale(6), tagY, tagW, tagH, app.Scale(3),
+                f.aiRule != null || f.kind == FieldKind.Formula ? UiTheme.AccentTintOf(UiTheme.AppBitable, dark) : t.bgTertiary);
+            c.DrawTextCentered(cx + app.Scale(6), tagY, tagW, tagH, tag,
+                f.aiRule != null || f.kind == FieldKind.Formula ? accent : t.textSecondary, fSm);
+
+            string sortMark = "";
+            if (view != null) {
+                for (int si = 0; si < view.sorts.Count; si = si + 1) {
+                    if (view.sorts[si].fieldId == f.id) {
+                        sortMark = view.sorts[si].descending ? " ↓" : " ↑";
+                        break;
+                    }
+                }
+            }
+            int gearW = app.Scale(16);
+            int gearX = cx + cw - gearW - app.Scale(5);
+            c.DrawGlyphIn("more", gearX, y, gearW, this.headerH, app.Scale(13), t.textSecondary);
+            int tx = cx + app.Scale(30);
+            int tw = gearX - tx - app.Scale(2);
+            if (tw > 8) {
+                bool fHidden = this.collab != null && this.collab.IsBitableFieldHidden(tbl.id, f.id);
+                bool fLocked = this.collab != null && this.collab.IsBitableFieldLocked(tbl.id, f.id);
+                string hdrText = (fLocked || fHidden ? "🔒 " : "") + f.name + sortMark;
+                int hdrInk = fHidden ? 0xFFD97706 : t.textPrimary;
+                string elHdr = UiText.Ellipsize(hdrText, tw, font);
+                c.PushClip(tx, y, tw, this.headerH);
+                c.DrawText(tx, Canvas.CenterTextY(y, this.headerH, font), elHdr, hdrInk, font);
+                c.PopClip();
+            }
+        }
+        // "+ 添加字段" 列头按钮
+        if (this.addFieldColX < x + w) {
+            c.DrawTextCentered(this.addFieldColX, y, this.addFieldColW, this.headerH, "+ 添加字段", accent, font);
+            c.DrawLine(this.addFieldColX + this.addFieldColW - 1, y, this.addFieldColX + this.addFieldColW - 1, y + this.headerH, t.divider, 1);
+        }
+        c.PopClip();
+
+        // 左上角全选/序号头
+        c.FillRect(x, y, this.gutterW, this.headerH, bgSec);
+        c.DrawLine(x + this.gutterW - 1, y, x + this.gutterW - 1, y + this.headerH, t.borderSecondary, 1);
+        c.DrawLine(x, y + this.headerH - 1, x + this.gutterW, y + this.headerH - 1, t.borderPrimary, 1);
+        c.DrawTextCentered(x, y, this.gutterW, this.headerH, "#", t.textSecondary, fSm);
+
+        // 3. 底部列汇总条（按 queryVer + view.id 缓存各列汇总串，避免逐帧全表扫描）
+        string curVid = view != null ? view.id : "";
+        if (this.summaryDirty || this.cachedSummaryVersion != queryVer || this.cachedSummaryViewId != curVid) {
+            this.cachedSummaryText.Clear();
+            for (int ci = 0; ci < this.visibleColIndices.Count; ci = ci + 1) {
+                FieldDef f = tbl.fields[this.visibleColIndices[ci]];
+                int mode = this.GetSummaryMode(view, f);
+                this.cachedSummaryText[f.id] = BitableQuery.ComputeSummary(tbl, qr.recordIndices, f, mode);
+            }
+            this.cachedSummaryVersion = queryVer;
+            this.cachedSummaryViewId = curVid;
+            this.summaryDirty = false;
+        }
+        int sy = y + h - this.summaryH;
+        c.FillRect(x, sy, w, this.summaryH, bgSec);
+        c.DrawLine(x, sy, x + w, sy, t.borderSecondary, 1);
+        c.DrawTextCentered(x, sy, this.gutterW, this.summaryH, "汇总", t.textSecondary, fSm);
+        c.PushClip(x + this.gutterW, sy, w - this.gutterW, this.summaryH);
+        for (int ci = 0; ci < this.visibleColIndices.Count; ci = ci + 1) {
+            int fi = this.visibleColIndices[ci];
+            FieldDef f = tbl.fields[fi];
+            int cx = this.colX[ci];
+            int cw = this.colW[ci];
+            if (cx + cw < x + this.gutterW || cx > x + w) { continue; }
+            string sumTxt = "";
+            this.cachedSummaryText.TryGetValue(f.id, out sumTxt);
+            if (this.collab != null && this.collab.IsBitableFieldHidden(tbl.id, f.id)) {
+                sumTxt = "••• (已脱敏)";
+            }
+            bool activePick = this.summaryPopupOpen && this.summaryPopupFieldId == f.id;
+            if (activePick) {
+                c.FillRect(cx, sy + 1, cw - 1, this.summaryH - 1, UiTheme.SelectionFillOf(UiTheme.AppBitable, dark));
+            }
+            c.PushClip(cx + app.Scale(6), sy, cw - app.Scale(12), this.summaryH);
+            if (sumTxt != null && sumTxt != "") {
+                c.DrawText(cx + app.Scale(6), Canvas.CenterTextY(sy, this.summaryH, fSm), sumTxt, activePick ? accent : t.textSecondary, fSm);
+            } else {
+                c.DrawText(cx + app.Scale(6), Canvas.CenterTextY(sy, this.summaryH, fSm), "计算 ▾", t.textTertiary, app.Scale(11));
+            }
+            c.PopClip();
+            c.DrawLine(cx + cw - 1, sy, cx + cw - 1, sy + this.summaryH, t.divider, 1);
+        }
+        c.PopClip();
+
+        // 4. 选项弹出菜单（SingleSelect / MultiSelect）与 汇总模式选择浮层
+        if (this.selectPopupOpen) {
+            this.PaintSelectPopup(app, tbl, c, t, dark, accent, selectOptInput, font, fSm);
+        }
+        if (this.summaryPopupOpen) {
+            this.PaintSummaryPopup(app, tbl, view, c, t, dark, accent, font, fSm);
+        }
+    }
+
+    void PaintCell(App app, Canvas c, Theme t, bool dark, int accent, FieldDef f, CellData cd,
+        int cx, int ry, int cw, int rh, int font, int fSm) {
+        int pad = app.Scale(8);
+        c.PushClip(cx + 2, ry + 2, cw - 4, rh - 4);
+        if (cd != null && cd.err != null && cd.err != "") {
+            c.DrawText(cx + pad, Canvas.CenterTextY(ry, rh, fSm), cd.err, 0xFFEF4444, fSm);
+            c.PopClip();
+            return;
+        }
+        if (f.kind == FieldKind.Checkbox) {
+            bool on = cd != null && cd.flag;
+            int bsz = app.Scale(16);
+            int bx = cx + (cw - bsz) / 2;
+            int by = ry + (rh - bsz) / 2;
+            c.SurfaceRoundRect(bx, by, bsz, bsz, app.Scale(4),
+                on ? accent : t.bgPrimary, on ? accent : t.borderSecondary, 1);
+            if (on) {
+                c.DrawGlyphIn("check", bx, by, bsz, bsz, app.Scale(11), 0xFFFFFFFF);
+            }
+            c.PopClip();
+            return;
+        }
+        if (f.kind == FieldKind.Rating) {
+            int val = cd != null && cd.hasValue ? (int)Math.Round(cd.number) : 0;
+            if (val < 0) { val = 0; }
+            if (val > 5) { val = 5; }
+            int starW = app.Scale(16);
+            int sx = cx + pad;
+            for (int k = 1; k <= 5; k = k + 1) {
+                int col = k <= val ? 0xFFF59E0B : t.borderSecondary;
+                c.DrawGlyphIn(k <= val ? "star" : "star-empty", sx + (k - 1) * starW, ry, starW, rh, app.Scale(13), col);
+            }
+            c.PopClip();
+            return;
+        }
+        if (f.kind == FieldKind.SingleSelect || f.kind == FieldKind.MultiSelect) {
+            if (cd != null && cd.hasValue) {
+                int px = cx + pad;
+                int pillH = app.Scale(22);
+                int py = ry + (rh - pillH) / 2;
+                int count = cd.selected.Count > 0 ? cd.selected.Count : (cd.text != "" ? 1 : 0);
+                for (int si = 0; si < count; si = si + 1) {
+                    string label = cd.selected.Count > 0 ? cd.selected[si] : cd.text;
+                    SelectOption opt = f.FindOption(label);
+                    int baseCol = opt != null ? opt.color.value : SelectOption.PresetColor(si).value;
+                    int tw = Canvas.MeasureText(label, fSm) + app.Scale(14);
+                    if (px + tw > cx + cw - app.Scale(4) && si > 0) {
+                        c.DrawText(px, Canvas.CenterTextY(ry, rh, fSm), "+" + (count - si).ToString(), t.textSecondary, fSm);
+                        break;
+                    }
+                    int pillBg = BitableGridView.MixPillBg(baseCol, dark);
+                    c.FillRoundRect(px, py, tw, pillH, pillH / 2, pillBg);
+                    c.DrawRoundRect(px, py, tw, pillH, pillH / 2, baseCol, 1);
+                    c.DrawTextCentered(px, py, tw, pillH, label, dark ? 0xFFF8FAFC : baseCol, fSm);
+                    px = px + tw + app.Scale(5);
+                }
+            }
+            c.PopClip();
+            return;
+        }
+        if (f.kind == FieldKind.Relation || f.kind == FieldKind.Lookup) {
+            if (cd != null && cd.hasValue) {
+                int px = cx + pad;
+                int pillH = app.Scale(22);
+                int py = ry + (rh - pillH) / 2;
+                int pillCol = f.kind == FieldKind.Relation ? accent : 0xFF0EA5E9;
+                List<string> items = f.kind == FieldKind.Lookup && cd.selected.Count > 0
+                    ? cd.selected
+                    : BitableUtil.SplitTags(cd.DisplayText(f));
+                for (int si = 0; si < items.Count; si = si + 1) {
+                    string label = items[si];
+                    if (label == "") { continue; }
+                    int tw = Canvas.MeasureText(label, fSm) + app.Scale(14);
+                    if (px + tw > cx + cw - app.Scale(4) && si > 0) {
+                        c.DrawText(px, Canvas.CenterTextY(ry, rh, fSm), "+" + (items.Count - si).ToString(), t.textSecondary, fSm);
+                        break;
+                    }
+                    int pillBg = BitableGridView.MixPillBg(pillCol, dark);
+                    c.FillRoundRect(px, py, tw, pillH, app.Scale(5), pillBg);
+                    c.DrawRoundRect(px, py, tw, pillH, app.Scale(5), pillCol, 1);
+                    c.DrawTextCentered(px, py, tw, pillH, label, dark ? 0xFFF8FAFC : pillCol, fSm);
+                    px = px + tw + app.Scale(5);
+                }
+            }
+            c.PopClip();
+            return;
+        }
+        if (f.kind == FieldKind.Attachment) {
+            if (cd != null && cd.hasValue) {
+                int px = cx + pad;
+                int pillH = app.Scale(22);
+                int py = ry + (rh - pillH) / 2;
+                int count = cd.selected.Count > 0 ? cd.selected.Count : (cd.text != "" ? 1 : 0);
+                for (int si = 0; si < count; si = si + 1) {
+                    string rawPath = cd.selected.Count > 0 ? cd.selected[si] : cd.text;
+                    string label = "📎 " + BitableUtil.BaseFileName(rawPath);
+                    int tw = Canvas.MeasureText(label, fSm) + app.Scale(14);
+                    if (px + tw > cx + cw - app.Scale(4) && si > 0) {
+                        c.DrawText(px, Canvas.CenterTextY(ry, rh, fSm), "+" + (count - si).ToString(), t.textSecondary, fSm);
+                        break;
+                    }
+                    int attCol = BitableUtil.IsImageFilePath(rawPath) ? 0xFF10B981 : 0xFF6366F1;
+                    c.FillRoundRect(px, py, tw, pillH, app.Scale(5), BitableGridView.MixPillBg(attCol, dark));
+                    c.DrawRoundRect(px, py, tw, pillH, app.Scale(5), attCol, 1);
+                    c.DrawTextCentered(px, py, tw, pillH, label, dark ? 0xFFF8FAFC : attCol, fSm);
+                    px = px + tw + app.Scale(5);
+                }
+            } else {
+                c.DrawText(cx + pad, Canvas.CenterTextY(ry, rh, fSm), "+ 添加附件", t.textTertiary, fSm);
+            }
+            c.PopClip();
+            return;
+        }
+        if (f.kind == FieldKind.Person && cd != null && cd.hasValue && cd.text != "") {
+            int av = app.Scale(20);
+            int ay = ry + (rh - av) / 2;
+            c.FillRoundRect(cx + pad, ay, av, av, av / 2, accent);
+            string firstCh = BitableGridView.FirstGlyph(cd.text);
+            c.DrawTextCentered(cx + pad, ay, av, av, firstCh, 0xFFFFFFFF, fSm);
+            int pMaxW = cw - pad * 2 - av - app.Scale(6);
+            string elName = UiText.Ellipsize(cd.text, pMaxW, font);
+            c.DrawText(cx + pad + av + app.Scale(6), Canvas.CenterTextY(ry, rh, font), elName, t.textPrimary, font);
+            c.PopClip();
+            return;
+        }
+        if (cd != null && cd.hasValue) {
+            string txt = cd.DisplayText(f);
+            if (txt != "") {
+                bool rightAlign = f.kind == FieldKind.Number || f.kind == FieldKind.Formula || f.kind == FieldKind.Rollup || f.kind == FieldKind.AutoNumber;
+                int ink = f.kind == FieldKind.Url ? accent : t.textPrimary;
+                int maxTxtW = cw - pad * 2;
+                if (rightAlign) {
+                    int tw = Canvas.MeasureText(txt, font);
+                    int tx = cx + cw - pad - tw;
+                    if (tx < cx + pad) { tx = cx + pad; }
+                    string elR = UiText.Ellipsize(txt, maxTxtW, font);
+                    c.DrawText(tx, Canvas.CenterTextY(ry, rh, font), elR, ink, font);
+                } else {
+                    string elL = UiText.Ellipsize(txt, maxTxtW, font);
+                    c.DrawText(cx + pad, Canvas.CenterTextY(ry, rh, font), elL, ink, font);
+                }
+            }
+        }
+        c.PopClip();
+    }
+
+    void PaintSelectPopup(App app, BitableTable tbl, Canvas c, Theme t, bool dark, int accent, Input selectOptInput, int font, int fSm) {
+        FieldDef f = tbl.GetField(this.popupFieldId);
+        BitableRecord rec = tbl.GetRecord(this.popupRecordId);
+        if (f == null || rec == null) { this.selectPopupOpen = false; return; }
+        CellData cd = rec.GetCell(f.id);
+        int optH = app.Scale(28);
+        int pad = app.Scale(8);
+        int count = f.options.Count;
+        int addBoxH = selectOptInput != null ? app.Scale(32) : 0;
+        this.popupW = app.Scale(210);
+        this.popupH = (count + 1) * optH + addBoxH + pad * 2;
+        if (this.popupX + this.popupW > this.viewX + this.viewW) {
+            this.popupX = this.viewX + this.viewW - this.popupW - 4;
+        }
+        if (this.popupY + this.popupH > this.viewY + this.viewH) {
+            this.popupY = this.viewY + this.viewH - this.popupH - 4;
+        }
+        c.ShadowRoundRect(this.popupX + 2, this.popupY + 3, this.popupW, this.popupH, app.Scale(6), app.Scale(8), 0x33000000);
+        c.SurfaceRoundRect(this.popupX, this.popupY, this.popupW, this.popupH, app.Scale(6), UiTheme.WithAlpha(t.bgPrimary, 248), t.borderPrimary, 1);
+        for (int i = 0; i < count; i = i + 1) {
+            SelectOption o = f.options[i];
+            int oy = this.popupY + pad + i * optH;
+            bool sel = BitableGridView.HasSelected(cd, o.name);
+            if (sel) {
+                c.FillRoundRect(this.popupX + app.Scale(4), oy + 1, this.popupW - app.Scale(8), optH - 2, app.Scale(4), t.bgHover);
+            }
+            int pillW = Canvas.MeasureText(o.name, fSm) + app.Scale(14);
+            int pillH = app.Scale(20);
+            int pillBg = BitableGridView.MixPillBg(o.color.value, dark);
+            c.FillRoundRect(this.popupX + app.Scale(10), oy + (optH - pillH) / 2, pillW, pillH, pillH / 2, pillBg);
+            c.DrawTextCentered(this.popupX + app.Scale(10), oy + (optH - pillH) / 2, pillW, pillH, o.name, dark ? 0xFFF8FAFC : o.color.value, fSm);
+            if (sel) {
+                c.DrawText(this.popupX + this.popupW - app.Scale(22), Canvas.CenterTextY(oy, optH, font), "✓", accent, font);
+            }
+        }
+        int clearY = this.popupY + pad + count * optH;
+        c.DrawLine(this.popupX + app.Scale(6), clearY, this.popupX + this.popupW - app.Scale(6), clearY, t.divider, 1);
+        c.DrawText(this.popupX + app.Scale(12), Canvas.CenterTextY(clearY, optH, fSm), "清空当前选项", t.textSecondary, fSm);
+        if (selectOptInput != null) {
+            int iy = clearY + optH + app.Scale(4);
+            selectOptInput.Render(app, this.popupX + pad, iy, this.popupW - pad * 2, app.Scale(26));
+        }
+    }
+
+    void PaintSummaryPopup(App app, BitableTable tbl, BitableView view, Canvas c, Theme t, bool dark, int accent, int font, int fSm) {
+        FieldDef f = tbl != null ? tbl.GetField(this.summaryPopupFieldId) : null;
+        if (f == null) { this.summaryPopupOpen = false; return; }
+        bool isNum = f.kind == FieldKind.Number || f.kind == FieldKind.Rating || f.kind == FieldKind.Formula || f.kind == FieldKind.Rollup;
+        int itemCnt = isNum ? 7 : 3;
+        int rowH2 = app.Scale(28);
+        int pad = app.Scale(8);
+        this.summaryPopupW = app.Scale(168);
+        this.summaryPopupH = itemCnt * rowH2 + pad * 2;
+        if (this.summaryPopupX + this.summaryPopupW > this.viewX + this.viewW) {
+            this.summaryPopupX = this.viewX + this.viewW - this.summaryPopupW - 4;
+        }
+        this.summaryPopupY = this.viewY + this.viewH - this.summaryH - this.summaryPopupH - app.Scale(4);
+        if (this.summaryPopupY < this.viewY) { this.summaryPopupY = this.viewY + 4; }
+
+        c.ShadowRoundRect(this.summaryPopupX + 2, this.summaryPopupY + 3, this.summaryPopupW, this.summaryPopupH, app.Scale(6), app.Scale(8), 0x33000000);
+        c.SurfaceRoundRect(this.summaryPopupX, this.summaryPopupY, this.summaryPopupW, this.summaryPopupH, app.Scale(6), UiTheme.WithAlpha(t.bgPrimary, 248), t.borderPrimary, 1);
+
+        int curMode = this.GetSummaryMode(view, f);
+        for (int i = 0; i < itemCnt; i = i + 1) {
+            int ry = this.summaryPopupY + pad + i * rowH2;
+            bool sel = curMode == i;
+            if (sel) {
+                c.FillRoundRect(this.summaryPopupX + app.Scale(4), ry + 1, this.summaryPopupW - app.Scale(8), rowH2 - 2, app.Scale(4), UiTheme.SelectionFillOf(UiTheme.AppBitable, dark));
+            }
+            string lbl = "不汇总";
+            if (i == 1) { lbl = "记录总数"; }
+            else if (i == 2) { lbl = "已填写数"; }
+            else if (i == 3) { lbl = "求和 (SUM)"; }
+            else if (i == 4) { lbl = "平均值 (AVG)"; }
+            else if (i == 5) { lbl = "最大值 (MAX)"; }
+            else if (i == 6) { lbl = "最小值 (MIN)"; }
+            c.DrawText(this.summaryPopupX + app.Scale(12), Canvas.CenterTextY(ry, rowH2, fSm), lbl, sel ? accent : t.textPrimary, fSm);
+            if (sel) {
+                c.DrawText(this.summaryPopupX + this.summaryPopupW - app.Scale(22), Canvas.CenterTextY(ry, rowH2, font), "✓", accent, font);
+            }
+        }
+    }
+
+    public void SetSingleSelection(int row, int col) {
+        this.activeRowIdx = row;
+        this.activeColIdx = col;
+        this.selAnchorRow = row;
+        this.selAnchorCol = col;
+        this.selEndRow = row;
+        this.selEndCol = col;
+    }
+
+    public void NormalizedSelection(out int r0, out int c0, out int r1, out int c1) {
+        if (this.selAnchorRow < 0 || this.selAnchorCol < 0) {
+            r0 = this.activeRowIdx; r1 = this.activeRowIdx;
+            c0 = this.activeColIdx; c1 = this.activeColIdx;
+            return;
+        }
+        int er = this.selEndRow >= 0 ? this.selEndRow : this.selAnchorRow;
+        int ec = this.selEndCol >= 0 ? this.selEndCol : this.selAnchorCol;
+        r0 = this.selAnchorRow < er ? this.selAnchorRow : er;
+        r1 = this.selAnchorRow > er ? this.selAnchorRow : er;
+        c0 = this.selAnchorCol < ec ? this.selAnchorCol : ec;
+        c1 = this.selAnchorCol > ec ? this.selAnchorCol : ec;
+    }
+
+    public bool IsInSelection(int vi, int ci) {
+        if (this.selAnchorRow < 0 || this.selAnchorCol < 0) { return false; }
+        int r0 = 0; int c0 = 0; int r1 = 0; int c1 = 0;
+        this.NormalizedSelection(out r0, out c0, out r1, out c1);
+        return vi >= r0 && vi <= r1 && ci >= c0 && ci <= c1;
+    }
+
+    public bool IsInFillPreview(int vi, int ci) {
+        if (!this.fillDragging || this.activeRowIdx < 0 || this.activeColIdx < 0 || this.fillTargetRow < 0) {
+            return false;
+        }
+        if (ci != this.activeColIdx) { return false; }
+        int lo = this.activeRowIdx < this.fillTargetRow ? this.activeRowIdx : this.fillTargetRow;
+        int hi = this.activeRowIdx > this.fillTargetRow ? this.activeRowIdx : this.fillTargetRow;
+        return vi >= lo && vi <= hi && vi != this.activeRowIdx;
+    }
+
+    public bool HitFillHandle(int x, int y) {
+        if (this.fillHandleS <= 0 || this.activeRowIdx < 0 || this.activeColIdx < 0) { return false; }
+        int pad = 4;
+        return x >= this.fillHandleX - pad && x <= this.fillHandleX + this.fillHandleS + pad
+            && y >= this.fillHandleY - pad && y <= this.fillHandleY + this.fillHandleS + pad;
+    }
+
+    public static bool HasSelected(CellData cd, string name) {
+        if (cd == null || !cd.hasValue) { return false; }
+        for (int i = 0; i < cd.selected.Count; i = i + 1) {
+            if (cd.selected[i] == name) { return true; }
+        }
+        return cd.text == name;
+    }
+
+    public static int MixPillBg(int argb, bool dark) {
+        int rgb = argb & 0x00FFFFFF;
+        return dark ? (0x44000000 | rgb) : (0x1E000000 | rgb);
+    }
+
+    public static string FirstGlyph(string s) {
+        if (s == null || s == "") { return "?"; }
+        // UTF-8 首字符切分（ASCII 1 字节，常见中文 3 字节，4 字节代理）
+        int b0 = s[0] & 255;
+        int len = 1;
+        if (b0 >= 240) { len = 4; }
+        else if (b0 >= 224) { len = 3; }
+        else if (b0 >= 192) { len = 2; }
+        if (len > s.Length) { len = s.Length; }
+        return s.Substring(0, len).ToUpper();
+    }
+}

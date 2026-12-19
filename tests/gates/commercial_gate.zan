@@ -1,0 +1,461 @@
+using System;
+using System.Collections.Generic;
+using Zan.Globalization;
+using System.IO;
+using Zan.IO.Compression;
+using System.Text;
+using Zan.Xml;
+using Zan.Office.Core;
+using Office.App;
+using Zan.Docx;
+using Zan.Xlsx.Formula;
+using Zan.Pptx;
+using Zan.Office.Pdf;
+using Zan.TextLayout;
+using Zan.Xlsx;
+
+// 商用能力端到端回归门禁（无 GUI 窗口依赖，随 tools/run_gates.py 复跑）：
+//   1. 文件原子替换、真实时间戳、跨进程编辑占锁 OfficeEditLock、mtime/SHA-256 外部变更检测；
+//   2. Docx keepNext / keepLines / widowControl / tabStops 读写往返 + TextLayout 分页 + PDF 导出；
+//   3. PPTX 纯模型重建 3D 饼图（pie3DChart + view3D + slide 关系闭合 + 重读还原）；
+//   4. XmlParser MaxNodes 与 RejectDoctype 安全防线；
+//   5. Lang 系统语言探测/回退链 + OfficeI18n 中英切换/覆盖包 + OfficeSettings 默认 60s 自动保存 + OfficeLogger 诊断导出。
+class CommercialGate {
+    static int passed = 0;
+    static int failed = 0;
+
+    static void Check(bool cond, string name) {
+        if (cond) {
+            CommercialGate.passed = CommercialGate.passed + 1;
+        } else {
+            CommercialGate.failed = CommercialGate.failed + 1;
+            Console.ErrorWriteLine("FAIL: " + name);
+        }
+    }
+
+    static void CleanupDir(string dir) {
+        if (!Directory.Exists(dir)) { return; }
+        List<string> files = Directory.GetFileNames(dir);
+        for (int i = 0; i < files.Count; i = i + 1) {
+            string p = Path.Combine(dir, files[i]);
+            if (File.Exists(p)) {
+                try { File.Delete(p); } catch (Exception) { }
+            }
+        }
+    }
+
+    static void TestFileSafetyAndEditLock(string root) {
+        string a = Path.Combine(root, "mv_a.txt");
+        string b = Path.Combine(root, "mv_b.txt");
+        File.WriteAllText(a, "payload-a");
+        File.WriteAllText(b, "payload-b");
+
+        bool rejectedNoOverwrite = false;
+        try { File.Move(a, b, false); } catch (IOException) { rejectedNoOverwrite = true; }
+        CommercialGate.Check(rejectedNoOverwrite, "File.Move(overwrite=false) rejects existing dest");
+
+        File.Move(a, b, true);
+        CommercialGate.Check(!File.Exists(a) && File.ReadAllText(b) == "payload-a", "File.Move(overwrite=true) atomically replaces");
+        CommercialGate.Check(File.GetLastWriteTime(b) > 1577836800L, "File.GetLastWriteTime returns valid Unix timestamp");
+
+        // OfficeEditLock + OfficeFileVersion.HasExternalChange + OfficeFileSave.Write lock
+        string doc = Path.Combine(root, "contract.bin");
+        byte[] v1 = Encoding.GetBytes("contract-v1");
+        string err = "";
+        CommercialGate.Check(OfficeFileSave.Write(doc, v1, null, out err), "OfficeFileSave.Write initial");
+        OfficeFileVersion ver = new OfficeFileVersion();
+        ver.Capture(doc, v1);
+        CommercialGate.Check(!ver.HasExternalChange(doc), "HasExternalChange false when unmodified");
+
+        string holder1 = "";
+        OfficeEditLock lk1 = OfficeEditLock.TryAcquire(doc, "Alice", out holder1);
+        CommercialGate.Check(lk1 != null && lk1.IsActive(), "OfficeEditLock first acquire succeeds");
+
+        string holder2 = "";
+        OfficeEditLock lk2 = OfficeEditLock.TryAcquire(doc, "Bob", out holder2);
+        CommercialGate.Check(lk2 == null && holder2.IndexOf("Alice") >= 0, "OfficeEditLock blocks concurrent opener and reports holder");
+
+        if (lk1 != null) {
+            lk1.Release();
+            CommercialGate.Check(!File.Exists(lk1.lockPath) && !File.Exists(lk1.infoPath), "OfficeEditLock.Release cleans sidecar files");
+        }
+
+        // External write triggers HasExternalChange and rejects stale-version save
+        File.WriteAllText(doc, "modified-externally-by-other-app");
+        CommercialGate.Check(ver.HasExternalChange(doc), "HasExternalChange detects external modification");
+        byte[] v2 = Encoding.GetBytes("contract-v2");
+        CommercialGate.Check(!OfficeFileSave.Write(doc, v2, ver, out err), "OfficeFileSave.Write rejects stale version");
+    }
+
+    static void TestDocxPaginationAndTabs(string root) {
+        // 1. TextLayout engine assertions
+        IFontMetrics fm = new FixedMetrics(10.0);
+        ParagraphStyle tabSt = new ParagraphStyle();
+        tabSt.tabStops = new List<double>();
+        tabSt.tabStops.Add(120.0);
+        List<LayoutLine> tl = TextLayoutEngine.LayoutParagraph("A\tB", fm, tabSt, 300.0);
+        CommercialGate.Check(tl.Count == 1 && Math.Abs(tl[0].width - 125.0) < 0.01, "TextLayout custom tabStop width");
+
+        ParagraphStyle plain = new ParagraphStyle();
+        ParagraphStyle heading = new ParagraphStyle();
+        heading.keepWithNext = true;
+        List<TextParagraph> kwnParas = new List<TextParagraph>();
+        kwnParas.Add(new TextParagraph("1\n2\n3", plain));
+        kwnParas.Add(new TextParagraph("Heading", heading));
+        kwnParas.Add(new TextParagraph("Body", plain));
+        LayoutFacts kwn = TextLayoutEngine.Layout(kwnParas, fm, 200.0, 40.0);
+        CommercialGate.Check(kwn.pages.Count == 2 && kwn.pages[0].lines.Count == 3 && kwn.pages[1].lines.Count == 2,
+            "TextLayout keepWithNext prevents orphaned heading");
+
+        // 2. Docx roundtrip + PDF export
+        DocDocument doc = new DocDocument();
+        doc.page.pageW = 11906;
+        doc.page.pageH = 3600;
+        doc.page.marginTop = 720;
+        doc.page.marginBottom = 720;
+        doc.page.marginLeft = 720;
+        doc.page.marginRight = 720;
+        for (int i = 0; i < 5; i = i + 1) {
+            DocParagraph fp = new DocParagraph();
+            fp.AddRun("Filler " + i.ToString());
+            doc.AddParagraph(fp);
+        }
+        DocParagraph h = new DocParagraph();
+        h.paraFormat.keepNext = DocTriState.On;
+        h.paraFormat.keepLines = DocTriState.On;
+        h.paraFormat.widowControl = DocTriState.On;
+        h.paraFormat.tabStopsTwips = new List<int>();
+        h.paraFormat.tabStopsTwips.Add(2880);
+        h.paraFormat.tabStopsTwips.Add(5760);
+        h.AddRun("Title\tRight");
+        doc.AddParagraph(h);
+        DocParagraph body = new DocParagraph();
+        body.paraFormat.keepLines = DocTriState.On;
+        body.AddRun("Line 1\nLine 2\nLine 3");
+        DocRunFormat supFmt = new DocRunFormat();
+        supFmt.vertAlign = "superscript";
+        supFmt.shading = Argb.FromRgb(254, 240, 138);
+        supFmt.charSpacingTwips = 40;
+        supFmt.underline = "wave";
+        body.AddRunWith("2", supFmt);
+        DocRunFormat subFmt = new DocRunFormat();
+        subFmt.vertAlign = "subscript";
+        body.AddRunWith("i", subFmt);
+        DocRun calloutRun = body.AddRun("");
+        calloutRun.shapeKind = "wedgeRectCallout";
+        calloutRun.shapeCxEmu = 2400000;
+        calloutRun.shapeCyEmu = 900000;
+        calloutRun.shapeText = "Executive Summary Callout";
+        calloutRun.shapeFill = Argb.FromRgb(239, 246, 255);
+        calloutRun.shapeStroke = Argb.FromRgb(37, 99, 235);
+        doc.AddParagraph(body);
+
+        DocxWriter wr = new DocxWriter();
+        byte[] docxBytes = wr.Save(doc);
+        DocxReader rd = new DocxReader();
+        DocDocument rt = rd.Load(docxBytes);
+        bool rtOk = rt != null && rt.blocks.Count == 7 && (rt.blocks[5] is DocParagraph) && (rt.blocks[6] is DocParagraph);
+        CommercialGate.Check(rtOk, "Docx roundtrip block count");
+        if (rt != null && rtOk) {
+            DocParaFormat hf = ((DocParagraph)rt.blocks[5]).paraFormat;
+            CommercialGate.Check(hf.keepNext == DocTriState.On && hf.keepLines == DocTriState.On && hf.widowControl == DocTriState.On,
+                "Docx roundtrip preserves keepNext/keepLines/widowControl");
+            CommercialGate.Check(hf.tabStopsTwips != null && hf.tabStopsTwips.Count == 2
+                && hf.tabStopsTwips[0] == 2880 && hf.tabStopsTwips[1] == 5760,
+                "Docx roundtrip preserves custom tabStopsTwips");
+            DocParagraph rtBody = (DocParagraph)rt.blocks[6];
+            bool richOk = rtBody.runs.Count >= 3
+                && rtBody.runs[1].runFormat.vertAlign == "superscript"
+                && !rtBody.runs[1].runFormat.shading.IsNone()
+                && rtBody.runs[1].runFormat.charSpacingTwips == 40
+                && rtBody.runs[1].runFormat.underline == "wave"
+                && rtBody.runs[2].runFormat.vertAlign == "subscript";
+            CommercialGate.Check(richOk, "Docx roundtrip preserves vertAlign/shading/charSpacing/wave underline");
+            string pdfPath = Path.Combine(root, "docx_e2e.pdf");
+            PdfExportResult pr = DocxPdfExporter.Export(rt, pdfPath);
+            CommercialGate.Check(pr != null && pr.ok && File.Exists(pdfPath) && pr.pageCount >= 2,
+                "DocxPdfExporter exports paginated PDF with keepNext/tabs/rich runs");
+        }
+    }
+
+    static void TestPptxPureModelPie3D(string root) {
+        Presentation pres = new Presentation();
+        Slide sl = pres.AddSlide();
+        PptChart ch = new PptChart();
+        ch.id = 12;
+        ch.name = "Pitchbook Pie3D";
+        ch.chartKind = PptChartKind.Pie;
+        ch.is3D = true;
+        ch.rotX = 35;
+        ch.rotY = 20;
+        ch.title = "Revenue Split 3D";
+        ch.xfrm = new PptXfrm(914400, 914400, 4572000, 3200400);
+        ch.categories.Add("A");
+        ch.categories.Add("B");
+        ch.categories.Add("C");
+        List<double> vals = new List<double>();
+        vals.Add(50.0);
+        vals.Add(30.0);
+        vals.Add(20.0);
+        ch.AddSeries("FY26", vals);
+        ch.series[0].showValues = 1;
+        ch.series[0].numberFormat = "#,##0.00";
+        ch.series[0].labelFormat = "0.00%";
+        ch.series[0].color = 0xFF1962B2;
+        ch.series[0].explicitColor = true;
+        sl.shapes.Add(ch);
+
+        // Rich preset shapes + dashed arrow connector + rich textbox (strike/baseline/spc/just)
+        PptShape arrowSp = new PptShape();
+        arrowSp.id = 20;
+        arrowSp.name = "Arrow Callout";
+        arrowSp.prstGeom = "leftRightArrow";
+        arrowSp.xfrm = new PptXfrm(5800000, 914400, 2400000, 900000);
+        arrowSp.spPrExtra = "<a:solidFill><a:srgbClr val=\"2563EB\"/></a:solidFill>";
+        sl.shapes.Add(arrowSp);
+
+        PptShape calloutSp = new PptShape();
+        calloutSp.id = 21;
+        calloutSp.name = "Callout Box";
+        calloutSp.prstGeom = "wedgeRectCallout";
+        calloutSp.xfrm = new PptXfrm(5800000, 2000000, 2600000, 1400000);
+        calloutSp.spPrExtra = "<a:solidFill><a:srgbClr val=\"F8FAFC\"/></a:solidFill><a:ln w=\"19050\"><a:solidFill><a:srgbClr val=\"334155\"/></a:solidFill><a:prstDash val=\"dash\"/></a:ln>";
+        calloutSp.txBody = new PptTextBody();
+        PptParagraph tp = new PptParagraph();
+        tp.paraFormat.algn = "just";
+        PptRunFormat r1 = new PptRunFormat();
+        r1.SetSz(1600).SetStrike("sngStrike").SetSpc(120);
+        tp.AddRunWith("Deprecated metric ", r1);
+        PptRunFormat r2 = new PptRunFormat();
+        r2.SetSz(1600).SetBaseline(30000);
+        tp.AddRunWith("2", r2);
+        PptRunFormat r3 = new PptRunFormat();
+        r3.SetSz(1600).SetBaseline(-25000);
+        tp.AddRunWith("i", r3);
+        calloutSp.txBody.paras.Add(tp);
+        sl.shapes.Add(calloutSp);
+
+        PptShape connSp = new PptShape();
+        connSp.id = 22;
+        connSp.name = "Connector Arrow";
+        connSp.isConnector = true;
+        connSp.prstGeom = "straightConnector1";
+        connSp.xfrm = new PptXfrm(5800000, 3600000, 2200000, 120000);
+        connSp.spPrExtra = "<a:ln w=\"25400\"><a:solidFill><a:srgbClr val=\"0F172A\"/></a:solidFill><a:prstDash val=\"dashDot\"/><a:headEnd type=\"oval\"/><a:tailEnd type=\"triangle\"/></a:ln>";
+        sl.shapes.Add(connSp);
+
+        // Custom vector path (custGeom with cubicBezTo + close)
+        PptShape custSp = new PptShape();
+        custSp.id = 23;
+        custSp.name = "Custom Wave";
+        custSp.xfrm = new PptXfrm(914400, 4200000, 3200000, 1200000);
+        custSp.spPrExtra = "<a:custGeom><a:avLst/><a:gdLst/><a:ahLst/><a:cxnLst/><a:rect l=\"l\" t=\"t\" r=\"r\" b=\"b\"/><a:pathLst><a:path w=\"100\" h=\"100\"><a:moveTo><a:pt x=\"0\" y=\"80\"/></a:moveTo><a:cubicBezTo><a:pt x=\"30\" y=\"0\"/><a:pt x=\"70\" y=\"100\"/><a:pt x=\"100\" y=\"20\"/></a:cubicBezTo><a:lnTo><a:pt x=\"100\" y=\"100\"/></a:lnTo><a:lnTo><a:pt x=\"0\" y=\"100\"/></a:lnTo><a:close/></a:path></a:pathLst></a:custGeom><a:solidFill><a:srgbClr val=\"10B981\"/></a:solidFill>";
+        sl.shapes.Add(custSp);
+
+        // Master txStyles inheritance verification
+        PptSlideMaster mst = new PptSlideMaster();
+        mst.id = 2147483648;
+        mst.txStyles.hasAny = true;
+        mst.txStyles.titleLevels[0].defined = true;
+        mst.txStyles.titleLevels[0].runFormat.SetSz(4400).SetBold(true);
+        mst.txStyles.bodyLevels[0].defined = true;
+        mst.txStyles.bodyLevels[0].runFormat.SetSz(2200);
+        pres.masters.Add(mst);
+        PptShape titlePh = new PptShape();
+        titlePh.id = 24;
+        titlePh.name = "Master Styled Title";
+        titlePh.ph = new PptPhRef();
+        titlePh.ph.type = "title";
+        titlePh.ph.idx = 0;
+        titlePh.xfrm = new PptXfrm(914400, 200000, 7000000, 600000);
+        titlePh.txBody = new PptTextBody();
+        PptParagraph mTp = new PptParagraph();
+        mTp.AddRun("Inherited Master Title");
+        titlePh.txBody.paras.Add(mTp);
+        sl.shapes.Add(titlePh);
+        PptTextBody resolvedTitleTb = PptInherit.ResolveEffectiveTextBody(pres, sl, titlePh);
+        CommercialGate.Check(resolvedTitleTb != null && resolvedTitleTb.paras.Count == 1
+            && resolvedTitleTb.paras[0].runs.Count == 1
+            && resolvedTitleTb.paras[0].runs[0].runFormat.sz == 4400
+            && resolvedTitleTb.paras[0].runs[0].runFormat.bold == PptTriState.On,
+            "PPT Master txStyles resolves title font size and bold");
+
+        PptxWriter wr = new PptxWriter();
+        byte[] pptBytes = wr.Save(pres);
+        OoxmlPackage pkg = new OoxmlPackage();
+        pkg.zipData = pptBytes;
+        pkg.zipEntries = Zip.Read(pptBytes);
+        byte[] cBytes = pkg.PartBytes("ppt/charts/chart1.xml");
+        string cXml = cBytes != null ? Encoding.GetString(cBytes) : "";
+        CommercialGate.Check(cXml.IndexOf("<c:pie3DChart>") >= 0 && cXml.IndexOf("<c:rotX val=\"35\"/>") >= 0,
+            "PPTX pure-model rebuild writes pie3DChart and view3D");
+        byte[] rBytes = pkg.PartBytes("ppt/slides/_rels/slide1.xml.rels");
+        CommercialGate.Check(rBytes != null && Encoding.GetString(rBytes).IndexOf("../charts/chart1.xml") >= 0,
+            "PPTX pure-model rebuild keeps slide-to-chart relationship");
+
+        PptxReader rd = new PptxReader();
+        Presentation rt = rd.Load(pptBytes);
+        PptChart got = null;
+        PptShape gotCallout = null;
+        PptShape gotCust = null;
+        if (rt != null && rt.slides.Count == 1) {
+            for (int i = 0; i < rt.slides[0].shapes.Count; i = i + 1) {
+                PptShape sh = rt.slides[0].shapes[i];
+                if (sh is PptChart) { got = (PptChart)sh; }
+                else if (sh.prstGeom == "wedgeRectCallout") { gotCallout = sh; }
+                else if (sh.customPaths != null && sh.customPaths.Count > 0) { gotCust = sh; }
+            }
+        }
+        CommercialGate.Check(got != null && got.is3D && got.chartKind == PptChartKind.Pie
+            && got.rotX == 35 && got.rotY == 20 && got.values.Count == 3,
+            "PPTX reload restores pie3DChart model and values");
+        CommercialGate.Check(got != null && got.series.Count == 1 && got.series[0].showValues == 1
+            && got.series[0].numberFormat == "#,##0.00" && got.series[0].DisplayFormat() == "0.00%"
+            && got.series[0].Clone().color == 0xFF1962B2, "chart formats and series color survive save, read and clone");
+        CommercialGate.Check(gotCust != null && gotCust.customPaths.Count == 1
+            && gotCust.customPaths[0].closed && gotCust.customPaths[0].xs.Count >= 10,
+            "PPTX reload parses custGeom cubicBezTo custom vector path");
+        bool pptRichOk = gotCallout != null && gotCallout.txBody != null
+            && gotCallout.txBody.paras.Count == 1 && gotCallout.txBody.paras[0].runs.Count == 3
+            && gotCallout.txBody.paras[0].runs[0].runFormat.strike == "sngStrike"
+            && gotCallout.txBody.paras[0].runs[0].runFormat.spc == 120
+            && gotCallout.txBody.paras[0].runs[1].runFormat.baseline == 30000
+            && gotCallout.txBody.paras[0].runs[2].runFormat.baseline == -25000;
+        CommercialGate.Check(pptRichOk, "PPTX reload restores run strike/spc/baseline typography");
+        if (rt != null) {
+            string pptPdfPath = Path.Combine(root, "pptx_e2e.pdf");
+            PdfExportResult pr = PptxPdfExporter.Export(rt, pptPdfPath);
+            CommercialGate.Check(pr != null && pr.ok && File.Exists(pptPdfPath) && pr.pageCount == 1,
+                "PptxPdfExporter exports 3D pie, custGeom, preset shapes, arrows, and rich text");
+        }
+    }
+
+    static void TestExcelArrayFunctionsAndCfPdf(string root) {
+        Workbook wb = new Workbook();
+        Sheet sh = wb.AddSheet("ArraysAndCF");
+        CommercialGate.Check(sh != null, "Workbook.AddSheet succeeds");
+        if (sh == null) { return; }
+        sh.SetCellValue(0, 0, CellValue.Number(10.0));
+        sh.SetCellValue(1, 0, CellValue.Number(50.0));
+        sh.SetCellValue(2, 0, CellValue.Number(90.0));
+
+        // 365 Dynamic Array Shaping: TAKE / DROP / CHOOSECOLS / CHOOSEROWS / WRAPROWS / EXPAND
+        sh.SetFormulaCore(0, 2, "=TAKE(SEQUENCE(4,3),2,2)");
+        sh.SetFormulaCore(4, 2, "=DROP(SEQUENCE(4,3),2,1)");
+        sh.SetFormulaCore(8, 2, "=CHOOSECOLS(SEQUENCE(2,4),1,4)");
+        sh.SetFormulaCore(11, 2, "=CHOOSEROWS(SEQUENCE(4,2),-1,1)");
+        sh.SetFormulaCore(14, 2, "=WRAPROWS(SEQUENCE(1,5),2,0)");
+        sh.SetFormulaCore(18, 2, "=EXPAND(SEQUENCE(2,2),3,3,99)");
+
+        FormulaEngine eng = new FormulaEngine(wb);
+        eng.RebuildGraph();
+        eng.RecalculateAll();
+
+        CommercialGate.Check(Math.Abs(sh.GetNumber(0, 2) - 1.0) < 0.01 && Math.Abs(sh.GetNumber(1, 3) - 5.0) < 0.01,
+            "Excel TAKE(SEQUENCE(4,3),2,2) spills exact 2x2 slice");
+        CommercialGate.Check(Math.Abs(sh.GetNumber(4, 2) - 8.0) < 0.01 && Math.Abs(sh.GetNumber(5, 3) - 12.0) < 0.01,
+            "Excel DROP(SEQUENCE(4,3),2,1) spills exact bottom-right slice");
+        CommercialGate.Check(Math.Abs(sh.GetNumber(8, 2) - 1.0) < 0.01 && Math.Abs(sh.GetNumber(8, 3) - 4.0) < 0.01
+            && Math.Abs(sh.GetNumber(9, 3) - 8.0) < 0.01,
+            "Excel CHOOSECOLS selects requested columns");
+        CommercialGate.Check(Math.Abs(sh.GetNumber(11, 2) - 7.0) < 0.01 && Math.Abs(sh.GetNumber(12, 2) - 1.0) < 0.01,
+            "Excel CHOOSEROWS supports negative and positive row indices");
+        CommercialGate.Check(Math.Abs(sh.GetNumber(14, 2) - 1.0) < 0.01 && Math.Abs(sh.GetNumber(16, 2) - 5.0) < 0.01
+            && Math.Abs(sh.GetNumber(16, 3) - 0.0) < 0.01,
+            "Excel WRAPROWS wraps vector and pads tail");
+        CommercialGate.Check(Math.Abs(sh.GetNumber(18, 2) - 1.0) < 0.01 && Math.Abs(sh.GetNumber(20, 4) - 99.0) < 0.01,
+            "Excel EXPAND enlarges matrix with pad value");
+
+        // IconSet + DataBar conditional format PDF export
+        CondFormatRule iconRule = new CondFormatRule();
+        iconRule.kind = CondRuleKind.IconSet;
+        iconRule.range = new RangeRef(0, 0, 2, 0);
+        iconRule.iconSetStyle = "3TrafficLights1";
+        sh.condFormats.Add(iconRule);
+        CondFormatRule barRule = new CondFormatRule();
+        barRule.kind = CondRuleKind.DataBar;
+        barRule.range = new RangeRef(0, 0, 2, 0);
+        barRule.fillArgb = 0xFF3B82F6;
+        sh.condFormats.Add(barRule);
+
+        string xlsxPdfPath = Path.Combine(root, "xlsx_cf_e2e.pdf");
+        PdfExportResult xpr = XlsxPdfExporter.Export(wb, xlsxPdfPath);
+        CommercialGate.Check(xpr != null && xpr.ok && File.Exists(xlsxPdfPath) && xpr.pageCount >= 1,
+            "XlsxPdfExporter exports IconSet and DataBar conditional formatting");
+    }
+
+    static void TestXmlParserSecurity() {
+        int oldMax = XmlParser.MaxNodes;
+        XmlParser.MaxNodes = 4;
+        bool blockedNodes = false;
+        try { XmlParser.Parse("<r><a/><b/><c/><d/><e/></r>"); } catch (XmlException) { blockedNodes = true; }
+        XmlParser.MaxNodes = oldMax;
+        CommercialGate.Check(blockedNodes, "XmlParser.MaxNodes blocks excess elements");
+
+        XmlParser.RejectDoctype = true;
+        bool blockedDoctype = false;
+        try { XmlParser.Parse("<!DOCTYPE x><r/>"); } catch (XmlException) { blockedDoctype = true; }
+        XmlParser.RejectDoctype = false;
+        CommercialGate.Check(blockedDoctype, "XmlParser.RejectDoctype blocks DOCTYPE");
+    }
+
+    static void TestI18nSettingsAndLogging(string root) {
+        string sysLoc = Lang.DetectSystemLocale();
+        CommercialGate.Check(sysLoc != null && sysLoc != "", "Lang.DetectSystemLocale non-empty");
+
+        OfficeI18n.ApplyLanguage("zh-CN");
+        CommercialGate.Check(OfficeSettings.KindLabel(0) == "表格" && OfficeI18n.T("settings.title", "") == "Zan Office 设置",
+            "OfficeI18n zh-CN via BCP-47 parent chain");
+        OfficeI18n.ApplyLanguage("en-US");
+        CommercialGate.Check(OfficeSettings.KindLabel(0) == "Spreadsheet" && OfficeI18n.T("settings.title", "") == "Zan Office Settings",
+            "OfficeI18n en-US switches UI labels");
+
+        OfficeSettings s1 = new OfficeSettings();
+        CommercialGate.Check(s1.autoSaveIntervalSec == 60, "OfficeSettings defaults autoSaveIntervalSec to 60s");
+        CommercialGate.Check(s1.AutoSaveLabel() == "60s", "OfficeSettings.AutoSaveLabel reflects active language");
+        s1.uiLanguage = "en-US";
+        string cfg = Path.Combine(root, "settings.ini");
+        s1.aiServiceUrl = "http://127.0.0.1:11434/v1";
+        s1.aiModel = "local-test";
+        CommercialGate.Check(s1.Save(cfg), "OfficeSettings.Save succeeds");
+        OfficeSettings s2 = new OfficeSettings();
+        CommercialGate.Check(s2.Load(cfg) && s2.uiLanguage == "en-US", "OfficeSettings persists uiLanguage");
+        CommercialGate.Check(s2.aiModel == s1.aiModel && s2.Clone().aiServiceUrl == s1.aiServiceUrl, "AI endpoint and model roundtrip");
+
+        // Portable-first same-directory data/ check
+        string portableHost = Path.Combine(root, "portable_app");
+        Directory.CreateDirectoryRecursive(portableHost);
+        bool isPort = false;
+        string resolvedData = OfficeSettings.ResolveUserDataDirForExe(portableHost, out isPort);
+        string expectedData = Path.Combine(portableHost, "data").Replace("\\", "/");
+        CommercialGate.Check(isPort && resolvedData == expectedData && Directory.Exists(expectedData),
+            "OfficeSettings prefers same-directory data/ portable mode when writable");
+
+        string logDir = Path.Combine(root, "logs");
+        OfficeLogger.InitInDir(logDir);
+        OfficeLogger.Info("gate", "commercial-gate-marker");
+        string reportPath = Path.Combine(root, "diag.txt");
+        string err = "";
+        CommercialGate.Check(OfficeLogger.ExportDiagnosticsReport(reportPath, s2, out err), "OfficeLogger.ExportDiagnosticsReport succeeds");
+        string rep = File.Exists(reportPath) ? File.ReadAllText(reportPath) : "";
+        CommercialGate.Check(rep.IndexOf("commercial-gate-marker") >= 0 && rep.IndexOf("AutoSaveIntervalSec: 60") >= 0,
+            "Diagnostics report includes runtime log tail and settings");
+    }
+
+    static int Main() {
+        string root = "build/gates/commercial_work";
+        Directory.CreateDirectoryRecursive(root);
+        CommercialGate.CleanupDir(root);
+
+        CommercialGate.TestFileSafetyAndEditLock(root);
+        CommercialGate.TestDocxPaginationAndTabs(root);
+        CommercialGate.TestPptxPureModelPie3D(root);
+        CommercialGate.TestExcelArrayFunctionsAndCfPdf(root);
+        CommercialGate.TestXmlParserSecurity();
+        CommercialGate.TestI18nSettingsAndLogging(root);
+
+        Console.WriteLine("commercial_gate: " + CommercialGate.passed.ToString() + " passed, "
+            + CommercialGate.failed.ToString() + " failed");
+        return CommercialGate.failed == 0 ? 0 : 1;
+    }
+}

@@ -1,0 +1,316 @@
+using System;
+using System.Collections.Generic;
+using Zan.Office.Core;
+using Zan.Bitable.Core;
+using Office.UI;
+using Zan.Gui;
+using Zan.Gui.Backend;
+
+namespace Office.Bitable.UI;
+
+// 多维表格仪表盘视图：实时响应当前视图筛选结果的 BI 指标卡 + 分类分布条形图 + 数值汇总柱状图。
+public class BitableDashboardView {
+    public int scrollY;
+    public int maxScrollY;
+    // Wave 32B：按 BitableQueryResult 引用 + 表/视图键缓存 BI 汇总，避免每帧重扫全部记录。
+    weak BitableQueryResult cachedQr;
+    string cachedTableId;
+    string cachedViewId;
+    int cachedFieldCount;
+    weak FieldDef cachedCatField;
+    weak FieldDef cachedNumField;
+    weak FieldDef cachedCheckField;
+    int cachedDoneCnt;
+    double cachedNumSum;
+    int cachedNumNonEmpty;
+    double cachedNumMax;
+    List<string> cachedCats;
+    List<int> cachedCatCounts;
+    List<double> cachedCatSums;
+    List<int> cachedCatColors;
+    public CollabUiState collab;
+    string cachedHiddenSig;
+
+    public BitableDashboardView() {
+        this.scrollY = 0;
+        this.maxScrollY = 0;
+        this.cachedQr = null;
+        this.cachedTableId = "";
+        this.cachedViewId = "";
+        this.cachedFieldCount = 0 - 1;
+        this.cachedCatField = null;
+        this.cachedNumField = null;
+        this.cachedCheckField = null;
+        this.cachedDoneCnt = 0;
+        this.cachedNumSum = 0.0;
+        this.cachedNumNonEmpty = 0;
+        this.cachedNumMax = 0.0;
+        this.cachedCats = new List<string>();
+        this.cachedCatCounts = new List<int>();
+        this.cachedCatSums = new List<double>();
+        this.cachedCatColors = new List<int>();
+        this.collab = null;
+        this.cachedHiddenSig = "";
+    }
+
+    bool IsFieldHiddenForUser(BitableTable tbl, BitableView view, FieldDef f) {
+        if (f == null || f.hidden) { return true; }
+        if (view != null && view.IsFieldHidden(f.id)) { return true; }
+        if (this.collab != null && tbl != null && this.collab.IsBitableFieldHidden(tbl.id, f.id)) { return true; }
+        return false;
+    }
+
+    public void Paint(App app, BitableTable tbl, BitableView view, BitableQueryResult qr, int x, int y, int w, int h) {
+        Canvas c = app.canvas;
+        Theme t = app.theme;
+        bool dark = UiTheme.IsDark(t.bgPrimary);
+        int accent = UiTheme.AccentInkOf(UiTheme.AppBitable, dark);
+        int font = app.Scale(13);
+        int fTitle = app.Scale(15);
+        int fKpi = app.Scale(26);
+        int fSm = app.Scale(12);
+        if (font < 10) { font = 10; }
+        if (fSm < 9) { fSm = 9; }
+
+        int bgBase = t.glass != 0 ? UiTheme.WithAlpha(t.bgTertiary, 185) : t.bgTertiary;
+        c.FillRect(x, y, w, h, bgBase);
+        if (tbl == null || qr == null) { return; }
+
+        int pad = app.Scale(18);
+        int gap = app.Scale(14);
+        int recCount = qr.recordIndices.Count;
+        string vid = view != null ? view.id : "";
+
+        string hiddenSig = "";
+        for (int i = 0; i < tbl.fields.Count; i = i + 1) {
+            if (this.IsFieldHiddenForUser(tbl, view, tbl.fields[i])) {
+                hiddenSig = hiddenSig + tbl.fields[i].id + ",";
+            }
+        }
+        if (this.cachedQr != qr || this.cachedTableId != tbl.id
+            || this.cachedViewId != vid || this.cachedFieldCount != tbl.fields.Count
+            || this.cachedHiddenSig != hiddenSig) {
+            // 自动识别关键分析字段：分类字段（单选/人员）、复选框字段、数值字段（数字/公式/汇总），跳过隐藏/受限字段
+            FieldDef cf = null;
+            FieldDef nf = null;
+            FieldDef chf = null;
+            for (int i = 0; i < tbl.fields.Count; i = i + 1) {
+                FieldDef f = tbl.fields[i];
+                if (this.IsFieldHiddenForUser(tbl, view, f)) { continue; }
+                if (cf == null && f.kind == FieldKind.SingleSelect) { cf = f; }
+                if (chf == null && f.kind == FieldKind.Checkbox) { chf = f; }
+                if (nf == null && (f.kind == FieldKind.Formula || f.kind == FieldKind.Rollup || f.kind == FieldKind.Number)) {
+                    nf = f;
+                }
+            }
+            if (cf == null) {
+                for (int i = 0; i < tbl.fields.Count; i = i + 1) {
+                    FieldDef f = tbl.fields[i];
+                    if (this.IsFieldHiddenForUser(tbl, view, f)) { continue; }
+                    if (f.kind == FieldKind.Person) { cf = f; break; }
+                }
+            }
+            int dCnt = 0;
+            double nSum = 0.0;
+            int nNonEmpty = 0;
+            double nMax = 0.0;
+            this.cachedCats.Clear();
+            this.cachedCatCounts.Clear();
+            this.cachedCatSums.Clear();
+            this.cachedCatColors.Clear();
+            Dictionary<string, int> catIdxMap = new Dictionary<string, int>();
+            for (int i = 0; i < recCount; i = i + 1) {
+                BitableRecord rec = tbl.records[qr.recordIndices[i]];
+                if (chf != null) {
+                    CellData ccd = rec.GetCell(chf.id);
+                    if (ccd != null && ccd.AsBool(chf)) { dCnt = dCnt + 1; }
+                }
+                bool hasNum = false;
+                double numV = 0.0;
+                if (nf != null) {
+                    CellData ncd = rec.GetCell(nf.id);
+                    if (ncd != null && !ncd.IsEmpty(nf)) {
+                        numV = ncd.AsDouble(nf);
+                        hasNum = true;
+                        nSum = nSum + numV;
+                        if (nNonEmpty == 0 || numV > nMax) { nMax = numV; }
+                        nNonEmpty = nNonEmpty + 1;
+                    }
+                }
+                if (cf != null) {
+                    CellData kcd = rec.GetCell(cf.id);
+                    string key = (kcd != null && !kcd.IsEmpty(cf)) ? kcd.DisplayText(cf) : "未分类";
+                    int idx = 0 - 1;
+                    if (!catIdxMap.TryGetValue(key, out idx)) {
+                        idx = this.cachedCats.Count;
+                        catIdxMap[key] = idx;
+                        this.cachedCats.Add(key);
+                        this.cachedCatCounts.Add(0);
+                        this.cachedCatSums.Add(0.0);
+                        SelectOption opt = cf.FindOption(key);
+                        this.cachedCatColors.Add(opt != null ? opt.color.value : SelectOption.PresetColor(idx).value);
+                    }
+                    this.cachedCatCounts[idx] = this.cachedCatCounts[idx] + 1;
+                    if (hasNum) {
+                        this.cachedCatSums[idx] = this.cachedCatSums[idx] + numV;
+                    }
+                }
+            }
+            this.cachedQr = qr;
+            this.cachedTableId = tbl.id;
+            this.cachedViewId = vid;
+            this.cachedFieldCount = tbl.fields.Count;
+            this.cachedHiddenSig = hiddenSig;
+            this.cachedCatField = cf;
+            this.cachedNumField = nf;
+            this.cachedCheckField = chf;
+            this.cachedDoneCnt = dCnt;
+            this.cachedNumSum = nSum;
+            this.cachedNumNonEmpty = nNonEmpty;
+            this.cachedNumMax = nMax;
+        }
+
+        FieldDef catField = this.cachedCatField;
+        FieldDef numField = this.cachedNumField;
+        FieldDef checkField = this.cachedCheckField;
+        int doneCnt = this.cachedDoneCnt;
+        double numSum = this.cachedNumSum;
+        int numNonEmpty = this.cachedNumNonEmpty;
+        double numMax = this.cachedNumMax;
+        double numAvg = numNonEmpty > 0 ? (numSum / (double)numNonEmpty) : 0.0;
+        int donePct = recCount > 0 ? ((doneCnt * 100) / recCount) : 0;
+
+        c.PushClip(x, y, w, h);
+        int curY = y + pad - this.scrollY;
+        int usableW = w - pad * 2;
+
+        // 1. 顶部 4 张 KPI 指标卡
+        int kpiH = app.Scale(96);
+        int kpiW = (usableW - gap * 3) / 4;
+        if (kpiW < app.Scale(140)) { kpiW = app.Scale(140); }
+        this.PaintKpiCard(app, c, t, dark, x + pad, curY, kpiW, kpiH,
+            "记录总数", recCount.ToString(), "当前视图命中记录", accent, fSm, fKpi);
+        this.PaintKpiCard(app, c, t, dark, x + pad + (kpiW + gap), curY, kpiW, kpiH,
+            checkField != null ? (checkField.name + "率") : "字段数量",
+            checkField != null ? (donePct.ToString() + "%") : tbl.fields.Count.ToString(),
+            checkField != null ? (doneCnt.ToString() + " / " + recCount.ToString() + " 条") : "当前表列数",
+            0xFF10B981, fSm, fKpi);
+        this.PaintKpiCard(app, c, t, dark, x + pad + (kpiW + gap) * 2, curY, kpiW, kpiH,
+            numField != null ? (numField.name + "合计") : "数据表数",
+            numField != null ? BitableUtil.FormatNumber(numSum, numField.numberFormat) : "1",
+            numField != null ? ("有效 " + numNonEmpty.ToString() + " 条") : "",
+            0xFF3B82F6, fSm, fKpi);
+        this.PaintKpiCard(app, c, t, dark, x + pad + (kpiW + gap) * 3, curY, kpiW, kpiH,
+            numField != null ? (numField.name + "均值") : "视图数量",
+            numField != null ? BitableUtil.FormatNumber(numAvg, numField.numberFormat) : tbl.views.Count.ToString(),
+            numField != null ? ("峰值 " + BitableUtil.FormatNumber(numMax, numField.numberFormat)) : "",
+            0xFFF59E0B, fSm, fKpi);
+
+        curY = curY + kpiH + gap;
+
+        // 2. 下半区两列可视化图表卡
+        int chartH = app.Scale(290);
+        int halfW = (usableW - gap) / 2;
+
+        List<string> cats = this.cachedCats;
+        List<int> catCounts = this.cachedCatCounts;
+        List<double> catSums = this.cachedCatSums;
+        List<int> catColors = this.cachedCatColors;
+
+        // 左卡：按分类分布水平条形图
+        int leftX = x + pad;
+        this.PaintCardShell(app, c, t, dark, leftX, curY, halfW, chartH,
+            catField != null ? ("按「" + catField.name + "」记录分布") : "分类分布统计", fTitle);
+        int maxCnt = 1;
+        for (int i = 0; i < catCounts.Count; i = i + 1) {
+            if (catCounts[i] > maxCnt) { maxCnt = catCounts[i]; }
+        }
+        int barTop = curY + app.Scale(48);
+        int barStep = app.Scale(34);
+        int showCats = cats.Count > 6 ? 6 : cats.Count;
+        for (int i = 0; i < showCats; i = i + 1) {
+            int ry = barTop + i * barStep;
+            int lblW = app.Scale(88);
+            int valW = app.Scale(72);
+            int trackX = leftX + app.Scale(16) + lblW;
+            int trackW = halfW - app.Scale(32) - lblW - valW;
+            if (trackW < 20) { trackW = 20; }
+            c.DrawText(leftX + app.Scale(16), Canvas.CenterTextY(ry, app.Scale(22), fSm),
+                UiText.Ellipsize(cats[i], lblW - app.Scale(6), fSm), t.textPrimary, fSm);
+            c.FillRoundRect(trackX, ry + app.Scale(4), trackW, app.Scale(14), app.Scale(7), t.bgSecondary);
+            int fillW = (trackW * catCounts[i]) / maxCnt;
+            if (fillW < app.Scale(8) && catCounts[i] > 0) { fillW = app.Scale(8); }
+            c.FillRoundRect(trackX, ry + app.Scale(4), fillW, app.Scale(14), app.Scale(7), catColors[i]);
+            int pct = recCount > 0 ? ((catCounts[i] * 100) / recCount) : 0;
+            c.DrawText(trackX + trackW + app.Scale(8), Canvas.CenterTextY(ry, app.Scale(22), fSm),
+                catCounts[i].ToString() + " (" + pct.ToString() + "%)", t.textSecondary, fSm);
+        }
+        if (showCats == 0) {
+            c.DrawTextCentered(leftX, curY + app.Scale(48), halfW, chartH - app.Scale(60), "添加单选或人员字段后自动生成分布图", t.textSecondary, fSm);
+        }
+
+        // 右卡：按分类数值汇总竖向柱状图
+        int rightX = leftX + halfW + gap;
+        this.PaintCardShell(app, c, t, dark, rightX, curY, halfW, chartH,
+            (catField != null && numField != null) ? ("各「" + catField.name + "」的「" + numField.name + "」汇总") : "数值汇总对比", fTitle);
+        if (showCats > 0 && numField != null) {
+            double maxSum = 0.0;
+            for (int i = 0; i < showCats; i = i + 1) {
+                if (catSums[i] > maxSum) { maxSum = catSums[i]; }
+            }
+            if (maxSum <= 0.0) { maxSum = 1.0; }
+            int plotX = rightX + app.Scale(22);
+            int plotW = halfW - app.Scale(44);
+            int plotTop = curY + app.Scale(60);
+            int plotH = chartH - app.Scale(106);
+            int baseLineY = plotTop + plotH;
+            c.DrawLine(plotX, baseLineY, plotX + plotW, baseLineY, t.borderSecondary, 1);
+            int slotW = plotW / showCats;
+            int colBarW = slotW - app.Scale(20);
+            if (colBarW > app.Scale(46)) { colBarW = app.Scale(46); }
+            if (colBarW < app.Scale(14)) { colBarW = app.Scale(14); }
+            for (int i = 0; i < showCats; i = i + 1) {
+                int bx = plotX + i * slotW + (slotW - colBarW) / 2;
+                double ratio = catSums[i] / maxSum;
+                if (ratio < 0.0) { ratio = 0.0; }
+                int bh = (int)((double)plotH * ratio);
+                if (bh < app.Scale(4) && catSums[i] > 0.0) { bh = app.Scale(4); }
+                int by = baseLineY - bh;
+                c.FillRoundRectIn(bx, by, colBarW, bh, app.Scale(5), Corner.Top(), catColors[i]);
+                string vTxt = BitableUtil.FormatNumber(catSums[i], numField.numberFormat);
+                c.DrawTextCentered(plotX + i * slotW, by - app.Scale(18), slotW, app.Scale(16),
+                    UiText.Ellipsize(vTxt, slotW - 2, app.Scale(10)), t.textSecondary, app.Scale(10));
+                c.DrawTextCentered(plotX + i * slotW, baseLineY + app.Scale(6), slotW, app.Scale(18),
+                    UiText.Ellipsize(cats[i], slotW - 4, fSm), t.textPrimary, fSm);
+            }
+        } else {
+            c.DrawTextCentered(rightX, curY + app.Scale(48), halfW, chartH - app.Scale(60), "添加数值/公式/汇总字段后自动生成对比柱状图", t.textSecondary, fSm);
+        }
+
+        int totalH = pad * 2 + kpiH + gap + chartH;
+        this.maxScrollY = totalH - h;
+        if (this.maxScrollY < 0) { this.maxScrollY = 0; }
+        c.PopClip();
+    }
+
+    void PaintCardShell(App app, Canvas c, Theme t, bool dark, int x, int y, int w, int h, string title, int fTitle) {
+        int cardBg = t.glass != 0 ? UiTheme.WithAlpha(t.bgPrimary, 238) : t.bgPrimary;
+        c.ShadowRoundRect(x + 1, y + 3, w, h, app.Scale(10), app.Scale(6), 0x16000000);
+        c.SurfaceRoundRect(x, y, w, h, app.Scale(10), cardBg, t.borderSecondary, 1);
+        c.DrawText(x + app.Scale(16), y + app.Scale(14), title, t.textPrimary, fTitle);
+        c.DrawLine(x + app.Scale(16), y + app.Scale(38), x + w - app.Scale(16), y + app.Scale(38), t.divider, 1);
+    }
+
+    void PaintKpiCard(App app, Canvas c, Theme t, bool dark, int x, int y, int w, int h,
+        string label, string val, string sub, int accentCol, int fSm, int fKpi) {
+        int cardBg = t.glass != 0 ? UiTheme.WithAlpha(t.bgPrimary, 238) : t.bgPrimary;
+        c.ShadowRoundRect(x + 1, y + 2, w, h, app.Scale(10), app.Scale(5), 0x14000000);
+        c.SurfaceRoundRect(x, y, w, h, app.Scale(10), cardBg, t.borderSecondary, 1);
+        c.FillRoundRectIn(x + 1, y + 1, app.Scale(4), h - 2, app.Scale(9), Corner.Left(), accentCol);
+        c.DrawText(x + app.Scale(16), y + app.Scale(12), label, t.textSecondary, fSm);
+        c.DrawText(x + app.Scale(16), y + app.Scale(34), UiText.Ellipsize(val, w - app.Scale(28), fKpi), t.textPrimary, fKpi);
+        if (sub != "") {
+            c.DrawText(x + app.Scale(16), y + h - app.Scale(22), UiText.Ellipsize(sub, w - app.Scale(28), app.Scale(11)), t.textSecondary, app.Scale(11));
+        }
+    }
+}

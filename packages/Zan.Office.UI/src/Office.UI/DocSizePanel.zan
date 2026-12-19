@@ -1,0 +1,178 @@
+using System;
+using Zan.Gui;
+using Zan.Gui.Widget;
+using Zan.Gui.Backend;
+using Zan.Docx;
+using Zan.Xlsx;
+using Zan.Office.Core;
+
+namespace Office.UI;
+
+public class DocSizeInput : OfficeInput {
+    private weak DocSizePanel panel;
+    public DocSizeInput(DocSizePanel owner, string hint) : base(hint) { this.panel = owner; }
+
+    public override void OnKeyDown(RoutedEventArgs e) {
+        DocSizePanel p = this.panel;
+        if (!e.handled && p != null && p.visible) {
+            if (e.keyCode == 27) { e.Handle(); p.Close(); return; }
+            if (e.keyCode == 13 && Ime.Composing() == "") { e.Handle(); p.OnConfirm(); return; }
+            if (e.keyCode == 9 && !Modifiers.HasCtrl(e.modifiers)) {
+                e.Handle(); p.SelectField(this != p.widthInput && p.canWidth); return;
+            }
+        }
+        base.OnKeyDown(e);
+    }
+}
+
+public class DocSizePanel : ShellDialog {
+    private weak DocShell host;
+    private weak DocEditModel model;
+    public DocSizeInput widthInput;
+    public DocSizeInput heightInput;
+    public bool canWidth;
+    private int block;
+    private int cell;
+    private int row;
+    private int seq;
+    private bool initialFocus;
+    private int oldW;
+    private int oldH;
+    private int minW;
+    private int maxW;
+    private int maxH;
+    private string colHint;
+    private string rowHint;
+    private string errorText;
+
+    public DocSizePanel(DocShell owner) : base("表格尺寸", 380, 258) {
+        this.host = owner;
+        this.basePad = 16;
+        this.widthInput = new DocSizeInput(this, "列宽");
+        this.heightInput = new DocSizeInput(this, "自动");
+        this.widthInput.A11yLabel = "当前列宽，厘米";
+        this.heightInput.A11yLabel = "当前行高，厘米，留空为自动";
+        this.confirmLabel = "应用";
+        this.cancelLabel = "取消";
+        this.extraLabel = "自动行高";
+        this.SyncScale();
+    }
+
+    public override string Kind() { return "DocSizePanel"; }
+
+    public void SelectField(bool width) {
+        DocSizeInput field = width && this.canWidth ? this.widthInput : this.heightInput;
+        field.Focus();
+        field.SelectAll();
+        if (this.App != null) { this.App.RequestRedraw(); }
+    }
+
+    public void Open(DocEditModel edit) {
+        DocTable t = edit.ActiveTable();
+        int col = edit.ActiveGridColumn();
+        if (t == null || col < 0) { return; }
+        this.model = edit;
+        this.seq = edit.editSeq;
+        this.block = edit.tblBlockIdx;
+        this.cell = edit.tblCol;
+        this.row = edit.tblRow;
+        this.title = "表格尺寸    第 " + (this.row + 1).ToString() + " 行 · 第 " + (col + 1).ToString() + " 列";
+        this.canWidth = DocEditModel.CanSizeGrid(t) && t.grid.Count > 1 && edit.ActiveCell().span <= 1;
+        this.oldW = 0;
+        if (this.canWidth) {
+            int other = col + 1 < t.grid.Count ? col + 1 : col - 1;
+            this.oldW = t.grid[col];
+            int total = this.oldW + t.grid[other];
+            this.minW = Math.Max(total - 31680, DocEditModel.MinGridWidth(t, col));
+            this.maxW = Math.Min(31680, total - DocEditModel.MinGridWidth(t, other));
+            this.colHint = "第 " + (other + 1).ToString() + " 列同步调整，表格总宽保持不变";
+        } else {
+            this.colHint = edit.ActiveCell().span > 1 ? "请在未合并的行中调整单列宽度" : "单列或网格不完整的表格仅支持调整行高";
+        }
+        DocTableRow active = t.rows[this.row];
+        this.oldH = active.height;
+        this.maxH = Math.Min(31680, edit.doc.page.ContentHeight());
+        this.rowHint = active.heightRule == "exact" ? "固定行高，过小可能遮住文字。留空恢复自动" : "设置最小行高，内容较多时自动增高。留空恢复自动";
+        this.widthInput.SetText(this.canWidth ? DocTableResize.CmNumber(this.oldW) : "");
+        this.heightInput.SetText(this.oldH > 0 ? DocTableResize.CmNumber(this.oldH) : "");
+        this.errorText = "";
+        this.visible = true;
+        this.initialFocus = true;
+    }
+
+    // 未改动的显示值沿用文档原始 twip，避免两位小数往返舍入。
+    public static int ReadCm(string text, int original) {
+        string s = text.Trim();
+        if (s == "") { return 0; }
+        double cm = 0.0;
+        if (!NumText.TryParse(s, out cm) || !(cm > 0.0 && cm <= 56.0)) { return -1; }
+        if (original > 0 && s == DocTableResize.CmNumber(original)) { return original; }
+        int twips = Units.RoundHalfUp(cm * 1440.0 / 2.54);
+        return twips > 0 ? twips : -1;
+    }
+
+    public override void OnExtra() {
+        this.heightInput.SetText("");
+        this.errorText = "";
+        this.SelectField(false);
+    }
+
+    public override void Close() {
+        this.visible = false;
+        if (this.host != null) { this.host.OnOverlayClosed(); }
+    }
+
+    public override void OnConfirm() {
+        DocEditModel edit = this.model;
+        DocShell h = this.host;
+        if (h == null || edit == null || h.edit != edit || !h.AllowTableSize() || edit.editSeq != this.seq
+            || edit.tblBlockIdx != this.block || edit.tblRow != this.row || edit.tblCol != this.cell) {
+            this.errorText = "当前表格或编辑状态已改变，请关闭后重新打开";
+            return;
+        }
+        int width = this.canWidth ? DocSizePanel.ReadCm(this.widthInput.GetText(), this.oldW) : 0;
+        int height = DocSizePanel.ReadCm(this.heightInput.GetText(), this.oldH);
+        if (this.canWidth && (width < this.minW || width > this.maxW)) {
+            this.errorText = "列宽须在 " + DocTableResize.CmNumber(this.minW) + " 至 " + DocTableResize.Cm(this.maxW) + " 之间";
+            this.SelectField(true); return;
+        }
+        if (height < 0 || (height != this.oldH && height > this.maxH)) {
+            this.errorText = "行高须大于 0 且不超过 " + DocTableResize.Cm(this.maxH) + "，或留空";
+            this.SelectField(false); return;
+        }
+        bool changed = edit.SetTableDimensions(width, height);
+        if (changed) { h.RecomputeLayout(h.layoutFont); }
+        h.statusText = changed ? "已应用表格尺寸" : "表格尺寸未改变";
+        this.Close();
+    }
+
+    public void Render(App app, int x, int y) {
+        base.Render(app, x, y);
+        int fx = x + this.DpiPx(98);
+        int fw = this.pw - this.DpiPx(153);
+        if (this.canWidth) { this.widthInput.Render(app, fx, y + this.DpiPx(46), fw, this.DpiPx(30)); }
+        this.heightInput.Render(app, fx, y + this.DpiPx(116), fw, this.DpiPx(30));
+        if (this.initialFocus) {
+            this.initialFocus = false;
+            this.SelectField(this.canWidth);
+        }
+    }
+
+    public override void PaintContent(App app) {
+        Canvas c = app.canvas;
+        Theme t = app.theme;
+        int left = this.bx + this.pad;
+        int font = this.DpiFont(13);
+        int small = this.DpiFont(12);
+        for (int i = 0; i < 2; i++) {
+            int y = this.by + this.DpiPx(46 + 70 * i);
+            int ty = Canvas.CenterTextY(y, this.DpiPx(30), font);
+            c.DrawText(left, ty, i == 0 ? "列宽" : "行高", t.textPrimary, font);
+            if (i == 0 && !this.canWidth) { c.DrawText(this.bx + this.DpiPx(98), ty, "不可调整", t.textSecondary, font); }
+            else { c.DrawText(this.bx + this.pw - this.DpiPx(44), ty, "厘米", t.textSecondary, small); }
+            c.DrawText(left, y + this.DpiPx(36), i == 0 ? this.colHint : this.rowHint, t.textSecondary, small);
+        }
+        if (this.errorText != "") { c.DrawText(left, this.by + this.DpiPx(181), this.errorText, t.error, small); }
+        c.FillRect(left, this.by + this.DpiPx(204), this.pw - this.pad * 2, 1, t.divider);
+    }
+}

@@ -1,0 +1,320 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+
+namespace Office.App;
+
+// ---- Wave 10H：跨平台 Per-User 文件关联注册 ----
+// - Windows: HKCU\Software\Classes（免管理员 UAC）
+// - Linux:   XDG_DATA_HOME/applications/zan-office.desktop + xdg-mime
+// - macOS:   由 .app 包 Info.plist (CFBundleDocumentTypes) + install_macos.sh 负责
+
+public static class OfficeWinShell {
+    #if WINDOWS
+    [DllImport("advapi32", EntryPoint = "RegOpenKeyExW")]
+    static extern int RegOpenKeyExW(nint hKey, nint subKey, int options, int access, nint result);
+
+    [DllImport("advapi32", EntryPoint = "RegCreateKeyExW")]
+    static extern int RegCreateKeyExW(nint hKey, nint subKey, int reserved, nint classBuf,
+        int options, int access, nint secAttrs, nint result, nint disp);
+
+    [DllImport("advapi32", EntryPoint = "RegCloseKey")]
+    static extern int RegCloseKey(nint hKey);
+
+    [DllImport("advapi32", EntryPoint = "RegQueryValueExW")]
+    static extern int RegQueryValueExW(nint hKey, nint name, nint reserved, nint type,
+        nint data, nint dataSize);
+
+    [DllImport("advapi32", EntryPoint = "RegSetValueExW")]
+    static extern int RegSetValueExW(nint hKey, nint name, int reserved, int type,
+        nint data, int dataSize);
+
+    [DllImport("advapi32", EntryPoint = "RegDeleteTreeW")]
+    static extern int RegDeleteTreeW(nint hKey, nint subKey);
+
+    [DllImport("shell32", EntryPoint = "SHChangeNotify")]
+    static extern void SHChangeNotify(int wEventId, int uFlags, nint dwItem1, nint dwItem2);
+
+    static nint Hkcu() { return (nint)0x80000001; }
+
+    static int WideLenBytes(nint p) {
+        int n = 0;
+        for (; new Span<ushort>(p + n * 2, 1)[0] != 0; n = n + 1) { }
+        return (n + 1) * 2;
+    }
+
+    static bool WriteDefaultString(string subKey, string val) {
+        nint wkey = Wide.Of(subKey);
+        nint resPtr = NativeMemory.Alloc(8);
+        nint hKey = 0;
+        bool ok = false;
+        try {
+            int rc = RegCreateKeyExW(Hkcu(), wkey, 0, 0, 0, 0x2001F, 0, resPtr, 0);
+            if (rc == 0) {
+                hKey = new Span<nint>(resPtr, 1)[0];
+                if (hKey != 0) {
+                    nint wval = Wide.Of(val == null ? "" : val);
+                    try {
+                        int len = WideLenBytes(wval);
+                        int sr = RegSetValueExW(hKey, 0, 0, 1, wval, len);
+                        ok = (sr == 0);
+                    } finally {
+                        Wide.Free(wval);
+                    }
+                    RegCloseKey(hKey);
+                }
+            }
+        } finally {
+            Wide.Free(wkey);
+            NativeMemory.Free(resPtr);
+        }
+        return ok;
+    }
+
+    static string ReadDefaultString(string subKey) {
+        nint wkey = Wide.Of(subKey);
+        nint resPtr = NativeMemory.Alloc(8);
+        string outStr = "";
+        try {
+            int rc = RegOpenKeyExW(Hkcu(), wkey, 0, 0x20019, resPtr);
+            if (rc == 0) {
+                nint hKey = new Span<nint>(resPtr, 1)[0];
+                if (hKey != 0) {
+                    nint data = NativeMemory.Alloc(4098);
+                    nint size = NativeMemory.Alloc(4);
+                    nint type = NativeMemory.Alloc(4);
+                    try {
+                        new Span<int>(size, 1)[0] = 4096;
+                        int qr = RegQueryValueExW(hKey, 0, 0, type, data, size);
+                        if (qr == 0) {
+                            int t = new Span<int>(type, 1)[0];
+                            int bytes = new Span<int>(size, 1)[0];
+                            if ((t == 1 || t == 2) && bytes >= 2) {
+                                int safeBytes = bytes > 4096 ? 4096 : bytes;
+                                safeBytes = safeBytes & ~1;
+                                Span<byte> raw = new Span<byte>(data, 4098);
+                                raw[safeBytes] = (byte)0;
+                                raw[safeBytes + 1] = (byte)0;
+                                outStr = Wide.Read(data);
+                            }
+                        }
+                    } finally {
+                        NativeMemory.Free(data);
+                        NativeMemory.Free(size);
+                        NativeMemory.Free(type);
+                        RegCloseKey(hKey);
+                    }
+                }
+            }
+        } finally {
+            Wide.Free(wkey);
+            NativeMemory.Free(resPtr);
+        }
+        return outStr;
+    }
+
+    static bool DeleteSubKeyTree(string subKey) {
+        nint wkey = Wide.Of(subKey);
+        int rc = 0;
+        try {
+            rc = RegDeleteTreeW(Hkcu(), wkey);
+        } finally {
+            Wide.Free(wkey);
+        }
+        return rc == 0 || rc == 2; // 0=success, 2=ERROR_FILE_NOT_FOUND
+    }
+
+    static bool RegisterOneExt(string ext, string progId, string friendlyName, string exeWinPath) {
+        string cmd = "\"" + exeWinPath + "\" \"%1\"";
+        string icon = "\"" + exeWinPath + "\",0";
+        if (!WriteDefaultString("Software\\Classes\\" + ext, progId)) { return false; }
+        if (!WriteDefaultString("Software\\Classes\\" + progId, friendlyName)) { return false; }
+        if (!WriteDefaultString("Software\\Classes\\" + progId + "\\DefaultIcon", icon)) { return false; }
+        if (!WriteDefaultString("Software\\Classes\\" + progId + "\\shell\\open\\command", cmd)) { return false; }
+        return true;
+    }
+    #elif LINUX
+    static string LinuxAppsDir() {
+        string dataHome = KnownFolders.LocalAppData();
+        if (dataHome == null || dataHome == "") { return ""; }
+        return Path.Combine(dataHome, "applications");
+    }
+
+    static string LinuxDesktopPath() {
+        string appsDir = OfficeWinShell.LinuxAppsDir();
+        if (appsDir == "") { return ""; }
+        return Path.Combine(appsDir, "zan-office.desktop");
+    }
+
+    static string EscapeDesktopExec(string exeFull) {
+        return exeFull.Replace("\\", "\\\\").Replace("\"", "\\\"");
+    }
+
+    static void TryRunTool(string tool, List<string> args) {
+        try {
+            Process.CaptureSafe(tool, args, 3000);
+        } catch (Exception ex) {
+        }
+    }
+    #endif
+
+    public static bool IsSupportedPlatform() {
+        #if WINDOWS || LINUX
+        return true;
+        #else
+        return false;
+        #endif
+    }
+
+    public static bool RegisterUserFileAssociations(string exePath, out string message) {
+        message = "";
+        #if WINDOWS
+        string resolved = (exePath != null && exePath != "") ? exePath : Environment.ProcessPath;
+        if (resolved == null || resolved == "" || !File.Exists(resolved)) {
+            message = "未找到可执行文件路径";
+            return false;
+        }
+        string winPath = Path.GetFullPath(resolved).Replace("/", "\\");
+        bool ok = RegisterOneExt(".xlsx", "ZanOffice.Xlsx.1", "Zan Office 工作簿 (.xlsx)", winPath);
+        ok = ok && RegisterOneExt(".docx", "ZanOffice.Docx.1", "Zan Office 文档 (.docx)", winPath);
+        ok = ok && RegisterOneExt(".pptx", "ZanOffice.Pptx.1", "Zan Office 演示文稿 (.pptx)", winPath);
+        ok = ok && RegisterOneExt(".zbit", "ZanOffice.Bitable.1", "Zan Office 多维表格 (.zbit)", winPath);
+        if (!ok) {
+            message = "写入 HKCU 注册表关联失败";
+            return false;
+        }
+        SHChangeNotify(0x08000000, 0, 0, 0);
+        message = "已注册 .xlsx / .docx / .pptx / .zbit 文件关联";
+        return true;
+        #elif LINUX
+        string resolved = (exePath != null && exePath != "") ? exePath : Environment.ProcessPath;
+        if (resolved == null || resolved == "" || !File.Exists(resolved)) {
+            message = "未找到可执行文件路径";
+            return false;
+        }
+        string appsDir = OfficeWinShell.LinuxAppsDir();
+        string desktopPath = OfficeWinShell.LinuxDesktopPath();
+        if (appsDir == "" || desktopPath == "") {
+            message = "无法定位 XDG_DATA_HOME/applications 目录";
+            return false;
+        }
+        try {
+            Directory.CreateDirectory(appsDir);
+            string full = Path.GetFullPath(resolved);
+            string content = "[Desktop Entry]\n"
+                + "Type=Application\n"
+                + "Name=Zan Office\n"
+                + "Comment=Zan Office Suite\n"
+                + "Exec=\"" + OfficeWinShell.EscapeDesktopExec(full) + "\" %F\n"
+                + "Terminal=false\n"
+                + "Categories=Office;Spreadsheet;WordProcessor;Presentation;\n"
+                + "MimeType=application/vnd.openxmlformats-officedocument.spreadsheetml.sheet;"
+                + "application/vnd.openxmlformats-officedocument.wordprocessingml.document;"
+                + "application/vnd.openxmlformats-officedocument.presentationml.presentation;"
+                + "application/x-zan-bitable;\n";
+            File.WriteAllText(desktopPath, content);
+        } catch (Exception ex) {
+            message = "写入 XDG .desktop 文件失败";
+            return false;
+        }
+        string[] mimes = new string[] {
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+            "application/x-zan-bitable"
+        };
+        for (int i = 0; i < mimes.Length; i = i + 1) {
+            List<string> mArgs = new List<string>();
+            mArgs.Add("default");
+            mArgs.Add("zan-office.desktop");
+            mArgs.Add(mimes[i]);
+            OfficeWinShell.TryRunTool("xdg-mime", mArgs);
+        }
+        List<string> dbArgs = new List<string>();
+        dbArgs.Add(appsDir);
+        OfficeWinShell.TryRunTool("update-desktop-database", dbArgs);
+        message = "已注册 XDG 文件关联 (" + desktopPath + ")";
+        return true;
+        #else
+        message = "macOS 请通过 install_macos.sh 构建 .app 包以注册 Info.plist 文件关联";
+        return false;
+        #endif
+    }
+
+    public static bool UnregisterUserFileAssociations(out string message) {
+        message = "";
+        #if WINDOWS
+        string[] exts = new string[] { ".xlsx", ".docx", ".pptx", ".zbit" };
+        string[] progIds = new string[] {
+            "ZanOffice.Xlsx.1",
+            "ZanOffice.Docx.1",
+            "ZanOffice.Pptx.1",
+            "ZanOffice.Bitable.1"
+        };
+        bool ok = true;
+        for (int i = 0; i < exts.Length; i = i + 1) {
+            string extKey = "Software\\Classes\\" + exts[i];
+            if (ReadDefaultString(extKey) == progIds[i]) {
+                if (!DeleteSubKeyTree(extKey)) { ok = false; }
+            }
+            if (!DeleteSubKeyTree("Software\\Classes\\" + progIds[i])) { ok = false; }
+        }
+        SHChangeNotify(0x08000000, 0, 0, 0);
+        message = ok ? "已清理用户级文件关联" : "部分注册表项清理失败";
+        return ok;
+        #elif LINUX
+        string desktopPath = OfficeWinShell.LinuxDesktopPath();
+        string appsDir = OfficeWinShell.LinuxAppsDir();
+        if (desktopPath != "" && File.Exists(desktopPath)) {
+            try {
+                File.Delete(desktopPath);
+            } catch (Exception ex) {
+                message = "删除 XDG .desktop 文件失败";
+                return false;
+            }
+        }
+        if (appsDir != "") {
+            List<string> dbArgs = new List<string>();
+            dbArgs.Add(appsDir);
+            OfficeWinShell.TryRunTool("update-desktop-database", dbArgs);
+        }
+        message = "已清理 XDG 用户级文件关联";
+        return true;
+        #else
+        message = "macOS 文件关联由 .app 包 Info.plist 管理";
+        return false;
+        #endif
+    }
+
+    public static bool AreUserFileAssociationsRegistered(string expectedExePath) {
+        #if WINDOWS
+        string pid = ReadDefaultString("Software\\Classes\\.xlsx");
+        if (pid != "ZanOffice.Xlsx.1") { return false; }
+        string cmd = ReadDefaultString("Software\\Classes\\ZanOffice.Xlsx.1\\shell\\open\\command");
+        if (cmd == "") { return false; }
+        if (expectedExePath != null && expectedExePath != "") {
+            string winPath = Path.GetFullPath(expectedExePath).Replace("/", "\\").ToLower();
+            return cmd.ToLower().IndexOf(winPath) >= 0;
+        }
+        return cmd.ToLower().IndexOf("zanoffice.exe") >= 0;
+        #elif LINUX
+        string desktopPath = OfficeWinShell.LinuxDesktopPath();
+        if (desktopPath == "" || !File.Exists(desktopPath)) { return false; }
+        string txt = "";
+        try {
+            txt = File.ReadAllText(desktopPath);
+        } catch (Exception ex) {
+            return false;
+        }
+        if (txt == null || txt == "") { return false; }
+        if (expectedExePath != null && expectedExePath != "") {
+            string full = Path.GetFullPath(expectedExePath).ToLower();
+            return txt.ToLower().IndexOf(full) >= 0;
+        }
+        return txt.ToLower().IndexOf("zanoffice") >= 0;
+        #else
+        return false;
+        #endif
+    }
+}

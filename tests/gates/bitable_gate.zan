@@ -1,0 +1,220 @@
+using System;
+using System.IO;
+using Zan.Office.Core;
+using Zan.Xlsx;
+using Zan.Bitable.Core;
+
+// Headless 多维表格门禁测试（零 Gui 依赖，覆盖模型/公式/环检测/筛选排序分组/Undo/.zbit/.xlsx 互导）。
+public class Program {
+    private static int passed;
+    private static int failed;
+
+    private static void Check(bool cond, string msg) {
+        if (cond) {
+            passed = passed + 1;
+        } else {
+            Console.WriteLine("FAIL: " + msg);
+            failed = failed + 1;
+        }
+    }
+
+    private static void CheckAiMetadata() {
+        BitableBase model = new BitableBase("规则往返");
+        BitableTable table = model.AddTable("清单");
+        FieldDef source = table.AddField("标题", FieldKind.Text);
+        FieldDef field = table.AddField("摘要", FieldKind.Text);
+        table.AddView("全部", ViewKind.Grid);
+        BitableRecord row = table.AddRecord();
+        CellData text = CellData.FromText("原值");
+        row.SetCell(field.id, text);
+        string plain = BitableCodec.ToJson(model);
+        Check(!plain.Contains("aiRule") && !plain.Contains("aiStamps"), "普通字段保留原格式");
+        List<string> ids = new List<string>();
+        ids.Add(source.id);
+        field.aiRule = new BitableAiRule("概括标题", ids);
+        ids.Add(source.id);
+        BitableAiRule duplicate = new BitableAiRule("重复", ids);
+        Check(field.aiRule.ValidFor(field) && !duplicate.ValidFor(field), "构造时拷贝来源，拒绝重复来源");
+        Check(!field.aiRule.ValidFor(source) && !BitableAiRule.ValidPrompt("任务\n第二行"), "拒绝自引用和多行任务");
+        FieldDef cloned = field.Clone();
+        cloned.aiRule.sourceIds.Clear();
+        Check(field.aiRule.sourceIds.Count == 1, "字段副本独立保存来源");
+        string stamp = "";
+        for (int i = 0; i < 8; i++) { stamp += "0123456789abcdef"; }
+        text.aiStamp = stamp;
+        string encoded = BitableCodec.ToJson(model);
+        Check(encoded.Contains(stamp), "有效摘要已保存");
+        string err = "";
+        BitableBase bad = BitableCodec.FromJson(encoded.Replace(stamp, "x" + stamp.Substring(1)), out err);
+        if (bad == null) { Check(false, "损坏摘要不可破坏整个文件"); return; }
+        string recovered = BitableCodec.ToJson(bad);
+        Check(recovered.Contains("原值") && recovered.Contains("aiRule") && !recovered.Contains("aiStamps"), "摘要损坏时保留规则和原值");
+        BitableBase invalid = BitableCodec.FromJson(encoded.Replace("概括标题", ""), out err);
+        if (invalid == null) { Check(false, "无效任务不可破坏整个文件"); return; }
+        string preserved = BitableCodec.ToJson(invalid);
+        Check(preserved.Contains("原值") && !preserved.Contains("aiRule") && !preserved.Contains("aiStamps"), "任务损坏时按普通字段读取");
+    }
+
+    public static int Main(string[] args) {
+        CheckAiMetadata();
+        string outDir = (args != null && args.Length >= 1 && args[0] != "") ? args[0] : "build/verify/bitable_gate";
+        if (!Directory.Exists(outDir)) { Directory.CreateDirectory(outDir); }
+
+        // 1. 默认模板 + 公式计算
+        BitableBase b = BitableCodec.CreateDefaultDemo();
+        BitableTable t = b.ActiveTable();
+        Check(t != null && t.fields.Count == 11, "默认模板字段数 == 11");
+        if (t == null) { return 1; }
+        Check(t.records.Count == 6, "默认模板记录数 == 6");
+        Check(t.views.Count == 2, "默认模板视图数 == 2");
+
+        FieldDef fCost = t.FindFieldByName("预算成本");
+        Check(fCost != null && fCost.kind == FieldKind.Formula, "找到公式字段 预算成本");
+        if (fCost == null) { return 1; }
+        CellData c0 = t.records[0].GetCell(fCost.id);
+        Check(c0 != null && Math.Abs(c0.number - 7200.0) < 0.01, "公式求值 24*2400/8 == 7200");
+        Check(c0 != null && c0.DisplayText(fCost) == "¥7,200.00", "货币格式化 ¥7,200.00");
+
+        // 2. 高级公式函数（IF/CONCAT/ROUND/CONTAINS）与除零、环检测
+        FieldDef fHours = t.FindFieldByName("预估工时");
+        if (fHours == null) { return 1; }
+        FieldDef fStatus = t.FindFieldByName("状态");
+        FieldDef fTagLabel = t.AddField("风险评级", FieldKind.Formula);
+        fTagLabel.formula = "IF([预估工时] >= 30 && CONTAINS([状态], \"中\"), CONCAT(\"高投入:\", ROUND([预算成本], 0)), \"正常\")";
+        BitableFormulaEngine.RecalcAll(t);
+        CellData c2Tag = t.records[2].GetCell(fTagLabel.id);
+        Check(c2Tag != null && c2Tag.DisplayText(fTagLabel) == "高投入:13000", "IF+AND+CONTAINS+CONCAT+ROUND 组合求值");
+
+        FieldDef fDiv = t.AddField("除零测试", FieldKind.Formula);
+        fDiv.formula = "10 / 0";
+        BitableFormulaEngine.RecalcAll(t);
+        CellData cDiv = t.records[0].GetCell(fDiv.id);
+        Check(cDiv != null && cDiv.err == "#DIV/0!", "除零错误返回 #DIV/0!");
+
+        FieldDef fCycA = t.AddField("环A", FieldKind.Formula);
+        FieldDef fCycB = t.AddField("环B", FieldKind.Formula);
+        fCycA.formula = "[环B] + 1";
+        fCycB.formula = "[环A] + 1";
+        BitableFormulaEngine.RecalcAll(t);
+        CellData cCycA = t.records[0].GetCell(fCycA.id);
+        CellData cCycB = t.records[0].GetCell(fCycB.id);
+        Check(cCycA != null && cCycA.err == "#CYCLE!", "公式环检测 A->B->A 标为 #CYCLE!");
+        Check(cCycB != null && cCycB.err == "#CYCLE!", "公式环检测 B->A->B 标为 #CYCLE!");
+        t.RemoveField(fCycA.id);
+        t.RemoveField(fCycB.id);
+        t.RemoveField(fDiv.id);
+        t.RemoveField(fTagLabel.id);
+
+        // 3. 视图筛选、排序、分组、列汇总
+        BitableView gridView = t.views[0];
+        gridView.filters.Add(new FilterRule(fHours.id, FilterOp.GreaterEq, "24"));
+        gridView.sorts.Add(new SortRule(fHours.id, true));
+        BitableQueryResult q1 = BitableQuery.Evaluate(t, gridView);
+        Check(q1.recordIndices.Count == 4, "筛选 预估工时 >= 24 命中 4 条");
+        CellData cTopH = t.records[q1.recordIndices[0]].GetCell(fHours.id);
+        Check(cTopH != null && cTopH.number == 40.0, "降序排序首条工时 40");
+        Check(BitableQuery.ComputeSummary(t, q1.recordIndices, fHours, 3) == "求和 124", "列汇总求和 == 124");
+        Check(BitableQuery.ComputeSummary(t, q1.recordIndices, fHours, 4) == "均值 31", "列汇总均值 == 31");
+        gridView.filters.Clear();
+        gridView.sorts.Clear();
+
+        BitableView kanbanView = t.views[1];
+        BitableQueryResult qk = BitableQuery.Evaluate(t, kanbanView);
+        Check(qk.groups.Count == 4, "状态看板分组数 == 4");
+        Check(qk.groups[0].label == "待办" && qk.groups[0].recordIndices.Count == 1, "待办分组 1 条");
+        Check(qk.groups[1].label == "进行中" && qk.groups[1].recordIndices.Count == 2, "进行中分组 2 条");
+        Check(qk.groups[2].label == "已完成" && qk.groups[2].recordIndices.Count == 2, "已完成分组 2 条");
+        Check(qk.groups[3].label == "已阻塞" && qk.groups[3].recordIndices.Count == 1, "已阻塞分组 1 条");
+
+        // 4. 撤销 / 重做
+        b.PushUndo("新增记录", t);
+        BitableRecord added = t.AddRecord();
+        FieldDef fTitle = t.FindFieldByName("任务名称");
+        if (fTitle != null) { added.SetCell(fTitle.id, CellData.FromText("临时测试任务")); }
+        Check(t.records.Count == 7, "新增后记录数 == 7");
+        Check(b.Undo(), "Undo 成功");
+        t = b.ActiveTable();
+        if (t == null) { return 1; }
+        Check(t.records.Count == 6, "Undo 后恢复为 6 条记录");
+        Check(b.Redo(), "Redo 成功");
+        t = b.ActiveTable();
+        if (t == null) { return 1; }
+        Check(t.records.Count == 7, "Redo 后恢复为 7 条记录");
+        Check(b.Undo(), "再次 Undo 回 6 条");
+        t = b.ActiveTable();
+        if (t == null) { return 1; }
+
+        // 5. .zbit JSON 持久化往返
+        string zbitPath = Path.Combine(outDir, "gate_test.zbit");
+        string ioErr = "";
+        Check(BitableCodec.SaveFile(b, zbitPath, out ioErr), "保存 .zbit 成功: " + ioErr);
+        BitableBase b2 = BitableCodec.LoadFile(zbitPath, out ioErr);
+        Check(b2 != null, "加载 .zbit 成功: " + ioErr);
+        if (b2 != null) {
+            BitableTable t2 = b2.ActiveTable();
+            if (t2 != null) {
+                Check(t2.fields.Count == 11 && t2.records.Count == 6 && t2.views.Count == 2, ".zbit 往返结构完整");
+                FieldDef fCost2 = t2.FindFieldByName("预算成本");
+                CellData cCost2 = fCost2 != null ? t2.records[0].GetCell(fCost2.id) : null;
+                Check(fCost2 != null && cCost2 != null && Math.Abs(cCost2.number - 7200.0) < 0.01, ".zbit 往返公式重算一致");
+            }
+        }
+
+        // 6. .xlsx 导出与类型推断导入往返
+        string xlsxPath = Path.Combine(outDir, "gate_export.xlsx");
+        Check(BitableXlsxBridge.ExportXlsxFile(b, xlsxPath, out ioErr), "导出 .xlsx 成功: " + ioErr);
+        BitableBase b3 = BitableXlsxBridge.ImportXlsxFile(xlsxPath, out ioErr);
+        Check(b3 != null, "导入 .xlsx 成功: " + ioErr);
+        if (b3 != null) {
+            BitableTable t3 = b3.ActiveTable();
+            if (t3 != null) {
+                Check(t3.fields.Count == 11 && t3.records.Count == 6, ".xlsx 导入行列完整");
+                FieldDef infHours = t3.FindFieldByName("预估工时");
+                FieldDef infDone = t3.FindFieldByName("已验收");
+                FieldDef infDue = t3.FindFieldByName("截止日期");
+                Check(infHours != null && infHours.kind == FieldKind.Number, ".xlsx 推断 数字列");
+                Check(infDone != null && infDone.kind == FieldKind.Checkbox, ".xlsx 推断 复选框列");
+                Check(infDue != null && infDue.kind == FieldKind.Date, ".xlsx 推断 日期列");
+            }
+        }
+
+        // 7. Wave 4: 画廊/表单视图 + 多视图 CRUD + 汇总方式与表单元数据持久化
+        BitableView grid4 = t.views[0];
+        FieldDef fHours4 = t.FindFieldByName("预估工时");
+        if (fHours4 == null) { return 1; }
+        BitableView gv = t.AddView("画廊展示", ViewKind.Gallery);
+        BitableView fv = t.AddView("需求收集表", ViewKind.Form);
+        fv.formTitle = "研发任务收集";
+        fv.formDesc = "请填写需求优先级与工时";
+        Check(t.views.Count == 4, "新增画廊与表单视图后视图数 == 4");
+        Check(t.RenameView(gv.id, "项目画廊") && gv.name == "项目画廊", "RenameView 改名成功");
+        BitableView gvDup = t.DuplicateView(gv.id);
+        Check(gvDup != null && t.views.Count == 5 && gvDup.kind == ViewKind.Gallery, "DuplicateView 复制画廊视图成功");
+        grid4.SetSummaryMode(fHours4.id, 4); // AVG
+        Check(grid4.GetSummaryMode(fHours4) == 4, "SetSummaryMode/GetSummaryMode 读写一致");
+        grid4.SetFieldHidden(fHours4.id, true);
+        Check(grid4.IsFieldHidden(fHours4.id), "视图字段显隐标记一致");
+
+        string zbitW4 = Path.Combine(outDir, "gate_w4.zbit");
+        Check(BitableCodec.SaveFile(b, zbitW4, out ioErr), "保存 Wave4 .zbit 成功: " + ioErr);
+        BitableBase bw4 = BitableCodec.LoadFile(zbitW4, out ioErr);
+        Check(bw4 != null, "加载 Wave4 .zbit 成功: " + ioErr);
+        if (bw4 != null) {
+            BitableTable tw4 = bw4.ActiveTable();
+            if (tw4 != null) {
+                Check(tw4.views.Count == 5, "Wave4 .zbit 往返保留 5 个视图");
+                BitableView g0 = tw4.views[0];
+                FieldDef fH4 = tw4.FindFieldByName("预估工时");
+                Check(fH4 != null && g0.GetSummaryMode(fH4) == 4, "Wave4 .zbit 往返保留列汇总方式 AVG");
+                Check(fH4 != null && g0.IsFieldHidden(fH4.id), "Wave4 .zbit 往返保留隐藏字段列表");
+                BitableView fLoaded = tw4.views[4];
+                Check(fLoaded.kind == ViewKind.Form && fLoaded.formTitle == "研发任务收集", "Wave4 .zbit 往返保留表单视图标题");
+            }
+        }
+
+        Console.WriteLine("---- bitable_gate: PASS " + passed.ToString() + " / FAIL " + failed.ToString() + " ----");
+        if (failed > 0) { return 1; }
+        Console.WriteLine("BITABLE_GATE_PASS");
+        return 0;
+    }
+}

@@ -1,0 +1,367 @@
+using System;
+using System.Collections.Generic;
+using System.Text;
+using Zan.IO.Compression;
+using Zan.Office.Core;
+using Zan.Pptx;
+using Zan.Docx;
+using Zan.Xlsx;
+using Zan.Xml;
+
+namespace Office.UI;
+
+// 桌面保存和恢复共用。仅为本次由 SDK 重建的图表绑定工作簿，透传的图表不改写。
+public class PresChartExport {
+    private const string PackageType = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/package";
+    private const string BookType = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+    private Dictionary<string, ZipEntry> parts = new Dictionary<string, ZipEntry>();
+    private List<ZipEntry> entries;
+    private int nextBook = 1;
+    private long addedBytes;
+    public string error = "";
+
+    // 新建讲义只取 SDK 根据本地数据生成的 DrawingML，不沿用源 PPT 里的关系、宏或工作簿。
+    public static DocxPackage WordPackage(List<OfficeChartData> drawings) {
+        if (drawings == null || drawings.Count == 0 || drawings.Count > 100) { return null; }
+        Presentation deck = new Presentation();
+        Slide slide = deck.AddSlide();
+        for (int i = 0; i < drawings.Count; i++) { slide.shapes.Add(drawings[i].chart); }
+        PptxWriter writer = new PptxWriter();
+        PptxPackage generated = new PptxPackage();
+        generated.zipData = writer.Save(deck);
+        if (generated.zipData == null) { return null; }
+        generated.zipEntries = Zip.Read(generated.zipData);
+        PresChartExport export = new PresChartExport();
+        export.entries = new List<ZipEntry>();
+        XmlDocument ct = XmlDocument.Parse("<Types xmlns='http://schemas.openxmlformats.org/package/2006/content-types'/>" );
+        XmlDocument rels = XmlDocument.Parse("<Relationships xmlns='http://schemas.openxmlformats.org/package/2006/relationships'/>" );
+        XmlNode types = ct.RootElement();
+        XmlNode links = rels.RootElement();
+        if (types == null || links == null) { return null; }
+        for (int i = 0; i < drawings.Count; i++) {
+            string id = (i + 1).ToString();
+            string part = "charts/chart" + id + ".xml";
+            byte[] bytes = generated.PartBytes("ppt/" + part);
+            if (bytes == null) { return null; }
+            export.Put("word/" + part, bytes);
+            if (!export.Link("word/" + part, types, drawings[i])) { return null; }
+            XmlNode item = XmlNode.NewElement("Override");
+            item.SetAttr("PartName", "/word/" + part);
+            item.SetAttr("ContentType", "application/vnd.openxmlformats-officedocument.drawingml.chart+xml");
+            types.AddChild(item);
+            XmlNode link = XmlNode.NewElement("Relationship");
+            link.SetAttr("Id", "rIdChart" + id);
+            link.SetAttr("Type", "http://schemas.openxmlformats.org/officeDocument/2006/relationships/chart");
+            link.SetAttr("Target", part);
+            links.AddChild(link);
+        }
+        DocxPackage pkg = new DocxPackage();
+        export.Put(pkg.contentTypesPath, Encoding.GetBytes(ct.ToXml()));
+        export.Put(pkg.documentRelsPath, Encoding.GetBytes(rels.ToXml()));
+        pkg.zipData = Zip.Create(export.entries, 6);
+        if (pkg.zipData == null) { return null; }
+        pkg.zipEntries = Zip.Read(pkg.zipData);
+        if (!pkg.HasPart(pkg.documentRelsPath)) { return null; }
+        return pkg;
+    }
+
+    public static byte[] Save(Presentation pres, PptxPackage source, string password, out string message) {
+        PptxWriter writer = new PptxWriter();
+        writer.package = source;
+        byte[] data = writer.Save(pres);
+        message = writer.error;
+        if (data == null) { return null; }
+        Dictionary<string, bool> edits = new Dictionary<string, bool>();
+        bool changed = false;
+        for (int i = 0; i < pres.slides.Count; i++) {
+            List<PptShape> shapes = pres.slides[i].shapes;
+            for (int j = 0; j < shapes.Count; j++) {
+                PptChart chart = shapes[j] as PptChart;
+                if (chart == null) { continue; }
+                string path = chart.chartPartPath;
+                if (source == null || path == null || path == "" || !source.HasPart(path)) { changed = true; }
+                else if (chart.dirty) { changed = true; edits[path] = true; }
+            }
+        }
+        if (changed) {
+            PresChartExport export = new PresChartExport();
+            data = export.Embed(data, source, edits);
+            if (data == null) { message = export.error; return null; }
+        }
+        if (password == null || password == "") { return data; }
+        return OoxmlAgileCrypto.Encrypt(data, password, out message);
+    }
+
+    private byte[] Embed(byte[] data, PptxPackage source, Dictionary<string, bool> edits) {
+        this.error = "无法读取演示文稿中的图表部件";
+        this.entries = Zip.Read(data);
+        if (this.entries == null || this.entries.Count > OoxmlPackage.MaxZipEntries) { return null; }
+        long total = 0L;
+        for (int i = 0; i < this.entries.Count; i++) {
+            ZipEntry entry = this.entries[i];
+            if (entry.isDirectory) { continue; }
+            total += (long)entry.uncompressedSize;
+            if (total > OoxmlPackage.MaxTotalUncompressedBytes || this.parts.ContainsKey(entry.name)) { return null; }
+            entry.data = Zip.Extract(data, entry, OoxmlPackage.MaxPartUncompressedBytes);
+            if (entry.data == null) { return null; }
+            this.parts[entry.name] = entry;
+        }
+        if (!this.parts.ContainsKey("[Content_Types].xml")) { return null; }
+        ZipEntry ct = this.parts["[Content_Types].xml"];
+        XmlDocument types = XmlDocument.Parse(Encoding.GetString(ct.data));
+        XmlNode root = types.RootElement();
+        if (root == null) { return null; }
+        List<XmlNode> overrides = root.Elements("Override");
+        for (int i = 0; i < overrides.Count; i++) {
+            XmlNode node = overrides[i];
+            if (node.AttrOr("ContentType", "") != "application/vnd.openxmlformats-officedocument.drawingml.chart+xml") { continue; }
+            string path = node.AttrOr("PartName", "");
+            if (path.StartsWith("/")) { path = path.Substring(1); }
+            if (source != null && source.HasPart(path) && !edits.ContainsKey(path)) { continue; }
+            if (!this.parts.ContainsKey(path) || !this.Link(path, root, null)) { return null; }
+        }
+        ct.data = Encoding.GetBytes(types.ToXml());
+        if (this.entries.Count > OoxmlPackage.MaxZipEntries || total + this.addedBytes > OoxmlPackage.MaxTotalUncompressedBytes) {
+            this.error = "嵌入工作簿后文件过大，请拆分演示文稿"; return null;
+        }
+        return Zip.Create(this.entries, 6);
+    }
+
+    private void Put(string path, byte[] bytes) {
+        if (this.parts.ContainsKey(path)) {
+            this.addedBytes -= (long)this.parts[path].data.Length;
+            this.parts[path].data = bytes;
+        } else {
+            ZipEntry entry = new ZipEntry(path, bytes);
+            this.entries.Add(entry);
+            this.parts[path] = entry;
+        }
+        this.addedBytes += (long)bytes.Length;
+    }
+
+    // 从字面量生成引用，原来的点作为缓存保留。名字与分类始终写成文本，不解释成公式。
+    private static void Reference(XmlNode owner, XmlNode cache, string address, bool numeric) {
+        XmlNode reference = XmlNode.NewElement(numeric ? "c:numRef" : "c:strRef");
+        XmlNode formula = XmlNode.NewElement("c:f");
+        formula.AddText("Sheet1!" + address);
+        reference.AddChild(formula);
+        cache.name = numeric ? "c:numCache" : "c:strCache";
+        reference.AddChild(cache);
+        owner.children = new List<XmlNode>();
+        owner.AddChild(reference);
+    }
+
+    private static bool DataColumn(Sheet sheet, XmlNode axis, int col, bool numeric, bool write, List<string> original) {
+        if (axis == null) { return false; }
+        XmlNode cache = axis.Element(numeric ? "numLit" : "strLit");
+        if (cache == null) { return false; }
+        List<XmlNode> points = cache.Elements("pt");
+        if (points.Count == 0 || points.Count > 65536) { return false; }
+        // 在删除空点之前计算范围。idx 与行号固定，空点之后的值不能前移。
+        List<XmlNode> kept = new List<XmlNode>();
+        for (int i = 0; i < points.Count && write; i++) {
+            if (original != null && (i >= original.Count || original[i] == "")) { continue; }
+            kept.Add(points[i]);
+            XmlNode v = points[i].Element("v");
+            if (v == null) { return false; }
+            string text = v.InnerText();
+            if (original != null) {
+                text = original[i];
+                v.children = new List<XmlNode>();
+                v.AddText(text);
+            }
+            if (numeric) {
+                double value = 0.0;
+                if (!NumText.TryParse(text, out value)) { return false; }
+                sheet.SetCellValue(i + 1, col, CellValue.Number(value));
+            } else { sheet.SetCellValue(i + 1, col, CellValue.Text(text)); }
+        }
+        if (original != null && kept.Count != points.Count) {
+            XmlNode format = cache.Element("formatCode");
+            XmlNode size = cache.Element("ptCount");
+            if (size == null) { return false; }
+            cache.children = new List<XmlNode>();
+            if (format != null) { cache.AddChild(format); }
+            cache.AddChild(size);
+            for (int j = 0; j < kept.Count; j++) { cache.AddChild(kept[j]); }
+        }
+        string letter = "$" + A1.ColumnName(col) + "$";
+        PresChartExport.Reference(axis, cache, letter + "2:" + letter + (points.Count + 1).ToString(), numeric);
+        return true;
+    }
+
+    // Both Office hosts enable additional label fields when their switches are absent.
+    // This path receives newly generated series only. Preserve the CT_DLbls child order.
+    private static void ValueLabelOptions(XmlNode series) {
+        XmlNode labels = series.Element("dLbls");
+        if (labels == null || labels.Element("showVal") == null || labels.Element("showLegendKey") != null) { return; }
+        XmlNode value = labels.Element("showVal");
+        XmlNode format = labels.Element("numFmt");
+        labels.children = new List<XmlNode>();
+        if (format != null) { labels.AddChild(format); }
+        string[] fields = new string[] { "showLegendKey", "showVal", "showCatName", "showSerName", "showPercent", "showBubbleSize" };
+        for (int i = 0; i < fields.Length; i++) {
+            if (fields[i] == "showVal") { labels.AddChild(value); continue; }
+            XmlNode field = XmlNode.NewElement("c:" + fields[i]);
+            field.SetAttr("val", "0");
+            labels.AddChild(field);
+        }
+    }
+
+    private static bool Series(Sheet sheet, XmlNode series, int col, bool categories, OfficeChartData drawing) {
+        PresChartExport.ValueLabelOptions(series);
+        XmlNode tx = series.Element("tx");
+        if (tx == null) { return false; }
+        XmlNode title = tx.Element("v");
+        if (title == null) { return false; }
+        sheet.SetCellValue(0, col, CellValue.Text(title.InnerText()));
+        XmlNode cache = XmlNode.NewElement("c:strCache");
+        XmlNode count = XmlNode.NewElement("c:ptCount");
+        count.SetAttr("val", "1");
+        cache.AddChild(count);
+        XmlNode point = XmlNode.NewElement("c:pt");
+        point.SetAttr("idx", "0");
+        point.AddChild(title);
+        cache.AddChild(point);
+        PresChartExport.Reference(tx, cache, "$" + A1.ColumnName(col) + "$1", false);
+        bool scatter = series.Element("xVal") != null;
+        if (!PresChartExport.DataColumn(sheet, series.Element(scatter ? "xVal" : "cat"), 0, scatter, categories, drawing != null && scatter && categories ? drawing.chart.categories : null)) { return false; }
+        return PresChartExport.DataColumn(sheet, series.Element(scatter ? "yVal" : "val"), col, true, true, drawing == null ? null : drawing.columns[col - 1]);
+    }
+
+    // Word 和 PowerPoint 对缺失点、平滑与系列配色的默认值不一致。只规范本次重新生成的图表。
+    private static void SeriesColors(XmlNode group) {
+        if (group.Element("varyColors") != null) { return; }
+        List<XmlNode> nodes = group.ElementChildren();
+        group.children = new List<XmlNode>();
+        for (int i = 0; i < nodes.Count; i++) {
+            group.AddChild(nodes[i]);
+            if (nodes[i].LocalName() == "grouping") {
+                XmlNode vary = XmlNode.NewElement("c:varyColors");
+                vary.SetAttr("val", "0");
+                group.AddChild(vary);
+            }
+        }
+    }
+
+    private static void PlotOptions(XmlNode chart, XmlNode plot) {
+        if (chart.Element("dispBlanksAs") == null) {
+            XmlNode gaps = XmlNode.NewElement("c:dispBlanksAs");
+            gaps.SetAttr("val", "gap");
+            chart.AddChild(gaps);
+        }
+        XmlNode bar = plot.Element("barChart");
+        if (bar != null) { PresChartExport.SeriesColors(bar); }
+        XmlNode line = plot.Element("lineChart");
+        if (line == null) { return; }
+        PresChartExport.SeriesColors(line);
+        bool hasSmooth = line.Element("smooth") != null;
+        List<XmlNode> children = line.ElementChildren();
+        line.children = new List<XmlNode>();
+        bool inserted = false;
+        for (int i = 0; i < children.Count; i++) {
+            XmlNode child = children[i];
+            if ((child.LocalName() == "ser" && child.Element("smooth") == null) || (!hasSmooth && !inserted && child.LocalName() == "axId")) {
+                XmlNode smooth = XmlNode.NewElement("c:smooth");
+                smooth.SetAttr("val", "0");
+                if (child.LocalName() == "ser") { child.AddChild(smooth); }
+                else { line.AddChild(smooth); inserted = true; }
+            }
+            line.AddChild(child);
+        }
+    }
+
+    private bool Link(string path, XmlNode types, OfficeChartData drawing) {
+        this.error = "无法写入图表数据：" + path;
+        XmlDocument xml = XmlDocument.Parse(Encoding.GetString(this.parts[path].data));
+        XmlNode root = xml.RootElement();
+        if (root == null) { return false; }
+        XmlNode chart = root.Element("chart");
+        if (chart == null) { return false; }
+        XmlNode plot = chart.Element("plotArea");
+        if (plot == null) { return false; }
+        PresChartExport.PlotOptions(chart, plot);
+        Workbook book = new Workbook();
+        Sheet sheet = book.SheetAt(0);
+        if (sheet == null) { return false; }
+        int col = 0;
+        int longest = 0;
+        List<XmlNode> groups = plot.ElementChildren();
+        for (int i = 0; i < groups.Count; i++) {
+            List<XmlNode> series = groups[i].Elements("ser");
+            for (int j = 0; j < series.Count; j++) {
+                XmlNode ser = series[j];
+                XmlNode vals = ser.Element("val");
+                if (vals == null) { vals = ser.Element("yVal"); }
+                if (vals == null) { continue; }
+                XmlNode lit = vals.Element("numLit");
+                if (lit == null || col >= 16383) { return false; }
+                int rows = lit.Elements("pt").Count;
+                col++;
+                if (drawing != null && col > drawing.columns.Count) { return false; }
+                if (!PresChartExport.Series(sheet, ser, col, rows > longest, drawing)) { return false; }
+                if (rows > longest) { longest = rows; }
+            }
+        }
+        if (drawing != null && col != drawing.columns.Count) { return false; }
+        if (col == 0) { return true; }
+        XlsxWriter writer = new XlsxWriter();
+        byte[] bytes = writer.Save(book);
+        if (bytes == null || bytes.Length > OoxmlPackage.MaxPartUncompressedBytes) { return false; }
+        string relPath = OoxmlPackage.RelsPathFor(path);
+        string relText = "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"/>";
+        if (this.parts.ContainsKey(relPath)) { relText = Encoding.GetString(this.parts[relPath].data); }
+        XmlDocument rels = XmlDocument.Parse(relText);
+        XmlNode links = rels.RootElement();
+        if (links == null) { return false; }
+        List<XmlNode> existing = links.Elements("Relationship");
+        string id = "rIdZanData";
+        string target = "";
+        Dictionary<string, bool> used = new Dictionary<string, bool>();
+        for (int i = 0; i < existing.Count; i++) {
+            XmlNode rel = existing[i];
+            string key = rel.AttrOr("Id", "");
+            used[key] = true;
+            string prev = rel.AttrOr("Target", "");
+            if (key.StartsWith("rIdZanData") && rel.AttrOr("Type", "") == PresChartExport.PackageType
+                && rel.AttrOr("TargetMode", "Internal") == "Internal" && prev.StartsWith("/ppt/embeddings/ZanChartData")
+                && prev.EndsWith(".xlsx") && OoxmlPackage.BaseName(prev).StartsWith("ZanChartData") && !prev.Contains("..")) {
+                id = key; target = prev;
+            }
+        }
+        if (target == "") {
+            int suffix = 1;
+            while (used.ContainsKey(id)) { id = "rIdZanData" + suffix.ToString(); suffix++; }
+            string prefix = drawing == null ? "ppt/embeddings/ZanChartData" : "word/embeddings/ZanChartData";
+            string name = prefix + this.nextBook.ToString() + ".xlsx";
+            while (this.parts.ContainsKey(name)) { this.nextBook++; name = prefix + this.nextBook.ToString() + ".xlsx"; }
+            target = "/" + name;
+            XmlNode link = XmlNode.NewElement("Relationship");
+            link.SetAttr("Id", id);
+            link.SetAttr("Type", PresChartExport.PackageType);
+            link.SetAttr("Target", target);
+            links.AddChild(link);
+        }
+        XmlNode ext = XmlNode.NewElement("c:externalData");
+        ext.SetAttr("r:id", id);
+        XmlNode update = XmlNode.NewElement("c:autoUpdate");
+        update.SetAttr("val", "0");
+        ext.AddChild(update);
+        root.AddChild(ext);
+        List<XmlNode> overrides = types.Elements("Override");
+        bool registered = false;
+        for (int i = 0; i < overrides.Count; i++) {
+            if (overrides[i].AttrOr("PartName", "") == target) { registered = true; break; }
+        }
+        if (!registered) {
+            XmlNode item = XmlNode.NewElement("Override");
+            item.SetAttr("PartName", target);
+            item.SetAttr("ContentType", PresChartExport.BookType);
+            types.AddChild(item);
+        }
+        this.Put(target.Substring(1), bytes);
+        this.Put(relPath, Encoding.GetBytes(rels.ToXml()));
+        this.Put(path, Encoding.GetBytes(xml.ToXml()));
+        return true;
+    }
+}

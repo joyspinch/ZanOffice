@@ -1,0 +1,471 @@
+using System;
+using System.Collections.Generic;
+using Zan.Bitable.Core;
+using Office.UI;
+using Zan.Gui;
+using Zan.Gui.Widget;
+using Zan.Gui.DataTable;
+
+namespace Office.Bitable.UI;
+
+// 将多维表格的 BitableTable + BitableView + BitableQueryResult 适配为 Zan.Gui.DataTable 的虚拟数据源。
+// 遵循 ServerControlled()=true 协议：筛选/排序由 BitableQueryResult 统一裁决，
+// 行内编辑、复选框、单选/多选药丸与快增选项、页脚汇总、表头右键/加列全部复用 Zan.Gui.DataTable 基础能力。
+public class BitableDataSource : DataSource {
+    public weak BitableShell shell;
+    public BitableTable table;
+    public BitableView view;
+    public List<int> recordIndices;
+    public List<FieldDef> fields;
+    private bool ownsIndices;
+
+    public BitableDataSource(BitableShell shell) {
+        this.shell = shell;
+        this.table = null;
+        this.view = null;
+        this.recordIndices = new List<int>();
+        this.fields = new List<FieldDef>();
+        this.ownsIndices = true;
+    }
+
+    // 零拷贝共享 qr.recordIndices（仅在本地 InsertRow/RemoveRow 写时复制，保住百万行切换不分配 O(N) 副本）。
+    public void UpdateSnapshot(BitableTable tbl, BitableView vw, BitableQueryResult qr, List<FieldDef> visFields) {
+        this.table = tbl;
+        this.view = vw;
+        if (qr != null && qr.recordIndices != null) {
+            this.recordIndices = qr.recordIndices;
+            this.ownsIndices = false;
+        } else {
+            this.recordIndices = new List<int>();
+            this.ownsIndices = true;
+        }
+        this.fields = visFields != null ? visFields : new List<FieldDef>();
+    }
+
+    private void EnsureMutableIndices() {
+        if (this.ownsIndices) { return; }
+        List<int> copy = new List<int>();
+        if (this.recordIndices != null) {
+            for (int i = 0; i < this.recordIndices.Count; i = i + 1) {
+                copy.Add(this.recordIndices[i]);
+            }
+        }
+        this.recordIndices = copy;
+        this.ownsIndices = true;
+    }
+
+    public BitableRecord RecordAt(int row) {
+        if (this.table == null || row < 0 || row >= this.recordIndices.Count) { return null; }
+        int idx = this.recordIndices[row];
+        if (idx < 0 || idx >= this.table.records.Count) { return null; }
+        return this.table.records[idx];
+    }
+
+    public FieldDef FieldAt(int col) {
+        if (col < 0 || col >= this.fields.Count) { return null; }
+        return this.fields[col];
+    }
+
+    // BitableDataSource 已持有当前视图完整内存快照，返回 false 以激活 DataTable
+    // 原生表头筛选面板（Values/Text/Rules/Date/TopN/Batch）与本地分组排序闭环。
+    public override bool ServerControlled() { return false; }
+
+    public override int RowCount() {
+        return this.recordIndices != null ? this.recordIndices.Count : 0;
+    }
+
+    public override RowKey GetRowKey(int row) {
+        BitableRecord rec = this.RecordAt(row);
+        if (rec != null && rec.id != null && rec.id != "") {
+            return RowKey.Of(rec.id);
+        }
+        return RowKey.Legacy(row);
+    }
+
+    private bool IsCollabHiddenField(FieldDef f) {
+        if (f == null || this.table == null) { return false; }
+        BitableShell sh = this.shell;
+        return sh != null && sh.collab != null && sh.collab.IsBitableFieldHidden(this.table.id, f.id);
+    }
+
+    public override string CellText(int row, int col) {
+        BitableRecord rec = this.RecordAt(row);
+        FieldDef f = this.FieldAt(col);
+        if (rec == null || f == null || this.IsCollabHiddenField(f)) { return ""; }
+        CellData c = rec.GetCell(f.id);
+        if (c == null || !c.hasValue) {
+            if (f.kind == FieldKind.Checkbox) { return "false"; }
+            return "";
+        }
+        if (f.kind == FieldKind.Checkbox) {
+            return c.flag ? "true" : "false";
+        }
+        if (f.kind == FieldKind.SingleSelect) {
+            return c.text != null ? c.text : "";
+        }
+        if (f.kind == FieldKind.MultiSelect) {
+            if (c.selected == null || c.selected.Count == 0) { return ""; }
+            if (c.selected.Count == 1) { return c.selected[0]; }
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0; i < c.selected.Count; i = i + 1) {
+                if (i > 0) { sb.Append(", "); }
+                sb.Append(c.selected[i]);
+            }
+            return sb.ToString();
+        }
+        if (f.kind == FieldKind.Rating) {
+            int n = (int)Math.Round(c.number);
+            if (n < 0) { n = 0; }
+            if (n > 5) { n = 5; }
+            return n.ToString();
+        }
+        if (f.kind == FieldKind.Relation) {
+            if (c.selected == null || c.selected.Count == 0) { return ""; }
+            // 优先复用 RecalcRelations 缓存的显示文本，避免每帧逐格跨表查字典与拼串。
+            if (c.text != null && c.text != "") { return c.text; }
+            BitableShell sh = this.shell;
+            BitableTable target = (sh != null && sh.model != null) ? sh.model.GetTable(f.relationTableId) : null;
+            StringBuilder rsb = new StringBuilder();
+            for (int i = 0; i < c.selected.Count; i = i + 1) {
+                if (i > 0) { rsb.Append(", "); }
+                string rid = c.selected[i];
+                string lbl = rid;
+                if (target != null) {
+                    BitableRecord tr = target.GetRecord(rid);
+                    if (tr != null && target.fields.Count > 0) {
+                        CellData td = tr.GetCell(target.fields[0].id);
+                        string dt = td != null ? td.DisplayText(target.fields[0]) : "";
+                        if (dt != "") { lbl = dt; }
+                    }
+                }
+                rsb.Append(lbl);
+            }
+            return rsb.ToString();
+        }
+        return c.DisplayText(f);
+    }
+
+    public override int CellNum(int row, int col) {
+        return (int)Math.Round(this.CellReal(row, col));
+    }
+
+    public override double CellReal(int row, int col) {
+        BitableRecord rec = this.RecordAt(row);
+        FieldDef f = this.FieldAt(col);
+        if (rec == null || f == null || this.IsCollabHiddenField(f)) { return 0.0; }
+        CellData c = rec.GetCell(f.id);
+        if (c == null || !c.hasValue) { return 0.0; }
+        if (f.kind == FieldKind.Number || f.kind == FieldKind.Rating || f.kind == FieldKind.Formula
+            || f.kind == FieldKind.Rollup || f.kind == FieldKind.AutoNumber) {
+            return c.number;
+        }
+        return DataTable.ParseReal(this.CellText(row, col));
+    }
+
+    public override bool CellBool(int row, int col) {
+        BitableRecord rec = this.RecordAt(row);
+        FieldDef f = this.FieldAt(col);
+        if (rec == null || f == null || this.IsCollabHiddenField(f)) { return false; }
+        CellData c = rec.GetCell(f.id);
+        return c != null && c.hasValue && c.flag;
+    }
+
+    public override bool CanInsert() { return true; }
+
+    public override bool InsertRow(int at) {
+        BitableShell sh = this.shell;
+        if (sh == null) { return false; }
+        int prevCnt = this.table != null ? this.table.records.Count : 0;
+        if (!sh.AddNewRecordFromDataTable()) { return false; }
+        // 立即同步 recordIndices，防止 DataTable 紧接着 SetCell(at, c, ...) 误改原位置记录。
+        if (this.table != null && this.table.records.Count > prevCnt) {
+            this.EnsureMutableIndices();
+            int newRecIdx = this.table.records.Count - 1;
+            int pos = at;
+            if (pos < 0) { pos = 0; }
+            if (pos > this.recordIndices.Count) { pos = this.recordIndices.Count; }
+            this.recordIndices.Insert(pos, newRecIdx);
+        }
+        return true;
+    }
+
+    public override bool RemoveRow(int at) {
+        BitableShell sh = this.shell;
+        BitableRecord rec = this.RecordAt(at);
+        if (sh == null || rec == null) { return false; }
+        int deletedRecIdx = this.recordIndices[at];
+        if (!sh.DeleteRecordFromDataTable(rec.id)) { return false; }
+        // 立即同步 recordIndices 并前移后续下标，确保多行连续 RemoveRow 始终命中正确记录。
+        this.EnsureMutableIndices();
+        this.recordIndices.RemoveAt(at);
+        for (int i = 0; i < this.recordIndices.Count; i = i + 1) {
+            if (this.recordIndices[i] > deletedRecIdx) {
+                this.recordIndices[i] = this.recordIndices[i] - 1;
+            }
+        }
+        return true;
+    }
+
+    public override void SetCell(int row, int col, string v) {
+        BitableShell sh = this.shell;
+        BitableTable tbl = this.table;
+        BitableRecord rec = this.RecordAt(row);
+        FieldDef f = this.FieldAt(col);
+        if (sh == null || tbl == null || rec == null || f == null || this.IsCollabHiddenField(f)) { return; }
+        if (f.kind == FieldKind.Formula || f.kind == FieldKind.Lookup || f.kind == FieldKind.Rollup
+            || f.kind == FieldKind.AutoNumber || f.kind == FieldKind.CreatedTime || f.kind == FieldKind.ModifiedTime
+            || f.kind == FieldKind.Relation || f.kind == FieldKind.Attachment) {
+            return;
+        }
+        sh.CommitCellFromDataTable(tbl, rec, f, v);
+    }
+}
+
+// DataColumn 构建与聚合模式双向映射工具。
+public static class BitableDataTableBridge {
+    public static List<DataColumn> BuildColumns(BitableTable tbl, BitableView view, out List<FieldDef> outFields) {
+        return BitableDataTableBridge.BuildColumns(tbl, view, null, null, out outFields);
+    }
+
+    public static List<DataColumn> BuildColumns(BitableTable tbl, BitableView view, App app, out List<FieldDef> outFields) {
+        return BitableDataTableBridge.BuildColumns(tbl, view, app, null, out outFields);
+    }
+
+    public static List<DataColumn> BuildColumns(BitableTable tbl, BitableView view, App app, CollabUiState collab, out List<FieldDef> outFields) {
+        List<DataColumn> cols = new List<DataColumn>();
+        outFields = new List<FieldDef>();
+        if (tbl == null) { return cols; }
+        for (int i = 0; i < tbl.fields.Count; i = i + 1) {
+            FieldDef f = tbl.fields[i];
+            if (f == null || f.hidden) { continue; }
+            if (view != null && view.IsFieldHidden(f.id)) { continue; }
+            if (collab != null && collab.IsBitableFieldHidden(tbl.id, f.id)) { continue; }
+            outFields.Add(f);
+
+            string title = (f.aiRule != null ? "AI" : FieldKindUtil.IconTag(f.kind)) + " " + f.name;
+            int logicalW = f.widthPx > 60 ? f.widthPx : 140;
+            if (f.kind == FieldKind.Date && logicalW < 128) { logicalW = 128; }
+            if ((f.kind == FieldKind.SingleSelect || f.kind == FieldKind.MultiSelect) && logicalW < 120) { logicalW = 120; }
+            if (f.kind == FieldKind.Checkbox && logicalW < 96) { logicalW = 96; }
+            int w = app != null ? app.Scale(logicalW) : logicalW;
+            DataColumn col = null;
+            if (f.kind == FieldKind.Number) {
+                col = new DataColumn(title, w);
+                col.editable = true;
+                col.numeric = true;
+                // 声明 decimals>0 让 DataTable 的合计/分组聚合/排序走 CellReal 浮点通道，避免 0.4 被 CellNum 截断为 0。
+                col.decimals = (f.numberFormat == "0" || f.numberFormat == "#,##0") ? 0 : 2;
+                col.align = 2;
+            } else if (f.kind == FieldKind.SingleSelect) {
+                List<string> names = new List<string>();
+                List<int> colors = new List<int>();
+                for (int oi = 0; oi < f.options.Count; oi = oi + 1) {
+                    names.Add(f.options[oi].name);
+                    colors.Add(f.options[oi].color.value);
+                }
+                col = DataColumn.Dropdown(new DataColumn(title, w), names, true);
+                col.cellType = 2;
+                DataColumn.ChoiceColors(col, colors);
+                DataColumn.AllowCreateChoice(col, true);
+            } else if (f.kind == FieldKind.MultiSelect) {
+                List<string> names = new List<string>();
+                List<int> colors = new List<int>();
+                for (int oi = 0; oi < f.options.Count; oi = oi + 1) {
+                    names.Add(f.options[oi].name);
+                    colors.Add(f.options[oi].color.value);
+                }
+                col = DataColumn.MultiDropdown(new DataColumn(title, w), names, true);
+                DataColumn.ChoiceColors(col, colors);
+                DataColumn.AllowCreateChoice(col, true);
+            } else if (f.kind == FieldKind.Checkbox) {
+                col = DataColumn.Bool(title, w);
+                col.editable = true;
+            } else if (f.kind == FieldKind.Date) {
+                col = DataColumn.DatePicker(new DataColumn(title, w));
+            } else if (f.kind == FieldKind.Rating) {
+                col = DataColumn.Range(DataColumn.Spinner(new DataColumn(title, w), 1.0), 0.0, 5.0);
+            } else if (f.kind == FieldKind.Rollup) {
+                col = new DataColumn(title, w);
+                col.editable = false;
+                string agg = f.rollupAgg == null ? "sum" : f.rollupAgg.ToLower();
+                if (agg == "join") {
+                    col.numeric = false;
+                    col.align = 0;
+                } else {
+                    col.numeric = true;
+                    col.decimals = (agg == "count" || agg == "counta") ? 0 : 2;
+                    col.align = 2;
+                }
+            } else if (f.kind == FieldKind.Formula) {
+                col = new DataColumn(title, w);
+                col.editable = false;
+                bool isTextFormula = false;
+                for (int ri = 0; ri < tbl.records.Count; ri = ri + 1) {
+                    CellData cd = tbl.records[ri].GetCell(f.id);
+                    if (cd != null && cd.hasValue) {
+                        double parsedNum = 0.0;
+                        if (cd.text != null && cd.text != "" && cd.number == 0.0 && !NumText.TryParse(cd.text, out parsedNum)) {
+                            isTextFormula = true;
+                        }
+                        break;
+                    }
+                }
+                if (isTextFormula) {
+                    col.numeric = false;
+                    col.align = 0;
+                } else {
+                    col.numeric = true;
+                    col.decimals = 2;
+                    col.align = 2;
+                }
+            } else if (f.kind == FieldKind.Lookup || f.kind == FieldKind.Relation || f.kind == FieldKind.Attachment
+                || f.kind == FieldKind.AutoNumber || f.kind == FieldKind.CreatedTime || f.kind == FieldKind.ModifiedTime) {
+                col = new DataColumn(title, w);
+                col.editable = false;
+            } else {
+                col = DataColumn.Editable(new DataColumn(title, w));
+            }
+            col.field = f.id;
+            cols.Add(col);
+        }
+        return cols;
+    }
+
+    // Bitable summaryMode (0=无,1=总数,2=已填,3=求和,4=平均,5=最大,6=最小)
+    // <-> DataTable aggMode (0=无,1=求和,2=平均,3=最小,4=最大,5=计数)
+    public static int BitableSummaryToDtAgg(int mode) {
+        if (mode == 3) { return 1; }
+        if (mode == 4) { return 2; }
+        if (mode == 6) { return 3; }
+        if (mode == 5) { return 4; }
+        if (mode == 1 || mode == 2) { return 5; }
+        return 0;
+    }
+
+    public static int DtAggToBitableSummary(int agg) {
+        if (agg == 1) { return 3; }
+        if (agg == 2) { return 4; }
+        if (agg == 3) { return 6; }
+        if (agg == 4) { return 5; }
+        if (agg == 5) { return 1; }
+        return 0;
+    }
+
+    public static int RowHeightForMode(int rowHeightMode) {
+        if (rowHeightMode == 0) { return 28; }
+        if (rowHeightMode == 2) { return 48; }
+        return 36;
+    }
+}
+
+// 弱引用事件中继，防止 DataTableControl -> 回调闭包 -> BitableShell -> DataTableControl 的 ARC 环。
+public class BitableDataTableRelay {
+    weak BitableShell owner;
+
+    public BitableDataTableRelay(BitableShell shell) {
+        this.owner = shell;
+    }
+
+    public List<TableContextMenuItem> BuildHeaderMenu(DataTableState st, List<DataColumn> cols, DataSource src, int col) {
+        BitableShell sh = this.owner;
+        if (sh == null) { return new List<TableContextMenuItem>(); }
+        return sh.BuildDataTableHeaderMenu(st, cols, src, col);
+    }
+
+    public List<HeaderPanelTab> BuildHeaderPanels(DataTableState st, List<DataColumn> cols, DataSource src, int col) {
+        BitableShell sh = this.owner;
+        if (sh == null) { return new List<HeaderPanelTab>(); }
+        return sh.BuildDataTableHeaderPanels(st, cols, src, col);
+    }
+
+    public void RenameField(string fieldId, string newName) {
+        BitableShell sh = this.owner;
+        if (sh != null) { sh.RenameFieldById(fieldId, newName); }
+    }
+
+    public List<TableContextMenuItem> BuildRowMenu(DataTableState st, List<DataColumn> cols, DataSource src, int row, int col) {
+        BitableShell sh = this.owner;
+        if (sh == null) { return new List<TableContextMenuItem>(); }
+        return sh.BuildDataTableRowMenu(st, cols, src, row, col);
+    }
+
+    public void OnAddColumn() {
+        BitableShell sh = this.owner;
+        if (sh != null) { sh.OnDataTableAddColumn(); }
+    }
+
+    public void OnChoiceCreated() {
+        BitableShell sh = this.owner;
+        if (sh != null) { sh.OnDataTableChoiceCreated(); }
+    }
+
+    public void OnCellClick() {
+        BitableShell sh = this.owner;
+        if (sh != null) { sh.OnDataTableCellClick(); }
+    }
+
+    public void OnCellDoubleClick() {
+        BitableShell sh = this.owner;
+        if (sh != null) { sh.OnDataTableCellDoubleClick(); }
+    }
+
+    public void OnRowDoubleClick() {
+        BitableShell sh = this.owner;
+        if (sh != null) { sh.OnDataTableRowDoubleClick(); }
+    }
+
+    public void OnSortChanged() {
+        BitableShell sh = this.owner;
+        if (sh != null) { sh.OnDataTableSortChanged(); }
+    }
+
+    public void OnFilterChanged() {
+        BitableShell sh = this.owner;
+        if (sh != null) { sh.OnDataTableFilterChanged(); }
+    }
+
+    public void OnGroupChanged() {
+        BitableShell sh = this.owner;
+        if (sh != null) { sh.OnDataTableGroupChanged(); }
+    }
+
+    public void OnSelectionChanged() {
+        BitableShell sh = this.owner;
+        if (sh != null) { sh.SyncGridSelectionFromDataTable(); }
+    }
+
+    public void OnColumnResizeEnd() {
+        BitableShell sh = this.owner;
+        if (sh != null) { sh.OnDataTableColumnResized(); }
+    }
+
+    public void OpenFieldEditor(string fieldId) {
+        BitableShell sh = this.owner;
+        if (sh != null) { sh.OpenFieldEditorById(fieldId); }
+    }
+
+    public void OpenFieldFilter(string fieldId) {
+        BitableShell sh = this.owner;
+        if (sh != null) { sh.OpenFieldFilterById(fieldId); }
+    }
+
+    public void HideField(string fieldId) {
+        BitableShell sh = this.owner;
+        if (sh != null) { sh.HideFieldById(fieldId); }
+    }
+
+    public void DeleteField(string fieldId) {
+        BitableShell sh = this.owner;
+        if (sh != null) { sh.DeleteFieldById(fieldId); }
+    }
+
+    public void OpenRecordDrawer(string recordId) {
+        BitableShell sh = this.owner;
+        if (sh != null) { sh.OpenRecordDrawerById(recordId); }
+    }
+
+    public void DeleteRecord(string recordId) {
+        BitableShell sh = this.owner;
+        if (sh != null) { sh.DeleteRecordFromDataTable(recordId); }
+    }
+}

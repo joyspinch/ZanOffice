@@ -1,0 +1,289 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using Zan.Json;
+using System.Text;
+
+namespace Office.App;
+
+// 崩溃恢复条目（无 Gui 依赖，描述一个残留影子草稿及其原文件归属）。
+public class RecoveryEntry {
+    public int kind;            // OfficeTabItem.KindTable(1) / KindDoc(2) / KindPres(3) / KindBitable(4)
+    public string title;
+    public string origPath;
+    public string draftPath;
+    public string metaPath;
+    public string savedAtText;
+    public long savedAtMs;
+
+    public RecoveryEntry() {
+        this.kind = 0;
+        this.title = "";
+        this.origPath = "";
+        this.draftPath = "";
+        this.metaPath = "";
+        this.savedAtText = "";
+        this.savedAtMs = 0L;
+    }
+
+    public string BadgeText() {
+        if (this.kind == OfficeTabItem.KindTable) { return "X"; }
+        if (this.kind == OfficeTabItem.KindDoc) { return "W"; }
+        if (this.kind == OfficeTabItem.KindPres) { return "P"; }
+        if (this.kind == OfficeTabItem.KindBitable) { return "B"; }
+        return "?";
+    }
+
+    public string KindLabel() {
+        if (this.kind == OfficeTabItem.KindTable) { return "表格"; }
+        if (this.kind == OfficeTabItem.KindDoc) { return "文字"; }
+        if (this.kind == OfficeTabItem.KindPres) { return "演示"; }
+        if (this.kind == OfficeTabItem.KindBitable) { return "多维表"; }
+        return "文档";
+    }
+
+    public string DisplayName() {
+        if (this.origPath != null && this.origPath != "") {
+            string fn = Path.GetFileName(this.origPath);
+            if (fn != null && fn != "") { return fn; }
+        }
+        if (this.title != null && this.title != "") { return this.title; }
+        return OfficeTabBarModel.DefaultTitleForKind(this.kind);
+    }
+
+    public string DetailText() {
+        string src = (this.origPath != null && this.origPath != "") ? this.origPath : "新建未命名草稿";
+        if (this.savedAtText != null && this.savedAtText != "") {
+            return src + " · " + this.savedAtText;
+        }
+        return src;
+    }
+}
+
+public static class OfficeRecoveryStore {
+    public const string DefaultDraftDir = ".zan-office/drafts";
+
+    public static string ResolveDefaultDraftDir() {
+        return Path.Combine(OfficeSettings.UserDataDir(), "drafts").Replace("\\", "/");
+    }
+
+    // 校验 .meta 中声明的 draftPath 必须严格归属于 dir 目录且文件名与 .meta 主干名完全一致，
+    // 阻断恶意 .meta 路径穿越导致任意文件删除或加载。
+    public static bool IsSafeDraftInDir(string dir, string draftPath, string metaFileName) {
+        if (dir == null || dir == "" || draftPath == null || draftPath == ""
+            || metaFileName == null || !metaFileName.ToLower().EndsWith(".meta")) {
+            return false;
+        }
+        string expectedName = metaFileName.Substring(0, metaFileName.Length - 5);
+        if (expectedName == "" || expectedName.IndexOf("/") >= 0 || expectedName.IndexOf("\\") >= 0
+            || expectedName.IndexOf("..") >= 0) {
+            return false;
+        }
+        string fullDir = "";
+        string fullDp = "";
+        try {
+            fullDir = Path.GetFullPath(dir);
+            fullDp = Path.GetFullPath(draftPath);
+        } catch (Exception) {
+            return false;
+        }
+        if (fullDir == "" || fullDp == "") { return false; }
+        if (!Path.IsUnder(fullDir, fullDp)) { return false; }
+        string actualParent = Path.GetDirectoryName(fullDp);
+        string actualName = Path.GetFileName(fullDp);
+        if (actualParent == null || actualName == null) { return false; }
+        string normDir = fullDir.Replace("\\", "/");
+        while (normDir.Length > 1 && normDir.EndsWith("/")) {
+            normDir = normDir.Substring(0, normDir.Length - 1);
+        }
+        string normParent = actualParent.Replace("\\", "/");
+        while (normParent.Length > 1 && normParent.EndsWith("/")) {
+            normParent = normParent.Substring(0, normParent.Length - 1);
+        }
+        #if WINDOWS
+        if (normDir.ToLower() != normParent.ToLower()) { return false; }
+        if (actualName.ToLower() != expectedName.ToLower()) { return false; }
+        #else
+        if (normDir != normParent) { return false; }
+        if (actualName != expectedName) { return false; }
+        #endif
+        return true;
+    }
+
+    public static string MetaPathForDraft(string draftPath) {
+        if (draftPath == null || draftPath == "") { return ""; }
+        return draftPath + ".meta";
+    }
+
+    static string JsonEsc(string s) {
+        if (s == null) { return ""; }
+        string hex = "0123456789abcdef";
+        StringBuilder sb = new StringBuilder();
+        int n = s.Length;
+        int segStart = 0;
+        for (int i = 0; i < n; i = i + 1) {
+            int c = s[i] & 255;
+            if (c == 92 || c == 34 || c < 32) {
+                if (i > segStart) { sb.Append(s.Substring(segStart, i - segStart)); }
+                if (c == 92) { sb.Append("\\\\"); }
+                else if (c == 34) { sb.Append("\\\""); }
+                else if (c == 10) { sb.Append("\\n"); }
+                else if (c == 13) { sb.Append("\\r"); }
+                else if (c == 9) { sb.Append("\\t"); }
+                else if (c == 8) { sb.Append("\\b"); }
+                else if (c == 12) { sb.Append("\\f"); }
+                else {
+                    sb.Append("\\u00");
+                    sb.Append(hex.Substring((c >> 4) & 15, 1));
+                    sb.Append(hex.Substring(c & 15, 1));
+                }
+                segStart = i + 1;
+            }
+        }
+        if (segStart == 0) { return s; }
+        if (segStart < n) { sb.Append(s.Substring(segStart, n - segStart)); }
+        return sb.ToString();
+    }
+
+    public static bool WriteMeta(RecoveryEntry entry) {
+        if (entry == null || entry.draftPath == null || entry.draftPath == "") { return false; }
+        string mp = (entry.metaPath != null && entry.metaPath != "")
+            ? entry.metaPath : OfficeRecoveryStore.MetaPathForDraft(entry.draftPath);
+        string tmpMp = mp + ".tmp";
+        string bakMp = mp + ".bak";
+        bool movedBak = false;
+        try {
+            string dir = Path.GetDirectoryName(mp);
+            if (dir != null && dir != "" && !Directory.Exists(dir)) {
+                Directory.CreateDirectoryRecursive(dir);
+            }
+            StringBuilder sb = new StringBuilder();
+            sb.Append("{\n");
+            sb.Append("  \"kind\": ");
+            sb.Append(entry.kind.ToString());
+            sb.Append(",\n  \"title\": \"");
+            sb.Append(OfficeRecoveryStore.JsonEsc(entry.title));
+            sb.Append("\",\n  \"origPath\": \"");
+            sb.Append(OfficeRecoveryStore.JsonEsc(entry.origPath));
+            sb.Append("\",\n  \"draftPath\": \"");
+            sb.Append(OfficeRecoveryStore.JsonEsc(entry.draftPath));
+            sb.Append("\",\n  \"savedAtText\": \"");
+            sb.Append(OfficeRecoveryStore.JsonEsc(entry.savedAtText));
+            sb.Append("\",\n  \"savedAtMs\": ");
+            sb.Append(entry.savedAtMs.ToString());
+            sb.Append("\n}\n");
+            File.WriteAllText(tmpMp, sb.ToString());
+            if (File.Exists(mp)) {
+                if (File.Exists(bakMp)) { File.Delete(bakMp); }
+                File.Move(mp, bakMp);
+                movedBak = true;
+            }
+            File.Move(tmpMp, mp);
+            if (movedBak && File.Exists(bakMp)) {
+                try { File.Delete(bakMp); } catch (Exception) { }
+            }
+            return true;
+        } catch (Exception) {
+            if (movedBak && !File.Exists(mp) && File.Exists(bakMp)) {
+                try { File.Move(bakMp, mp); } catch (Exception) { }
+            }
+            if (File.Exists(tmpMp)) {
+                try { File.Delete(tmpMp); } catch (Exception) { }
+            }
+            return false;
+        }
+    }
+
+    static int InferKindFromExt(string path) {
+        string ext = Path.GetExtension(path);
+        if (ext == null) { return 0; }
+        string lo = ext.ToLower();
+        if (lo == ".xlsx" || lo == ".csv" || lo == ".tsv") { return OfficeTabItem.KindTable; }
+        if (lo == ".docx" || lo == ".md" || lo == ".markdown" || lo == ".rtf" || lo == ".txt") { return OfficeTabItem.KindDoc; }
+        if (lo == ".pptx") { return OfficeTabItem.KindPres; }
+        if (lo == ".zbit") { return OfficeTabItem.KindBitable; }
+        return 0;
+    }
+
+    public static List<RecoveryEntry> ScanDrafts(string dir) {
+        List<RecoveryEntry> list = new List<RecoveryEntry>();
+        string d = (dir == null || dir == "") ? OfficeRecoveryStore.ResolveDefaultDraftDir() : dir;
+        if (!Directory.Exists(d)) { return list; }
+        List<string> names = null;
+        try {
+            names = Directory.GetFileNames(d);
+        } catch (Exception) {
+            return list;
+        }
+        if (names == null) { return list; }
+
+        Dictionary<string, bool> seenDraft = new Dictionary<string, bool>();
+        // 先读取带 .meta 描述的完整草稿条目。
+        for (int i = 0; i < names.Count; i = i + 1) {
+            string p = Path.Combine(d, names[i]);
+            if (p == null || !p.ToLower().EndsWith(".meta")) { continue; }
+            try {
+                string txt = File.ReadAllText(p);
+                JsonValue root = JsonValue.Parse(txt);
+                if (root == null || !root.IsObject()) { continue; }
+                string dp = root.Str("draftPath", "");
+                // 严格校验 draftPath 位于 d 内且文件名与 .meta 对应；非法 .meta 仅丢弃，绝不删除外部路径。
+                if (!OfficeRecoveryStore.IsSafeDraftInDir(d, dp, names[i])) {
+                    continue;
+                }
+                string safeDp = Path.Combine(d, names[i].Substring(0, names[i].Length - 5)).Replace("\\", "/");
+                if (!File.Exists(safeDp)) {
+                    try { File.Delete(p); } catch (Exception) { }
+                    continue;
+                }
+                int k = root.Int("kind", 0);
+                if (k < 1 || k > 4) { k = OfficeRecoveryStore.InferKindFromExt(safeDp); }
+                if (k < 1) { continue; }
+                RecoveryEntry e = new RecoveryEntry();
+                e.kind = k;
+                e.title = root.Str("title", "");
+                e.origPath = root.Str("origPath", "");
+                e.draftPath = safeDp;
+                e.metaPath = p;
+                e.savedAtText = root.Str("savedAtText", "");
+                e.savedAtMs = root.Long("savedAtMs", 0L);
+                list.Add(e);
+                seenDraft[safeDp] = true;
+            } catch (Exception) { }
+        }
+        // 兼容旧版无 .meta 的裸草稿文件。
+        for (int i = 0; i < names.Count; i = i + 1) {
+            string p = Path.Combine(d, names[i]).Replace("\\", "/");
+            if (p == null || p.ToLower().EndsWith(".meta")) { continue; }
+            if (seenDraft.ContainsKey(p)) { continue; }
+            int k = OfficeRecoveryStore.InferKindFromExt(p);
+            if (k < 1) { continue; }
+            RecoveryEntry e = new RecoveryEntry();
+            e.kind = k;
+            e.title = OfficeTabBarModel.DefaultTitleForKind(k);
+            e.origPath = "";
+            e.draftPath = p;
+            e.metaPath = OfficeRecoveryStore.MetaPathForDraft(p);
+            e.savedAtText = "未命名残留草稿";
+            list.Add(e);
+        }
+        return list;
+    }
+
+    public static void DeleteEntry(RecoveryEntry entry) {
+        if (entry == null) { return; }
+        if (entry.draftPath != null && entry.draftPath != "" && File.Exists(entry.draftPath)) {
+            try { File.Delete(entry.draftPath); } catch (Exception) { }
+        }
+        if (entry.metaPath != null && entry.metaPath != "" && File.Exists(entry.metaPath)) {
+            try { File.Delete(entry.metaPath); } catch (Exception) { }
+        }
+    }
+
+    public static void ClearAll(string dir) {
+        List<RecoveryEntry> items = OfficeRecoveryStore.ScanDrafts(dir);
+        for (int i = 0; i < items.Count; i = i + 1) {
+            OfficeRecoveryStore.DeleteEntry(items[i]);
+        }
+    }
+}

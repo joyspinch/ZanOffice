@@ -1,0 +1,1067 @@
+using System;
+using System.Collections.Generic;
+using Zan.Json;
+using Zan.Xml;
+using Zan.Office.Core;
+using Zan.Office.Format;
+using Zan.Docx;
+using Zan.Pptx;
+using Office.UI;
+using Zan.Xlsx;
+
+namespace Office.App;
+
+// 模型生成的大纲仅允许文字。图片只从本地已打开的文档读取。文件路径、样式、坐标和 OOXML 片段不接受模型输入。
+public class BriefingSection {
+    public string heading = "";
+    public List<string> points = new List<string>();
+    public string notes = "";
+    public List<BriefingObject> objects = new List<BriefingObject>();
+}
+
+// 只携带源文件中实际引用的媒体。重新生成包内名称与关系，不复制链接、原始 XML 或外部路径。
+public class BriefingPicture {
+    public byte[] data;
+    public string ext;
+    public int number;
+    public int cx;
+    public int cy;
+    public string caption = "";
+
+    private double Scale(int w, int h) {
+        double x = (double)w / this.cx;
+        double y = (double)h / this.cy;
+        return x < y ? x : y;
+    }
+
+    public void WriteSlide(Presentation pres, Slide slide) {
+        string path = "ppt/media/figure" + this.number.ToString() + "." + this.ext;
+        pres.AddImage(path, PptxXml.ContentTypeOf(this.ext), this.data);
+        int available = this.caption == "" ? 4250000 : 3630000;
+        double scale = this.Scale(10640000, available);
+        int w = Units.RoundHalfUp(this.cx * scale);
+        int h = Units.RoundHalfUp(this.cy * scale);
+        if (w < 1) { w = 1; }
+        if (h < 1) { h = 1; }
+        PptPicture pic = slide.AddPicture((pres.slideW - w) / 2, 1730000 + (available - h) / 2, w, h, path);
+        pic.name = "BriefingPicture";
+    }
+
+    public void WriteWord(DocDocument doc) {
+        string name = "figure" + this.number.ToString();
+        string rid = "rIdFigure" + this.number.ToString();
+        double scale = this.Scale(doc.page.ColumnWidthTwips() * 635, doc.page.ContentHeight() * 635 * 2 / 3);
+        if (scale > 1.0) { scale = 1.0; }
+        int w = Units.RoundHalfUp(this.cx * scale);
+        int h = Units.RoundHalfUp(this.cy * scale);
+        if (w < 1) { w = 1; }
+        if (h < 1) { h = 1; }
+        if (doc.FindImageByRid(rid) == null) {
+            doc.AddImageAsset(rid, "word/media/" + name + "." + this.ext, this.ext, this.data, w, h);
+        }
+        DocParagraph paragraph = doc.AddText("");
+        paragraph.paraFormat.jc = "center";
+        DocRun run = paragraph.AddRun("");
+        run.imageRid = rid;
+        run.imgCxEmu = w;
+        run.imgCyEmu = h;
+        if (this.caption != "") {
+            paragraph.paraFormat.keepNext = DocTriState.On;
+            DocParagraph label = doc.AddText(this.caption);
+            label.paraFormat.styleId = "Caption";
+            label.paraFormat.jc = "center";
+        }
+    }
+}
+
+// 表格和图片共用对象顺序，以便保留同一对段落间多个不同类型的对象。
+// Word 的 gridSpan 需要展开为 PPT 的占位格，反向则收拢。
+public class BriefingObject {
+    public int beforePoint;
+    public PptTable grid;
+    public BriefingPicture picture;
+    public PptChart chart;
+    public string chartLabel = "";
+    public int drawingNumber;
+
+    public void Describe(StringBuilder sb) {
+        if (this.picture != null) {
+            sb.Append("图片　" + this.picture.ext.ToUpper() + "\n");
+            if (this.picture.caption != "") { sb.Append("图注　" + this.picture.caption + "\n"); }
+            return;
+        }
+        if (this.chart != null) {
+            sb.Append(PptChartKind.Label(this.chart.chartKind) + "　" + this.chart.title + "　" + this.chart.categories.Count.ToString() + " 个分类\n");
+            for (int j = 0; j < this.chart.series.Count; j++) { sb.Append("• " + this.chart.series[j].name + "\n"); }
+            return;
+        }
+        if (this.chartLabel != "") { sb.Append(this.chartLabel + "\n"); }
+        sb.Append("表格　" + this.grid.RowCount().ToString() + " 行 × " + this.grid.ColCount().ToString() + " 列\n");
+        for (int r = 0; r < this.grid.RowCount(); r++) {
+            for (int c = 0; c < this.grid.ColCount(); c++) {
+                PptTableCell cell = this.grid.rows[r].cells[c];
+                if (cell.hMerge) { continue; }
+                if (c > 0) { sb.Append("　│　"); }
+                sb.Append(cell.vMerge ? "↑" : cell.PlainText().Replace("\n", " / "));
+            }
+            sb.Append("\n");
+        }
+    }
+
+    // 在 twip 和 EMU 间只转换比例。极窄列至少占 5%，其余列按原比例分配余量。
+    // 对列边界取整，避免多列舍入后表格超出正文或幻灯片。
+    private static List<int> FitColumns(List<int> widths, int cols, int total) {
+        bool valid = widths.Count == cols;
+        for (int c = 0; c < cols && valid; c++) {
+            if (widths[c] <= 0) { valid = false; }
+        }
+        double[] weights = new double[cols];
+        double sum = 0.0;
+        for (int c = 0; c < cols; c++) {
+            weights[c] = valid ? widths[c] : 1;
+            sum += weights[c];
+        }
+        int minimum = total / 20;
+        int remaining = total;
+        bool changed = true;
+        while (changed) {
+            changed = false;
+            for (int c = 0; c < cols; c++) {
+                if (weights[c] > 0.0 && weights[c] * remaining < minimum * sum) {
+                    sum -= weights[c];
+                    weights[c] = 0.0;
+                    remaining -= minimum;
+                    changed = true;
+                }
+            }
+        }
+        List<int> result = new List<int>();
+        double edge = 0.0;
+        int prev = 0;
+        for (int c = 0; c < cols; c++) {
+            edge += weights[c] > 0.0 ? weights[c] * remaining / sum : minimum;
+            int right = c + 1 == cols ? total : Units.RoundHalfUp(edge);
+            result.Add(right - prev);
+            prev = right;
+        }
+        return result;
+    }
+
+    private static int SpanWidth(List<int> widths, int col, int span) {
+        int width = 0;
+        for (int c = col; c < col + span; c++) { width += widths[c]; }
+        return width;
+    }
+
+    public void WriteWord(DocDocument doc, bool includeDrawings) {
+        if (this.picture != null) { this.picture.WriteWord(doc); return; }
+        if (this.chartLabel != "") {
+            if (includeDrawings && this.drawingNumber > 0) { OfficeChartData.Draw(doc, this.drawingNumber); }
+            DocParagraph caption = doc.AddText(this.chartLabel);
+            caption.paraFormat.keepNext = DocTriState.On;
+            caption.runs[0].runFormat.SetBold(true).SetColor(Argb.Parse("10685F"));
+        }
+        DocTable table = new DocTable();
+        table.grid = BriefingObject.FitColumns(this.grid.colWidths, this.grid.ColCount(), doc.page.ColumnWidthTwips());
+        for (int r = 0; r < this.grid.RowCount(); r++) {
+            DocTableRow row = table.AddRow();
+            for (int c = 0; c < this.grid.ColCount(); c++) {
+                PptTableCell src = this.grid.rows[r].cells[c];
+                if (src.hMerge) { continue; }
+                DocTableCell cell = row.AddCell();
+                cell.blocks.Clear();
+                cell.span = src.gridSpan;
+                cell.width = BriefingObject.SpanWidth(table.grid, c, cell.span);
+                if (src.vMerge) { cell.vMerge = DocVMerge.Continue; }
+                else if (src.rowSpan > 1) { cell.vMerge = DocVMerge.Restart; }
+                List<string> lines = src.PlainText().Split("\n");
+                for (int k = 0; k < lines.Count; k++) { cell.AddParagraph(lines[k]); }
+                if (cell.blocks.Count == 0) { cell.AddParagraph(); }
+            }
+        }
+        table.ApplyCommercialStyle(1);
+        table.rows[0].isHeader = this.grid.firstRow;
+        doc.blocks.Add(table);
+    }
+
+    public static PptTableCell SlideCell(string text, bool header, int row) {
+        PptTableCell cell = new PptTableCell();
+        cell.fillColor = Argb.Parse(header ? "10685F" : (row % 2 == 0 ? "E5F2F0" : "FFFFFF"));
+        cell.borderColor = Argb.Parse("C3DAD7");
+        cell.borderWidthPt = 0.6;
+        cell.txBody.anchor = "ctr";
+        List<string> lines = text.Split("\n");
+        for (int i = 0; i < lines.Count; i++) {
+            PptParagraph para = cell.txBody.AddParagraph();
+            PptRun run = para.AddRun(lines[i]);
+            run.runFormat.SetFont("Calibri").SetEastAsia("微软雅黑").SetSz(1200).SetBold(header);
+            run.runFormat.SetColor(Argb.Parse(header ? "FFFFFF" : "163842"));
+        }
+        if (cell.txBody.paras.Count == 0) { cell.txBody.AddParagraph(); }
+        return cell;
+    }
+
+    // 分页前先检查纵向合并链，跨页时整组移到下一张，不拆开合并区域。
+    public static string Pages(DocTable table, List<BriefingObject> pages, bool balance) {
+        int n = table.rows.Count;
+        int cols = table.ColumnCount();
+        if (n < 1 || n > 168 || cols < 1 || cols > 8) { return "请将 Word 表格拆分到 1～8 列、1～168 行，并检查列宽定义"; }
+        int slideWidth = 10640000;
+        List<int> widths = BriefingObject.FitColumns(table.grid, cols, slideWidth);
+        int[] anchors = new int[cols];
+        List<PptTableRow> rows = new List<PptTableRow>();
+        int headers = 0;
+        while (headers < n && table.rows[headers].isHeader) { headers++; }
+        if (headers >= 7 && n > 7) { return "重复表头占满一页，请减少表头行数"; }
+        for (int r = 0; r < n; r++) {
+            DocTableRow src = table.rows[r];
+            PptTableRow row = new PptTableRow();
+            row.heightEmu = 610000;
+            for (int j = 0; j < src.cells.Count; j++) {
+                DocTableCell cell = src.cells[j];
+                int c = row.cells.Count;
+                if (cell.span < 1 || cell.span > cols - c) { return "表格列跨度不一致，请检查合并单元格"; }
+                string text = "";
+                for (int k = 0; k < cell.blocks.Count; k++) {
+                    if (!(cell.blocks[k] is DocParagraph)) { return "暂不支持嵌套表格，请先移出内层表格"; }
+                    DocParagraph para = (DocParagraph)cell.blocks[k];
+                    for (int ri = 0; ri < para.runs.Count; ri++) {
+                        DocRun run = para.runs[ri];
+                        if (run.revType != "del" && run.imageRid != "") { return "请将第 " + (r + 1).ToString() + " 行单元格中的图片移到表格外再转换"; }
+                    }
+                    string line = DocText.ParaText(para).Trim();
+                    if (line == "") { continue; }
+                    if (text != "") { text += "\n"; }
+                    text += line.Replace("\r", "").Replace("\t", " ");
+                    if (text.Length > 4096) { break; }
+                }
+                // 12 磅文字按可用列宽换行。将长行整体移动到下一张，重复表头计入高度。
+                int budget = (60 * BriefingObject.SpanWidth(widths, c, cell.span) + 60) / slideWidth - 1;
+                if (budget < 1) { budget = 1; }
+                List<string> lines = text.Split("\n");
+                int used = 0;
+                for (int k = 0; k < lines.Count; k++) {
+                    int units = 0;
+                    for (int b = 0; b < lines[k].Length; b++) {
+                        int ch = lines[k][b] & 255;
+                        if (ch < 128) { units += 2; } else if (ch >= 192) { units += 3; }
+                    }
+                    used += units == 0 ? 1 : (units + 3 * budget - 1) / (3 * budget);
+                }
+                if (used > 2 && used <= 17) {
+                    int required = 610000 + (used - 2) * 240000;
+                    if (required > row.heightEmu) { row.heightEmu = required; }
+                }
+                if (used > 17 || text.Length > 4096) { return "请缩短表格第 " + (r + 1).ToString() + " 行第 " + (c + 1).ToString() + " 列的文字，或拆分表格"; }
+                bool cont = cell.vMerge == DocVMerge.Continue;
+                if (cont && (anchors[c] == 0 || rows[anchors[c] - 1].cells[c].gridSpan != cell.span || text != "")) { return "请检查纵向合并起点、列跨度和被合并格中的文字"; }
+                for (int h = 0; h < cell.span; h++) {
+                    PptTableCell dst = BriefingObject.SlideCell(h == 0 ? text : "", r < headers, r);
+                    if (h == 0) { dst.gridSpan = cell.span; }
+                    dst.hMerge = h > 0;
+                    dst.vMerge = cont;
+                    if (cont) {
+                        rows[anchors[c] - 1].cells[c + h].rowSpan++;
+                        if (anchors[c] <= headers && r >= headers) { headers = 0; }
+                    } else { anchors[c + h] = h == 0 && cell.vMerge == DocVMerge.Restart ? r + 1 : 0; }
+                    row.cells.Add(dst);
+                }
+            }
+            if (row.cells.Count != cols) { return "表格行列不齐，请先补齐缺失的单元格"; }
+            rows.Add(row);
+        }
+        int start = 0;
+        while (start < n) {
+            PptTable grid = new PptTable();
+            grid.dirty = true;
+            grid.name = "汇报表格";
+            grid.firstRow = headers > 0;
+            for (int c = 0; c < cols; c++) { grid.colWidths.Add(widths[c]); }
+            if (start > 0) {
+                for (int h = 0; h < headers; h++) { grid.rows.Add(rows[h].Clone()); }
+            }
+            int end = start + 7 - grid.rows.Count;
+            if (end > n) { end = n; }
+            // 报表不含合并行。均分剩余记录，防止合计或最后一条明细单独占页。
+            if (balance && end < n) {
+                int first = start == 0 ? headers : start;
+                int capacity = 7 - headers;
+                int parts = (n - first + capacity - 1) / capacity;
+                end = first + (n - first + parts - 1) / parts;
+            }
+            int height = 0;
+            for (int h = 0; h < grid.rows.Count; h++) { height += grid.rows[h].heightEmu; }
+            for (int r = start; r < end; r++) {
+                if (height + rows[r].heightEmu > 4440000) { end = r; break; }
+                height += rows[r].heightEmu;
+            }
+            if (end == start || (start == 0 && end <= headers && n > headers)) {
+                return "表头和第 " + (start == 0 ? headers + 1 : start + 1).ToString() + " 行无法同页，请拆分该行";
+            }
+            // Report rows use keepNext to bind the group opening and the subtotal to details.
+            // If a keep chain is taller than a slide, retain the measured break point.
+            if (balance && end < n) {
+                int limit = start == 0 ? headers : start;
+                int cut = end;
+                int fit = height;
+                while (cut > limit) {
+                    DocTableCell marker = table.rows[cut - 1].cells[0];
+                    if (marker.blocks.Count == 0) { break; }
+                    DocParagraph para = marker.blocks[0] as DocParagraph;
+                    if (para == null || para.paraFormat.keepNext != DocTriState.On) { break; }
+                    cut--;
+                    fit -= rows[cut].heightEmu;
+                }
+                if (cut > limit) { end = cut; height = fit; }
+            }
+            while (end < n && end > start) {
+                bool split = false;
+                for (int c = 0; c < cols; c++) { if (rows[end].cells[c].vMerge) { split = true; } }
+                if (!split) { break; }
+                end--;
+                height -= rows[end].heightEmu;
+            }
+            if (end == start || (start == 0 && end <= headers && n > headers)) { return "纵向合并单元格跨越多页，请拆分合并区域"; }
+            for (int r = start; r < end; r++) { grid.rows.Add(rows[r]); }
+            grid.xfrm = new PptXfrm(780000, 1760000 + (4440000 - height) / 2, slideWidth, height);
+            BriefingObject item = new BriefingObject();
+            item.grid = grid;
+            pages.Add(item);
+            start = end;
+        }
+        return "";
+    }
+}
+
+public class OfficeBriefing {
+    public string subtitle = "";
+    public string title = "";
+    public List<BriefingSection> sections = new List<BriefingSection>();
+    public string preview = "";
+    public string problem = "";
+    private int skipped;
+
+    private static bool Line(string text, int limit) {
+        if (text == null || text.Trim() == "" || text.Length > limit) { return false; }
+        for (int i = 0; i < text.Length; i++) { if ((text[i] & 255) < 32) { return false; } }
+        return true;
+    }
+
+    public static OfficeBriefing Parse(string raw) {
+        JsonValue obj = OfficeAiDraft.Parse(raw);
+        if (obj == null || obj.Count() != 2 || !obj.Has("title") || !obj.Get("title").IsString()) { return null; }
+        JsonValue parts = obj.Get("sections");
+        if (parts == null || !parts.IsArray() || parts.Count() < 1 || parts.Count() > 12) { return null; }
+        OfficeBriefing plan = new OfficeBriefing();
+        plan.title = obj.Str("title", "").Trim();
+        if (!OfficeBriefing.Line(plan.title, 84)) { return null; }
+        for (int i = 0; i < parts.Count(); i++) {
+            JsonValue part = parts.At(i);
+            if (part == null || !part.IsObject() || part.Count() != (part.Has("notes") ? 3 : 2)) { return null; }
+            JsonValue items = part.Get("points");
+            if (items == null || !items.IsArray() || items.Count() < 1 || items.Count() > 4) { return null; }
+            BriefingSection sec = new BriefingSection();
+            sec.heading = part.Str("heading", "").Trim();
+            if (!OfficeBriefing.Line(sec.heading, 72) || !part.Get("heading").IsString()) { return null; }
+            if (part.Has("notes")) {
+                if (!part.Get("notes").IsString()) { return null; }
+                sec.notes = part.Str("notes", "").Trim();
+                if (sec.notes != "" && !OfficeBriefing.Line(sec.notes, 900)) { return null; }
+            }
+            for (int j = 0; j < items.Count(); j++) {
+                JsonValue item = items.At(j);
+                if (item == null || !item.IsString()) { return null; }
+                string text = item.AsString("").Trim();
+                if (!OfficeBriefing.Line(text, 144)) { return null; }
+                sec.points.Add(text);
+            }
+            plan.sections.Add(sec);
+        }
+        plan.Describe();
+        return plan;
+    }
+
+    private void Describe() {
+        StringBuilder sb = new StringBuilder();
+        sb.Append(this.title + "\n");
+        if (this.chartWarnings != "") { sb.Append(this.chartWarnings); }
+        if (this.chartCount > 0) {
+            sb.Append("原生图表 " + this.drawings.Count.ToString() + " 张，可编辑数据表 " + this.chartCount.ToString() + " 张。按本地缓存重建，保留系列数字格式，未刷新外部链接。\n");
+            if (this.drawings.Count < this.chartCount) { sb.Append("部分图表含不支持的值或类型，仅保留数据表。\n"); }
+        }
+        if (this.skippedCharts > 0) { sb.Append("已跳过 " + this.skippedCharts.ToString() + " 张缺少缓存、分类不一致或超出范围的图表。\n"); }
+        if (this.media.Count > 0) { sb.Append("保留嵌入图片原文件，可能包含元数据。请核对后分享。\n"); }
+        if (this.skippedPictures > 0) { sb.Append("已跳过 " + this.skippedPictures.ToString() + " 张裁剪、隐藏、缺失或不支持的图片。\n"); }
+        if (this.skipped > 0) { sb.Append("跳过的其他块或空白页共 " + this.skipped.ToString() + " 项。\n"); }
+        for (int i = 0; i < this.sections.Count; i++) {
+            BriefingSection part = this.sections[i];
+            sb.Append("\n" + (i + 1).ToString() + ". " + part.heading + "\n");
+            int t = 0;
+            for (int j = 0; j <= part.points.Count; j++) {
+                while (t < part.objects.Count && part.objects[t].beforePoint == j) { part.objects[t].Describe(sb); t++; }
+                if (j < part.points.Count) { sb.Append("• " + part.points[j] + "\n"); }
+            }
+            if (part.notes != "") { sb.Append("讲稿　" + part.notes + "\n"); }
+        }
+        this.preview = sb.ToString();
+    }
+
+    private Dictionary<string, int> media = new Dictionary<string, int>();
+    private int skippedPictures;
+    private int chartCount;
+    public List<OfficeChartData> drawings = new List<OfficeChartData>();
+    private int skippedCharts;
+    private string chartWarnings = "";
+    private PptxPackage sourcePackage;
+    private int pictureCount;
+    private int mediaBytes;
+
+    private BriefingObject Picture(string key, byte[] data, int cx, int cy) {
+        if (data == null || data.Length < 8 || cx <= 0 || cy <= 0) { this.skippedPictures++; return null; }
+        string ext = "";
+        if (data.Length >= 33 && data[0] == 137 && data[1] == 80 && data[2] == 78 && data[3] == 71
+            && data[4] == 13 && data[5] == 10 && data[6] == 26 && data[7] == 10) { ext = "png"; }
+        if (data.Length >= 16 && data[0] == 255 && data[1] == 216 && data[2] == 255) { ext = "jpg"; }
+        if (ext == "") { this.skippedPictures++; return null; }
+        this.pictureCount++;
+        if (this.pictureCount > 200) { this.problem = "图片超过 200 张，请拆分源文件"; return null; }
+        if (!this.media.ContainsKey(key)) {
+            if (data.Length > 67108864 - this.mediaBytes) { this.problem = "图片合计超过 64 MiB，请压缩或拆分源文件"; return null; }
+            this.mediaBytes += data.Length;
+            this.media[key] = this.media.Count + 1;
+        }
+        BriefingPicture picture = new BriefingPicture();
+        picture.ext = ext;
+        picture.data = data;
+        picture.number = this.media[key];
+        picture.cx = cx;
+        picture.cy = cy;
+        BriefingObject item = new BriefingObject();
+        item.picture = picture;
+        return item;
+    }
+
+    private BriefingSection active;
+    private string topic = "内容概览";
+    private BriefingPicture pendingCaption;
+
+    private void StartPage() {
+        if (this.sections.Count >= 24) { this.problem = "转换后超过 24 张内容页，请分段整理"; return; }
+        if (this.title == "") { this.title = "文档提纲"; }
+        this.active = new BriefingSection();
+        this.active.heading = this.topic;
+        this.sections.Add(this.active);
+    }
+
+    private void PlaceObject(BriefingObject item) {
+        if (this.active == null || this.active.points.Count > 0) { this.StartPage(); }
+        if (this.problem != "") { return; }
+        this.active.objects.Add(item);
+        this.active = null;
+        this.pendingCaption = item.picture;
+    }
+
+    private void WordText(string text, string styleId, string name) {
+        text = text.Trim();
+        if (text == "") { return; }
+        if (this.pendingCaption != null && (styleId == "Caption" || name == "caption" || name == "题注" || name == "图注")
+            && text.Length <= 120 && !text.Contains("\n") && !text.Contains("\r")) {
+            this.pendingCaption.caption = text;
+            this.pendingCaption = null;
+            return;
+        }
+        this.pendingCaption = null;
+        if (this.title == "" && (styleId == "Title" || name == "title" || name == "标题")) {
+            this.title = text;
+            if (text.Length > 84) { this.problem = "文档标题过长，请缩短到 84 个 UTF-8 字节以内"; }
+            return;
+        }
+        if (styleId.StartsWith("Heading") || name.StartsWith("heading ") || name.StartsWith("标题 ")) {
+            if (text.Length > 72) { this.problem = "章节标题过长，请缩短到 72 个 UTF-8 字节以内"; return; }
+            this.topic = text;
+            this.StartPage();
+            return;
+        }
+        if (text.Length > 14400) { this.problem = "单段文字过长，请先拆分段落"; return; }
+        List<string> lines = text.Replace("\r", "").Replace("\t", " ").Split("\n");
+        for (int k = 0; k < lines.Count; k++) {
+            string line = lines[k].Trim();
+            while (line != "") {
+                if (this.active == null || this.active.points.Count >= 4) { this.StartPage(); }
+                if (this.problem != "") { return; }
+                int n = line.Length;
+                if (n > 120) {
+                    n = 120;
+                    while ((line[n] & 192) == 128) { n--; }
+                    for (int j = n - 1; j >= 60; j--) {
+                        if (line[j] == 32 || line[j] == 44 || line[j] == 46) { n = j + 1; break; }
+                    }
+                }
+                this.active.points.Add(line.Substring(0, n));
+                line = line.Substring(n, line.Length - n);
+            }
+        }
+    }
+
+    // Office 常写空的 a:srcRect。只有四边都为零时才能直接使用原图。
+    private static bool OmittedDrawing(XmlNode node, int depth) {
+        if (node == null || depth > 32) { return true; }
+        string kind = node.LocalName();
+        if (kind == "srcRect" && (node.AttrOr("l", "0") != "0" || node.AttrOr("t", "0") != "0"
+            || node.AttrOr("r", "0") != "0" || node.AttrOr("b", "0") != "0")) { return true; }
+        string hidden = node.AttrOr("hidden", "0").Trim().ToLower();
+        if (hidden != "0" && hidden != "false" && hidden != "off") { return true; }
+        List<XmlNode> children = node.ElementChildren();
+        for (int i = 0; i < children.Count; i++) {
+            if (OfficeBriefing.OmittedDrawing(children[i], depth + 1)) { return true; }
+        }
+        return false;
+    }
+
+    private static bool SkipDrawing(string raw) {
+        if (raw == null || (!raw.Contains("srcRect") && !raw.Contains("hidden"))) { return false; }
+        try {
+            XmlDocument parsed = XmlDocument.Parse("<root>" + raw + "</root>");
+            return OfficeBriefing.OmittedDrawing(parsed.RootElement(), 0);
+        } catch (Exception ex) { return true; }
+    }
+
+    // 按 run 顺序在图片处切开文字，浮动图片取锚点位置。跳过裁剪图以免恢复不可见区域。
+    private void WordParagraph(DocDocument doc, DocParagraph para) {
+        string styleId = para.paraFormat.styleId;
+        DocStyle style = doc.styles.GetById(styleId);
+        string name = style == null ? "" : style.name.ToLower();
+        StringBuilder text = new StringBuilder();
+        for (int i = 0; i < para.runs.Count; i++) {
+            DocRun run = para.runs[i];
+            if (run.revType == "del") { continue; }
+            if (run.brType != DocBreakKind.None && text.Length > 0) { text.Append("\n"); }
+            text.Append(run.text);
+            if (run.imageRid == "") { continue; }
+            if (OfficeChartData.IsPreview(run)) {
+                OfficeChartData data = this.InlineChart(run);
+                if (data != null) {
+                    this.WordText(text.ToString(), styleId, name);
+                    BriefingObject chartPage = new BriefingObject();
+                    chartPage.chart = data.chart;
+                    chartPage.chart.xfrm = new PptXfrm(780000, 1740000, 10640000, 4370000);
+                    this.PlaceObject(chartPage);
+                    if (this.problem != "") { return; }
+                    text = new StringBuilder();
+                    styleId = "";
+                    name = "";
+                    continue;
+                }
+                this.chartWarnings += "无法无损重建的图表以可见预览图保留。\n";
+            }
+            DocImageAsset asset = doc.FindImageByRid(run.imageRid);
+            if (asset == null || OfficeBriefing.SkipDrawing(run.rawXml)) {
+                this.skippedPictures++;
+                this.pendingCaption = null;
+                continue;
+            }
+            int cx = run.imgCxEmu > 0 ? run.imgCxEmu : asset.cxEmu;
+            int cy = run.imgCyEmu > 0 ? run.imgCyEmu : asset.cyEmu;
+            BriefingObject item = this.Picture(run.imageRid, asset.data, cx, cy);
+            if (this.problem != "") { return; }
+            if (item == null) { this.pendingCaption = null; continue; }
+            this.WordText(text.ToString(), styleId, name);
+            if (this.problem != "") { return; }
+            this.PlaceObject(item);
+            if (this.problem != "") { return; }
+            text = new StringBuilder();
+            styleId = "";
+            name = "";
+        }
+        this.WordText(text.ToString(), styleId, name);
+    }
+
+    // 复用分页后的可见单元格，跳过重复表头，不重新读取修订或隐藏对象。
+    private string AppendChart(List<BriefingObject> pages, int rows, int headers, int kind) {
+        PptTable first = pages[0].grid;
+        int cols = first.ColCount();
+        if (headers > 1 || cols < 2 || cols > 7 || rows < 3 || rows > 13) { return "需要一行表头、2～12 行数据和 1～6 个系列"; }
+        if (kind == PptChartKind.Pie && cols != 2) { return "饼图只接受一个数据系列"; }
+        PptChart chart = new PptChart();
+        chart.chartKind = kind;
+        chart.name = "BriefingChart";
+        chart.xfrm = new PptXfrm(780000, 1740000, 10640000, 4370000);
+        bool positive = false;
+        int[] units = new int[cols];
+        for (int i = 0; i < pages.Count; i++) {
+            PptTable grid = pages[i].grid;
+            for (int r = i == 0 ? 0 : headers; r < grid.RowCount(); r++) {
+                for (int c = 0; c < cols; c++) {
+                    PptTableCell cell = grid.CellAt(r, c);
+                    if (cell == null || cell.hMerge || cell.vMerge || cell.gridSpan != 1 || cell.rowSpan != 1) { return "存在合并单元格"; }
+                    string text = cell.PlainText().Trim();
+                    if (text.Contains("\n")) { return "存在多行单元格"; }
+                    if (i == 0 && r == 0) {
+                        if (c == 0) { chart.title = text == "" ? "分类对比" : text; }
+                        else if (text == "") { return "缺少系列名称"; }
+                        else { chart.AddSeries(text, new List<double>()); }
+                    } else if (c == 0) {
+                        if (text == "") { return "缺少分类名称"; }
+                        chart.categories.Add(text);
+                    } else {
+                        double v = 0.0;
+                        bool percent = text.EndsWith("%") || text.EndsWith("％");
+                        int unit = percent ? 2 : 1;
+                        if (units[c] != 0 && units[c] != unit) { return "同一列混用了百分数和普通数值"; }
+                        units[c] = unit;
+                        if (percent) { text = text.Substring(0, text.Length - (text.EndsWith("%") ? 1 : 3)).Trim(); }
+                        if (!NumText.TryParse(text, out v)) { return "数据列含空白或非数值"; }
+                        if (percent) {
+                            v /= 100.0;
+                            chart.series[c - 1].numberFormat = "0.00%";
+                            chart.series[c - 1].labelFormat = "0.00%";
+                        }
+                        if (v < 0.0 && kind == PptChartKind.Pie) { return "饼图不能包含负值"; }
+                        if (v > 0.0) { positive = true; }
+                        chart.series[c - 1].values.Add(v);
+                    }
+                }
+            }
+        }
+        if (!positive && kind == PptChartKind.Pie) { return "饼图需要正值"; }
+        chart.SyncLegacyFromSeries();
+        BriefingObject item = new BriefingObject();
+        item.chart = chart;
+        this.PlaceObject(item);
+        return "";
+    }
+
+    public static OfficeBriefing FromWord(DocDocument doc) { return OfficeBriefing.WordCharts(doc, -1); }
+
+    private DocxPackage wordSource;
+    private List<DocChartEdit> wordEdits;
+
+    // Only reconstruct verified embedded workbooks. Empty points cannot be serialized as zero.
+    private OfficeChartData InlineChart(DocRun run) {
+        if (SkipDrawing(run.rawXml)) { return null; }
+        string rid = OfficeChartData.PreviewRelation(run);
+        try {
+            DocChartEdit entry = this.wordEdits == null ? null : DocChartEdit.Find(this.wordEdits, rid);
+            if (entry == null) { entry = DocChartEdit.Open(this.wordSource, rid); }
+            if (entry == null || entry.unit == null) { return null; }
+            OfficeChartData data = OfficeChartData.ReadWord(entry.unit.PartBytes(DocChartEdit.UnitChart));
+            if (data == null) { return null; }
+            for (int c = 0; c < data.columns.Count; c++) {
+                if (data.columns[c].Count != data.chart.categories.Count) { return null; }
+                for (int r = 0; r < data.columns[c].Count; r++) { if (data.columns[c][r] == "") { return null; } }
+            }
+            return data;
+        } catch (Exception ex) { return null; }
+    }
+
+    public static OfficeBriefing WordCharts(DocDocument doc, int kind) {
+        return WordPackage(doc, kind, null, null);
+    }
+
+    public static OfficeBriefing WordPackage(DocDocument doc, int kind, DocxPackage pkg, List<DocChartEdit> edits) {
+        OfficeBriefing plan = new OfficeBriefing();
+        plan.wordSource = pkg;
+        plan.wordEdits = edits;
+        for (int i = 0; i < doc.blocks.Count; i++) {
+            if (doc.blocks[i] is DocTable) {
+                List<BriefingObject> pages = new List<BriefingObject>();
+                DocTable table = (DocTable)doc.blocks[i];
+                plan.problem = BriefingObject.Pages(table, pages, false);
+                for (int n = 0; n < pages.Count && plan.problem == ""; n++) { plan.PlaceObject(pages[n]); }
+                if (plan.problem == "" && kind >= PptChartKind.Bar && kind <= PptChartKind.Pie) {
+                    int headers = 0;
+                    while (headers < table.rows.Count && table.rows[headers].isHeader) { headers++; }
+                    string reason = plan.AppendChart(pages, table.rows.Count, headers, kind);
+                    if (reason != "") { plan.chartWarnings += "“" + plan.topic + "”保留原表，未附图：" + reason + "。\n"; }
+                }
+            } else if (doc.blocks[i] is DocParagraph) { plan.WordParagraph(doc, (DocParagraph)doc.blocks[i]); }
+            else { plan.skipped++; plan.pendingCaption = null; }
+            if (plan.problem != "") { return plan; }
+        }
+        if (plan.sections.Count == 0) { plan.problem = plan.skippedPictures > 0 ? "没有可用的正文或图片，请使用未裁剪的内嵌 PNG 或 JPEG" : "没有可转换的正文，请先添加标题和正文段落"; return plan; }
+        plan.Describe();
+        return plan;
+    }
+
+    private int textBytes;
+    private int cells;
+    private int shapeCount;
+    private bool withNotes;
+
+    private bool CountText(string text) {
+        if (text.Length > 60000 - this.textBytes) { this.problem = "讲义文字超过 60000 个 UTF-8 字节，请先拆分演示文稿"; return false; }
+        this.textBytes += text.Length;
+        return true;
+    }
+
+    // 读取器会把嵌套组合展开到同一层。根据原始组树补回祖先的隐藏状态。
+    private bool HiddenIds(XmlNode node, bool inherited, Dictionary<string, bool> hidden, int depth) {
+        if (depth > 32 || node == null) { return true; }
+        string kind = node.LocalName();
+        string tag = "nvSpPr";
+        if (kind == "grpSp") { tag = "nvGrpSpPr"; }
+        else if (kind == "graphicFrame") { tag = "nvGraphicFramePr"; }
+        else if (kind == "pic") { tag = "nvPicPr"; }
+        else if (kind == "cxnSp") { tag = "nvCxnSpPr"; }
+        XmlNode nv = node.Element(tag);
+        if (nv != null) {
+            XmlNode prop = nv.Element("cNvPr");
+            if (prop != null) {
+                string flag = prop.AttrOr("hidden", "").Trim().ToLower();
+                if (flag == "1" || flag == "true" || flag == "on") { inherited = true; }
+                if (inherited) {
+                    int id = 0;
+                    if (!int.TryParse(prop.AttrOr("id", ""), out id)) { return true; }
+                    hidden[id.ToString()] = true;
+                }
+            }
+        }
+        if (kind == "grpSp") {
+            List<XmlNode> items = node.ElementChildren();
+            for (int i = 0; i < items.Count; i++) {
+                string child = items[i].LocalName();
+                if (child == "nvGrpSpPr" || child == "grpSpPr") { continue; }
+                if (this.HiddenIds(items[i], inherited, hidden, depth + 1)) { return true; }
+            }
+        }
+        return depth == 0 && inherited;
+    }
+
+    private bool HideShape(PptShape shape, Dictionary<string, bool> hidden) {
+        if (hidden.ContainsKey(shape.id.ToString())) { return true; }
+        string xml = "";
+        if (shape is PptRawShape) { xml = ((PptRawShape)shape).xml; }
+        if (shape is PptChart) { xml = ((PptChart)shape).rawFrameXml; }
+        if (shape is PptTable) { xml = ((PptTable)shape).rawFrameXml; }
+        try {
+            if (shape.cNvPrAttrs.Contains("hidden")) {
+                XmlDocument attrDoc = XmlDocument.Parse("<sp><nvSpPr><cNvPr id='0' " + shape.cNvPrAttrs + "/></nvSpPr></sp>");
+                if (this.HiddenIds(attrDoc.RootElement(), false, new Dictionary<string, bool>(), 0)) { return true; }
+            }
+            if (xml.Contains("hidden")) {
+                XmlDocument parsed = XmlDocument.Parse(xml);
+                if (this.HiddenIds(parsed.RootElement(), false, hidden, 0)) { return true; }
+            }
+        } catch (Exception ex) { return true; }
+        return false;
+    }
+
+    private void ReadGrid(PptTable table, BriefingSection sec) {
+        int cols = table.ColCount();
+        if (cols < 1 || cols > 12 || table.RowCount() < 1 || table.RowCount() > 200 || table.RowCount() * cols > 3000 - this.cells) {
+            this.problem = "请将表格拆分到每表 1～12 列、1～200 行，讲义合计不超过 3000 格"; return;
+        }
+        this.cells += table.RowCount() * cols;
+        int[] until = new int[cols];
+        int[] spans = new int[cols];
+        string error = "表格合并关系不完整，请检查原幻灯片";
+        for (int r = 0; r < table.RowCount(); r++) {
+            if (table.rows[r].cells.Count != cols) { this.problem = error; return; }
+            int next = 0;
+            for (int c = 0; c < cols; c++) {
+                PptTableCell cell = table.CellAt(r, c);
+                if (cell == null || cell.hMerge != (c < next) || (!cell.hMerge && cell.vMerge != (r < until[c])) || (cell.hMerge && cell.vMerge != table.rows[r].cells[c - 1].vMerge)) { this.problem = error; return; }
+                string text = cell.PlainText();
+                if ((cell.hMerge || cell.vMerge) && text.Trim() != "") { this.problem = "合并占位格中含有文字，请先取消合并"; return; }
+                if (!this.CountText(text)) { return; }
+                if (cell.hMerge) { continue; }
+                if (cell.gridSpan < 1 || cell.gridSpan > cols - c || cell.rowSpan < 1 || cell.rowSpan > table.RowCount() - r) { this.problem = error; return; }
+                next = c + cell.gridSpan;
+                if (cell.vMerge) {
+                    if (spans[c] != cell.gridSpan) { this.problem = error; return; }
+                } else {
+                    spans[c] = cell.gridSpan;
+                    for (int k = c; k < next; k++) {
+                        if (until[k] > r) { this.problem = error; return; }
+                        until[k] = r + cell.rowSpan;
+                    }
+                }
+            }
+        }
+        BriefingObject item = new BriefingObject();
+        item.beforePoint = sec.points.Count;
+        item.grid = table;
+        sec.objects.Add(item);
+    }
+
+    private bool ReadChart(PptChart chart, BriefingSection sec) {
+        List<PptChartSeries> series = chart.EffectiveSeries();
+        if (series.Count == 0 || series.Count > 11) { return false; }
+        List<string> cats = new List<string>();
+        List<List<string>> values = new List<List<string>>();
+        if (!chart.dirty && this.sourcePackage != null && chart.chartPartPath != "") {
+            try {
+                if (!OfficeChartData.ReadCache(this.sourcePackage.PartBytes(chart.chartPartPath), cats, values) || values.Count != series.Count) { return false; }
+            } catch (Exception ex) { return false; }
+        } else {
+            if (chart.categories != null) { cats = chart.categories; }
+            for (int i = 0; i < series.Count; i++) {
+                List<string> points = new List<string>();
+                if (series[i].values == null || series[i].values.Count > 199) { return false; }
+                for (int j = 0; j < series[i].values.Count; j++) {
+                    string text = "";
+                    if (!NumText.TryEncode(series[i].values[j], out text)) { return false; }
+                    points.Add(text);
+                }
+                values.Add(points);
+            }
+        }
+        int n = 0;
+        for (int j = 0; j < values.Count; j++) { if (values[j].Count > n) { n = values[j].Count; } }
+        if (n == 0 || n > 199 || cats.Count > 199) { return false; }
+        if (cats.Count > n) { n = cats.Count; }
+        PptTable grid = new PptTable();
+        grid.firstRow = true;
+        for (int c = 0; c <= series.Count; c++) { grid.colWidths.Add(1); }
+        for (int r = 0; r <= n; r++) {
+            PptTableRow row = new PptTableRow();
+            string label = chart.chartKind == PptChartKind.Scatter ? "X" : "分类";
+            if (r > 0) { label = r <= cats.Count ? cats[r - 1] : r.ToString(); }
+            row.cells.Add(BriefingObject.SlideCell(label, r == 0, r));
+            for (int c = 0; c < series.Count; c++) {
+                string text = series[c].name;
+                if (r > 0) {
+                    text = r <= values[c].Count ? values[c][r - 1] : "";
+                    double number = 0.0;
+                    if (series[c].numberFormat != "General" && NumText.TryParse(text, out number)) {
+                        text = FormatCode.Format(number, series[c].numberFormat);
+                    }
+                }
+                row.cells.Add(BriefingObject.SlideCell(text, r == 0, r));
+            }
+            grid.rows.Add(row);
+        }
+        string title = chart.title + "（" + PptChartKind.Label(chart.chartKind) + "数据）";
+        if (!this.CountText(title)) { return true; }
+        this.ReadGrid(grid, sec);
+        if (this.problem == "") {
+            BriefingObject item = sec.objects[sec.objects.Count - 1];
+            item.chartLabel = title;
+            this.chartCount++;
+            List<string> names = new List<string>();
+            for (int i = 0; i < series.Count; i++) { names.Add(series[i].name); }
+            OfficeChartData drawing = OfficeChartData.Create(chart.chartKind, chart.title, names, cats, values);
+            if (drawing != null && this.drawings.Count < 100) {
+                drawing.CopySeriesStyle(series);
+                this.drawings.Add(drawing);
+                item.drawingNumber = this.drawings.Count;
+            }
+        }
+        return true;
+    }
+
+    private void ReadShape(Presentation pres, PptShape shape, BriefingSection sec, Dictionary<string, bool> hidden, int depth) {
+        if (shape == null || this.problem != "") { return; }
+        this.shapeCount++;
+        if (depth > 32 || this.shapeCount > 10000) { this.problem = "组合层次或对象数量过多，请拆分演示文稿"; return; }
+        if (this.HideShape(shape, hidden)) { return; }
+        if (shape.ph != null && (shape.ph.type == "sldNum" || shape.ph.type == "ftr" || shape.ph.type == "dt")) { return; }
+        if (shape.name == "BriefingIndex" || shape.name == "BriefingCounter") { return; }
+        if (shape is PptChart) {
+            if (!this.ReadChart((PptChart)shape, sec)) { this.skippedCharts++; }
+            return;
+        }
+        if (shape is PptPicture) {
+            PptPicture pic = (PptPicture)shape;
+            PptImage image = pres.FindImage(pic.imagePath);
+            if (image == null || pic.imagePath == "" || pic.xfrm == null || pic.HasCrop() || pic.blipAttrs.Contains("link")) {
+                this.skippedPictures++; return;
+            }
+            BriefingObject item = this.Picture(pic.imagePath, image.data, pic.xfrm.cx, pic.xfrm.cy);
+            if (item != null) { item.beforePoint = sec.points.Count; sec.objects.Add(item); }
+            return;
+        }
+        if (shape is PptTable) { this.ReadGrid((PptTable)shape, sec); return; }
+        if (shape.txBody != null) {
+            bool heading = shape.name == "BriefingTitle" || (shape.ph != null && (shape.ph.type == "title" || shape.ph.type == "ctrTitle"));
+            for (int k = 0; k < shape.txBody.paras.Count; k++) {
+                string text = shape.txBody.paras[k].PlainText().Trim();
+                if (text == "") { continue; }
+                if (!this.CountText(text)) { return; }
+                if (shape.name == "BriefingCaption" && sec.objects.Count > 0) {
+                    BriefingObject last = sec.objects[sec.objects.Count - 1];
+                    if (last.beforePoint == sec.points.Count && last.picture != null && last.picture.caption == "") {
+                        last.picture.caption = text;
+                        continue;
+                    }
+                }
+                if (heading && sec.heading == "") { sec.heading = text; }
+                else if (sec.points.Count >= 100) { this.problem = "单页要点超过 100 条，请拆分演示文稿"; return; }
+                else { sec.points.Add(text); }
+            }
+        }
+        for (int j = 0; j < shape.groupChildren.Count && this.problem == ""; j++) {
+            this.ReadShape(pres, shape.groupChildren[j], sec, hidden, depth + 1);
+        }
+    }
+
+    public static OfficeBriefing FromSlides(Presentation pres) { return OfficeBriefing.Handout(pres, false); }
+
+    public static OfficeBriefing Handout(Presentation pres, bool includeNotes) { return OfficeBriefing.SlideHandout(pres, includeNotes, null); }
+
+    public static OfficeBriefing SlideHandout(Presentation pres, bool includeNotes, PptxPackage package) {
+        OfficeBriefing plan = new OfficeBriefing();
+        plan.sourcePackage = package;
+        plan.title = includeNotes ? "演示讲义（含讲稿）" : "演示讲义";
+        plan.withNotes = includeNotes;
+        if (pres.slides.Count > 100) { plan.problem = "超过 100 页，请先拆分演示文稿"; return plan; }
+        for (int i = 0; i < pres.slides.Count; i++) {
+            Slide slide = pres.slides[i];
+            BriefingSection sec = new BriefingSection();
+            for (int j = 0; j < slide.shapes.Count; j++) {
+                plan.ReadShape(pres, slide.shapes[j], sec, new Dictionary<string, bool>(), 0);
+                if (plan.problem != "") { plan.problem = "第 " + (i + 1).ToString() + " 页：" + plan.problem; return plan; }
+            }
+            if (includeNotes && slide.notesText != null) {
+                sec.notes = slide.notesText.Replace("\r\n", "\n").Replace("\r", "\n").Trim();
+                if (!plan.CountText(sec.notes)) { return plan; }
+            }
+            if (sec.heading == "" && sec.points.Count == 0 && sec.objects.Count == 0 && sec.notes == "") { plan.skipped++; continue; }
+            if (sec.heading == "" && sec.objects.Count == 0 && sec.points.Count > 0 && sec.points[0].Length <= 120) {
+                sec.heading = sec.points[0]; sec.points.RemoveAt(0);
+            }
+            sec.heading = "第 " + (i + 1).ToString() + " 页　" + sec.heading;
+            plan.sections.Add(sec);
+        }
+        plan.sourcePackage = null;
+        if (plan.sections.Count == 0 && plan.skippedCharts > 0) { plan.problem = "没有可用的图表数据，请检查图表缓存、分类和系列数量"; return plan; }
+        if (plan.sections.Count == 0) { plan.problem = plan.skippedPictures > 0 ? "没有可用的幻灯片内容，请使用未裁剪的内嵌 PNG 或 JPEG" : "没有可提取的幻灯片文字、表格或内嵌图片"; return plan; }
+        plan.Describe();
+        return plan;
+    }
+
+    public DocDocument Document() { return this.BuildDocument(false); }
+
+    public DocDocument WordDocument(out DocxPackage package) {
+        package = PresChartExport.WordPackage(this.drawings);
+        if (this.drawings.Count > 0 && package == null) { return null; }
+        return this.BuildDocument(true);
+    }
+
+    private DocDocument BuildDocument(bool includeDrawings) {
+        DocDocument doc = new DocDocument();
+        doc.numbering.Add(new DocNumberingDef(1, "bullet", "•"));
+        doc.numberingModified = true;
+        doc.footerText = "第 {PAGE} / {NUMPAGES} 页";
+        doc.headerFooterModified = true;
+        string[] ids = new string[] { "Normal", "Title", "Heading1" };
+        for (int i = 0; i < ids.Length; i++) {
+            DocStyle style = new DocStyle(DocStyleKind.Paragraph, ids[i]);
+            style.name = i == 2 ? "heading 1" : ids[i];
+            style.isDefault = i == 0;
+            if (i > 0) { style.basedOn = "Normal"; style.runFormat.SetBold(true); style.paraFormat.keepNext = DocTriState.On; style.paraFormat.before = 220; }
+            style.paraFormat.after = 120;
+            style.paraFormat.line = 312;
+            style.paraFormat.lineRule = "auto";
+            style.runFormat.SetFont("Calibri").SetEastAsia("微软雅黑").SetSizeHalf(i == 0 ? 22 : (i == 1 ? 44 : 30));
+            style.runFormat.SetColor(Argb.Parse(i == 2 ? "10685F" : "152B3C"));
+            doc.styles.Add(style);
+        }
+        if (this.media.Count > 0) {
+            DocStyle caption = new DocStyle(DocStyleKind.Paragraph, "Caption");
+            caption.name = "Caption";
+            caption.basedOn = "Normal";
+            caption.runFormat.SetColor(Argb.Parse("527278")).SetSizeHalf(20);
+            doc.styles.Add(caption);
+        }
+        doc.AddText(this.title).paraFormat.styleId = "Title";
+        for (int i = 0; i < this.sections.Count; i++) {
+            BriefingSection sec = this.sections[i];
+            bool afterTable = doc.blocks.Count > 0 && doc.blocks[doc.blocks.Count - 1] is DocTable;
+            DocParagraph heading = doc.AddText(sec.heading);
+            heading.paraFormat.styleId = "Heading1";
+            // PDF 引擎计算 keepNext 时只计文字。前面已有长表时，图表节从下一页开始，避免孤立标题。
+            if (includeDrawings && afterTable && sec.objects.Count > 0 && sec.objects[0].drawingNumber > 0 && sec.objects[0].beforePoint == 0) {
+                DocTable previous = (DocTable)doc.blocks[doc.blocks.Count - 2];
+                if (previous.rows.Count >= 6) { heading.paraFormat.pageBreakBefore = DocTriState.On; }
+            }
+            int t = 0;
+            for (int j = 0; j <= sec.points.Count; j++) {
+                while (t < sec.objects.Count && sec.objects[t].beforePoint == j) { sec.objects[t].WriteWord(doc, includeDrawings); t++; }
+                if (j == sec.points.Count) { break; }
+                DocParagraph para = doc.AddText(sec.points[j]);
+                para.paraFormat.styleId = "Normal";
+                para.paraFormat.numId = 1;
+                para.paraFormat.ilvl = 0;
+                para.paraFormat.keepLines = DocTriState.On;
+            }
+            if (sec.notes != "") {
+                if (this.withNotes) {
+                    DocParagraph label = doc.AddText("演讲者备注");
+                    label.runs[0].runFormat.SetBold(true).SetColor(Argb.Parse("10685F"));
+                    label.paraFormat.keepNext = DocTriState.On;
+                }
+                List<string> lines = sec.notes.Split("\n");
+                for (int k = 0; k < lines.Count; k++) {
+                    DocParagraph note = doc.AddText(lines[k]);
+                    note.paraFormat.styleId = "Normal";
+                    note.paraFormat.widowControl = DocTriState.On;
+                }
+            }
+        }
+        return doc;
+    }
+
+    private static void Block(Slide page, int x, int y, int w, int h, string color) {
+        PptShape block = page.AddShape("rect", x, y, w, h);
+        block.resolvedFillColor = Argb.Parse(color);
+        block.fillArgb = block.resolvedFillColor.value;
+        block.spPrExtra = "<a:solidFill><a:srgbClr val=\"" + color + "\"/></a:solidFill><a:ln><a:noFill/></a:ln>";
+    }
+
+    private static void Text(Slide page, string role, int x, int y, int w, int h, int pt, string color, bool bold, string text) {
+        PptShape box = page.AddTextBox(x, y, w, h, text);
+        box.name = role;
+        box.spPrExtra = "<a:noFill/><a:ln><a:noFill/></a:ln>";
+        box.txBody.anchor = "ctr";
+        box.txBody.bodyPrXml = "<a:normAutofit/>";
+        box.txBody.bodyPrAttrs = " wrap=\"square\" lIns=\"0\" rIns=\"0\" tIns=\"0\" bIns=\"0\"";
+        PptRun run = box.txBody.paras[0].runs[0];
+        run.runFormat.SetSz(pt * 100).SetColor(Argb.Parse(color)).SetBold(bold);
+        run.runFormat.SetFont("Calibri").SetEastAsia("微软雅黑");
+    }
+
+    public Presentation Deck() {
+        Presentation pres = new Presentation();
+        pres.themeColors["accent1"] = Argb.Parse("0D766E").value;
+        Slide cover = pres.AddSlide();
+        cover.name = this.title;
+        OfficeBriefing.Block(cover, 0, 0, pres.slideW, pres.slideH, "102E3A");
+        OfficeBriefing.Block(cover, 820000, 1550000, 1150000, 90000, "51D9BA");
+        OfficeBriefing.Text(cover, "BriefingTitle", 820000, 1900000, 10500000, 2450000, this.title.Length > 54 ? 32 : 40, "FFFFFF", true, this.title);
+        OfficeBriefing.Text(cover, "BriefingCounter", 820000, 5030000, 8200000, 520000, 17, "99E7D6", false, this.subtitle == "" ? this.sections.Count.ToString() + " 张内容页" : this.subtitle);
+        for (int i = 0; i < this.sections.Count; i++) {
+            BriefingSection part = this.sections[i];
+            Slide page = pres.AddSlide();
+            page.name = part.heading;
+            page.notesText = part.notes;
+            page.notesDirty = part.notes != "";
+            OfficeBriefing.Block(page, 0, 0, pres.slideW, pres.slideH, "F7FAFA");
+            OfficeBriefing.Block(page, 0, 0, 135000, pres.slideH, "0D766E");
+            OfficeBriefing.Text(page, "BriefingTitle", 780000, 260000, 10640000, 1220000, part.heading.Length > 45 ? 23 : 28, "102E3A", true, part.heading);
+            OfficeBriefing.Block(page, 780000, 1550000, 10640000, 20000, "C6DBD9");
+            if (part.objects.Count > 0) {
+                BriefingObject item = part.objects[0];
+                if (item.picture != null) {
+                    item.picture.WriteSlide(pres, page);
+                    if (item.picture.caption != "") {
+                        OfficeBriefing.Text(page, "BriefingCaption", 780000, 5460000, 10640000, 630000, 14, "385B63", false, item.picture.caption);
+                    }
+                } else if (item.chart != null) { page.shapes.Add(item.chart); }
+                else { page.shapes.Add(item.grid); }
+            }
+            int count = part.points.Count;
+            int row = count < 3 ? 1450000 : 1110000;
+            int y = 1760000 + (4440000 - row * count) / 2;
+            for (int j = 0; j < count; j++) {
+                string line = part.points[j];
+                int size = line.Length > 105 ? 14 : (line.Length > 66 ? 17 : 20);
+                OfficeBriefing.Text(page, "BriefingIndex", 780000, y, 850000, row, 17, "0D766E", true, "0" + (j + 1).ToString());
+                OfficeBriefing.Text(page, "BriefingPoint", 1770000, y, 9640000, row, size, "213D49", false, line);
+                y += row;
+            }
+            OfficeBriefing.Text(page, "BriefingCounter", 10100000, 6230000, 1450000, 360000, 12, "527278", false, (i + 1).ToString() + " / " + this.sections.Count.ToString());
+        }
+        return pres;
+    }
+}

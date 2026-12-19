@@ -1,0 +1,641 @@
+"""Check inline placement against an independent line model and optionally Microsoft Word."""
+from io import BytesIO
+from pathlib import Path
+import re
+import runpy
+from zipfile import ZipFile
+
+import pymupdf
+from PIL import Image, ImageChops, ImageDraw
+
+TESTS = Path(__file__).resolve().parent
+# Height in points, line multiplier in 240ths, paragraph alignment, expected left edge.
+ROWS = [(36, 240, 'left', 60), (72, 312, 'center', 180), (144, 360, 'right', 300),
+        (36, 480, 'center', 180), (36, 312, 'right', 300), (180, 312, 'center', 180),
+        (72, 240, 'left', 60)]
+MIXED = [(align, order) for align in ('left', 'center', 'right') for order in ('it', 'ti', 'iti', 'tit')]
+
+
+def mixed_fixture(source, path):
+    with ZipFile(source) as src, ZipFile(path, 'w') as dest:
+        for part in src.namelist():
+            data = src.read(part)
+            if part == 'word/document.xml':
+                xml = data.decode()
+                image = re.search('<w:r><w:drawing>.*?</w:drawing></w:r>', xml).group()
+                body = [xml.partition('<w:body>')[0], '<w:body>']
+                idx = 0
+                for align, order in MIXED:
+                    body.append('<w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="240" '
+                                f'w:lineRule="auto"/><w:jc w:val="{align}"/></w:pPr>')
+                    for kind in order:
+                        if kind == 'i':
+                            idx += 1
+                            body.append(image.replace('wp:docPr id="1"', f'wp:docPr id="{idx}"'))
+                        else:
+                            body.append('<w:r><w:t>Test</w:t></w:r>')
+                    body.append('</w:p>')
+                body.extend(['<w:sectPr>', xml.partition('<w:sectPr>')[2]])
+                data = ''.join(body).encode()
+            dest.writestr(part, data)
+
+
+def wrap_fixture(source, path, variant='wrap'):
+    # A 148 pt column fits one picture plus one word. The last word is split across two runs.
+    orders = [('left', 'ititit'), ('center', 'tititi'), ('right', 'ititit'),
+              ('left', 'iiit'), ('center', 'tii'), ('left', 'itTTtt')]
+    if variant == 'cjk':
+        orders = orders[:3]
+    if variant == 'long':
+        orders = orders[:1]
+    with ZipFile(source) as src, ZipFile(path, 'w') as dest:
+        for part in src.namelist():
+            data = src.read(part)
+            if part == 'word/document.xml':
+                xml = data.decode()
+                image = re.search('<w:r><w:drawing>.*?</w:drawing></w:r>', xml).group()
+                body = [xml.partition('<w:body>')[0], '<w:body>']
+                idx = 0
+                for align, order in orders:
+                    body.append('<w:p><w:pPr><w:widowControl w:val="0"/><w:spacing w:before="0" w:after="0" '
+                                f'w:line="240" w:lineRule="auto"/><w:jc w:val="{align}"/></w:pPr>')
+                    for kind in order:
+                        if kind == 'i':
+                            idx += 1
+                            body.append(image.replace('wp:docPr id="1"', f'wp:docPr id="{idx}"'))
+                        elif kind == 't':
+                            word = '图文' if variant == 'cjk' else 'Test'
+                            if variant == 'long' and idx == 1:
+                                word *= 12
+                            body.append(f'<w:r><w:t>{word}</w:t></w:r>')
+                        else:
+                            body.append('<w:r><w:t xml:space="preserve"> Test Test Test </w:t></w:r>')
+                    body.append('</w:p>')
+                body.append('<w:sectPr><w:pgSz w:w="5360" w:h="6600"/><w:pgMar w:top="1200" w:left="1200" '
+                            'w:right="1200" w:bottom="1200"/></w:sectPr></w:body></w:document>')
+                data = ''.join(body).encode()
+            dest.writestr(part, data)
+
+
+def styled_fixture(source, path):
+    # The same 48-letter word crosses two formatting boundaries. Only the third
+    # paragraph changes size, so its second line must also use the larger descent.
+    formats = [('', '<w:color w:val="004EC0"/>', ''), ('', '<w:b/>', '<w:i/>'),
+               ('', '<w:sz w:val="32"/>', '')]
+    with ZipFile(source) as src, ZipFile(path, 'w') as dest:
+        for part in src.namelist():
+            data = src.read(part)
+            if part == 'word/document.xml':
+                xml = data.decode()
+                para = xml.partition('<w:body>')[2].partition('<w:sectPr>')[0]
+                word = '<w:r><w:t>' + 'Test' * 12 + '</w:t></w:r>'
+                assert para.count(word) == 1 and para.count('<wp:docPr ') == 3
+                body = []
+                for i, styles in enumerate(formats):
+                    runs = ''.join(f'<w:r><w:rPr>{style}</w:rPr><w:t>{"Test"*n}</w:t></w:r>'
+                                   for style, n in zip(styles, (3, 4, 5), strict=True))
+                    row = para.replace(word, runs)
+                    for num in (1, 2, 3):
+                        row = row.replace(f'wp:docPr id="{num}"', f'wp:docPr id="{num+3*i}"')
+                    body.append(row)
+                data = xml.replace(para, ''.join(body)).encode()
+            dest.writestr(part, data)
+
+
+def hanging_fixture(source, path):
+    # A 158 pt cell with 5 pt padding on each side leaves 148 pt for the word.
+    with ZipFile(source) as src, ZipFile(path, 'w') as dest:
+        for part in src.namelist():
+            data = src.read(part)
+            if part == 'word/document.xml':
+                xml = data.decode()
+                body = xml.partition('<w:body>')[2].partition('<w:sectPr>')[0]
+                para = re.findall('<w:p>.*?</w:p>', body)[1]
+                table = ['<w:tbl><w:tblPr><w:tblW w:type="dxa" w:w="3160"/><w:tblLayout w:type="fixed"/>'
+                         '<w:tblCellMar><w:top w:w="80" w:type="dxa"/><w:left w:w="100" w:type="dxa"/>'
+                         '<w:bottom w:w="80" w:type="dxa"/><w:right w:w="100" w:type="dxa"/></w:tblCellMar>'
+                         '</w:tblPr><w:tblGrid><w:gridCol w:w="3160"/></w:tblGrid>']
+                for i, indent in enumerate(('', '<w:ind w:left="20" w:hanging="20"/>', '<w:ind w:firstLine="40"/>')):
+                    row = para.replace('</w:pPr>', indent + '</w:pPr>')
+                    row = re.sub(r'wp:docPr id="(\d+)"', lambda m: f'wp:docPr id="{int(m[1])+3*i}"', row)
+                    table.append('<w:tr><w:tc><w:tcPr><w:tcW w:type="dxa" w:w="3160"/></w:tcPr>'
+                                 + row + '</w:tc></w:tr>')
+                table.append('</w:tbl><w:p/>')
+                data = xml.replace(body, ''.join(table)).replace('<w:pgSz w:w="5360" w:h="6600"/>',
+                                                                  '<w:pgSz w:w="6000" w:h="14000"/>').encode()
+            dest.writestr(part, data)
+
+
+def styled_lines(page, spans, images, in_table):
+    if in_table:
+        assert len(spans) == 18 and len(images) == 9
+        expected = [60, 60, 60, 60, 61, 61, 62, 60, 60]
+        assert all(abs(box[0]-x) < .1 for box, x in zip(images, expected))
+        groups = [(0, 4, 33, 0), (6, 10, 32, 3), (12, 16, 33, 6)]
+        for start, stop, split, image in groups:
+            assert [len(s['text'].strip()) for s in spans[start:stop]] == [12, 16, split-28, 48-split]
+    else:
+        groups = ([(0, 4, 33, 0), (6, 10, 33, 3)], [(2, 6, 26, 2)], [])[page]
+        styled_formats(page, spans)
+    for start, stop, split, image in groups:
+        runs = spans[start:stop]
+        top, bottom = runs[0]['origin'][1], runs[-1]['origin'][1]
+        assert images[image][3] < top < bottom < (images[image+1][1] if image+1 < len(images) else 270)
+        lines = [''.join(s['text'].strip() for s in runs if abs(s['origin'][1]-y) < .1) for y in (top, bottom)]
+        assert lines == [('Test'*12)[:split], ('Test'*12)[split:]], (page, runs)
+
+
+def styled_formats(page, spans):
+    lengths = ([12, 16, 5, 15, 4, 4, 12, 16, 5, 15], [4, 4, 12, 14, 2, 20, 4], [4])
+    assert [len(s['text'].strip()) for s in spans] == lengths[page], (page, spans)
+    if page == 0:
+        assert spans[1]['color'] == 0x004EC0 and spans[7]['flags'] & pymupdf.TEXT_FONT_BOLD
+        assert all(s['flags'] & pymupdf.TEXT_FONT_ITALIC for s in spans[8:])
+    if page == 1:
+        assert all(abs(s['size'] - 16) < .1 for s in spans[3:5])
+
+
+def wrapped(pdf, variant='wrap'):
+    frames, texts = [], []
+    with pymupdf.open(pdf) as doc:
+        counts, word_counts = (5, 5, 5, 0), (5, 4, 9, 2)
+        if variant == 'cjk':
+            counts, word_counts = (5, 4), (5, 4)
+        if variant == 'long':
+            counts, word_counts = (3,), (14,)
+        if variant == 'styled':
+            counts, word_counts = (4, 4, 1), (26, 15, 1)
+        if variant == 'hanging':
+            counts, word_counts = (9,), (42,)
+        for page, count, words in zip(doc, counts, word_counts, strict=True):
+            images = [i['bbox'] for i in page.get_image_info()]
+            bottom = 640.1 if variant == 'hanging' else 270.1
+            assert len(images) == count and all(59.9 <= x < xx <= 208.1 and 59.9 <= y < yy <= bottom
+                                               for x, y, xx, yy in images), (pdf, images)
+            assert all(a[3] <= b[1] + .01 for a, b in zip(images, images[1:])), images
+            frames.extend(images)
+            spans = [s for b in page.get_text('dict')['blocks'] for line in b.get('lines', [])
+                     for s in line['spans'] if s['text'].strip()]
+            word = '图文' if variant == 'cjk' else 'Test'
+            assert ''.join(''.join(s['text'].split()) for s in spans) == word * words, spans
+            if variant == 'long':
+                assert [len(s['text'].strip()) for s in spans] == [33, 15, 4, 4], spans
+                assert images[0][3] < spans[0]['origin'][1] < spans[1]['origin'][1] < images[1][1]
+            if variant in ('styled', 'hanging'):
+                styled_lines(page.number, spans, images, variant == 'hanging')
+            if page.number == 3:
+                assert len(spans) == 1 and spans[0]['text'].strip() == 'TestTest', spans
+            texts.extend((s['text'].rstrip(), *s['origin']) for s in spans)
+    print('PASS', pdf.name, 'images by page', counts, 'selectable text, word counts', word_counts)
+    return frames, texts
+
+
+def mixed_positions(path):
+    with pymupdf.open(path) as doc:
+        assert len(doc) == 1
+        page = doc[0]
+        images = [item['bbox'] for item in page.get_image_info()]
+        texts = [s for block in page.get_text('dict')['blocks'] for line in block.get('lines', [])
+                 for s in line['spans'] if s['text'].strip()]
+        assert len(images) == len(texts) == 15 and all(s['text'].strip() == 'Test' for s in texts)
+        result = []
+        for i, (align, order) in enumerate(MIXED):
+            expected = 96 + i * (36 + 11 * 550 / 2048)
+            objects = [('i', rect[0], rect[2], rect[3]) for rect in images if abs(rect[3]-expected) < .25]
+            objects.extend(('t', s['origin'][0], s['bbox'][2], s['origin'][1]) for s in texts
+                           if abs(s['origin'][1]-expected) < .25)
+            objects.sort(key=lambda obj: obj[1])
+            assert ''.join(o[0] for o in objects) == order, (path, align, i, order, objects)
+            assert all(a[2] <= b[1] + .25 for a, b in zip(objects, objects[1:])), (path, i, objects)
+            result.extend((obj[1], obj[3]) for obj in objects)
+        return result
+
+
+def captions(path):
+    with pymupdf.open(path) as doc:
+        return [s['origin'][1] for block in doc[0].get_text('dict')['blocks']
+                for line in block.get('lines', []) for s in line['spans'] if s['text'].startswith('After')]
+
+
+def fixture(path):
+    # Reuse the drawing and relationship from a real Word file. All seven runs refer to one asset.
+    with ZipFile(TESTS.parent / 'examples/Office-figures.docx') as source, ZipFile(path, 'w') as dest:
+        xml = source.read('word/document.xml').decode()
+        drawing = xml[xml.index('<w:drawing>'):xml.index('</w:drawing>') + len('</w:drawing>')]
+        body = [xml.split('<w:body>')[0], '<w:body>']
+        for index, (height, spacing, align, _) in enumerate(ROWS, 1):
+            image = drawing.replace('cx="5400000" cy="2408108"', f'cx="1524000" cy="{height*12700}"')
+            image = image.replace('wp:docPr id="1"', f'wp:docPr id="{index}"')
+            assert image.count('cx="1524000"') == 2
+            body.append(f'<w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="{spacing}" w:lineRule="auto"/>'
+                        f'<w:jc w:val="{align}"/></w:pPr><w:r>{image}</w:r></w:p>'
+                        '<w:p><w:pPr><w:spacing w:after="0" w:line="400" w:lineRule="exact"/></w:pPr>'
+                        f'<w:r><w:t>After {index}</w:t></w:r></w:p>')
+        body.append('<w:sectPr><w:pgSz w:w="9600" w:h="23000"/><w:pgMar w:top="1200" w:bottom="1200" '
+                    'w:left="1200" w:right="1200"/></w:sectPr></w:body></w:document>')
+        tile = Image.new('RGB', (240, 120), '#10685F')
+        ImageDraw.Draw(tile).rectangle((0, 0, 12, 119), fill='#ECB75B')
+        buf = BytesIO()
+        tile.save(buf, 'PNG')
+        for part in source.namelist():
+            data = source.read(part)
+            if part == 'word/document.xml':
+                data = ''.join(body).encode()
+            elif part == 'word/styles.xml':
+                data = ('<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+                        '<w:style w:type="paragraph" w:styleId="Normal" w:default="1"><w:name w:val="Normal"/>'
+                        '<w:rPr><w:rFonts w:ascii="Calibri" w:eastAsia="微软雅黑"/><w:sz w:val="22"/>'
+                        '</w:rPr></w:style></w:styles>').encode()
+            elif part == 'word/media/image1.png':
+                data = buf.getvalue()
+            dest.writestr(part, data)
+
+
+def frames(pdf):
+    with pymupdf.open(pdf) as doc:
+        assert len(doc) == 1, (pdf, len(doc))
+        page = doc[0]
+        boxes = [item['bbox'] for item in page.get_image_info()]
+        assert len(boxes) == len(ROWS), boxes
+        top = 60.0
+        for index, ((height, spacing, _, left), box) in enumerate(zip(ROWS, boxes), 1):
+            expected = left, top, left + 120, top + height
+            assert max(abs(a-b) for a, b in zip(box, expected)) < .6, (pdf, index, box, expected)
+            caption, = page.search_for(f'After {index}')
+            assert caption.y1 > box[3] and (index == len(boxes) or caption.y1 < boxes[index][1]), caption
+            # Word 16 with 11 pt Calibri leaves 13.43 pt of extra leading at double spacing.
+            top += height + 20 + (spacing / 240 - 1) * 13.43
+        print('PASS', pdf.name, 'seven frames, three alignments, four line spacings')
+        return boxes
+
+
+def editor(reports, exe, path, boxes, texts=()):
+    name = 'mixed-editor' if texts else 'editor'
+    reports['ui'](exe, path, name, f'wait 700\nredraw full\ndump pixels {name}.raw 0 0 1920 1182\n')
+    raw = path.with_name(name + '.raw').read_bytes()
+    image = Image.frombytes('RGB', (1920, 1182), raw[24:], 'raw', 'BGRX')
+    image.save(path.with_name(name + '.png'))
+    # At 150% DPI, the document's upper left is (297, 349), with two pixels per point.
+    # A narrow gold band occupies the first 13/240 of each image. Test the solid teal area.
+    for x0, y0, x1, y1 in boxes:
+        x = round(297 + 2 * x0)
+        y = round(349 + 2 * y0)
+        width, height = round(2 * (x1-x0)), round(2 * (y1-y0))
+        # Neighboring mixed rows are only 5.9 px apart at this zoom.
+        pad = 3 if texts else 6
+        region = image.crop((x-pad, y-pad, x+width+pad, y+height+pad))
+        diff = ImageChops.difference(region, Image.new('RGB', region.size, '#10685F'))
+        mask = ImageChops.invert(diff.convert('L').point(lambda n: 255 if n else 0))
+        bounds = mask.getbbox()
+        expected = (13+pad, pad, width+pad, height+pad)
+        assert bounds and max(abs(a-b) for a, b in zip(bounds, expected)) <= 2, (bounds, expected)
+    for x0, y0 in texts:
+        x = round(297 + 2 * x0)
+        y = round(349 + 2 * y0)
+        # Dark glyphs, excluding both image colors and any insertion caret at the left edge.
+        ink = image.crop((x+2, y-22, x+34, y+3)).convert('L').point(lambda n: 255 if n < 54 else 0)
+        bounds = ink.getbbox()
+        assert bounds and bounds[2]-bounds[0] >= 25 and 20 <= bounds[3] <= 24, (x, y, bounds)
+    print(f'PASS {len(boxes)} editor frames and {len(texts)} mixed text runs match PDF at 150% DPI')
+
+
+def fit_fixture(source, path, wide):
+    # “i” is a 120 × 36 pt inline frame. The narrow column is only 100 pt wide.
+    rows = [(18, 'i'), (18, 'it'), (18, 'ti'), (36, 'it'), (48, 'i'), (48, 'it'),
+            (72, 'it'), (24, 'ititit'), (0, 'i-t'), (0, 't-i-t'), (0, 'it-t'), (0, 'it-t-t-t')]
+    if wide:
+        rows = [(0, 'i'), (0, 'it'), (0, 'ti'), (0, 'iit'), (25, 'it')]
+    with ZipFile(source) as src, ZipFile(path, 'w') as dest:
+        for part in src.namelist():
+            data = src.read(part)
+            if part == 'word/document.xml':
+                xml = data.decode()
+                image = re.search('<w:r><w:drawing>.*?</w:drawing></w:r>', xml).group()
+                body = [xml.partition('<w:body>')[0], '<w:body>']
+                idx = 0
+                for height, order in rows:
+                    rule = 'exact' if height else 'auto'
+                    body.append('<w:p><w:pPr><w:widowControl w:val="0"/><w:tabs><w:tab w:val="left" w:pos="720"/>'
+                                '<w:tab w:val="left" w:pos="3200"/></w:tabs><w:spacing w:before="0" w:after="0" '
+                                f'w:line="{height*20 or 240}" w:lineRule="{rule}"/></w:pPr>')
+                    for kind in order:
+                        if kind == 'i':
+                            idx += 1
+                            body.append(image.replace('wp:docPr id="1"', f'wp:docPr id="{idx}"'))
+                        elif kind == 't':
+                            body.append('<w:r><w:t>Test</w:t></w:r>')
+                        else:
+                            body.append('<w:r><w:tab/></w:r>')
+                    body.append('</w:p><w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="400" '
+                                f'w:lineRule="exact"/></w:pPr><w:r><w:t>After {idx}</w:t></w:r></w:p>')
+                body.append(f'<w:sectPr><w:pgSz w:w="{4400 if wide else 7200}" w:h="23000"/>'
+                            '<w:pgMar w:top="1200" w:left="1200" w:right="1200" w:bottom="1200"/>'
+                            '</w:sectPr></w:body></w:document>')
+                data = ''.join(body).encode()
+            dest.writestr(part, data)
+
+
+def cell_fixture(source, path):
+    with ZipFile(source) as src, ZipFile(path, 'w') as dest:
+        for part in src.namelist():
+            data = src.read(part)
+            if part == 'word/document.xml':
+                xml = data.decode()
+                paragraphs = re.findall(r'<w:p>.*?</w:p>', xml)
+                grid = ['<w:tbl><w:tblPr><w:tblW w:type="dxa" w:w="4600"/><w:tblLayout w:type="fixed"/>'
+                        '<w:tblCellMar><w:top w:w="60" w:type="dxa"/><w:left w:w="100" w:type="dxa"/>'
+                        '<w:bottom w:w="60" w:type="dxa"/><w:right w:w="100" w:type="dxa"/></w:tblCellMar>'
+                        '</w:tblPr><w:tblGrid><w:gridCol w:w="4600"/></w:tblGrid>']
+                for i, align in enumerate(('top', 'center', 'bottom')):
+                    grid.append('<w:tr><w:trPr><w:trHeight w:val="3000" w:hRule="atLeast"/></w:trPr><w:tc>'
+                                f'<w:tcPr><w:tcW w:w="4600" w:type="dxa"/><w:vAlign w:val="{align}"/></w:tcPr>')
+                    grid.extend(paragraphs[i*2:i*2+2])
+                    row = ''.join(paragraphs[14:16])
+                    for idx in range(10, 7, -1):
+                        row = row.replace(f'wp:docPr id="{idx}"', f'wp:docPr id="{idx+3*i}"')
+                    grid.extend([row, '</w:tc></w:tr>'])
+                data = (xml.partition('<w:body>')[0] + '<w:body>' + ''.join(grid) + '</w:tbl><w:p/><w:sectPr>' +
+                        xml.partition('<w:sectPr>')[2]).encode()
+            dest.writestr(part, data)
+
+
+def origin_fixture(source, path, mode):
+    positions = [('left', 0), ('center', 0), ('right', 0), ('left', 340), ('left', -160),
+                 ('right', 260), ('center', 280)]
+    with ZipFile(source) as src, ZipFile(path, 'w') as dest:
+        for part in src.namelist():
+            data = src.read(part)
+            if part == 'word/settings.xml':
+                assert b'w:name="compatibilityMode"' in data
+                data = data.replace(b'w:val="14"', f'w:val="{mode}"'.encode())
+            if part == 'word/document.xml':
+                xml = data.decode()
+                body = []
+                for j, (align, indent) in enumerate(positions):
+                    props = f'<w:jc w:val="{align}"/><w:tblInd w:type="dxa" w:w="{indent}"/>'
+                    table = re.search('<w:tbl>.*?</w:tbl>', xml).group().split('</w:tr>')[0] + '</w:tr></w:tbl>'
+                    table = table.replace('<w:tblLayout', props+'<w:tblLayout').replace('4600', '3000')
+                    table = table.replace('3000" w:hRule', '740" w:hRule')
+                    text = ('</w:tcPr><w:p><w:pPr><w:spacing w:after="0"/></w:pPr>'
+                            f'<w:r><w:t>Table{j}</w:t></w:r></w:p></w:tc>')
+                    body.extend([re.sub('</w:tcPr>.*?</w:tc>', text, table), '<w:p/>'])
+                data = (xml.partition('<w:body>')[0] + '<w:body>' + ''.join(body) + '<w:sectPr>' +
+                        xml.partition('<w:sectPr>')[2]).encode()
+            dest.writestr(part, data)
+
+
+def inset_fixture(source, path, mode):
+    """Three table alignments, five combinations of cell overrides and three paragraph alignments."""
+    with ZipFile(source) as src, ZipFile(path, 'w') as dest:
+        for part in src.namelist():
+            data = src.read(part)
+            if part == 'word/settings.xml':
+                assert b'w:name="compatibilityMode"' in data
+                data = data.replace(b'w:val="14"', f'w:val="{mode}"'.encode())
+            if part == 'word/document.xml':
+                xml = data.decode()
+                image = re.search('<w:r><w:drawing>.*?</w:drawing></w:r>', xml).group()
+                image = image.replace('1524000', '1016000').replace('457200', '152400')
+                body = [xml.partition('<w:body>')[0], '<w:body>']
+                index = 0
+                for align in ('left', 'center', 'right'):
+                    body.append(f'<w:tbl><w:tblPr><w:tblW w:type="dxa" w:w="3200"/><w:jc w:val="{align}"/>'
+                                '<w:tblInd w:type="dxa" w:w="0"/><w:tblLayout w:type="fixed"/><w:tblCellMar>'
+                                '<w:top w:w="60" w:type="dxa"/><w:left w:w="100" w:type="dxa"/>'
+                                '<w:bottom w:w="60" w:type="dxa"/><w:right w:w="340" w:type="dxa"/>'
+                                '</w:tblCellMar></w:tblPr><w:tblGrid><w:gridCol w:w="3200"/></w:tblGrid>')
+                    for left, right in [(-1, -1), (400, 40), (0, 0), (-1, 500), (660, -1)]:
+                        edges = ''.join(f'<w:{side} w:w="{value}" w:type="dxa"/>'
+                                        for side, value in [('left', left), ('right', right)] if value >= 0)
+                        margins = f'<w:tcMar>{edges}</w:tcMar>' if edges else ''
+                        body.append('<w:tr><w:tc><w:tcPr><w:tcW w:w="3200" w:type="dxa"/>'
+                                    f'<w:shd w:fill="DCEFF6"/>{margins}</w:tcPr>')
+                        for jc in ('left', 'center', 'right'):
+                            body.append('<w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="300" '
+                                        f'w:lineRule="exact"/><w:jc w:val="{jc}"/></w:pPr>'
+                                        f'<w:r><w:t>{jc[0].upper()}{index:02}</w:t></w:r></w:p>')
+                        if index % 5 != 4:
+                            picture = image.replace('wp:docPr id="1"', f'wp:docPr id="{index+1}"')
+                            body.append('<w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="360" '
+                                        f'w:lineRule="exact"/><w:jc w:val="right"/></w:pPr>{picture}</w:p>')
+                        body.append('</w:tc></w:tr>')
+                        index += 1
+                    body.append('</w:tbl><w:p/>')
+                body.append('<w:sectPr><w:pgSz w:w="9000" w:h="26000"/><w:pgMar w:top="1200" w:left="1200" '
+                            'w:right="1200" w:bottom="1200"/></w:sectPr></w:body></w:document>')
+                data = ''.join(body).encode()
+            dest.writestr(part, data)
+
+
+def inset_positions(pdf, mode):
+    with pymupdf.open(pdf) as doc:
+        assert len(doc) == 1
+        words = doc[0].get_text('words')
+        pictures = [image['bbox'] for image in doc[0].get_image_info()]
+        assert [w[4] for w in words] == [f'{name}{i:02}' for i in range(15) for name in 'LCR']
+        assert len(pictures) == 12
+        for i in range(15):
+            left, center, right = words[3*i:3*i+3]
+            pad, end = [(5, 17), (20, 2), (0, 0), (5, 25), (33, 17)][i % 5]
+            grid = ([55, 145, 230+pad] if mode == 14 else [60, 145, 230])[i//5]
+            assert abs(left[0]-grid-pad) < .25 and abs(right[2]-grid-160+end) < .3, (pdf, left, right)
+            assert abs((center[0]+center[2]) - (left[0]+right[2])) < .35
+            if i % 5 != 4:
+                frame = pictures[4*(i//5)+i%5]
+                assert abs(frame[2]-grid-160+end) < .1 and abs(frame[2]-frame[0]-80) < .1
+                assert right[3] < frame[1] and frame[3] < words[3*i+3][1], (pdf, frame)
+        return [w[0] for w in words], [p[0] for p in pictures]
+
+
+def origins(pdf, mode):
+    with pymupdf.open(pdf) as doc:
+        assert len(doc) == 1
+        words = doc[0].get_text('words')
+        assert [w[4] for w in words] == [f'Table{i}' for i in range(7)], words
+        expected = [60, 110, 160, 77, 52, 160, 110] if mode == 14 else [65, 110, 155, 82, 57, 155, 110]
+        assert max(abs(w[0] - x) for w, x in zip(words, expected)) < .15, (pdf, words)
+        return [w[0] for w in words]
+
+
+def cell_positions(pdf):
+    with pymupdf.open(pdf) as doc:
+        assert len(doc) == 1
+        page = doc[0]
+        boxes = [i['bbox'] for i in page.get_image_info()]
+        words = [(w[1], w[0], w[4]) for w in page.get_text('words') if not w[4].isdigit()]
+        assert words == sorted(words), (pdf, 'fixed pictures and captions out of reading order', words)
+        assert len(boxes) == 12 and len(words) == 17
+        for i, box in enumerate(boxes):
+            expected = [77.4, 120.2, 144.2, 168.2][i % 4] + 166 * (i // 4)
+            assert abs(box[3] - expected) < .05 and abs(box[3]-box[1]-36) < .05, (pdf, box, expected)
+        print('PASS', pdf.name, '12 fixed inline pictures in top, centered and bottom-aligned cells')
+        return boxes, words
+
+
+def fit_positions(pdf, wide, *, native=False):
+    with pymupdf.open(pdf) as doc:
+        assert len(doc) == 1, (pdf, len(doc))
+        page = doc[0]
+        boxes = [i['bbox'] for i in page.get_image_info()]
+        bottoms = ([96, 152, 234.86, 290.86, 326.86, 380.28] if wide else
+                   [74.4, 112.4, 150.4, 202.8, 268.4, 336.4, 423.6, 477.2, 501.2, 525.2, 586, 644.95, 703.91, 762.86])
+        for (x, y, right, bottom), end in zip(boxes, bottoms, strict=True):
+            assert max(abs(right-x-120), abs(bottom-y-36), abs(bottom-end)) < .1, (pdf, boxes)
+        # Image metadata alone cannot tell whether the picture obscures the previous caption.
+        pix = page.get_pixmap(matrix=pymupdf.Matrix(2, 2))
+        def teal(x, y):
+            r, g, b = pix.pixel(round(2*x), round(2*y))
+            return g > r+50 and b > r+50
+        clips = [(360.28, 380.28)] if wide else [(60, 74.4), (98, 112.4), (136, 150.4)]
+        # Word can overpaint a preceding row inside the same paragraph. The editor must keep
+        # a gap between successive frames, while matching Word's baseline and paragraph height.
+        if not native and not wide:
+            clips.extend([(458, 477.2), (482, 501.2)])
+        for top, bottom in clips:
+            assert not teal(110, top-2) and teal(110, top+1) and teal(110, bottom-2) and not teal(110, bottom+1), (pdf, top)
+        if wide:
+            assert teal(178, 373), 'picture clipped horizontally at the paragraph margin'
+        words = [(w[4], w[0], w[1]) for w in page.get_text('words') if w[4] in ('Test', 'After')]
+        xs = [x for name, x, _ in words if name == 'Test']
+        assert len(words) == (9 if wide else 29), (pdf, words)
+        assert max(abs(a-b) for a, b in zip(xs[-4:], [60]*4 if wide else [180, 220, 240, 276])) < .25, xs
+        print('PASS', pdf.name, len(boxes), 'original-size pictures, exact line clips and text positions')
+        return boxes, words
+
+
+def styled_editor(reports, exe, path):
+    reports['ui'](exe, path, 'styled-editor', 'wait 700\nredraw full\ndump pixels styled-editor.raw 0 0 1920 1182\n')
+    raw = path.with_name('styled-editor.raw').read_bytes()
+    image = Image.frombytes('RGB', (1920, 1182), raw[24:], 'raw', 'BGRX')
+    image.save(path.with_name('styled-editor.png'))
+    # At 150% DPI the narrow page starts at x=509, with 120 px of left margin.
+    # Both words must continue beyond the last change of format on their first line.
+    for baseline, right in ((562, 293), (589, 131), (844, 297), (871, 130)):
+        line = image.crop((630, baseline-21, 960, baseline+4))
+        ink = line.convert('L').point(lambda n: 255 if n < 55 else 0)
+        bounds = ink.getbbox()
+        assert bounds and abs(bounds[2]-right) <= 3 and 18 <= bounds[3] <= 22, (baseline, bounds)
+    print('PASS editor wrapped color, bold and italic words at 150% DPI')
+
+
+def fixed_editor(reports, exe, path):
+    reports['ui'](exe, path, 'fixed-editor', 'wait 700\nredraw full\ndump pixels fixed-editor.raw 0 0 1920 1182\n')
+    raw = path.with_name('fixed-editor.raw').read_bytes()
+    image = Image.frombytes('RGB', (1920, 1182), raw[24:], 'raw', 'BGRX')
+    image.save(path.with_name('fixed-editor.png'))
+    for top in (469, 545, 621):
+        region = image.crop((150, top-12, 1750, top+41))
+        diff = ImageChops.difference(region, Image.new('RGB', region.size, '#10685F'))
+        bounds = diff.convert('L').point(lambda n: 0 if n else 255).getbbox()
+        assert bounds and abs(bounds[2]-bounds[0]-227) < 3 and abs(bounds[1]-12) < 3 and abs(bounds[3]-41) < 3, bounds
+    print('PASS editor fixed line clipping at 150% DPI')
+
+
+def verify(args):
+    args.output.mkdir(parents=True)
+    path = args.output / 'inline.docx'
+    fixture(path)
+    reports = runpy.run_path(str(TESTS / 'smoke_office_reports.py'))
+    actual = frames(reports['export'](args.exe, path))
+    editor(reports, args.exe, path, actual[:3])
+    mixed = args.output / 'mixed.docx'
+    mixed_fixture(path, mixed)
+    positions = mixed_positions(reports['export'](args.exe, mixed))
+    with pymupdf.open(mixed.with_suffix('.pdf')) as doc:
+        boxes = [item['bbox'] for item in doc[0].get_image_info()][:10]
+        texts = [s['origin'] for b in doc[0].get_text('dict')['blocks'] for ln in b.get('lines', [])
+                 for s in ln['spans'] if s['text'].strip()][:10]
+    editor(reports, args.exe, mixed, boxes, texts)
+    for wide in (False, True):
+        fit = args.output / ('wide.docx' if wide else 'fixed.docx')
+        fit_fixture(path, fit, wide)
+        boxes, words = fit_positions(reports['export'](args.exe, fit), wide)
+        if not wide:
+            fixed_editor(reports, args.exe, fit)
+        if args.office:
+            ref = fit.with_name(fit.stem+'-word.pdf')
+            runpy.run_path(str(TESTS / 'verify_report_pages.py'))['native'](fit, ref)
+            native_boxes, native_words = fit_positions(ref, wide, native=True)
+            assert [w[0] for w in words] == [w[0] for w in native_words]
+            displacement = max(abs(x-y) for a, b in zip(boxes, native_boxes) for x, y in zip(a, b))
+            text = max(abs(x-y) for a, b in zip(words, native_words) for x, y in zip(a[1:], b[1:]))
+            assert displacement < .1 and text < .25, (displacement, text)
+            print(f'PASS {fit.name} maximum displacement {displacement:.3f} pt for pictures, {text:.3f} pt for words')
+    cell = args.output / 'fixed-cell.docx'
+    cell_fixture(args.output / 'fixed.docx', cell)
+    boxes, words = cell_positions(reports['export'](args.exe, cell))
+    if args.office:
+        ref = args.output / 'fixed-cell-word.pdf'
+        runpy.run_path(str(TESTS / 'verify_report_pages.py'))['native'](cell, ref)
+        ref_boxes, ref_words = cell_positions(ref)
+        assert [w[2] for w in words] == [w[2] for w in ref_words]
+        assert max(abs(a[0]-b[0]) for a, b in zip(boxes, ref_boxes)) < .1
+        delta = max(abs(a[0]-b[0]) for a, b in zip(words, ref_words))
+        dx = max(abs(a[1]-b[1]) for a, b in zip(words, ref_words))
+        assert delta < .25 and dx < .25, (delta, dx)
+        print(f'PASS fixed cell text displacement x {dx:.3f} pt, y {delta:.3f} pt, PDF reading order')
+    for mode in (14, 15):
+        path_mode = args.output / f'origin{mode}.docx'
+        origin_fixture(cell, path_mode, mode)
+        xs = origins(reports['export'](args.exe, path_mode), mode)
+        if args.office:
+            ref = args.output / f'origin{mode}-word.pdf'
+            runpy.run_path(str(TESTS / 'verify_report_pages.py'))['native'](path_mode, ref)
+            native = origins(ref, mode)
+            dx = max(abs(x-y) for x, y in zip(xs, native))
+            assert dx < .15
+            print(f'PASS mode {mode} signed indents, center and right alignment, maximum displacement {dx:.3f} pt')
+        inset = args.output / f'pad{mode}.docx'
+        inset_fixture(cell, inset, mode)
+        text_x, picture_x = inset_positions(reports['export'](args.exe, inset), mode)
+        if args.office:
+            ref = args.output / f'pad{mode}-word.pdf'
+            runpy.run_path(str(TESTS / 'verify_report_pages.py'))['native'](inset, ref)
+            native_x, frame_x = inset_positions(ref, mode)
+            dx = max(abs(x-y) for x, y in zip(text_x, native_x, strict=True))
+            pic = max(abs(x-y) for x, y in zip(picture_x, frame_x, strict=True))
+            assert dx < .25 and pic < .1, (dx, pic)
+            print(f'PASS mode {mode} asymmetric cell insets, 45 words x {dx:.3f} pt, 12 pictures x {pic:.3f} pt')
+    for variant in ('wrap', 'cjk', 'long', 'styled', 'hanging'):
+        narrow = args.output / f'{variant}.docx'
+        if variant == 'styled':
+            styled_fixture(args.output / 'long.docx', narrow)
+        elif variant == 'hanging':
+            hanging_fixture(args.output / 'styled.docx', narrow)
+        else:
+            wrap_fixture(path, narrow, variant)
+        boxes, words = wrapped(reports['export'](args.exe, narrow), variant)
+        if variant == 'styled':
+            styled_editor(reports, args.exe, narrow)
+        if not args.office:
+            continue
+        wrap_ref = args.output / f'{variant}-word.pdf'
+        runpy.run_path(str(TESTS / 'verify_report_pages.py'))['native'](narrow, wrap_ref)
+        ref_boxes, ref_words = wrapped(wrap_ref, variant)
+        assert [w[0] for w in words] == [w[0] for w in ref_words]
+        frames_error = max(abs(a-b) for x, y in zip(boxes, ref_boxes, strict=True) for a, b in zip(x, y))
+        text_error = max(abs(a-b) for x, y in zip(words, ref_words, strict=True) for a, b in zip(x[1:], y[1:]))
+        assert frames_error < .1 and text_error < .25, (frames_error, text_error)
+        print(f'PASS Word {variant} pictures max displacement {frames_error:.3f} pt, text {text_error:.3f} pt')
+    if args.office:
+        reference = args.output / 'office.pdf'
+        runpy.run_path(str(TESTS / 'verify_report_pages.py'))['native'](path, reference)
+        expected = frames(reference)
+        delta = max(abs(x-y) for a, b in zip(actual, expected) for x, y in zip(a, b))
+        assert delta < .6, delta
+        print(f'PASS maximum frame displacement {delta:.3f} pt relative to Microsoft Word')
+        a, b = captions(path.with_suffix('.pdf')), captions(reference)
+        assert len(a) == len(b) == 7 and max(abs(x-y) for x, y in zip(a, b)) < .3, (a, b)
+        target = args.output / 'mixed-word.pdf'
+        runpy.run_path(str(TESTS / 'verify_report_pages.py'))['native'](mixed, target)
+        expected = mixed_positions(target)
+        dx = max(abs(a[0]-b[0]) for a, b in zip(positions, expected, strict=True))
+        dy = max(abs(a[1]-b[1]) for a, b in zip(positions, expected, strict=True))
+        # A missing Calibri kerning adjustment shifts each "Test" by about 1.1 pt.
+        assert dx < .3 and dy < .25, (dx, dy)
+        print(f'PASS seven captions, twelve mixed lines, max displacement x {dx:.3f} pt, y {dy:.3f} pt')
+
+
+if __name__ == '__main__':
+    parse = runpy.run_path(str(TESTS / 'verify_word_layout.py'))['desktop_args']
+    verify(parse(__file__, __doc__, office=True))

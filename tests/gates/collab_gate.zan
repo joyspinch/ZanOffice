@@ -1,0 +1,301 @@
+using System;
+using System.Collections.Generic;
+using Zan.Json;
+using Zan.Office.Core;
+using Zan.Bitable.Core;
+using Zan.Xlsx;
+using Zan.Pptx;
+using Zan.Docx;
+using Zan.Office.Collab;
+
+class CollabGateStats {
+    public int passed;
+    public int failed;
+    public CollabGateStats() { this.passed = 0; this.failed = 0; }
+    public void Check(bool cond, string name) {
+        if (cond) {
+            this.passed = this.passed + 1;
+        } else {
+            this.failed = this.failed + 1;
+            Console.WriteLine("FAIL: " + name);
+        }
+    }
+}
+
+class CollabGateProgram {
+    static CollabOp MakeOp(string opType, string scope, string targetId, string fieldOrProp, string payloadJson) {
+        CollabOp op = new CollabOp();
+        op.opType = opType;
+        op.targetScope = scope;
+        op.targetId = targetId;
+        op.fieldOrProp = fieldOrProp;
+        op.payloadJson = payloadJson;
+        return op;
+    }
+
+    static CollabUserCtx MakeUser(string uid, string name, int roleMask) {
+        CollabUserCtx u = new CollabUserCtx(uid, name, roleMask);
+        return u;
+    }
+
+    static double CellNum(BitableTable tbl, string rid, string fid) {
+        BitableRecord r = tbl.GetRecord(rid);
+        if (r == null) { return 0.0 - 999999.0; }
+        CellData c = r.GetCell(fid);
+        if (c == null || !c.hasValue) { return 0.0 - 999999.0; }
+        return c.number;
+    }
+
+    static bool CellHasVal(BitableTable tbl, string rid, string fid) {
+        BitableRecord r = tbl.GetRecord(rid);
+        if (r == null) { return false; }
+        CellData c = r.GetCell(fid);
+        return c != null && c.hasValue;
+    }
+
+    static string CellDisp(BitableTable tbl, string rid, FieldDef f) {
+        BitableRecord r = tbl.GetRecord(rid);
+        if (r == null || f == null) { return ""; }
+        CellData c = r.GetCell(f.id);
+        if (c == null || !c.hasValue) { return ""; }
+        return c.DisplayText(f);
+    }
+
+    static void TestBitableCollabAndPermissions(CollabGateStats st) {
+        BitableBase srvDoc = new BitableBase("人事台账");
+        BitableTable tbl = srvDoc.AddTable("员工表");
+        FieldDef fTitle = tbl.AddField("标题", FieldKind.Text);
+        FieldDef fOwner = tbl.AddField("负责人", FieldKind.Text);
+        FieldDef fSalary = tbl.AddField("薪资", FieldKind.Number);
+        FieldDef fQty = tbl.AddField("数量", FieldKind.Number);
+        FieldDef fPrice = tbl.AddField("单价", FieldKind.Number);
+        FieldDef fTotal = tbl.AddField("金额", FieldKind.Formula);
+        fTotal.formula = "[数量]*[单价]";
+
+        BitableRecord r1 = tbl.AddRecord();
+        r1.SetCell(fTitle.id, CellData.FromText("任务A"));
+        r1.SetCell(fOwner.id, CellData.FromText("u_alice"));
+        r1.SetCell(fSalary.id, CellData.FromNumber(30000.0));
+        r1.SetCell(fQty.id, CellData.FromNumber(2.0));
+        r1.SetCell(fPrice.id, CellData.FromNumber(100.0));
+
+        BitableRecord r2 = tbl.AddRecord();
+        r2.SetCell(fTitle.id, CellData.FromText("任务B"));
+        r2.SetCell(fOwner.id, CellData.FromText("u_bob"));
+        r2.SetCell(fSalary.id, CellData.FromNumber(25000.0));
+        r2.SetCell(fQty.id, CellData.FromNumber(3.0));
+        r2.SetCell(fPrice.id, CellData.FromNumber(50.0));
+        BitableFormulaEngine.RecalcAll(tbl);
+
+        CollabServerRoom room = new CollabServerRoom("room_bitable", "doc_bt_1", new BitableCollabDriver(srvDoc));
+        InMemoryCollabBus bus = new InMemoryCollabBus(room);
+
+        CollabUserCtx aliceCtx = CollabGateProgram.MakeUser("u_alice", "Alice", CollabPermBits.Admin);
+        CollabUserCtx bobCtx = CollabGateProgram.MakeUser("u_bob", "Bob", CollabPermBits.RoleEditor);
+        bobCtx.rules.Add(CollabScopeRule.BitableFieldRule(tbl.id, fSalary.id, true, true));
+        bobCtx.rules.Add(CollabScopeRule.BitableRowOwnerOnly(tbl.id, fOwner.id));
+
+        InMemoryBusTransport tA = bus.ConnectClient("c_alice", aliceCtx);
+        InMemoryBusTransport tB = bus.ConnectClient("c_bob", bobCtx);
+
+        BitableCollabDriver dA = new BitableCollabDriver(null);
+        BitableCollabDriver dB = new BitableCollabDriver(null);
+        CollabClientSession sA = new CollabClientSession("room_bitable", "doc_bt_1", "c_alice", aliceCtx, dA, tA);
+        CollabClientSession sB = new CollabClientSession("room_bitable", "doc_bt_1", "c_bob", bobCtx, dB, tB);
+
+        sA.Join();
+        sB.Join();
+        st.Check(sA.joined && sB.joined, "Bitable 双端 Join 成功");
+
+        BitableTable btA = dA.doc.ActiveTable();
+        BitableTable btB = dB.doc.ActiveTable();
+        st.Check(CollabGateProgram.CellNum(btA, r1.id, fSalary.id) == 30000.0, "Bitable Alice 可见薪资字段");
+        st.Check(!CollabGateProgram.CellHasVal(btB, r1.id, fSalary.id), "Bitable Bob 快照已脱敏隐藏薪资字段");
+
+        bool aSetSal = sA.SubmitLocalOp(CollabGateProgram.MakeOp("bitable.set_cell", tbl.id, r1.id, fSalary.id, "{\"value\":\"38000\"}"));
+        st.Check(aSetSal && CollabGateProgram.CellNum(tbl, r1.id, fSalary.id) == 38000.0, "Bitable Alice 修改薪资入库");
+        st.Check(!CollabGateProgram.CellHasVal(btB, r1.id, fSalary.id), "Bitable Bob 收到广播仍保持脱敏");
+
+        bool bEditOwn = sB.SubmitLocalOp(CollabGateProgram.MakeOp("bitable.set_cell", tbl.id, r2.id, fQty.id, "{\"value\":\"5\"}"));
+        st.Check(bEditOwn, "Bitable Bob 修改自己负责的行成功");
+        st.Check(CollabGateProgram.CellNum(btA, r2.id, fTotal.id) == 250.0, "Bitable Alice 实时收到 Bob 修改且公式重算=250");
+
+        bool bEditOther = sB.SubmitLocalOp(CollabGateProgram.MakeOp("bitable.set_cell", tbl.id, r1.id, fQty.id, "{\"value\":\"99\"}"));
+        st.Check(!bEditOther && sB.lastError != "", "Bitable Bob 越权修改他人行被客户端预检拦截");
+
+        CollabUserCtx fakeCtx = CollabGateProgram.MakeUser("u_bob", "Bob", CollabPermBits.Admin);
+        sB.userCtx = fakeCtx;
+        bool bBypassLocal = sB.SubmitLocalOp(CollabGateProgram.MakeOp("bitable.set_cell", tbl.id, r1.id, fQty.id, "{\"value\":\"888\"}"));
+        st.Check(bBypassLocal, "Bitable 模拟伪造本地权限发起请求");
+        st.Check(sB.pendingQueue.Count == 0 && sB.InFlightCount() == 0 && sB.PendingBytes() == 0L, "OpReject releases the tracked edit and queued bytes");
+        st.Check(sB.rejectCount == 1, "Bitable 服务端权威拒绝越权请求并下发 OpReject");
+        st.Check(CollabGateProgram.CellNum(btB, r1.id, fQty.id) == 2.0, "Bitable Bob 收到 OpReject 后本地乐观修改自动回滚");
+        st.Check(CollabGateProgram.CellNum(tbl, r1.id, fQty.id) == 2.0, "Bitable 服务端真值未被越权请求污染");
+        sB.userCtx = bobCtx;
+
+        st.Check(sA.SubmitLocalOp(CollabGateProgram.MakeOp("bitable.set_cell", tbl.id, r1.id, fQty.id, "{\"value\":\"10\"}")), "Bitable Alice 改 r1 数量=10");
+        st.Check(sB.SubmitLocalOp(CollabGateProgram.MakeOp("bitable.set_cell", tbl.id, r2.id, fTitle.id, "{\"value\":\"任务B_新版\"}")), "Bitable Bob 改 r2 标题");
+        st.Check(sA.LocalUndo(), "Bitable Alice 执行个人局部撤销");
+        st.Check(CollabGateProgram.CellNum(btA, r1.id, fQty.id) == 2.0, "Bitable Alice 个人撤销恢复 r1 数量=2");
+        st.Check(CollabGateProgram.CellNum(btB, r1.id, fQty.id) == 2.0, "Bitable Bob 同步收到 Alice 撤销");
+        st.Check(CollabGateProgram.CellDisp(btA, r2.id, fTitle) == "任务B_新版", "Bitable Alice 个人撤销未吞掉 Bob 的新标题");
+    }
+
+    static void TestXlsxConcurrentOTAndOffline(CollabGateStats st) {
+        Workbook srvWb = new Workbook();
+        Sheet sh = srvWb.SheetAt(0);
+        if (sh == null) { st.Check(false, "sheet0"); return; }
+        sh.SetCellValue(0, 0, CellValue.Text("Header"));
+        sh.SetCellValue(3, 0, CellValue.Text("OrigRow4"));
+
+        CollabServerRoom room = new CollabServerRoom("room_xlsx", "doc_xl_1", new XlsxCollabDriver(srvWb));
+        InMemoryCollabBus bus = new InMemoryCollabBus(room);
+
+        CollabUserCtx uA = CollabGateProgram.MakeUser("uA", "Alice", CollabPermBits.Admin);
+        CollabUserCtx uB = CollabGateProgram.MakeUser("uB", "Bob", CollabPermBits.RoleEditor);
+        uB.rules.Add(CollabScopeRule.SheetLock("0", "A1:B2"));
+
+        InMemoryBusTransport tA = bus.ConnectClient("cA", uA);
+        InMemoryBusTransport tB = bus.ConnectClient("cB", uB);
+
+        XlsxCollabDriver dA = new XlsxCollabDriver(null);
+        XlsxCollabDriver dB = new XlsxCollabDriver(null);
+        CollabClientSession sA = new CollabClientSession("room_xlsx", "doc_xl_1", "cA", uA, dA, tA);
+        CollabClientSession sB = new CollabClientSession("room_xlsx", "doc_xl_1", "cB", uB, dB, tB);
+        sA.Join();
+        sB.Join();
+
+        st.Check(!sB.SubmitLocalOp(CollabGateProgram.MakeOp("xlsx.set_cell", "0", "B1", "", "{\"kind\":\"text\",\"text\":\"X\"}")), "Xlsx 区域锁 A1:B2 拦截 Bob 编辑 B1");
+
+        tB.SetOnline(false);
+        st.Check(sB.SubmitLocalOp(CollabGateProgram.MakeOp("xlsx.set_cell", "0", "A4", "", "{\"kind\":\"text\",\"text\":\"OfflineB\"}")), "Xlsx Bob 离线乐观编辑 A4");
+        st.Check(sB.pendingQueue.Count == 1, "Xlsx Bob 离线待发队列=1");
+
+        st.Check(sA.SubmitLocalOp(CollabGateProgram.MakeOp("xlsx.insert_rows", "0", "", "", "{\"rowIndex\":1,\"count\":1}")), "Xlsx Alice 在线插入行(rowIndex=1)");
+        Sheet srvS0 = srvWb.SheetAt(0);
+        st.Check(srvS0 != null && srvS0.GetCellValue(4, 0).text == "OrigRow4", "Xlsx 服务端 OrigRow4 已下移至第5行(idx=4)");
+
+        tB.SetOnline(true);
+        st.Check(sB.pendingQueue.Count == 0, "Xlsx Bob 重连自动清空待发队列");
+        Sheet dAS0 = dA.wb.SheetAt(0);
+        Sheet dBS0 = dB.wb.SheetAt(0);
+        st.Check(srvS0 != null && srvS0.GetCellValue(4, 0).text == "OfflineB", "Xlsx 服务端 OT 追平成功：Bob 的离线编辑落到 A5(idx=4)");
+        st.Check(dAS0 != null && dAS0.GetCellValue(4, 0).text == "OfflineB", "Xlsx Alice 端同步一致：A5 == OfflineB");
+        st.Check(dBS0 != null && dBS0.GetCellValue(4, 0).text == "OfflineB", "Xlsx Bob 本地同步收敛一致：A5 == OfflineB");
+        st.Check(dBS0 != null && dBS0.GetCellValue(4, 0).text == "OfflineB" && dBS0.GetCellValue(0, 0).text == "Header", "Xlsx Bob 首行保持 Header");
+
+        st.Check(sA.SubmitLocalOp(CollabGateProgram.MakeOp("xlsx.set_style", "0", "C5", "", "{\"bold\":true,\"fillColor\":4278215679}")), "Xlsx Alice 设置 C5 样式");
+        st.Check(sB.SubmitLocalOp(CollabGateProgram.MakeOp("xlsx.set_style", "0", "D5", "", "{\"bold\":true,\"fillColor\":4278215679}")), "Xlsx Bob 设置 D5 相同样式");
+        int sidC = srvS0 != null ? srvS0.GetStyleId(4, 2) : 0;
+        int sidD = srvS0 != null ? srvS0.GetStyleId(4, 3) : 0;
+        st.Check(sidC > 0 && sidC == sidD, "Xlsx StyleTable.Intern 样式内容去重 id 一致");
+
+        long revBefore = room.serverRev;
+        CollabOp dupOp = CollabGateProgram.MakeOp("xlsx.set_cell", "0", "E1", "", "{\"kind\":\"text\",\"text\":\"Once\"}");
+        dupOp.opId = "fixed_op_idem_1";
+        st.Check(sA.SubmitLocalOp(dupOp), "Xlsx 发送幂等测试 Op");
+        long revAfter = room.serverRev;
+        CollabEnvelope dupEnv = new CollabEnvelope();
+        dupEnv.kind = CollabMsgKind.OpSubmit;
+        dupEnv.roomId = "room_xlsx";
+        dupEnv.docId = "doc_xl_1";
+        dupEnv.senderClientId = "cA";
+        dupEnv.ops.Add(dupOp);
+        List<CollabDispatchItem> dupRes = room.ProcessEnvelope("cA", uA, dupEnv);
+        st.Check(room.serverRev == revAfter && revAfter == revBefore + 1L && dupRes.Count == 1 && dupRes[0].envelope.kind == CollabMsgKind.OpAck,
+            "Xlsx 服务端 opId 幂等去重不重复应用也不广播");
+    }
+
+    static void TestDocxAndPptxAndWireBridge(CollabGateStats st) {
+        DocDocument srvDoc = new DocDocument();
+        srvDoc.AddText("World");
+        CollabServerRoom docRoom = new CollabServerRoom("room_doc", "doc_w1", new DocxCollabDriver(srvDoc));
+        InMemoryCollabBus docBus = new InMemoryCollabBus(docRoom);
+        CollabUserCtx u1 = CollabGateProgram.MakeUser("u1", "User1", CollabPermBits.RoleEditor);
+        CollabUserCtx u2 = CollabGateProgram.MakeUser("u2", "User2", CollabPermBits.RoleEditor);
+        InMemoryBusTransport td1 = docBus.ConnectClient("cd1", u1);
+        InMemoryBusTransport td2 = docBus.ConnectClient("cd2", u2);
+        DocxCollabDriver dd1 = new DocxCollabDriver(null);
+        DocxCollabDriver dd2 = new DocxCollabDriver(null);
+        CollabClientSession sd1 = new CollabClientSession("room_doc", "doc_w1", "cd1", u1, dd1, td1);
+        CollabClientSession sd2 = new CollabClientSession("room_doc", "doc_w1", "cd2", u2, dd2, td2);
+        sd1.Join();
+        sd2.Join();
+
+        td2.SetOnline(false);
+        st.Check(sd2.SubmitLocalOp(CollabGateProgram.MakeOp("docx.insert_text", "0", "", "", "{\"offset\":5,\"text\":\"!\"}")), "Docx User2 离线插入 !");
+        st.Check(sd1.SubmitLocalOp(CollabGateProgram.MakeOp("docx.insert_text", "0", "", "", "{\"offset\":0,\"text\":\"Hello \"}")), "Docx User1 在线插入 Hello ");
+        td2.SetOnline(true);
+        DocParagraph srvP = (DocParagraph)srvDoc.blocks[0];
+        string srvText = "";
+        for (int i = 0; i < srvP.runs.Count; i = i + 1) { srvText = srvText + srvP.runs[i].text; }
+        st.Check(srvText == "Hello World!", "Docx 同段并发偏移 OT 收敛为 Hello World!");
+
+        DocParagraph d2P = (DocParagraph)dd2.doc.blocks[0];
+        string d2Text = "";
+        for (int i = 0; i < d2P.runs.Count; i = i + 1) { d2Text = d2Text + d2P.runs[i].text; }
+        st.Check(d2Text == "Hello World!", "Docx 重连端(User2) 本地收敛一致为 Hello World!");
+
+        // 房间快照压缩 + 新成员滞后加入同步 + 在线感知(Presence)
+        docRoom.CompactSnapshot(0);
+        CollabUserCtx u3 = CollabGateProgram.MakeUser("u3", "LateUser", CollabPermBits.RoleViewer);
+        InMemoryBusTransport td3 = docBus.ConnectClient("cd3", u3);
+        DocxCollabDriver dd3 = new DocxCollabDriver(null);
+        CollabClientSession sd3 = new CollabClientSession("room_doc", "doc_w1", "cd3", u3, dd3, td3);
+        sd3.Join();
+        DocParagraph d3P = (DocParagraph)dd3.doc.blocks[0];
+        string d3Text = "";
+        for (int i = 0; i < d3P.runs.Count; i = i + 1) { d3Text = d3Text + d3P.runs[i].text; }
+        st.Check(d3Text == "Hello World!", "Docx CompactSnapshot 后只读新成员 Join 同步最新文本");
+        st.Check(!sd3.SubmitLocalOp(CollabGateProgram.MakeOp("docx.insert_text", "0", "", "", "{\"offset\":0,\"text\":\"X\"}")),
+            "Docx 只读成员编辑被拒绝");
+
+        sd1.UpdateLocalPresence("0", "p0:6", "0..6", "");
+        st.Check(sd2.remotePeers.Count >= 1 && sd2.remotePeers[0].cursorRef == "p0:6",
+            "Docx 在线感知 Presence 光标广播到达 User2");
+
+        Presentation srvPres = new Presentation();
+        srvPres.AddSlide();
+        CollabServerRoom pptRoom = new CollabServerRoom("room_ppt", "doc_p1", new PptxCollabDriver(srvPres));
+        CollabUserCtx up1 = CollabGateProgram.MakeUser("up1", "PPTer", CollabPermBits.RoleEditor);
+
+        CollabWireBridge bridge = new CollabWireBridge();
+        PptxCollabDriver pd1 = new PptxCollabDriver(null);
+        CollabClientSession sp1 = new CollabClientSession("room_ppt", "doc_p1", "cp1", up1, pd1, bridge);
+        sp1.Join();
+
+        List<string> out1 = bridge.DrainOutboundRaw();
+        st.Check(out1.Count == 1, "WireBridge JoinReq 产生 1 条出站 JSON");
+        List<CollabDispatchItem> res1 = pptRoom.ProcessEnvelope("cp1", up1, CollabEnvelope.DecodeJson(out1[0]));
+        st.Check(res1.Count == 1 && bridge.FeedIncomingRaw(res1[0].envelope.EncodeJson()), "WireBridge 喂回 JoinAck 成功");
+        st.Check(sp1.joined, "Pptx 通过原生线缆桥 Join 成功");
+
+        st.Check(sp1.SubmitLocalOp(CollabGateProgram.MakeOp("pptx.add_shape", "0", "101", "", "{\"prst\":\"rect\",\"x\":100000,\"y\":200000,\"cx\":500000,\"cy\":300000,\"text\":\"SlideTitle\"}")),
+            "Pptx 提交添加形状");
+        st.Check(sp1.SubmitLocalOp(CollabGateProgram.MakeOp("pptx.move_shape", "0", "101", "", "{\"x\":900000,\"y\":800000,\"cx\":600000,\"cy\":400000}")),
+            "Pptx 提交移动形状");
+        List<string> out2 = bridge.DrainOutboundRaw();
+        st.Check(out2.Count == 2, "WireBridge 累积 2 条 OpSubmit 出站 JSON");
+        for (int i = 0; i < out2.Count; i = i + 1) {
+            List<CollabDispatchItem> r = pptRoom.ProcessEnvelope("cp1", up1, CollabEnvelope.DecodeJson(out2[i]));
+            for (int j = 0; j < r.Count; j = j + 1) {
+                bridge.FeedIncomingRaw(r[j].envelope.EncodeJson());
+            }
+        }
+        st.Check(srvPres.slides[0].shapes.Count == 1 && srvPres.slides[0].shapes[0].xfrm.x == 900000,
+            "Pptx 服务端通过 WireBridge 同步形状位置 x=900000");
+        st.Check(sp1.pendingQueue.Count == 0 && sp1.confirmedRev == 2L,
+            "Pptx 客户端确认 rev=2 且 pendingQueue 清空");
+    }
+
+    static int Main(string[] args) {
+        CollabGateStats st = new CollabGateStats();
+        CollabGateProgram.TestBitableCollabAndPermissions(st);
+        CollabGateProgram.TestXlsxConcurrentOTAndOffline(st);
+        CollabGateProgram.TestDocxAndPptxAndWireBridge(st);
+        Console.WriteLine("COLLAB_GATE passed=" + st.passed.ToString() + " failed=" + st.failed.ToString());
+        if (st.failed > 0) { return 1; }
+        Console.WriteLine("COLLAB_GATE_PASS");
+        return 0;
+    }
+}

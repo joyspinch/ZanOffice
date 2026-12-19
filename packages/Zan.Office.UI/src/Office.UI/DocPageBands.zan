@@ -1,0 +1,306 @@
+using System;
+using System.Collections.Generic;
+using Zan.Docx;
+using Zan.Office.Core;
+using Zan.Office.Pdf;
+using Zan.TextLayout;
+using Zan.Xml;
+
+namespace Office.UI;
+
+// 水平内边距以缇保存。SDK 的 cellMarginX 只保存正的左边距，左右覆盖值仍在原始 XML 中。
+public class DocTableInsets {
+    public int left;
+    public int right;
+    public bool hasLeft;
+
+    static int Edge(XmlNode node, string side, string alias, int inherited) {
+        XmlNode edge = node.Element(side);
+        if (edge == null) { edge = node.Element(alias); }
+        if (edge == null) { return inherited; }
+        string unit = edge.AttrOr("type", "dxa");
+        if (unit == "nil") { return 0; }
+        int n = 0;
+        if (unit == "dxa" && DocxXml.TryParseInt(edge.AttrOr("w", ""), out n) && n >= 0 && n <= 31680) { return n; }
+        return inherited;
+    }
+
+    static DocTableInsets Read(string raw, string tag, DocTableInsets inherited) {
+        if (raw == null || raw.Length == 0 || raw.Length > 65536 ||
+            (!raw.Contains("left") && !raw.Contains("right") && !raw.Contains("start") && !raw.Contains("end"))) {
+            return inherited;
+        }
+        try {
+            XmlNode root = XmlDocument.Parse("<pr xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\">" + raw + "</pr>").RootElement();
+            XmlNode node = root == null ? null : root.Element(tag);
+            if (node != null) {
+                DocTableInsets result = new DocTableInsets();
+                int left = Edge(node, "left", "start", -1);
+                result.left = left >= 0 ? left : inherited.left;
+                result.hasLeft = left >= 0 || inherited.hasLeft;
+                result.right = Edge(node, "right", "end", inherited.right);
+                return result;
+            }
+        } catch (Exception) { return inherited; }
+        return inherited;
+    }
+
+    public static DocTableInsets ForTable(DocTable table, bool nested) {
+        DocTableInsets defaults = new DocTableInsets();
+        defaults.left = table.cellMarginX > 0 ? table.cellMarginX : (nested ? 10 : 80);
+        defaults.hasLeft = table.cellMarginX > 0;
+        defaults.right = defaults.left;
+        return Read(table.tblCellMarXml, "tblCellMar", defaults);
+    }
+
+    public DocTableInsets ForCell(DocTableCell cell) {
+        return Read(cell.marginsXml, "tcMar", this);
+    }
+}
+
+// 单节页眉页脚与正文共用文字行框。纸边距以 pt 保存，屏幕绘制时才换算像素。
+public class DocPageBand {
+    public DocRunFormat fmt;
+    public DocParaFormat para;
+    public double size;
+    public double offset;
+    public double extent;
+    public string text;
+
+    public double Left(double width) {
+        double w = PdfFontMetrics.MeasureStringEx(this.text, this.size, this.fmt.bold == DocTriState.On,
+            this.fmt.fontName, this.fmt.eastAsia);
+        double x = (this.para.indLeft + this.para.firstLine - this.para.hanging) / 20.0;
+        double free = Math.Max(0.0, width - x - this.para.indRight / 20.0 - w);
+        if (this.para.jc == "center") { return x + free * 0.5; }
+        if (this.para.jc == "right" || this.para.jc == "end") { return x + free; }
+        return x;
+    }
+}
+
+public class DocPageBands {
+    double header = 36.0;
+    double footer = 36.0;
+    DocParagraph[] styles = new DocParagraph[6];
+
+    // Word 2010 及以前以首末单元格的内容边界对齐。新建文档、缺少明确模式时保持网格边界。
+    public bool legacyTables;
+    bool implicitMode;
+
+    static bool LegacyTables(DocxPackage pkg, out bool implicitMode) {
+        implicitMode = true;
+        try {
+            string path = "word/settings.xml";
+            List<OoxmlRelEntry> rels = OoxmlPackage.ParseRels(pkg.PartBytes(pkg.documentRelsPath));
+            if (rels != null) {
+                for (int i = 0; i < rels.Count; i++) {
+                    if (rels[i].tail != "settings") { continue; }
+                    if (rels[i].mode == "External") { return false; }
+                    path = OoxmlPackage.ResolveTarget(pkg.documentPath, rels[i].target);
+                    break;
+                }
+            }
+            byte[] data = pkg.PartBytes(path);
+            if (data == null || data.Length > 1048576) { return false; }
+            XmlNode root = XmlDocument.Parse(Encoding.GetString(data)).RootElement();
+            XmlNode compat = root == null ? null : root.Element("compat");
+            if (compat == null) { return false; }
+            List<XmlNode> options = compat.Elements("compatSetting");
+            for (int i = 0; i < options.Count; i++) {
+                XmlNode option = options[i];
+                if (option.AttrOr("name", "") != "compatibilityMode" ||
+                    option.AttrOr("uri", "") != "http://schemas.microsoft.com/office/word") { continue; }
+                int mode = 0;
+                implicitMode = false;
+                return DocxXml.TryParseInt(option.AttrOr("val", ""), out mode) && mode >= 11 && mode <= 14;
+            }
+        } catch (Exception) { return false; }
+        return false;
+    }
+
+    public static bool HasChildTable(DocTable table) {
+        for (int i = 0; i < table.rows.Count; i++) {
+            DocTableRow row = table.rows[i];
+            for (int j = 0; j < row.cells.Count; j++) {
+                DocTableCell cell = row.cells[j];
+                for (int k = 0; k < cell.blocks.Count; k++) {
+                    if (cell.blocks[k] is DocTable) { return true; }
+                }
+            }
+        }
+        return false;
+    }
+
+    // 旧版左对齐以首行首格为锚，右对齐逐行使用首格左边距。子表从父格正文区起算。
+    public int TableShift(DocTable table, DocTableInsets margins, bool nested, int depth, int row) {
+        bool legacy = this.legacyTables;
+        if (nested) {
+            legacy = depth == 0 && (legacy || this.implicitMode) && table.tblPrPostJcXml != null &&
+                table.tblPrPostJcXml.Contains("tblInd");
+        }
+        int pad = 0;
+        if (legacy && table.jc != "center" && table.rows.Count > 0) {
+            DocTableRow anchor = table.rows[table.jc == "right" ? row : 0];
+            DocTableInsets edge = margins;
+            if (anchor.cells.Count > 0) { edge = margins.ForCell(anchor.cells[0]); }
+            if (nested || edge.hasLeft) { pad = edge.left; }
+        }
+        return ResolveShift(table, pad);
+    }
+
+    static int ResolveShift(DocTable table, int pad) {
+        if (table.jc == "center") { return 0; }
+        if (table.jc == "right") { return pad; }
+        string raw = table.tblPrPostJcXml;
+        if (raw == null || raw == "" || raw.Length > 65536 || !raw.Contains("tblInd")) { return -pad; }
+        try {
+            XmlNode root = XmlDocument.Parse("<pr xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\">" + raw + "</pr>").RootElement();
+            XmlNode indent = root == null ? null : root.Element("tblInd");
+            int size = 0;
+            if (indent != null && indent.AttrOr("type", "dxa") == "dxa" &&
+                DocxXml.TryParseInt(indent.AttrOr("w", ""), out size) && size >= -31680 && size <= 31680) {
+                return size - pad;
+            }
+        } catch (Exception) { return -pad; }
+        return -pad;
+    }
+
+    static double Distance(XmlNode margin, string key, int height) {
+        int n = 0;
+        if (margin != null && DocxXml.TryParseInt(margin.AttrOr(key, ""), out n) && n >= 0 && n < height) {
+            return n / 20.0;
+        }
+        return 36.0;
+    }
+
+    static int Index(bool top, string kind) {
+        int i = top ? 0 : 3;
+        if (kind == "first") { return i + 1; }
+        if (kind == "even") { return i + 2; }
+        return i;
+    }
+
+    // 在载入时读取一次，按节引用的关系 ID 查找，不能假定 footer1.xml 一定是普通页。
+    public static DocPageBands Read(DocDocument doc, DocxPackage pkg) {
+        DocPageBands bands = new DocPageBands();
+        if (pkg == null || doc.page == null) { return bands; }
+        bands.legacyTables = LegacyTables(pkg, out bands.implicitMode);
+        if ((!doc.page.extraHead.Contains("footerReference")
+            && !doc.page.extraHead.Contains("headerReference"))) { return bands; }
+        try {
+            byte[] xml = pkg.PartBytes(pkg.documentPath);
+            if (xml == null || xml.Length > 8388608) { return bands; }
+            XmlNode root = XmlDocument.Parse(Encoding.GetString(xml)).RootElement();
+            XmlNode body = root == null ? null : root.Element("body");
+            XmlNode section = body == null ? null : body.Element("sectPr");
+            if (section == null) { return bands; }
+            XmlNode margin = section.Element("pgMar");
+            bands.header = Distance(margin, "header", doc.page.pageH);
+            bands.footer = Distance(margin, "footer", doc.page.pageH);
+            List<OoxmlRelEntry> rels = OoxmlPackage.ParseRels(pkg.PartBytes(pkg.documentRelsPath));
+            if (rels == null) { return bands; }
+            List<XmlNode> refs = section.ElementChildren();
+            for (int i = 0; i < refs.Count; i++) {
+                XmlNode link = refs[i];
+                bool top = link.LocalName() == "headerReference";
+                if (!top && link.LocalName() != "footerReference") { continue; }
+                string id = link.AttrOr("id", "");
+                string part = top ? "header" : "footer";
+                for (int k = 0; k < rels.Count; k++) {
+                    OoxmlRelEntry rel = rels[k];
+                    if (rel.id != id || rel.tail != part || rel.mode == "External") { continue; }
+                    byte[] data = pkg.PartBytes(OoxmlPackage.ResolveTarget(pkg.documentPath, rel.target));
+                    if (data == null || data.Length > 524288) { break; }
+                    XmlNode node = XmlDocument.Parse(Encoding.GetString(data)).RootElement();
+                    XmlNode p = node == null ? null : node.Element("p");
+                    if (p == null || node.ElementChildren().Count != 1) { break; }
+                    DocxReader reader = new DocxReader();
+                    bands.styles[Index(top, link.AttrOr("type", ""))] = reader.ParseParagraph(p);
+                    break;
+                }
+            }
+        } catch (Exception) { return bands; }
+        return bands;
+    }
+
+    public DocPageBand Measure(DocDocument doc, bool top, int page, string text) {
+        if (text == null || text == "" || text.Contains("\t")) { return null; }
+        string kind = "default";
+        if (page == 1 && doc.page.differentFirstPage) { kind = "first"; }
+        else if (page % 2 == 0 && doc.page.evenAndOddHeaders) { kind = "even"; }
+        DocParagraph p = doc.headerFooterModified ? null : this.styles[Index(top, kind)];
+        DocRunFormat direct = null;
+        DocParaFormat pf = new DocParaFormat();
+        pf.jc = "center";
+        if (p != null) {
+            pf = p.paraFormat;
+            for (int i = 0; i < p.runs.Count; i++) {
+                if (p.runs[i].text != "") { direct = p.runs[i].runFormat; break; }
+            }
+        }
+        DocPageBand band = new DocPageBand();
+        band.text = text;
+        band.para = DocStyles.EffectivePara(doc.styles, pf.styleId, pf);
+        band.fmt = DocStyles.EffectiveRun(doc.styles, pf.styleId, direct);
+        band.size = band.fmt.szHalf > 0 ? band.fmt.szHalf / 2.0 : 11.0;
+        DocLineMetrics m = new DocLineMetrics();
+        m.Include(band.fmt, text, band.size);
+        if (m.ascent <= 0.0) { return null; }
+        double before = Math.Max(0, band.para.before) / 20.0;
+        double after = Math.Max(0, band.para.after) / 20.0;
+        double distance = top ? this.header : this.footer;
+        band.extent = distance + before + m.Advance(band.para) + after;
+        double baseline = before + m.Baseline(band.para, m.ascent);
+        band.offset = top ? distance + baseline : band.extent - baseline;
+        return band;
+    }
+
+    public void Body(DocDocument doc, out double top, out double bottom) {
+        top = doc.page.marginTop / 20.0;
+        bottom = doc.page.marginBottom / 20.0;
+        for (int n = 1; n <= 3; n++) {
+            DocPageBand h = this.Measure(doc, true, n, doc.EffectiveHeaderForPage(n));
+            DocPageBand f = this.Measure(doc, false, n, doc.EffectiveFooterForPage(n));
+            if (h != null) { top = Math.Max(top, h.extent); }
+            if (f != null) { bottom = Math.Max(bottom, f.extent); }
+            if (!doc.page.differentFirstPage && !doc.page.evenAndOddHeaders) { break; }
+        }
+        if (top + bottom + 72.0 > doc.page.pageH / 20.0) {
+            top = doc.page.marginTop / 20.0;
+            bottom = doc.page.marginBottom / 20.0;
+        }
+    }
+
+    public void Draw(PdfCanvas canvas, DocDocument doc, DocPdfFlowState flow, string day, string clock) {
+        PdfCanvasPage saved = canvas.current;
+        int total = canvas.PageCount();
+        for (int i = 0; i < total; i++) {
+            canvas.current = canvas.pages[i];
+            for (int k = 0; k < 2; k++) {
+                bool top = k == 0;
+                string raw = top ? doc.EffectiveHeaderForPage(i + 1) : doc.EffectiveFooterForPage(i + 1);
+                if (raw == null || raw == "") { continue; }
+                string text = DocxPdfExporter.EvalFieldTokens(raw, i + 1, total, day, clock);
+                DocPageBand band = this.Measure(doc, top, i + 1, text);
+                double width = flow.ContentWAt(i);
+                if (band == null) {
+                    double y = top ? this.header + 9.0 : flow.PageHAt(i) - this.footer - 3.0;
+                    DocxPdfExporter.DrawPdfZoneText(canvas, flow.MLeftAt(i), y, width, text, 9.0, PdfColor.FromRgb(100,116,139));
+                    continue;
+                }
+                DocParagraph para = new DocParagraph();
+                para.AddRunWith(text, band.fmt);
+                List<DocPdfParaSegment> parts = DocxPdfExporter.BuildSegments(doc, para, band.para, day, clock);
+                if (parts.Count == 0) { continue; }
+                LayoutLine line = new LayoutLine();
+                line.text = text;
+                line.byteEnd = text.Length;
+                line.startX = band.Left(width);
+                double y = top ? band.offset : flow.PageHAt(i) - band.offset;
+                DocxPdfExporter.DrawLayoutLine(canvas, flow.MLeftAt(i), y, line, parts[0], band.size, false,
+                    width, i + 1, total, "", day, clock);
+            }
+        }
+        canvas.current = saved;
+    }
+}

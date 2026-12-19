@@ -1,0 +1,973 @@
+using System;
+using System.Collections.Generic;
+using System.Text;
+using Zan.Office.Core;
+using Zan.Office.Core.Commands;
+using Zan.Xlsx.Formula;
+using Zan.Docx;
+using Zan.Pptx;
+using Zan.Bitable.Core;
+
+namespace Office.UI;
+
+// Built-in safe, sandboxed Office Script / Macro Engine (headless, zero Gui, zero OS/shell access).
+// Execution is strictly bounded by MaxSteps = 10000 to prevent infinite loops.
+//
+// Supported language constructs:
+//   - Comments: # ... or // ...
+//   - Variables: let x = expr   /   x = expr
+//   - Expressions: numbers, "strings", vars, +, -, *, /, %, ==, !=, <, <=, >, >=, !, parentheses
+//   - Control flow:
+//       if <cond> ... [else ...] end
+//       for i = <start> to <end> ... end
+//       while <cond> ... end
+//   - Logging: print <expr>
+//   - Built-in Office host APIs:
+//       Spreadsheet: setCell(r, c, val), setA1(a1, val), setFormula(r, c, expr), setFormulaA1(a1, expr),
+//                    getCell(r, c), getA1(a1), setBold(r, c, 1), setFill(r, c, "#RRGGBB"),
+//                    addSheet(name), selectSheet(name), recalc()
+//       Document:    addHeading(level, text), addPara(text), addEquation(latex),
+//                    replaceText(oldStr, newStr), paraCount()
+//       Presentation: addSlide(), addTextBox(slideIdx, xEmu, yEmu, wEmu, hEmu, text),
+//                     setNotes(slideIdx, text), slideCount()
+//       Bitable:     addRecord(primaryText), setField(recIdx, fieldName, val), recordCount()
+public class OfficeScriptHost {
+    public Workbook wb;
+    public FormulaEngine engine;
+    public CommandHistory history;
+    public DocDocument doc;
+    public DocEditModel docEdit;
+    public Presentation pres;
+    public PresEditModel presEdit;
+    public BitableBase bitable;
+
+    public OfficeScriptHost() {
+        this.wb = null;
+        this.engine = null;
+        this.doc = null;
+        this.pres = null;
+        this.bitable = null;
+    }
+}
+
+public class OfficeScriptResult {
+    public bool ok;
+    public string error;
+    public List<string> logs;
+    public int stepsExecuted;
+    public bool mutated;
+    public bool restoredEditor;
+
+    public OfficeScriptResult() {
+        this.ok = true;
+        this.error = "";
+        this.logs = new List<string>();
+        this.stepsExecuted = 0;
+        this.mutated = false;
+    }
+}
+
+public class OfficeScriptVal {
+    public bool isNum;
+    public double num;
+    public string str;
+
+    public static OfficeScriptVal Num(double v) {
+        OfficeScriptVal r = new OfficeScriptVal();
+        r.isNum = true;
+        r.num = v;
+        r.str = "";
+        return r;
+    }
+
+    public static OfficeScriptVal Str(string s) {
+        OfficeScriptVal r = new OfficeScriptVal();
+        r.isNum = false;
+        r.num = 0.0;
+        r.str = s == null ? "" : s;
+        return r;
+    }
+
+    public string AsString() {
+        if (!this.isNum) { return this.str; }
+        long iv = (long)this.num;
+        if (Math.Abs(this.num - (double)iv) < 1e-9) { return iv.ToString(); }
+        return this.num.ToString();
+    }
+
+    public double AsNum() {
+        if (this.isNum) { return this.num; }
+        double parsed = 0.0;
+        if (OfficeScriptEngine.TryParseDouble(this.str, out parsed)) { return parsed; }
+        return 0.0;
+    }
+
+    public bool IsTruthy() {
+        if (this.isNum) { return Math.Abs(this.num) > 1e-12; }
+        return this.str != "" && this.str != "0" && this.str.ToLower() != "false";
+    }
+}
+
+public class OfficeScriptEngine {
+    public const int MaxSteps = 10000;
+
+    private OfficeScriptHost host;
+    private Dictionary<string, OfficeScriptVal> vars;
+    private OfficeScriptResult res;
+    private int activeSheetIdx;
+    private CompositeCommand workbookEdits;
+    private int recalculatedStepCount;
+    private DocSnapshot docBefore;
+    private PresSnapshot presBefore;
+    private List<BitableTable> bitableBefore;
+
+    public static OfficeScriptResult Run(string script, OfficeScriptHost host) {
+        OfficeScriptEngine eng = new OfficeScriptEngine();
+        eng.host = host != null ? host : new OfficeScriptHost();
+        eng.vars = new Dictionary<string, OfficeScriptVal>();
+        eng.res = new OfficeScriptResult();
+        eng.activeSheetIdx = 0;
+        if (eng.host.wb != null) {
+            for (int i = 0; i < eng.host.wb.SheetCount; i = i + 1) {
+                Sheet s = eng.host.wb.SheetAt(i);
+                if (s != null && s.id == eng.host.wb.activeSheetId) {
+                    eng.activeSheetIdx = i;
+                    break;
+                }
+            }
+        }
+        eng.workbookEdits = new CompositeCommand("执行宏");
+        int styleCount = eng.host.wb == null ? 0 : eng.host.wb.styles.Count;
+        try {
+            List<string> lines = OfficeScriptEngine.SplitCleanLines(script == null ? "" : script);
+            eng.ExecBlock(lines, 0, lines.Count);
+            if (eng.res.ok && eng.workbookEdits.StepCount > eng.recalculatedStepCount) { eng.RecalculateWorkbook(); }
+            if (eng.res.ok && eng.workbookEdits.StepCount > 0 && eng.host.engine != null) {
+                eng.host.engine.RebuildGraph();
+            }
+        } catch (Exception ex) {
+            eng.Fail(0, ex.Message);
+        }
+        if (eng.host.wb != null) {
+            if (eng.res.ok) {
+                Sheet selected = eng.ActiveSheet();
+                if (selected != null) { eng.host.wb.activeSheetId = selected.id; }
+                if (eng.workbookEdits.StepCount > 0) {
+                    if (eng.host.history != null) { eng.host.history.RecordExecuted(eng.workbookEdits); }
+                }
+            } else {
+                eng.workbookEdits.Undo(eng.host.wb);
+                eng.host.wb.styles.DiscardUncommitted(styleCount);
+                eng.res.mutated = false;
+            }
+        }
+        if (eng.bitableBefore != null) {
+            if (eng.res.ok) {
+                eng.host.bitable.CommitTableEdit("执行宏", eng.bitableBefore);
+            } else {
+                eng.host.bitable.tables = eng.bitableBefore;
+                eng.res.mutated = false;
+            }
+        }
+        eng.FinishEditorEdits();
+        if (!eng.res.ok && (eng.docBefore != null || eng.presBefore != null)) { eng.res.mutated = false; }
+        return eng.res;
+    }
+
+    private void FinishEditorEdits() {
+        if (this.docBefore != null) {
+            DocEditModel editor = this.host.docEdit;
+            if (this.res.ok) {
+                editor.PushUndoSnapshot(this.docBefore);
+                editor.lastAction = "other";
+                editor.dirty = true;
+            } else {
+                bool dirty = editor.dirty;
+                bool selected = editor.hasSelection;
+                int anchorPara = editor.anchorPara;
+                int anchorCp = editor.anchorCp;
+                bool cellSelected = editor.tblHasSelection;
+                int cellAnchorPara = editor.tblAnchorPara;
+                int cellAnchorCp = editor.tblAnchorCp;
+                editor.Restore(this.docBefore);
+                this.res.restoredEditor = true;
+                editor.hasSelection = selected;
+                editor.anchorPara = anchorPara;
+                editor.anchorCp = anchorCp;
+                editor.tblHasSelection = cellSelected;
+                editor.tblAnchorPara = cellAnchorPara;
+                editor.tblAnchorCp = cellAnchorCp;
+                editor.dirty = dirty;
+            }
+        }
+        if (this.presBefore != null) {
+            PresEditModel editor = this.host.presEdit;
+            if (this.res.ok) {
+                editor.PushUndoSnapshot(this.presBefore);
+                editor.dirty = true;
+            } else {
+                bool dirty = editor.dirty;
+                editor.Restore(this.presBefore);
+                editor.dirty = dirty;
+            }
+        }
+    }
+
+    private void BeginDocWrite() {
+        if (this.docBefore == null && this.host.docEdit != null) { this.docBefore = this.host.docEdit.Snapshot(); }
+    }
+
+    private void BeginPresWrite() {
+        if (this.presBefore == null && this.host.presEdit != null) { this.presBefore = this.host.presEdit.Snapshot(); }
+    }
+
+    public static string SampleForKind(int appKind) {
+        if (appKind == 0) {
+            return "// 表格宏示例：生成九九乘法表并求和\n"
+                + "for r = 0 to 4\n"
+                + "  for c = 0 to 4\n"
+                + "    setCell(r, c, (r + 1) * (c + 1))\n"
+                + "  end\n"
+                + "end\n"
+                + "setFormulaA1(\"F1\", \"SUM(A1:E5)\")\n"
+                + "recalc()\n"
+                + "print \"总计 = \" + getA1(\"F1\")\n";
+        }
+        if (appKind == 1) {
+            return "// 文字宏示例：自动生成章节与公式\n"
+                + "addHeading(1, \"自动化分析报告\")\n"
+                + "addPara(\"本段内容由内置 Office 宏脚本引擎自动生成。\")\n"
+                + "addEquation(\"\\\\sum_{i=1}^{n} x_i^2\")\n"
+                + "print \"当前段落数 = \" + paraCount()\n";
+        }
+        if (appKind == 2) {
+            return "// 演示宏示例：批量新增幻灯片\n"
+                + "let idx = addSlide()\n"
+                + "addTextBox(idx, 900000, 900000, 8000000, 1200000, \"宏脚本自动生成页面\")\n"
+                + "setNotes(idx, \"本页由内置脚本创建\")\n"
+                + "print \"当前总页数 = \" + slideCount()\n";
+        }
+        return "// 多维表宏示例：批量写入记录\n"
+            + "for i = 1 to 3\n"
+            + "  addRecord(\"自动任务 #\" + i)\n"
+            + "end\n"
+            + "print \"当前记录总数 = \" + recordCount()\n";
+    }
+
+    public static string OneLineSampleForKind(int appKind) {
+        if (appKind == 0) {
+            return "for r = 0 to 4; for c = 0 to 4; setCell(r, c, (r+1)*(c+1)); end; end; setFormulaA1(\"F1\", \"SUM(A1:E5)\"); recalc(); print \"总计=\" + getA1(\"F1\")";
+        }
+        if (appKind == 1) {
+            return "addHeading(1, \"自动化分析报告\"); addPara(\"本段由内置 Office 宏脚本生成。\"); addEquation(\"\\\\sum_{i=1}^{n} x_i^2\"); print \"段落数=\" + paraCount()";
+        }
+        if (appKind == 2) {
+            return "let idx = addSlide(); addTextBox(idx, 900000, 900000, 8000000, 1200000, \"宏脚本自动生成页面\"); setNotes(idx, \"脚本创建\"); print \"总页数=\" + slideCount()";
+        }
+        return "for i = 1 to 3; addRecord(\"自动任务 #\" + i); end; print \"记录总数=\" + recordCount()";
+    }
+
+    static List<string> SplitCleanLines(string s) {
+        List<string> outL = new List<string>();
+        int start = 0;
+        int n = s.Length;
+        bool inStr = false;
+        for (int i = 0; i <= n; i = i + 1) {
+            bool isBreak = i == n;
+            if (!isBreak) {
+                int b = s[i] & 255;
+                if (inStr) {
+                    if (b == 92 && i + 1 < n) { i = i + 1; continue; }
+                    if (b == 34) { inStr = false; }
+                    else if (b == 10) { inStr = false; isBreak = true; }
+                } else {
+                    if (b == 34) { inStr = true; }
+                    else if (b == 10 || b == 59) { isBreak = true; }
+                }
+            }
+            if (isBreak) {
+                int len = i - start;
+                if (len > 0 && (s[start + len - 1] & 255) == 13) { len = len - 1; }
+                string line = s.Substring(start, len).Trim();
+                // Strip full-line comments
+                if (line.StartsWith("//") || line.StartsWith("#")) { line = ""; }
+                outL.Add(line);
+                start = i + 1;
+            }
+        }
+        return outL;
+    }
+
+    void Fail(int lineNo, string msg) {
+        if (this.res.ok) {
+            this.res.ok = false;
+            this.res.error = "第 " + (lineNo + 1).ToString() + " 行: " + msg;
+        }
+    }
+
+    bool StepBudget(int lineNo) {
+        this.res.stepsExecuted = this.res.stepsExecuted + 1;
+        if (this.res.stepsExecuted > OfficeScriptEngine.MaxSteps) {
+            this.Fail(lineNo, "超过最大执行步数上限 (" + OfficeScriptEngine.MaxSteps.ToString() + ")，已中止");
+            return false;
+        }
+        return this.res.ok;
+    }
+
+    int FindMatchingEnd(List<string> lines, int startIdx, int limit, out int elseIdx) {
+        elseIdx = 0 - 1;
+        int depth = 1;
+        for (int i = startIdx + 1; i < limit; i = i + 1) {
+            string l = lines[i];
+            if (l.StartsWith("if ") || l.StartsWith("for ") || l.StartsWith("while ")) {
+                depth = depth + 1;
+            } else if (l == "else" && depth == 1 && elseIdx < 0) {
+                elseIdx = i;
+            } else if (l == "end") {
+                depth = depth - 1;
+                if (depth == 0) { return i; }
+            }
+        }
+        return 0 - 1;
+    }
+
+    void ExecBlock(List<string> lines, int from, int to) {
+        int i = from;
+        while (i < to && this.res.ok) {
+            string line = lines[i];
+            if (line == "") { i = i + 1; continue; }
+            if (!this.StepBudget(i)) { return; }
+
+            if (line.StartsWith("if ")) {
+                int elseIdx = 0 - 1;
+                int endIdx = this.FindMatchingEnd(lines, i, to, out elseIdx);
+                if (endIdx < 0) { this.Fail(i, "缺少对应的 end"); return; }
+                OfficeScriptVal cond = this.EvalExpr(line.Substring(3).Trim(), i);
+                if (!this.res.ok) { return; }
+                if (cond.IsTruthy()) {
+                    this.ExecBlock(lines, i + 1, elseIdx >= 0 ? elseIdx : endIdx);
+                } else if (elseIdx >= 0) {
+                    this.ExecBlock(lines, elseIdx + 1, endIdx);
+                }
+                i = endIdx + 1;
+                continue;
+            }
+            if (line.StartsWith("while ")) {
+                int dummyElse = 0 - 1;
+                int endIdx = this.FindMatchingEnd(lines, i, to, out dummyElse);
+                if (endIdx < 0) { this.Fail(i, "while 缺少对应的 end"); return; }
+                string condExpr = line.Substring(6).Trim();
+                while (this.res.ok) {
+                    if (!this.StepBudget(i)) { return; }
+                    OfficeScriptVal cv = this.EvalExpr(condExpr, i);
+                    if (!this.res.ok || !cv.IsTruthy()) { break; }
+                    this.ExecBlock(lines, i + 1, endIdx);
+                }
+                i = endIdx + 1;
+                continue;
+            }
+            if (line.StartsWith("for ")) {
+                int dummyElse = 0 - 1;
+                int endIdx = this.FindMatchingEnd(lines, i, to, out dummyElse);
+                if (endIdx < 0) { this.Fail(i, "for 缺少对应的 end"); return; }
+                string spec = line.Substring(4).Trim();
+                int eq = spec.IndexOf("=");
+                int toKw = spec.IndexOf(" to ");
+                if (eq <= 0 || toKw <= eq) { this.Fail(i, "for 语法应为: for i = 0 to 10"); return; }
+                string varName = spec.Substring(0, eq).Trim();
+                string startExpr = spec.Substring(eq + 1, toKw - eq - 1).Trim();
+                string endExpr = spec.Substring(toKw + 4).Trim();
+                int sVal = (int)this.EvalExpr(startExpr, i).AsNum();
+                int eVal = (int)this.EvalExpr(endExpr, i).AsNum();
+                if (!this.res.ok) { return; }
+                for (int k = sVal; k <= eVal && this.res.ok; k = k + 1) {
+                    if (!this.StepBudget(i)) { return; }
+                    this.vars[varName] = OfficeScriptVal.Num((double)k);
+                    this.ExecBlock(lines, i + 1, endIdx);
+                }
+                i = endIdx + 1;
+                continue;
+            }
+            if (line.StartsWith("print ")) {
+                OfficeScriptVal pv = this.EvalExpr(line.Substring(6).Trim(), i);
+                if (this.res.ok) { this.res.logs.Add(pv.AsString()); }
+                i = i + 1;
+                continue;
+            }
+            if (line.StartsWith("let ")) {
+                string rest = line.Substring(4).Trim();
+                int eq = rest.IndexOf("=");
+                if (eq <= 0) { this.Fail(i, "let 缺少 '='"); return; }
+                string vn = rest.Substring(0, eq).Trim();
+                OfficeScriptVal val = this.EvalExpr(rest.Substring(eq + 1).Trim(), i);
+                if (this.res.ok) { this.vars[vn] = val; }
+                i = i + 1;
+                continue;
+            }
+            // Assignment (x = expr) if '=' appears outside quotes/parens and isn't '=='
+            int assignPos = OfficeScriptEngine.FindTopLevelAssign(line);
+            if (assignPos > 0) {
+                string vn = line.Substring(0, assignPos).Trim();
+                OfficeScriptVal val = this.EvalExpr(line.Substring(assignPos + 1).Trim(), i);
+                if (this.res.ok) { this.vars[vn] = val; }
+                i = i + 1;
+                continue;
+            }
+            // Expression statement (function call)
+            this.EvalExpr(line, i);
+            i = i + 1;
+        }
+    }
+
+    static int FindTopLevelAssign(string s) {
+        bool inStr = false;
+        int depth = 0;
+        for (int i = 0; i < s.Length; i = i + 1) {
+            int b = s[i] & 255;
+            if (inStr) {
+                if (b == 92 && i + 1 < s.Length) { i = i + 1; continue; }
+                if (b == 34) { inStr = false; }
+                continue;
+            }
+            if (b == 34) { inStr = true; continue; }
+            if (b == 40) { depth = depth + 1; continue; }
+            if (b == 41) { depth = depth - 1; continue; }
+            if (depth == 0 && b == 61) {
+                bool prevOp = i > 0 && ((s[i - 1] & 255) == 61 || (s[i - 1] & 255) == 33 || (s[i - 1] & 255) == 60 || (s[i - 1] & 255) == 62);
+                bool nextEq = i + 1 < s.Length && (s[i + 1] & 255) == 61;
+                if (!prevOp && !nextEq) { return i; }
+            }
+        }
+        return 0 - 1;
+    }
+
+    // ---- Recursive-descent expression evaluator ----
+
+    OfficeScriptVal EvalExpr(string expr, int lineNo) {
+        int[] p = new int[] { 0 };
+        return this.ParseCompare(expr, p, lineNo);
+    }
+
+    void SkipWs(string s, int[] p) {
+        while (p[0] < s.Length && ((s[p[0]] & 255) == 32 || (s[p[0]] & 255) == 9)) {
+            p[0] = p[0] + 1;
+        }
+    }
+
+    OfficeScriptVal ParseCompare(string s, int[] p, int lineNo) {
+        OfficeScriptVal lhs = this.ParseAddSub(s, p, lineNo);
+        this.SkipWs(s, p);
+        if (p[0] >= s.Length) { return lhs; }
+        string op = "";
+        if (p[0] + 1 < s.Length) {
+            string two = s.Substring(p[0], 2);
+            if (two == "==" || two == "!=" || two == "<=" || two == ">=") {
+                op = two;
+                p[0] = p[0] + 2;
+            }
+        }
+        if (op == "") {
+            int b = s[p[0]] & 255;
+            if (b == 60 || b == 62) {
+                op = s.Substring(p[0], 1);
+                p[0] = p[0] + 1;
+            }
+        }
+        if (op == "") { return lhs; }
+        OfficeScriptVal rhs = this.ParseAddSub(s, p, lineNo);
+        bool r = false;
+        if (op == "==") {
+            r = (lhs.isNum && rhs.isNum) ? (Math.Abs(lhs.num - rhs.num) < 1e-9) : (lhs.AsString() == rhs.AsString());
+        } else if (op == "!=") {
+            r = (lhs.isNum && rhs.isNum) ? (Math.Abs(lhs.num - rhs.num) >= 1e-9) : (lhs.AsString() != rhs.AsString());
+        } else if (op == "<") { r = lhs.AsNum() < rhs.AsNum(); }
+        else if (op == "<=") { r = lhs.AsNum() <= rhs.AsNum(); }
+        else if (op == ">") { r = lhs.AsNum() > rhs.AsNum(); }
+        else if (op == ">=") { r = lhs.AsNum() >= rhs.AsNum(); }
+        return OfficeScriptVal.Num(r ? 1.0 : 0.0);
+    }
+
+    OfficeScriptVal ParseAddSub(string s, int[] p, int lineNo) {
+        OfficeScriptVal lhs = this.ParseMulDiv(s, p, lineNo);
+        while (this.res.ok) {
+            this.SkipWs(s, p);
+            if (p[0] >= s.Length) { break; }
+            int b = s[p[0]] & 255;
+            if (b != 43 && b != 45) { break; }
+            p[0] = p[0] + 1;
+            OfficeScriptVal rhs = this.ParseMulDiv(s, p, lineNo);
+            if (b == 43) {
+                if (!lhs.isNum || !rhs.isNum) {
+                    lhs = OfficeScriptVal.Str(lhs.AsString() + rhs.AsString());
+                } else {
+                    lhs = OfficeScriptVal.Num(lhs.num + rhs.num);
+                }
+            } else {
+                lhs = OfficeScriptVal.Num(lhs.AsNum() - rhs.AsNum());
+            }
+        }
+        return lhs;
+    }
+
+    OfficeScriptVal ParseMulDiv(string s, int[] p, int lineNo) {
+        OfficeScriptVal lhs = this.ParseUnary(s, p, lineNo);
+        while (this.res.ok) {
+            this.SkipWs(s, p);
+            if (p[0] >= s.Length) { break; }
+            int b = s[p[0]] & 255;
+            if (b != 42 && b != 47 && b != 37) { break; }
+            p[0] = p[0] + 1;
+            OfficeScriptVal rhs = this.ParseUnary(s, p, lineNo);
+            if (b == 42) { lhs = OfficeScriptVal.Num(lhs.AsNum() * rhs.AsNum()); }
+            else if (b == 47) {
+                double d = rhs.AsNum();
+                if (Math.Abs(d) < 1e-12) { this.Fail(lineNo, "除以零"); return OfficeScriptVal.Num(0.0); }
+                lhs = OfficeScriptVal.Num(lhs.AsNum() / d);
+            } else {
+                long d = (long)rhs.AsNum();
+                if (d == 0L) { this.Fail(lineNo, "取模除数为零"); return OfficeScriptVal.Num(0.0); }
+                lhs = OfficeScriptVal.Num((double)(((long)lhs.AsNum()) % d));
+            }
+        }
+        return lhs;
+    }
+
+    OfficeScriptVal ParseUnary(string s, int[] p, int lineNo) {
+        this.SkipWs(s, p);
+        if (p[0] < s.Length) {
+            int b = s[p[0]] & 255;
+            if (b == 45) {
+                p[0] = p[0] + 1;
+                return OfficeScriptVal.Num(0.0 - this.ParseUnary(s, p, lineNo).AsNum());
+            }
+            if (b == 33) {
+                p[0] = p[0] + 1;
+                return OfficeScriptVal.Num(this.ParseUnary(s, p, lineNo).IsTruthy() ? 0.0 : 1.0);
+            }
+        }
+        return this.ParsePrimary(s, p, lineNo);
+    }
+
+    OfficeScriptVal ParsePrimary(string s, int[] p, int lineNo) {
+        this.SkipWs(s, p);
+        if (p[0] >= s.Length) { return OfficeScriptVal.Num(0.0); }
+        int b = s[p[0]] & 255;
+        if (b == 40) { // '('
+            p[0] = p[0] + 1;
+            OfficeScriptVal v = this.ParseCompare(s, p, lineNo);
+            this.SkipWs(s, p);
+            if (p[0] < s.Length && (s[p[0]] & 255) == 41) { p[0] = p[0] + 1; }
+            return v;
+        }
+        if (b == 34) { // '"'
+            p[0] = p[0] + 1;
+            StringBuilder sb = new StringBuilder();
+            while (p[0] < s.Length) {
+                int c = s[p[0]] & 255;
+                if (c == 92 && p[0] + 1 < s.Length) {
+                    int nx = s[p[0] + 1] & 255;
+                    if (nx == 110) { sb.Append("\n"); }
+                    else if (nx == 116) { sb.Append("\t"); }
+                    else { sb.Append(s.Substring(p[0] + 1, 1)); }
+                    p[0] = p[0] + 2;
+                    continue;
+                }
+                if (c == 34) { p[0] = p[0] + 1; break; }
+                sb.Append(s.Substring(p[0], 1));
+                p[0] = p[0] + 1;
+            }
+            return OfficeScriptVal.Str(sb.ToString());
+        }
+        if ((b >= 48 && b <= 57) || b == 46) {
+            int st = p[0];
+            while (p[0] < s.Length) {
+                int c = s[p[0]] & 255;
+                if ((c >= 48 && c <= 57) || c == 46) { p[0] = p[0] + 1; }
+                else { break; }
+            }
+            double numVal = 0.0;
+            OfficeScriptEngine.TryParseDouble(s.Substring(st, p[0] - st), out numVal);
+            return OfficeScriptVal.Num(numVal);
+        }
+        // Identifier or function call
+        int idStart = p[0];
+        while (p[0] < s.Length) {
+            int c = s[p[0]] & 255;
+            if ((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95) {
+                p[0] = p[0] + 1;
+            } else { break; }
+        }
+        string name = s.Substring(idStart, p[0] - idStart);
+        if (name == "") {
+            this.Fail(lineNo, "无法解析表达式片段: " + s.Substring(p[0]));
+            return OfficeScriptVal.Num(0.0);
+        }
+        this.SkipWs(s, p);
+        if (p[0] < s.Length && (s[p[0]] & 255) == 40) {
+            p[0] = p[0] + 1;
+            List<OfficeScriptVal> args = new List<OfficeScriptVal>();
+            this.SkipWs(s, p);
+            if (p[0] < s.Length && (s[p[0]] & 255) != 41) {
+                while (this.res.ok && p[0] < s.Length) {
+                    args.Add(this.ParseCompare(s, p, lineNo));
+                    this.SkipWs(s, p);
+                    if (p[0] < s.Length && (s[p[0]] & 255) == 44) {
+                        p[0] = p[0] + 1;
+                        continue;
+                    }
+                    break;
+                }
+            }
+            if (p[0] < s.Length && (s[p[0]] & 255) == 41) { p[0] = p[0] + 1; }
+            return this.CallHost(name, args, lineNo);
+        }
+        if (name == "true") { return OfficeScriptVal.Num(1.0); }
+        if (name == "false") { return OfficeScriptVal.Num(0.0); }
+        OfficeScriptVal found = null;
+        if (this.vars.TryGetValue(name, out found) && found != null) { return found; }
+        return OfficeScriptVal.Num(0.0);
+    }
+
+    Sheet ActiveSheet() {
+        if (this.host.wb == null) { return null; }
+        if (this.activeSheetIdx >= 0 && this.activeSheetIdx < this.host.wb.SheetCount) {
+            return this.host.wb.SheetAt(this.activeSheetIdx);
+        }
+        return this.host.wb.SheetAt(0);
+    }
+
+    private OfficeScriptVal ApplyWorkbookEdit(DocumentCommand cmd, int lineNo) {
+        if (!cmd.Execute(this.host.wb)) {
+            this.Fail(lineNo, cmd.message);
+            return OfficeScriptVal.Num(0.0);
+        }
+        this.workbookEdits.AttachExecuted(cmd);
+        this.res.mutated = true;
+        return OfficeScriptVal.Num(1.0);
+    }
+
+    private bool CanWriteCell(Sheet sheet, int row, int col, bool style, int lineNo) {
+        if (row < 0 || row >= Sheet.MaxRows || col < 0 || col >= Sheet.MaxCols) {
+            this.Fail(lineNo, "单元格越界");
+            return false;
+        }
+        if (sheet.IsCellLocked(this.host.wb, row, col)
+            || (style && sheet.protection != null && sheet.protection.enabled && !sheet.protection.formatCells)) {
+            this.Fail(lineNo, "工作表受保护，无法修改该单元格");
+            return false;
+        }
+        if (!style && sheet.IsSpillChild(row, col)) {
+            this.Fail(lineNo, "无法直接修改溢出子格");
+            return false;
+        }
+        return true;
+    }
+
+    private void RecalculateWorkbook() {
+        Workbook book = this.host.wb;
+        MacroRecalcCommand recalc = new MacroRecalcCommand(book);
+        this.workbookEdits.AttachExecuted(recalc);
+        FormulaEngine engine = new FormulaEngine(book);
+        engine.writeValue = (int sid, int row, int col, CellValue value) => {
+            recalc.Write(book, sid, row, col, value);
+        };
+        engine.writeSpillChild = engine.writeValue;
+        engine.RebuildGraph();
+        engine.RecalculateAll();
+        recalc.Finish(book);
+        this.recalculatedStepCount = this.workbookEdits.StepCount;
+        this.res.mutated = true;
+    }
+
+    private BitableTable BeginBitableWrite() {
+        if (this.bitableBefore == null) { this.bitableBefore = this.host.bitable.BeginTableEdit(); }
+        return this.host.bitable.ActiveTable();
+    }
+
+    OfficeScriptVal CallHost(string name, List<OfficeScriptVal> args, int lineNo) {
+        // ---- Spreadsheet API ----
+        if (name == "setCell" && args.Count >= 3) {
+            Sheet sh = this.ActiveSheet();
+            if (sh == null) { this.Fail(lineNo, "无活动工作簿"); return OfficeScriptVal.Num(0.0); }
+            int r = (int)args[0].AsNum();
+            int c = (int)args[1].AsNum();
+            OfficeScriptVal v = args[2];
+            if (!this.CanWriteCell(sh, r, c, false, lineNo)) { return OfficeScriptVal.Num(0.0); }
+            CellValue value = v.isNum ? CellValue.Number(v.num) : CellValue.Text(v.AsString());
+            return this.ApplyWorkbookEdit(new SetCellValueCommand(sh.id, r, c, value), lineNo);
+        }
+        if (name == "setA1" && args.Count >= 2) {
+            Sheet sh = this.ActiveSheet();
+            if (sh == null) { this.Fail(lineNo, "无活动工作簿"); return OfficeScriptVal.Num(0.0); }
+            int rr = 0; int cc = 0;
+            if (!A1.TryParseCell(args[0].AsString(), out rr, out cc)) { this.Fail(lineNo, "无效 A1 地址"); return OfficeScriptVal.Num(0.0); }
+            OfficeScriptVal v = args[1];
+            if (!this.CanWriteCell(sh, rr, cc, false, lineNo)) { return OfficeScriptVal.Num(0.0); }
+            CellValue value = v.isNum ? CellValue.Number(v.num) : CellValue.Text(v.AsString());
+            return this.ApplyWorkbookEdit(new SetCellValueCommand(sh.id, rr, cc, value), lineNo);
+        }
+        if (name == "setFormula" && args.Count >= 3) {
+            Sheet sh = this.ActiveSheet();
+            if (sh == null) { this.Fail(lineNo, "无活动工作簿"); return OfficeScriptVal.Num(0.0); }
+            string fx = args[2].AsString();
+            if (fx.StartsWith("=")) { fx = fx.Substring(1); }
+            int r = (int)args[0].AsNum(); int c = (int)args[1].AsNum();
+            if (!this.CanWriteCell(sh, r, c, false, lineNo)) { return OfficeScriptVal.Num(0.0); }
+            return this.ApplyWorkbookEdit(new SetCellFormulaCommand(sh.id, r, c, fx), lineNo);
+        }
+        if (name == "setFormulaA1" && args.Count >= 2) {
+            Sheet sh = this.ActiveSheet();
+            if (sh == null) { this.Fail(lineNo, "无活动工作簿"); return OfficeScriptVal.Num(0.0); }
+            int rr = 0; int cc = 0;
+            if (!A1.TryParseCell(args[0].AsString(), out rr, out cc)) { this.Fail(lineNo, "无效 A1 地址"); return OfficeScriptVal.Num(0.0); }
+            string fx = args[1].AsString();
+            if (fx.StartsWith("=")) { fx = fx.Substring(1); }
+            if (!this.CanWriteCell(sh, rr, cc, false, lineNo)) { return OfficeScriptVal.Num(0.0); }
+            return this.ApplyWorkbookEdit(new SetCellFormulaCommand(sh.id, rr, cc, fx), lineNo);
+        }
+        if (name == "getCell" && args.Count >= 2) {
+            Sheet sh = this.ActiveSheet();
+            if (sh == null) { return OfficeScriptVal.Str(""); }
+            CellValue cv = sh.GetCellValue((int)args[0].AsNum(), (int)args[1].AsNum());
+            if (cv.kind == CellValueKind.Number) { return OfficeScriptVal.Num(cv.number); }
+            if (cv.kind == CellValueKind.Bool) { return OfficeScriptVal.Num(cv.flag ? 1.0 : 0.0); }
+            return OfficeScriptVal.Str(cv.text == null ? "" : cv.text);
+        }
+        if (name == "getA1" && args.Count >= 1) {
+            Sheet sh = this.ActiveSheet();
+            if (sh == null) { return OfficeScriptVal.Str(""); }
+            int rr = 0; int cc = 0;
+            if (!A1.TryParseCell(args[0].AsString(), out rr, out cc)) { return OfficeScriptVal.Str(""); }
+            CellValue cv = sh.GetCellValue(rr, cc);
+            if (cv.kind == CellValueKind.Number) { return OfficeScriptVal.Num(cv.number); }
+            if (cv.kind == CellValueKind.Bool) { return OfficeScriptVal.Num(cv.flag ? 1.0 : 0.0); }
+            return OfficeScriptVal.Str(cv.text == null ? "" : cv.text);
+        }
+        if (name == "setBold" && args.Count >= 3) {
+            Sheet sh = this.ActiveSheet();
+            if (sh == null || this.host.wb == null) { return OfficeScriptVal.Num(0.0); }
+            int r = (int)args[0].AsNum(); int c = (int)args[1].AsNum();
+            if (!this.CanWriteCell(sh, r, c, true, lineNo)) { return OfficeScriptVal.Num(0.0); }
+            CellStyle cs = this.host.wb.styles.Get(sh.GetStyleId(r, c)).Clone();
+            cs.bold = args[2].IsTruthy();
+            int sid = this.host.wb.styles.Intern(cs);
+            return this.ApplyWorkbookEdit(new SetCellStyleCommand(sh.id, RangeRef.Cell(r, c), sid), lineNo);
+        }
+        if (name == "setFill" && args.Count >= 3) {
+            Sheet sh = this.ActiveSheet();
+            if (sh == null || this.host.wb == null) { return OfficeScriptVal.Num(0.0); }
+            int r = (int)args[0].AsNum(); int c = (int)args[1].AsNum();
+            Argb col = Argb.None();
+            string hx = args[2].AsString().Trim();
+            if (hx.StartsWith("#")) { hx = hx.Substring(1); }
+            if (hx.Length == 6) {
+                int rgb = OfficeScriptEngine.ParseHex24(hx);
+                col = Argb.FromRgb((rgb >> 16) & 255, (rgb >> 8) & 255, rgb & 255);
+            }
+            if (!this.CanWriteCell(sh, r, c, true, lineNo)) { return OfficeScriptVal.Num(0.0); }
+            CellStyle cs = this.host.wb.styles.Get(sh.GetStyleId(r, c)).Clone();
+            cs.fillColor = col;
+            int sid = this.host.wb.styles.Intern(cs);
+            return this.ApplyWorkbookEdit(new SetCellStyleCommand(sh.id, RangeRef.Cell(r, c), sid), lineNo);
+        }
+        if (name == "addSheet" && args.Count >= 1) {
+            if (this.host.wb == null) { return OfficeScriptVal.Num(0.0); }
+            OfficeScriptVal added = this.ApplyWorkbookEdit(new AddSheetCommand(args[0].AsString()), lineNo);
+            if (!this.res.ok) { return added; }
+            this.activeSheetIdx = this.host.wb.SheetCount - 1;
+            return OfficeScriptVal.Num((double)this.activeSheetIdx);
+        }
+        if (name == "selectSheet" && args.Count >= 1) {
+            if (this.host.wb == null) { return OfficeScriptVal.Num(0.0); }
+            string target = args[0].AsString();
+            for (int i = 0; i < this.host.wb.SheetCount; i = i + 1) {
+                Sheet s = this.host.wb.SheetAt(i);
+                if (s != null && s.name == target) {
+                    this.activeSheetIdx = i;
+                    return OfficeScriptVal.Num(1.0);
+                }
+            }
+            return OfficeScriptVal.Num(0.0);
+        }
+        if (name == "recalc") {
+            if (this.host.wb != null) {
+                this.RecalculateWorkbook();
+            }
+            return OfficeScriptVal.Num(1.0);
+        }
+
+        // ---- Document API ----
+        if (name == "addHeading" && args.Count >= 2) {
+            if (this.host.doc == null) { this.Fail(lineNo, "无活动文字文档"); return OfficeScriptVal.Num(0.0); }
+            int lvl = (int)args[0].AsNum();
+            if (lvl < 1) { lvl = 1; } if (lvl > 6) { lvl = 6; }
+            DocParagraph hp = new DocParagraph();
+            hp.paraFormat.styleId = "Heading" + lvl.ToString();
+            DocRunFormat rf = new DocRunFormat();
+            rf.bold = DocTriState.On;
+            rf.szHalf = lvl == 1 ? 40 : (lvl == 2 ? 32 : 26);
+            hp.AddRunWith(args[1].AsString(), rf);
+            this.BeginDocWrite();
+            this.host.doc.AddParagraph(hp);
+            this.res.mutated = true;
+            return OfficeScriptVal.Num(1.0);
+        }
+        if (name == "addPara" && args.Count >= 1) {
+            if (this.host.doc == null) { this.Fail(lineNo, "无活动文字文档"); return OfficeScriptVal.Num(0.0); }
+            this.BeginDocWrite();
+            this.host.doc.AddText(args[0].AsString());
+            this.res.mutated = true;
+            return OfficeScriptVal.Num(1.0);
+        }
+        if (name == "addEquation" && args.Count >= 1) {
+            if (this.host.doc == null) { this.Fail(lineNo, "无活动文字文档"); return OfficeScriptVal.Num(0.0); }
+            DocParagraph mp = new DocParagraph();
+            mp.runs.Add(DocOmml.CreateMathRun(args[0].AsString()));
+            this.BeginDocWrite();
+            this.host.doc.AddParagraph(mp);
+            this.res.mutated = true;
+            return OfficeScriptVal.Num(1.0);
+        }
+        if (name == "replaceText" && args.Count >= 2) {
+            if (this.host.doc == null) { return OfficeScriptVal.Num(0.0); }
+            string oldS = args[0].AsString();
+            string newS = args[1].AsString();
+            int hits = 0;
+            if (oldS != "") {
+                for (int bi = 0; bi < this.host.doc.blocks.Count; bi = bi + 1) {
+                    DocBlock blk = this.host.doc.blocks[bi];
+                    if (blk != null && blk.kind == DocBlockKind.Paragraph) {
+                        DocParagraph p = (DocParagraph)blk;
+                        for (int ri = 0; ri < p.runs.Count; ri = ri + 1) {
+                            DocRun r = p.runs[ri];
+                            if (r != null && !r.isMath && r.text != null && r.text.IndexOf(oldS) >= 0) {
+                                this.BeginDocWrite();
+                                r.text = r.text.Replace(oldS, newS);
+                                hits = hits + 1;
+                                this.res.mutated = true;
+                            }
+                        }
+                    }
+                }
+            }
+            return OfficeScriptVal.Num((double)hits);
+        }
+        if (name == "paraCount") {
+            if (this.host.doc == null) { return OfficeScriptVal.Num(0.0); }
+            int cnt = 0;
+            for (int bi = 0; bi < this.host.doc.blocks.Count; bi = bi + 1) {
+                if (this.host.doc.blocks[bi] != null && this.host.doc.blocks[bi].kind == DocBlockKind.Paragraph) { cnt = cnt + 1; }
+            }
+            return OfficeScriptVal.Num((double)cnt);
+        }
+
+        // ---- Presentation API ----
+        if (name == "addSlide") {
+            if (this.host.pres == null) { this.Fail(lineNo, "无活动演示文稿"); return OfficeScriptVal.Num(0.0); }
+            this.BeginPresWrite();
+            this.host.pres.AddSlide();
+            this.res.mutated = true;
+            return OfficeScriptVal.Num((double)(this.host.pres.slides.Count - 1));
+        }
+        if (name == "addTextBox" && args.Count >= 6) {
+            if (this.host.pres == null) { this.Fail(lineNo, "无活动演示文稿"); return OfficeScriptVal.Num(0.0); }
+            int sIdx = (int)args[0].AsNum();
+            if (sIdx < 0 || sIdx >= this.host.pres.slides.Count) { this.Fail(lineNo, "幻灯片索引越界"); return OfficeScriptVal.Num(0.0); }
+            this.BeginPresWrite();
+            Slide sl = this.host.pres.slides[sIdx];
+            sl.AddTextBox((int)args[1].AsNum(), (int)args[2].AsNum(), (int)args[3].AsNum(), (int)args[4].AsNum(), args[5].AsString());
+            this.res.mutated = true;
+            return OfficeScriptVal.Num(1.0);
+        }
+        if (name == "setNotes" && args.Count >= 2) {
+            if (this.host.pres == null) { return OfficeScriptVal.Num(0.0); }
+            int sIdx = (int)args[0].AsNum();
+            if (sIdx >= 0 && sIdx < this.host.pres.slides.Count) {
+                this.BeginPresWrite();
+                this.host.pres.slides[sIdx].notesText = args[1].AsString();
+                this.res.mutated = true;
+                return OfficeScriptVal.Num(1.0);
+            }
+            return OfficeScriptVal.Num(0.0);
+        }
+        if (name == "slideCount") {
+            if (this.host.pres == null) { return OfficeScriptVal.Num(0.0); }
+            return OfficeScriptVal.Num((double)this.host.pres.slides.Count);
+        }
+
+        // ---- Bitable API ----
+        if (name == "addRecord" && args.Count >= 1) {
+            if (this.host.bitable == null) { this.Fail(lineNo, "无活动多维表"); return OfficeScriptVal.Num(0.0); }
+            BitableTable tbl = this.host.bitable.ActiveTable();
+            if (tbl == null) { return OfficeScriptVal.Num(0.0); }
+            tbl = this.BeginBitableWrite();
+            BitableRecord nr = tbl.AddRecord();
+            if (tbl.fields.Count > 0) {
+                FieldDef pf = tbl.fields[0];
+                nr.SetCell(pf.id, CellData.ParseInput(pf, args[0].AsString()));
+                this.host.bitable.RecalcAfterCellEdit(tbl, nr, pf.id);
+            }
+            this.res.mutated = true;
+            return OfficeScriptVal.Num((double)(tbl.records.Count - 1));
+        }
+        if (name == "setField" && args.Count >= 3) {
+            if (this.host.bitable == null) { return OfficeScriptVal.Num(0.0); }
+            BitableTable tbl = this.host.bitable.ActiveTable();
+            if (tbl == null) { return OfficeScriptVal.Num(0.0); }
+            int rIdx = (int)args[0].AsNum();
+            if (rIdx < 0 || rIdx >= tbl.records.Count) { return OfficeScriptVal.Num(0.0); }
+            string fname = args[1].AsString();
+            FieldDef target = null;
+            for (int fi = 0; fi < tbl.fields.Count; fi = fi + 1) {
+                if (tbl.fields[fi].name == fname || tbl.fields[fi].id == fname) { target = tbl.fields[fi]; break; }
+            }
+            if (target == null) { return OfficeScriptVal.Num(0.0); }
+            string targetId = target.id;
+            tbl = this.BeginBitableWrite();
+            target = tbl.GetField(targetId);
+            if (target == null) { this.Fail(lineNo, "字段不存在"); return OfficeScriptVal.Num(0.0); }
+            BitableRecord rec = tbl.records[rIdx];
+            rec.SetCell(target.id, CellData.ParseInput(target, args[2].AsString()));
+            this.host.bitable.RecalcAfterCellEdit(tbl, rec, target.id);
+            this.res.mutated = true;
+            return OfficeScriptVal.Num(1.0);
+        }
+        if (name == "recordCount") {
+            if (this.host.bitable == null) { return OfficeScriptVal.Num(0.0); }
+            BitableTable tbl = this.host.bitable.ActiveTable();
+            return OfficeScriptVal.Num(tbl != null ? (double)tbl.records.Count : 0.0);
+        }
+
+        this.Fail(lineNo, "未知脚本函数: " + name);
+        return OfficeScriptVal.Num(0.0);
+    }
+
+    public static bool TryParseDouble(string s, out double val) {
+        val = 0.0;
+        if (s == null) { return false; }
+        string t = s.Trim();
+        if (t == "") { return false; }
+        bool hasDigit = false;
+        for (int i = 0; i < t.Length; i = i + 1) {
+            int b = t[i] & 255;
+            if (b >= 48 && b <= 57) { hasDigit = true; }
+            else if (b != 46 && b != 45 && b != 43 && b != 101 && b != 69) { return false; }
+        }
+        if (!hasDigit) { return false; }
+        val = t.ToDouble();
+        return true;
+    }
+
+    static int ParseHex24(string h) {
+        int v = 0;
+        for (int i = 0; i < h.Length; i = i + 1) {
+            int b = h[i] & 255;
+            int d = 0;
+            if (b >= 48 && b <= 57) { d = b - 48; }
+            else if (b >= 65 && b <= 70) { d = b - 55; }
+            else if (b >= 97 && b <= 102) { d = b - 87; }
+            v = (v << 4) | d;
+        }
+        return v;
+    }
+}

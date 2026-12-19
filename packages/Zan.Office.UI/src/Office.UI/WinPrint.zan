@@ -1,0 +1,760 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using Zan.Gui;
+using Zan.Gui.Backend;
+using Zan.Gui.Graphics;
+using Zan.Office.Pdf;
+
+namespace Office.UI;
+
+// ---- Wave 10C：Win32 系统打印管线（PrintDlgW + StartDocW + StretchDIBits）----
+// 逐页按需离屏光栅化为 32bpp top-down DIB 后直接拉伸送入打印机 DC，每页印完立即 Destroy surface，
+// 避免多页文档同时驻留显存/内存。
+
+public interface IPrintPageSource {
+    int PageCount();
+    Canvas RenderPage(int pageIndex, out bool landscape);
+}
+
+// 可选矢量 PDF 打印数据源：支持直接产出真矢量 PDF（内嵌 TrueType 子集字体与矢量路径），
+// 供 POSIX CUPS 直出矢量打印以及 Windows 虚拟 PDF 打印机避免光栅化二次劣化。
+public interface IVectorPdfPrintSource {
+    byte[] BuildVectorPdf(out int pageCount, out string error);
+}
+
+// 可选会话感知接口：多页流式打印/光栅 PDF 导出前开启布局会话，结束后一次性恢复屏幕状态，避免逐页重复 RecomputeLayout。
+public interface IPrintSessionAware {
+    void BeginPrintSession();
+    void EndPrintSession();
+}
+
+public class PrintJobResult {
+    public bool ok;
+    public bool cancelled;
+    public int pageCount;
+    public string printerName;
+    public string error;
+
+    public static PrintJobResult Success(int pages, string printer) {
+        PrintJobResult r = new PrintJobResult();
+        r.ok = true;
+        r.cancelled = false;
+        r.pageCount = pages;
+        r.printerName = printer == null ? "" : printer;
+        r.error = "";
+        return r;
+    }
+
+    public static PrintJobResult Cancelled() {
+        PrintJobResult r = new PrintJobResult();
+        r.ok = false;
+        r.cancelled = true;
+        r.pageCount = 0;
+        r.printerName = "";
+        r.error = "已取消打印";
+        return r;
+    }
+
+    public static PrintJobResult Fail(string msg) {
+        PrintJobResult r = new PrintJobResult();
+        r.ok = false;
+        r.cancelled = false;
+        r.pageCount = 0;
+        r.printerName = "";
+        r.error = (msg == null || msg == "") ? "打印失败" : msg;
+        return r;
+    }
+}
+
+public static class WinPrint {
+    const int PD_PAGENUMS = 0x00000002;
+    const int PD_NOSELECTION = 0x00000004;
+    const int PD_RETURNDC = 0x00000100;
+    const int PD_RETURNDEFAULT = 0x00000400;
+    const int PD_USEDEVMODECOPIESANDCOLLATE = 0x00040000;
+
+    const int DM_ORIENTATION = 0x00000001;
+    const int DMORIENT_PORTRAIT = 1;
+    const int DMORIENT_LANDSCAPE = 2;
+    const int DM_OUT_BUFFER = 2;
+
+    const int HORZRES = 8;
+    const int VERTRES = 10;
+    const int DIB_RGB_COLORS = 0;
+    const int SRCCOPY = 0x00CC0020;
+    const int HALFTONE = 4;
+
+    #if WINDOWS
+    [DllImport("user32", EntryPoint = "GetActiveWindow")]
+    static extern nint GetActiveWindow();
+
+    [DllImport("comdlg32", EntryPoint = "PrintDlgW")]
+    static extern int PrintDlgW(nint lppd);
+
+    [DllImport("comdlg32", EntryPoint = "CommDlgExtendedError")]
+    static extern int CommDlgExtendedError();
+
+    [DllImport("kernel32", EntryPoint = "GlobalLock")]
+    static extern nint GlobalLock(nint mem);
+
+    [DllImport("kernel32", EntryPoint = "GlobalUnlock")]
+    static extern int GlobalUnlock(nint mem);
+
+    [DllImport("kernel32", EntryPoint = "GlobalFree")]
+    static extern nint GlobalFree(nint mem);
+
+    [DllImport("kernel32", EntryPoint = "GlobalSize")]
+    static extern long GlobalSize(nint mem);
+
+    [DllImport("winspool", EntryPoint = "OpenPrinterW")]
+    static extern int OpenPrinterW(nint pPrinterName, nint phPrinter, nint pDefault);
+
+    [DllImport("winspool", EntryPoint = "ClosePrinter")]
+    static extern int ClosePrinter(nint hPrinter);
+
+    [DllImport("winspool", EntryPoint = "DocumentPropertiesW")]
+    static extern int DocumentPropertiesW(nint hWnd, nint hPrinter, nint pDeviceName,
+        nint pDevModeOutput, nint pDevModeInput, int fMode);
+
+    [DllImport("gdi32", EntryPoint = "CreateDCW")]
+    static extern nint CreateDCW(nint pwszDriver, nint pwszDevice, nint pszPort, nint pdm);
+
+    [DllImport("gdi32", EntryPoint = "DeleteDC")]
+    static extern int DeleteDC(nint hdc);
+
+    [DllImport("gdi32", EntryPoint = "GetDeviceCaps")]
+    static extern int GetDeviceCaps(nint hdc, int index);
+
+    [DllImport("gdi32", EntryPoint = "SetStretchBltMode")]
+    static extern int SetStretchBltMode(nint hdc, int mode);
+
+    [DllImport("gdi32", EntryPoint = "SetBrushOrgEx")]
+    static extern int SetBrushOrgEx(nint hdc, int x, int y, nint lppt);
+
+    [DllImport("gdi32", EntryPoint = "StretchDIBits")]
+    static extern int StretchDIBits(nint hdc, int xDest, int yDest, int dstW, int dstH,
+        int xSrc, int ySrc, int srcW, int srcH, nint lpBits, nint lpbmi, int iUsage, int rop);
+
+    [DllImport("gdi32", EntryPoint = "StartDocW")]
+    static extern int StartDocW(nint hdc, nint lpdi);
+
+    [DllImport("gdi32", EntryPoint = "EndDoc")]
+    static extern int EndDoc(nint hdc);
+
+    [DllImport("gdi32", EntryPoint = "AbortDoc")]
+    static extern int AbortDoc(nint hdc);
+
+    [DllImport("gdi32", EntryPoint = "StartPage")]
+    static extern int StartPage(nint hdc);
+
+    [DllImport("gdi32", EntryPoint = "EndPage")]
+    static extern int EndPage(nint hdc);
+
+    static string ExtractPrinterName(nint hDevNames) {
+        if (hDevNames == 0) { return ""; }
+        nint p = WinPrint.GlobalLock(hDevNames);
+        if (p == 0) { return ""; }
+        string name = "";
+        try {
+            Span<int> hdr = new Span<int>(p, 2);
+            int devOffWchars = (hdr[0] >> 16) & 0xFFFF;
+            if (devOffWchars > 0) {
+                name = Wide.Read(p + (nint)(devOffWchars * 2));
+            }
+        } finally {
+            WinPrint.GlobalUnlock(hDevNames);
+        }
+        return name == null ? "" : name;
+    }
+
+    static void ApplyOrientationToDevModePtr(nint pDm, int dmBytes, bool landscape) {
+        if (pDm == 0 || dmBytes < 96) { return; }
+        Span<int> sDm = new Span<int>(pDm, 24);
+        // DEVMODEW (x64): dmSize@68 (low 16 bits of int[17]), dmFields@72 (int[18]), dmOrientation@76 (low 16 bits of int[19]).
+        int dmSize = sDm[17] & 0xFFFF;
+        if (dmSize > 0 && (dmSize < 78 || dmSize > dmBytes)) { return; }
+        sDm[18] = sDm[18] | WinPrint.DM_ORIENTATION;
+        int ori = landscape ? WinPrint.DMORIENT_LANDSCAPE : WinPrint.DMORIENT_PORTRAIT;
+        sDm[19] = (sDm[19] & unchecked((int)0xFFFF0000)) | (ori & 0xFFFF);
+    }
+
+    static void ApplyOrientationToHDevMode(nint hDevMode, bool landscape) {
+        if (hDevMode == 0) { return; }
+        long sz = WinPrint.GlobalSize(hDevMode);
+        if (sz < 96L) { return; }
+        int dmBytes = sz > 65536L ? 65536 : (int)sz;
+        nint p = WinPrint.GlobalLock(hDevMode);
+        if (p == 0) { return; }
+        try {
+            WinPrint.ApplyOrientationToDevModePtr(p, dmBytes, landscape);
+        } finally {
+            WinPrint.GlobalUnlock(hDevMode);
+        }
+    }
+
+    // 查询系统默认打印机名（无模态弹窗，供探针与诊断验证 PrintDlgW PD_RETURNDEFAULT）。
+    public static bool ProbeDefaultPrinter(out string printerName, out string error) {
+        printerName = "";
+        error = "";
+        nint pd = NativeMemory.Alloc(120);
+        if (pd == 0) {
+            error = "内存分配失败";
+            return false;
+        }
+        nint hDevMode = 0;
+        nint hDevNames = 0;
+        nint hdc = 0;
+        try {
+            NativeMemory.Fill(pd, 0, 120);
+            Span<int> ints = new Span<int>(pd, 30);
+            ints[0] = 120; // lStructSize
+            ints[10] = WinPrint.PD_RETURNDEFAULT | WinPrint.PD_RETURNDC; // Flags@40
+            int ok = WinPrint.PrintDlgW(pd);
+            Span<long> ptrs = new Span<long>(pd, 15);
+            hDevMode = (nint)ptrs[2];  // @16
+            hDevNames = (nint)ptrs[3]; // @24
+            hdc = (nint)ptrs[4];       // @32
+            if (ok == 0) {
+                int ce = WinPrint.CommDlgExtendedError();
+                error = "未找到默认打印机（CommDlg=0x" + ce.ToString() + "）";
+                return false;
+            }
+            printerName = WinPrint.ExtractPrinterName(hDevNames);
+            if (hdc == 0) {
+                error = "未能创建默认打印机 DC";
+                return false;
+            }
+            return true;
+        } finally {
+            if (hdc != 0) { WinPrint.DeleteDC(hdc); }
+            if (hDevMode != 0) { WinPrint.GlobalFree(hDevMode); }
+            if (hDevNames != 0) { WinPrint.GlobalFree(hDevNames); }
+            NativeMemory.Free(pd);
+        }
+    }
+
+    // 弹出原生 Windows 打印对话框（PrintDlgW）并流式逐页打印。
+    public static PrintJobResult PrintWithDialog(nint hwndOwner, string docTitle,
+        IPrintPageSource source, bool defaultLandscape) {
+        return WinPrint.PrintWithDialog(hwndOwner, docTitle, source, defaultLandscape, 1, 0, false);
+    }
+
+    public static PrintJobResult PrintWithDialog(nint hwndOwner, string docTitle,
+        IPrintPageSource source, bool defaultLandscape,
+        int initFromPage, int initToPage, bool initPageRange) {
+        if (source == null) { return PrintJobResult.Fail("打印数据源为空"); }
+        int total = source.PageCount();
+        if (total <= 0) { return PrintJobResult.Fail("没有可打印的页面"); }
+        int maxPg = total > 65535 ? 65535 : total;
+        int fromInit = initFromPage < 1 ? 1 : (initFromPage > maxPg ? maxPg : initFromPage);
+        int toInit = initToPage < fromInit ? maxPg : (initToPage > maxPg ? maxPg : initToPage);
+        if (!initPageRange) {
+            fromInit = 1;
+            toInit = maxPg;
+        }
+
+        nint owner = hwndOwner != 0 ? hwndOwner : WinPrint.GetActiveWindow();
+        nint pd = NativeMemory.Alloc(120);
+        if (pd == 0) { return PrintJobResult.Fail("内存分配失败"); }
+
+        nint hDevMode = 0;
+        nint hDevNames = 0;
+        nint hdc = 0;
+        try {
+            // 先静默取回默认 DEVMODE / DEVNAMES，预设建议纸张方向（横向/纵向）再弹出对话框。
+            NativeMemory.Fill(pd, 0, 120);
+            Span<int> defInts = new Span<int>(pd, 30);
+            defInts[0] = 120;
+            defInts[10] = WinPrint.PD_RETURNDEFAULT;
+            if (WinPrint.PrintDlgW(pd) != 0) {
+                Span<long> defPtrs = new Span<long>(pd, 15);
+                hDevMode = (nint)defPtrs[2];
+                hDevNames = (nint)defPtrs[3];
+                if (hDevMode != 0) {
+                    WinPrint.ApplyOrientationToHDevMode(hDevMode, defaultLandscape);
+                }
+            }
+
+            NativeMemory.Fill(pd, 0, 120);
+            Span<long> ptrs = new Span<long>(pd, 15);
+            ptrs[1] = (long)owner;     // hwndOwner@8
+            ptrs[2] = (long)hDevMode;  // hDevMode@16
+            ptrs[3] = (long)hDevNames; // hDevNames@24
+
+            Span<int> ints = new Span<int>(pd, 30);
+            ints[0] = 120;             // lStructSize@0
+            int flags = WinPrint.PD_NOSELECTION | WinPrint.PD_RETURNDC
+                | WinPrint.PD_USEDEVMODECOPIESANDCOLLATE;
+            if (initPageRange) { flags = flags | WinPrint.PD_PAGENUMS; }
+            ints[10] = flags;          // Flags@40
+            ints[11] = (toInit << 16) | fromInit;   // nFromPage, nToPage (@44)
+            ints[12] = (maxPg << 16) | 1;           // nMinPage=1, nMaxPage=maxPg (@48)
+            ints[13] = (ints[13] & unchecked((int)0xFFFF0000)) | 1; // nCopies=1 (@52)
+
+            int res = WinPrint.PrintDlgW(pd);
+            hDevMode = (nint)ptrs[2];
+            hDevNames = (nint)ptrs[3];
+            hdc = (nint)ptrs[4];
+
+            if (res == 0) {
+                int ce = WinPrint.CommDlgExtendedError();
+                if (ce == 0) { return PrintJobResult.Cancelled(); }
+                return PrintJobResult.Fail("打开打印对话框失败（错误码 " + ce.ToString() + "）");
+            }
+
+            int outFlags = ints[10];
+            int fromPg = 1;
+            int toPg = total;
+            if ((outFlags & WinPrint.PD_PAGENUMS) != 0) {
+                fromPg = ints[11] & 0xFFFF;
+                toPg = (ints[11] >> 16) & 0xFFFF;
+                if (fromPg < 1) { fromPg = 1; }
+                if (toPg > total) { toPg = total; }
+                if (toPg < fromPg) { toPg = fromPg; }
+            }
+            int copies = ints[13] & 0xFFFF;
+            if (copies < 1) { copies = 1; }
+            if (copies > 999) { copies = 999; }
+            string printerName = WinPrint.ExtractPrinterName(hDevNames);
+            return WinPrint.StreamPagesToDc(hdc, docTitle, null, source, fromPg, toPg, copies, printerName);
+        } finally {
+            if (hdc != 0) { WinPrint.DeleteDC(hdc); }
+            if (hDevMode != 0) { WinPrint.GlobalFree(hDevMode); }
+            if (hDevNames != 0) { WinPrint.GlobalFree(hDevNames); }
+            NativeMemory.Free(pd);
+        }
+    }
+
+    // 直接打印到指定打印机名称（可选 outputPath，供无头自动化验证 "Microsoft Print to PDF"）。
+    public static PrintJobResult PrintToNamedPrinter(string printerName, string docTitle,
+        string outputPath, IPrintPageSource source, bool landscape) {
+        if (printerName == null || printerName == "") {
+            return PrintJobResult.Fail("打印机名称为空");
+        }
+        if (source == null) { return PrintJobResult.Fail("打印数据源为空"); }
+        // 若目标是 PDF 虚拟打印机且带 outputPath，并且数据源支持矢量 PDF，直接写出真矢量 PDF（避免位图劣化）。
+        if (outputPath != null && outputPath != "" && printerName.ToLower().Contains("pdf")
+            && source is IVectorPdfPrintSource) {
+            IVectorPdfPrintSource vecSrc = (IVectorPdfPrintSource)source;
+            int vecPages = 0;
+            string vecErr = "";
+            byte[] vecBytes = vecSrc.BuildVectorPdf(out vecPages, out vecErr);
+            if (vecBytes != null && vecBytes.Length > 0) {
+                try {
+                    File.WriteAllBytes(outputPath, vecBytes);
+                    return PrintJobResult.Success(vecPages > 0 ? vecPages : source.PageCount(), printerName);
+                } catch (Exception ex) {
+                    return PrintJobResult.Fail("写出矢量打印 PDF 失败：" + ex.Message);
+                }
+            }
+        }
+        int total = source.PageCount();
+        if (total <= 0) { return PrintJobResult.Fail("没有可打印的页面"); }
+
+        nint wPrinter = Wide.Of(printerName);
+        nint wDriver = Wide.Of("WINSPOOL");
+        nint phPrinter = NativeMemory.Alloc(8);
+        nint hPrinter = 0;
+        nint pDevMode = 0;
+        nint hdc = 0;
+        try {
+            if (wPrinter == 0 || wDriver == 0 || phPrinter == 0) {
+                return PrintJobResult.Fail("原生内存分配失败");
+            }
+            NativeMemory.Fill(phPrinter, 0, 8);
+            if (WinPrint.OpenPrinterW(wPrinter, phPrinter, 0) == 0) {
+                return PrintJobResult.Fail("无法打开打印机: " + printerName);
+            }
+            hPrinter = new Span<long>(phPrinter, 1)[0] == 0 ? 0 : (nint)new Span<long>(phPrinter, 1)[0];
+            int dmBytes = WinPrint.DocumentPropertiesW(0, hPrinter, wPrinter, 0, 0, 0);
+            if (dmBytes >= 96 && dmBytes <= 65536) {
+                pDevMode = NativeMemory.Alloc(dmBytes);
+                if (pDevMode != 0) {
+                    NativeMemory.Fill(pDevMode, 0, dmBytes);
+                    if (WinPrint.DocumentPropertiesW(0, hPrinter, wPrinter, pDevMode, 0, WinPrint.DM_OUT_BUFFER) >= 0) {
+                        WinPrint.ApplyOrientationToDevModePtr(pDevMode, dmBytes, landscape);
+                    } else {
+                        NativeMemory.Free(pDevMode);
+                        pDevMode = 0;
+                    }
+                }
+            }
+            hdc = WinPrint.CreateDCW(wDriver, wPrinter, 0, pDevMode);
+            if (hdc == 0) {
+                return PrintJobResult.Fail("CreateDCW 失败: " + printerName);
+            }
+            return WinPrint.StreamPagesToDc(hdc, docTitle, outputPath, source, 1, total, 1, printerName);
+        } finally {
+            if (hdc != 0) { WinPrint.DeleteDC(hdc); }
+            if (pDevMode != 0) { NativeMemory.Free(pDevMode); }
+            if (hPrinter != 0) { WinPrint.ClosePrinter(hPrinter); }
+            if (phPrinter != 0) { NativeMemory.Free(phPrinter); }
+            if (wDriver != 0) { Wide.Free(wDriver); }
+            if (wPrinter != 0) { Wide.Free(wPrinter); }
+        }
+    }
+
+    static PrintJobResult StreamPagesToDc(nint hdc, string docTitle, string outputPath,
+        IPrintPageSource source, int fromPage, int toPage, int copies, string printerName) {
+        if (hdc == 0) { return PrintJobResult.Fail("无效打印机 DC"); }
+        string title = (docTitle == null || docTitle == "") ? "Zan Office Document" : docTitle;
+        nint wDoc = Wide.Of(title);
+        nint wOut = (outputPath != null && outputPath != "") ? Wide.Of(outputPath) : 0;
+        nint di = NativeMemory.Alloc(40);
+        nint bmi = NativeMemory.Alloc(40);
+        bool docStarted = false;
+        int printedPages = 0;
+        try {
+            if (wDoc == 0 || (outputPath != null && outputPath != "" && wOut == 0) || di == 0 || bmi == 0) {
+                return PrintJobResult.Fail("原生打印缓冲分配失败");
+            }
+            if (copies < 1) { copies = 1; }
+            if (copies > 999) { copies = 999; }
+            NativeMemory.Fill(di, 0, 40);
+            Span<int> diInts = new Span<int>(di, 10);
+            diInts[0] = 40; // cbSize
+            Span<long> diPtrs = new Span<long>(di, 5);
+            diPtrs[1] = (long)wDoc; // lpszDocName@8
+            diPtrs[2] = (long)wOut; // lpszOutput@16
+
+            int jobId = WinPrint.StartDocW(hdc, di);
+            if (jobId <= 0) {
+                return PrintJobResult.Fail("StartDocW 启动打印作业失败");
+            }
+            docStarted = true;
+
+            int devW = WinPrint.GetDeviceCaps(hdc, WinPrint.HORZRES);
+            int devH = WinPrint.GetDeviceCaps(hdc, WinPrint.VERTRES);
+            if (devW <= 0) { devW = 1240; }
+            if (devH <= 0) { devH = 1754; }
+
+            IPrintSessionAware sessAware = source is IPrintSessionAware ? (IPrintSessionAware)source : null;
+            if (sessAware != null) { sessAware.BeginPrintSession(); }
+            try {
+                for (int cIdx = 0; cIdx < copies; cIdx = cIdx + 1) {
+                    for (int pg = fromPage - 1; pg <= toPage - 1; pg = pg + 1) {
+                        bool pgLand = false;
+                        Canvas page = source.RenderPage(pg, out pgLand);
+                        if (page == null) {
+                            WinPrint.AbortDoc(hdc);
+                            docStarted = false;
+                            return PrintJobResult.Fail("第 " + (pg + 1).ToString() + " 页渲染失败");
+                        }
+                        try {
+                            int srcW = page.Width();
+                            int srcH = page.Height();
+                            if (srcW <= 0 || srcH <= 0 || srcW > 16384 || srcH > 16384 || (long)srcW * (long)srcH > 67108864L) {
+                                WinPrint.AbortDoc(hdc);
+                                docStarted = false;
+                                return PrintJobResult.Fail("第 " + (pg + 1).ToString() + " 页尺寸无效");
+                            }
+                            if (WinPrint.StartPage(hdc) <= 0) {
+                                WinPrint.AbortDoc(hdc);
+                                docStarted = false;
+                                return PrintJobResult.Fail("StartPage 失败");
+                            }
+
+                            double sx = (double)devW / (double)srcW;
+                            double sy = (double)devH / (double)srcH;
+                            double fit = sx < sy ? sx : sy;
+                            int dstW = (int)(srcW * fit + 0.5);
+                            int dstH = (int)(srcH * fit + 0.5);
+                            if (dstW < 1) { dstW = 1; }
+                            if (dstH < 1) { dstH = 1; }
+                            int dstX = (devW - dstW) / 2;
+                            int dstY = (devH - dstH) / 2;
+
+                            WinPrint.SetStretchBltMode(hdc, WinPrint.HALFTONE);
+                            WinPrint.SetBrushOrgEx(hdc, 0, 0, 0);
+
+                            NativeMemory.Fill(bmi, 0, 40);
+                            Span<int> bi = new Span<int>(bmi, 10);
+                            bi[0] = 40;                   // biSize
+                            bi[1] = srcW;                 // biWidth
+                            bi[2] = 0 - srcH;             // biHeight (top-down DIB)
+                            bi[3] = (32 << 16) | 1;       // biPlanes=1, biBitCount=32
+                            bi[4] = 0;                    // biCompression=BI_RGB
+
+                            nint pixels = GuiRuntime.GetPixels(page.SurfaceId());
+                            if (pixels == 0) {
+                                WinPrint.EndPage(hdc);
+                                WinPrint.AbortDoc(hdc);
+                                docStarted = false;
+                                return PrintJobResult.Fail("无法读取页面光栅像素");
+                            }
+                            int scan = WinPrint.StretchDIBits(hdc, dstX, dstY, dstW, dstH,
+                                0, 0, srcW, srcH, pixels, bmi, WinPrint.DIB_RGB_COLORS, WinPrint.SRCCOPY);
+                            int endPg = WinPrint.EndPage(hdc);
+                            if (scan == 0 || endPg <= 0) {
+                                WinPrint.AbortDoc(hdc);
+                                docStarted = false;
+                                return PrintJobResult.Fail(scan == 0 ? "StretchDIBits 输出失败" : "EndPage 提交打印页失败");
+                            }
+                            printedPages = printedPages + 1;
+                        } finally {
+                            page.Destroy();
+                        }
+                    }
+                }
+            } finally {
+                if (sessAware != null) { sessAware.EndPrintSession(); }
+            }
+
+            if (docStarted) {
+                int endDocRes = WinPrint.EndDoc(hdc);
+                docStarted = false;
+                if (endDocRes <= 0) {
+                    return PrintJobResult.Fail("EndDoc 提交打印作业失败");
+                }
+            }
+            return PrintJobResult.Success(printedPages, printerName);
+        } finally {
+            if (docStarted) { WinPrint.AbortDoc(hdc); }
+            if (bmi != 0) { NativeMemory.Free(bmi); }
+            if (di != 0) { NativeMemory.Free(di); }
+            if (wOut != 0) { Wide.Free(wOut); }
+            if (wDoc != 0) { Wide.Free(wDoc); }
+        }
+    }
+    #else
+    static string ParseLpstatDefault(List<string> lines) {
+        if (lines == null || lines.Count == 0) { return ""; }
+        for (int i = 0; i < lines.Count; i = i + 1) {
+            string ln = lines[i].Trim();
+            int colon = ln.IndexOf(":");
+            if (colon > 0) {
+                string rhs = ln.Substring(colon + 1).Trim();
+                if (rhs != "" && rhs.IndexOf(" ") < 0) { return rhs; }
+            }
+        }
+        return "";
+    }
+
+    static string ParseLpstatFirstPrinter(List<string> lines) {
+        if (lines == null || lines.Count == 0) { return ""; }
+        for (int i = 0; i < lines.Count; i = i + 1) {
+            string ln = lines[i].Trim();
+            if (ln.StartsWith("printer ")) {
+                string rest = ln.Substring(8).Trim();
+                int sp = rest.IndexOf(" ");
+                return sp > 0 ? rest.Substring(0, sp) : rest;
+            }
+        }
+        return "";
+    }
+
+    public static bool ProbeDefaultPrinter(out string printerName, out string error) {
+        printerName = "";
+        error = "";
+        List<string> argsD = new List<string>();
+        argsD.Add("-d");
+        ProcessResult rd = Process.CaptureSafe("lpstat", argsD, 5000);
+        if (rd != null && rd.exitCode == 0) {
+            printerName = WinPrint.ParseLpstatDefault(rd.lines);
+            if (printerName != "") { return true; }
+        }
+        List<string> argsP = new List<string>();
+        argsP.Add("-p");
+        ProcessResult rp = Process.CaptureSafe("lpstat", argsP, 5000);
+        if (rp != null && rp.exitCode == 0) {
+            printerName = WinPrint.ParseLpstatFirstPrinter(rp.lines);
+            if (printerName != "") { return true; }
+        }
+        error = "未检测到 CUPS 默认打印机（可先导出 PDF）";
+        return false;
+    }
+
+    public static PrintJobResult PrintWithDialog(nint hwndOwner, string docTitle,
+        IPrintPageSource source, bool defaultLandscape) {
+        return WinPrint.PrintWithDialog(hwndOwner, docTitle, source, defaultLandscape, 1, 0, false);
+    }
+
+    public static PrintJobResult PrintWithDialog(nint hwndOwner, string docTitle,
+        IPrintPageSource source, bool defaultLandscape,
+        int initFromPage, int initToPage, bool initPageRange) {
+        if (source == null) { return PrintJobResult.Fail("打印数据源为空"); }
+        int total = source.PageCount();
+        if (total <= 0) { return PrintJobResult.Fail("没有可打印的页面"); }
+        int fromPg = initPageRange ? initFromPage : 1;
+        int toPg = initPageRange ? initToPage : total;
+        if (fromPg < 1) { fromPg = 1; }
+        if (toPg > total) { toPg = total; }
+        if (toPg < fromPg) { toPg = fromPg; }
+
+        string printer = "";
+        string probeErr = "";
+        if (!WinPrint.ProbeDefaultPrinter(out printer, out probeErr)) {
+            return PrintJobResult.Fail(probeErr);
+        }
+        return WinPrint.SubmitPosixPrint(printer, docTitle, "", source, fromPg, toPg);
+    }
+
+    public static PrintJobResult PrintToNamedPrinter(string printerName, string docTitle,
+        string outputPath, IPrintPageSource source, bool landscape) {
+        if (source == null) { return PrintJobResult.Fail("打印数据源为空"); }
+        int total = source.PageCount();
+        if (total <= 0) { return PrintJobResult.Fail("没有可打印的页面"); }
+        return WinPrint.SubmitPosixPrint(printerName == null ? "" : printerName,
+            docTitle, outputPath == null ? "" : outputPath, source, 1, total);
+    }
+
+    static PrintJobResult SubmitPosixPrint(string printerName, string docTitle, string outputPath,
+        IPrintPageSource source, int fromPage, int toPage) {
+        int rendered = 0;
+        string pdfErr = "";
+        byte[] pdfBytes = null;
+        int totalSrc = source.PageCount();
+        // 全页打印且数据源实现 IVectorPdfPrintSource 时直接输出真矢量 PDF，告别光栅化位图打印。
+        if (fromPage <= 1 && toPage >= totalSrc && source is IVectorPdfPrintSource) {
+            IVectorPdfPrintSource vecSrc = (IVectorPdfPrintSource)source;
+            pdfBytes = vecSrc.BuildVectorPdf(out rendered, out pdfErr);
+        }
+        if (pdfBytes == null || pdfBytes.Length == 0) {
+            pdfBytes = WinPrint.RenderPagesToPdfBytes(source, fromPage, toPage, docTitle,
+                out rendered, out pdfErr);
+        }
+        if (pdfBytes == null || pdfBytes.Length == 0) {
+            return PrintJobResult.Fail(pdfErr != "" ? pdfErr : "生成打印 PDF 失败");
+        }
+
+        if (outputPath != null && outputPath != "") {
+            try {
+                File.WriteAllBytes(outputPath, pdfBytes);
+                return PrintJobResult.Success(rendered, printerName != "" ? printerName : "PDF");
+            } catch (Exception ex) {
+                return PrintJobResult.Fail("写出打印文件失败：" + ex.Message);
+            }
+        }
+
+        string safePrinter = printerName == null ? "" : printerName.Trim();
+        if (safePrinter.StartsWith("-") || safePrinter.IndexOf("\n") >= 0 || safePrinter.IndexOf("\r") >= 0) {
+            return PrintJobResult.Fail("非法的打印机名称");
+        }
+        string safeTitle = docTitle == null ? "" : docTitle.Replace("\r", " ").Replace("\n", " ").Trim();
+        if (safeTitle.StartsWith("-")) { safeTitle = " " + safeTitle; }
+
+        string baseTmp = KnownFolders.LocalAppData();
+        if (baseTmp == null || baseTmp == "") { baseTmp = "/tmp"; }
+        string tmpDir = Path.Combine(baseTmp, "zan_office_print_" + Environment.ProcessId.ToString());
+        WinPrint.posixPrintSeq = WinPrint.posixPrintSeq + 1;
+        string tmpPdf = Path.Combine(tmpDir,
+            "zan_print_" + Environment.ProcessId.ToString() + "_" + BackendWindow.GetTickMs().ToString()
+            + "_" + WinPrint.posixPrintSeq.ToString() + ".pdf");
+        try {
+            if (!Directory.Exists(tmpDir)) { Directory.CreateDirectoryRecursive(tmpDir); }
+            File.WriteAllBytes(tmpPdf, pdfBytes);
+            List<string> args = new List<string>();
+            if (safePrinter != "") {
+                args.Add("-d");
+                args.Add(safePrinter);
+            }
+            if (safeTitle != "") {
+                args.Add("-t");
+                args.Add(safeTitle);
+            }
+            args.Add("--");
+            args.Add(tmpPdf);
+            ProcessResult lpRes = Process.CaptureSafe("lp", args, 15000);
+            if (lpRes == null || lpRes.exitCode != 0) {
+                string errDetail = "未安装 CUPS lp 或无可用打印机";
+                if (lpRes != null && lpRes.lines != null && lpRes.lines.Count > 0) {
+                    string firstLine = lpRes.lines[0].Trim();
+                    if (firstLine != "") { errDetail = firstLine; }
+                }
+                return PrintJobResult.Fail("CUPS 打印失败：" + errDetail);
+            }
+            return PrintJobResult.Success(rendered, safePrinter != "" ? safePrinter : "CUPS 默认打印机");
+        } finally {
+            try {
+                if (File.Exists(tmpPdf)) { File.Delete(tmpPdf); }
+            } catch (Exception) { }
+        }
+    }
+    static int posixPrintSeq = 0;
+    #endif
+
+    // 跨平台纯光栅页转 PDF（供 macOS/Linux CUPS 打印及跨平台打印验证共用，每页读完即 Destroy）。
+    public static byte[] RenderPagesToPdfBytes(IPrintPageSource source, int fromPage, int toPage,
+        string docTitle, out int renderedPages, out string error) {
+        renderedPages = 0;
+        error = "";
+        if (source == null) {
+            error = "打印数据源为空";
+            return null;
+        }
+        int total = source.PageCount();
+        if (total <= 0) {
+            error = "没有可打印的页面";
+            return null;
+        }
+        int pFrom = fromPage < 1 ? 1 : (fromPage > total ? total : fromPage);
+        int pTo = toPage < pFrom ? pFrom : (toPage > total ? total : toPage);
+
+        PdfCanvas pdf = new PdfCanvas();
+        pdf.title = (docTitle == null || docTitle == "") ? "Zan Office" : docTitle;
+
+        IPrintSessionAware sessAware = source is IPrintSessionAware ? (IPrintSessionAware)source : null;
+        if (sessAware != null) { sessAware.BeginPrintSession(); }
+        try {
+            for (int pg = pFrom - 1; pg <= pTo - 1; pg = pg + 1) {
+                bool pgLand = false;
+                Canvas page = source.RenderPage(pg, out pgLand);
+                if (page == null) {
+                    error = "第 " + (pg + 1).ToString() + " 页渲染失败";
+                    return null;
+                }
+                try {
+                    int srcW = page.Width();
+                    int srcH = page.Height();
+                    if (srcW <= 0 || srcH <= 0 || srcW > 16384 || srcH > 16384) {
+                        error = "第 " + (pg + 1).ToString() + " 页尺寸无效";
+                        return null;
+                    }
+                    nint pixels = GuiRuntime.GetPixels(page.SurfaceId());
+                    if (pixels == 0) {
+                        error = "无法读取页面光栅像素";
+                        return null;
+                    }
+                    long nPixL = (long)srcW * (long)srcH;
+                    if (nPixL <= 0 || nPixL > 67108864L) {
+                        error = "页面光栅尺寸越界";
+                        return null;
+                    }
+                    int nPix = (int)nPixL;
+                    Span<int> argb = new Span<int>(pixels, nPix);
+                    byte[] rgb = new byte[nPix * 3];
+                    for (int i = 0; i < nPix; i = i + 1) {
+                        int px = argb[i];
+                        int o = i * 3;
+                        rgb[o] = (byte)((px >> 16) & 255);
+                        rgb[o + 1] = (byte)((px >> 8) & 255);
+                        rgb[o + 2] = (byte)(px & 255);
+                    }
+
+                    double pageW = pgLand ? 841.89 : 595.28;
+                    double pageH = pgLand ? 595.28 : 841.89;
+                    pdf.AddPage(pageW, pageH);
+                    double sx = pageW / (double)srcW;
+                    double sy = pageH / (double)srcH;
+                    double fit = sx < sy ? sx : sy;
+                    double dstW = (double)srcW * fit;
+                    double dstH = (double)srcH * fit;
+                    double dstX = (pageW - dstW) * 0.5;
+                    double dstY = (pageH - dstH) * 0.5;
+                    if (!pdf.DrawRgbBytes(dstX, dstY, dstW, dstH, srcW, srcH, rgb)) {
+                        error = "嵌入 PDF 光栅页失败";
+                        return null;
+                    }
+                    renderedPages = renderedPages + 1;
+                } finally {
+                    page.Destroy();
+                }
+            }
+        } finally {
+            if (sessAware != null) { sessAware.EndPrintSession(); }
+        }
+        return pdf.ToBytes();
+    }
+}

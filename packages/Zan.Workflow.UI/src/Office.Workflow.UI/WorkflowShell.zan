@@ -1,0 +1,1051 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Text;
+using Zan.Gui;
+using Zan.Gui.Backend;
+using Zan.Gui.Workflow;
+using Zan.Office.Core;
+using Office.UI;
+using Zan.Office.Workflow;
+using Zan.Workflow;
+
+namespace Office.Workflow.UI;
+
+// ARC 弱引用中继器（画布事件与文件选择器回调，避免闭包成环）。
+public class WorkflowCanvasRelay {
+    private weak WorkflowShell owner;
+
+    public WorkflowCanvasRelay(WorkflowShell sh) {
+        this.owner = sh;
+    }
+
+    public void OnSelect() {
+        WorkflowShell sh = this.owner;
+        if (sh != null) { sh.OnCanvasSelectionChanged(); }
+    }
+
+    public void OnChange() {
+        WorkflowShell sh = this.owner;
+        if (sh != null) { sh.OnCanvasGraphChanged(); }
+    }
+
+    public void OnWireRejected() {
+        WorkflowShell sh = this.owner;
+        if (sh != null) { sh.OnCanvasWireRejected(); }
+    }
+
+    public void OnContextMenu() {
+        WorkflowShell sh = this.owner;
+        if (sh != null) { sh.OnCanvasContextMenu(); }
+    }
+}
+
+public class WorkflowPickerRelay {
+    private weak WorkflowShell owner;
+
+    public WorkflowPickerRelay(WorkflowShell sh) {
+        this.owner = sh;
+    }
+
+    public void Confirmed(string path) {
+        WorkflowShell sh = this.owner;
+        if (sh != null) { sh.OnFilePicked(path); }
+    }
+
+    public void Cancelled(string path) {
+        WorkflowShell sh = this.owner;
+        if (sh != null) { sh.OnFilePickerClosed(); }
+    }
+}
+
+// 右侧属性检视器参数输入框（Enter 提交、Esc 取消）。
+public class WorkflowParamInput : OfficeInput {
+    private weak WorkflowShell owner;
+
+    public WorkflowParamInput(WorkflowShell sh) : base("") {
+        this.owner = sh;
+    }
+
+    public override void OnKeyDown(RoutedEventArgs e) {
+        if (e != null && !e.handled) {
+            WorkflowShell sh = this.owner;
+            if (sh != null) {
+                if (e.keyCode == 13) {
+                    e.Handle();
+                    sh.CommitParamEdit();
+                    return;
+                }
+                if (e.keyCode == 27) {
+                    e.Handle();
+                    sh.CancelParamEdit();
+                    return;
+                }
+            }
+        }
+        base.OnKeyDown(e);
+    }
+}
+
+// 左侧节点库快捷搜索框（Esc 清空并失焦）。
+public class WorkflowSearchInput : OfficeInput {
+    private weak WorkflowShell owner;
+
+    public WorkflowSearchInput(WorkflowShell sh) : base("") {
+        this.owner = sh;
+    }
+
+    public override void OnKeyDown(RoutedEventArgs e) {
+        if (e != null && !e.handled && e.keyCode == 27) {
+            this.SetText("");
+            WorkflowShell sh = this.owner;
+            if (sh != null) {
+                sh.paletteScrollY = 0;
+                sh.RequestShellRedraw();
+            }
+            e.Handle();
+            return;
+        }
+        base.OnKeyDown(e);
+        WorkflowShell sh2 = this.owner;
+        if (sh2 != null) {
+            sh2.paletteScrollY = 0;
+            sh2.RequestShellRedraw();
+        }
+    }
+}
+
+// Zan Office 第 5 套件「办公工作流」交互壳层（遵循 OfficeAppShell 内嵌标签页宿主协议）。
+public partial class WorkflowShell : Control {
+    public string filePath;
+    public OfficeFileVersion fileVersion = new OfficeFileVersion();
+    public bool embeddedHost;
+    public int hostTop;
+    public bool pendingExit;
+    public int pendingTabCmd;
+    public string statusText;
+    public bool dirty;
+    public int editSeq;
+
+    public WorkflowCanvas canvas;
+    internal bool fitAfterArrange;
+    public WorkflowRunner runner;
+    public WorkflowAiRunner aiRunner = new WorkflowAiRunner();
+    private int aiRevision = -1;
+    internal WorkflowRunHistory history = new WorkflowRunHistory();
+    internal bool showHistory;
+
+    private bool HasAiNodes() {
+        WorkflowGraph graph = this.canvas != null ? this.canvas.Graph() : null;
+        for (int i = 0; graph != null && i < graph.Nodes.Count; i++) {
+            if (WorkflowAiRunner.IsAiKind(graph.Nodes[i].Kind)) { return true; }
+        }
+        return false;
+    }
+
+    // SDK 会将节点预览写入画布 JSON。AI 工作流的详细输出只在当前属性栏中显示。
+    private void ClearCanvasResults(bool resetStatus) {
+        WorkflowGraph graph = this.canvas != null ? this.canvas.Graph() : null;
+        for (int i = 0; graph != null && i < graph.Nodes.Count; i++) {
+            WorkflowNode node = graph.Nodes[i];
+            node.Preview = "";
+            if (resetStatus) { node.Status = "idle"; node.Progress = 0; }
+        }
+    }
+
+    private void RevokeApprovals() {
+        int count = this.aiRunner.ApprovedCount();
+        this.aiRunner.Clear();
+        this.nodeRunDetail.Clear();
+        this.nodeRunBadge.Clear();
+        this.ClearCanvasResults(true);
+        if (count > 0) { this.history.Record("已撤回确认", count.ToString() + " 个 AI 节点需重新确认", false); }
+        this.statusText = "已清除 AI 确认，不影响已写入的文件或已发送的请求";
+    }
+
+    public WorkflowAiReview PendingReview() {
+        if (this.aiRevision != this.editSeq) { return null; }
+        return this.aiRunner.pending;
+    }
+
+    public bool ApproveReply(WorkflowAiReview request, string answer) {
+        if (this.PendingReview() == null || !this.aiRunner.Approve(request, answer)) { return false; }
+        this.history.Record("已确认", request.columns == "" ? "AI 文本处理 · 等待再次运行" : "AI 提取记录 · 等待再次运行", false);
+        this.nodeRunBadge[request.nodeId] = "已确认";
+        this.nodeRunDetail[request.nodeId] = "仅本次会话生效。再次运行以使用已确认的回复。";
+        this.statusText = "AI 回复已确认 · 请检查下游操作，再按 F5 运行";
+        this.RequestShellRedraw();
+        return true;
+    }
+    public FilePickerPanel filePicker;
+    public WorkflowParamInput paramInput;
+    public WorkflowSearchInput searchInput;
+    public OfficeToast toast;
+
+    internal WorkflowCanvasRelay canvasRelay;
+    internal WorkflowPickerRelay pickerRelay;
+    internal List<OfficeNodeDef> catalog;
+    internal List<int> filteredCatIdx;
+    internal bool showPalette;
+    internal bool showInspector;
+    internal int palettePrefDip;
+    internal int inspectorPrefDip;
+    internal int paletteScrollY;
+    internal string editingParamKey;
+    internal string editingNodeId;
+    internal int pickerAction; // 0=open flow, 1=save flow, 2=browse param file
+    internal string browseNodeId;
+    internal string browseParamKey;
+    internal int lastCacheHits;
+    internal int lastExecuted;
+    internal int lastErrors;
+
+    // 节点最近执行日志与输出预览（供右侧属性栏展示）
+    internal Dictionary<string, string> nodeRunDetail;
+    internal Dictionary<string, string> nodeRunBadge;
+
+    // 悬停/按下/拖拽/分隔线交互态
+    internal int hoverToolIdx;
+    internal int pressedToolIdx;
+    internal int hoverCatIdx;       // 过滤后列表下标
+    internal int hoverInspBtn;      // -1=none, 0=dup, 1=del
+    internal int hoverParamIdx;
+    internal int hoverBrowseIdx;
+    internal bool hoverSearchClear;
+    internal bool hoverSplitLeft;
+    internal bool hoverSplitRight;
+    internal int dragSplit;         // 0=none, 1=left splitter, 2=right splitter
+    internal int splitStartX;
+    internal int splitStartDip;
+
+    // 左侧节点库拖拽到画布
+    internal int dragCatalogIdx;    // catalog 原始下标，-1=无
+    internal int dragCatStartX;
+    internal int dragCatStartY;
+    internal int dragCatCurX;
+    internal int dragCatCurY;
+    internal bool dragCatMoved;
+
+    // 画布右键上下文菜单
+    internal bool ctxOpen;
+    internal int ctxX;
+    internal int ctxY;
+    internal int ctxW;
+    internal int ctxH;
+    internal int ctxHoverIdx;
+    internal List<string> ctxIds;
+    internal List<string> ctxLabels;
+    internal List<string> ctxShortcuts;
+
+    // 布局度量（Paint 与 Input 同源）
+    internal int topBarH;
+    internal int statusBarH;
+    internal int bodyTop;
+    internal int bodyH;
+    internal int paletteW;
+    internal int inspectorW;
+    internal int canvasX;
+    internal int canvasY;
+    internal int canvasW;
+    internal int canvasH;
+
+    // 顶部工具栏按钮区域
+    internal List<string> toolCmds;
+    internal List<string> toolLabels;
+    internal List<string> toolTips;
+    internal List<int> toolBtnX;
+    internal List<int> toolBtnW;
+    internal int toolBtnY;
+    internal int toolBtnH;
+
+    // 左侧搜索框几何
+    internal int searchBoxX;
+    internal int searchBoxY;
+    internal int searchBoxW;
+    internal int searchBoxH;
+    internal int searchClearX;
+    internal int searchClearY;
+    internal int searchClearSz;
+
+    // 右侧属性检视器参数行区域（供点击激活行内编辑 & 文件浏览）
+    internal List<string> inspParamKeys;
+    internal List<int> inspRowY;
+    internal List<int> inspBrowseX;
+    internal List<int> inspBrowseW;
+    internal int inspRowH;
+    internal int inspDupBtnX;
+    internal int inspDupBtnY;
+    internal int inspDupBtnW;
+    internal int inspDelBtnX;
+    internal int inspDelBtnY;
+    internal int inspDelBtnW;
+    internal int inspActBtnH;
+
+    public WorkflowShell(string initialPath) {
+        this.InitControl("workflowshell");
+        this.filePath = initialPath == null ? "" : initialPath;
+        this.embeddedHost = false;
+        this.hostTop = 0;
+        this.pendingExit = false;
+        this.pendingTabCmd = 0;
+        this.statusText = "就绪（拖拽左侧节点到画布，空格/中键平移，右键呼出快捷菜单）";
+        this.dirty = false;
+        this.editSeq = 0;
+
+        this.canvas = new WorkflowCanvas();
+        this.runner = OfficeWorkflowEngine.CreateRunner();
+        this.aiRunner.Register(this.runner);
+        this.catalog = OfficeWorkflowPresets.BuildCatalog();
+        this.catalog.Insert(0, WorkflowAiRunner.Definition());
+        this.catalog.Insert(1, WorkflowAiRunner.RowsDefinition());
+        this.filteredCatIdx = new List<int>();
+        this.showPalette = true;
+        this.showInspector = true;
+        this.palettePrefDip = 228;
+        this.inspectorPrefDip = 276;
+        this.paletteScrollY = 0;
+        this.editingParamKey = "";
+        this.editingNodeId = "";
+        this.pickerAction = 0;
+        this.browseNodeId = "";
+        this.browseParamKey = "";
+        this.lastCacheHits = 0;
+        this.lastExecuted = 0;
+        this.lastErrors = 0;
+
+        this.nodeRunDetail = new Dictionary<string, string>();
+        this.nodeRunBadge = new Dictionary<string, string>();
+
+        this.hoverToolIdx = -1;
+        this.pressedToolIdx = -1;
+        this.hoverCatIdx = -1;
+        this.hoverInspBtn = -1;
+        this.hoverParamIdx = -1;
+        this.hoverBrowseIdx = -1;
+        this.hoverSearchClear = false;
+        this.hoverSplitLeft = false;
+        this.hoverSplitRight = false;
+        this.dragSplit = 0;
+        this.dragCatalogIdx = -1;
+        this.dragCatMoved = false;
+
+        this.ctxOpen = false;
+        this.ctxHoverIdx = -1;
+        this.ctxIds = new List<string>();
+        this.ctxLabels = new List<string>();
+        this.ctxShortcuts = new List<string>();
+
+        this.toast = new OfficeToast();
+
+        this.canvasRelay = new WorkflowCanvasRelay(this);
+        this.canvas.Select.Add(this.canvasRelay.OnSelect);
+        this.canvas.Change.Add(this.canvasRelay.OnChange);
+        this.canvas.WireRejected.Add(this.canvasRelay.OnWireRejected);
+        this.canvas.ContextMenu.Add(this.canvasRelay.OnContextMenu);
+        this.Add(this.canvas);
+
+        this.filePicker = new FilePickerPanel();
+        this.pickerRelay = new WorkflowPickerRelay(this);
+        this.filePicker.Confirmed = this.pickerRelay.Confirmed;
+        this.filePicker.Cancelled = this.pickerRelay.Cancelled;
+
+        this.paramInput = new WorkflowParamInput(this);
+        this.searchInput = new WorkflowSearchInput(this);
+
+        this.toolCmds = new List<string>();
+        this.toolLabels = new List<string>();
+        this.toolTips = new List<string>();
+        this.toolBtnX = new List<int>();
+        this.toolBtnW = new List<int>();
+        this.inspParamKeys = new List<string>();
+        this.inspRowY = new List<int>();
+        this.inspBrowseX = new List<int>();
+        this.inspBrowseW = new List<int>();
+
+        this.InitToolbarItems();
+        this.RebuildFilteredCatalog();
+
+        if (this.filePath != "" && File.Exists(this.filePath)) {
+            this.LoadFromFile(this.filePath);
+        } else {
+            this.LoadWorkflowJson(OfficeWorkflowPresets.CreateXlsxToPdfReportJson(), false);
+        }
+    }
+
+    public override string Kind() { return "WorkflowShell"; }
+    public override bool ChildControlsRenderedByOwner() { return true; }
+
+    public override int PointerCursor() {
+        if (this.dragSplit != 0 || this.hoverSplitLeft || this.hoverSplitRight) { return 4; }
+        if (this.dragCatalogIdx >= 0 && this.dragCatMoved) { return 6; }
+        if (this.ctxOpen && this.ctxHoverIdx >= 0) { return 0; }
+        if (this.hoverToolIdx >= 0 || this.hoverCatIdx >= 0 || this.hoverInspBtn >= 0
+            || this.hoverBrowseIdx >= 0 || this.hoverSearchClear) { return 0; }
+        if (this.hoverParamIdx >= 0) { return 1; }
+        return -1;
+    }
+
+    private void InitToolbarItems() {
+        this.toolCmds.Clear();
+        this.toolLabels.Clear();
+        this.toolTips.Clear();
+        this.AddToolItem("toggle_palette", "节点库", "显示或隐藏左侧办公节点库");
+        this.AddToolItem("preset_report", "报表转PDF", "载入预置流程：读取 Excel → 筛选 → 套打 Word → 导出 PDF");
+        this.AddToolItem("preset_bitable", "多维表同步", "载入预置流程：多维表记录过滤 → 导出 Excel → Webhook");
+        this.AddToolItem("preset_contract", "合同套打", "载入预置流程：CSV 名单 → Word 合同模板 → PDF 归档");
+        this.AddToolItem("preset_empty", "清空", "新建空白画布");
+        this.AddToolItem("layout", "自动排版", "按拓扑层级自动整理节点位置 (L)");
+        this.AddToolItem("group", "编组", "将选中节点收纳为可折叠分组 (Ctrl+G)");
+        this.AddToolItem("fit", "适配", "平滑缩放并居中显示全部节点 (F)");
+        this.AddToolItem("undo", "撤销", "撤销上一步画布修改 (Ctrl+Z)");
+        this.AddToolItem("redo", "重做", "重做已撤销的操作 (Ctrl+Y)");
+        this.AddToolItem("clear_cache", "清缓存", "清空运行缓存和 AI 确认，下次运行全量重算");
+        this.AddToolItem("run", "▶ 运行", "运行工作流，AI 节点需先确认 (F5 / Ctrl+Enter)");
+        this.AddToolItem("open", "打开", "打开本地 .zanflow.json 流程文件 (Ctrl+O)");
+        this.AddToolItem("save", "保存", "保存当前工作流到文件 (Ctrl+S)");
+        this.AddToolItem("toggle_insp", "属性", "显示或隐藏节点属性与运行历史");
+    }
+
+    private void AddToolItem(string cmd, string label, string tip) {
+        this.toolCmds.Add(cmd);
+        this.toolLabels.Add(label);
+        this.toolTips.Add(tip);
+    }
+
+    internal void RebuildFilteredCatalog() {
+        this.filteredCatIdx.Clear();
+        string q = this.searchInput != null ? this.searchInput.GetText().Trim().ToLower() : "";
+        for (int i = 0; i < this.catalog.Count; i = i + 1) {
+            if (q == "") {
+                this.filteredCatIdx.Add(i);
+                continue;
+            }
+            OfficeNodeDef d = this.catalog[i];
+            if (d.title.ToLower().IndexOf(q) >= 0
+                || d.subtitle.ToLower().IndexOf(q) >= 0
+                || d.groupName.ToLower().IndexOf(q) >= 0
+                || d.kind.ToLower().IndexOf(q) >= 0) {
+                this.filteredCatIdx.Add(i);
+            }
+        }
+    }
+
+    internal static bool IsPathParamKey(string key) {
+        if (key == null || key == "") { return false; }
+        string k = key.ToLower();
+        return k.IndexOf("path") >= 0 || k.IndexOf("file") >= 0 || k.IndexOf("template") >= 0
+            || k.IndexOf("output") >= 0 || k.IndexOf("xlsx") >= 0 || k.IndexOf("docx") >= 0
+            || k.IndexOf("pdf") >= 0 || k.IndexOf("csv") >= 0 || k.IndexOf("bitable") >= 0
+            || k.IndexOf("source") >= 0;
+    }
+
+    internal static string ExtFilterForParam(string key) {
+        if (key == null) { return ""; }
+        string k = key.ToLower();
+        if (k.IndexOf("xlsx") >= 0) { return "xlsx"; }
+        if (k.IndexOf("docx") >= 0 || k.IndexOf("template") >= 0) { return "docx"; }
+        if (k.IndexOf("pdf") >= 0) { return "pdf"; }
+        if (k.IndexOf("csv") >= 0) { return "csv"; }
+        if (k.IndexOf("bitable") >= 0 || k.IndexOf("zbit") >= 0) { return "zbit"; }
+        return "";
+    }
+
+    public string ExportWorkflowJson() {
+        return this.canvas != null ? this.canvas.ExportJson() : "{}";
+    }
+
+    public void LoadWorkflowJson(string json, bool markDirty) {
+        this.history.Clear();
+        this.showHistory = false;
+        this.aiRunner.Clear();
+        this.runner.ClearCache();
+        this.CancelParamEdit();
+        this.ctxOpen = false;
+        this.nodeRunDetail.Clear();
+        this.nodeRunBadge.Clear();
+        if (this.canvas != null) {
+            this.canvas.LoadJson(json);
+            if (this.HasAiNodes()) { this.ClearCanvasResults(true); }
+            this.fitAfterArrange = true;
+        }
+        this.dirty = markDirty;
+        this.editSeq = this.editSeq + 1;
+        this.RequestShellRedraw();
+    }
+
+    public bool LoadFromFile(string path) {
+        if (path == null || path == "" || !File.Exists(path)) {
+            this.statusText = "文件不存在：" + (path == null ? "" : path);
+            this.toast.Show(this.statusText, OfficeToast.KindError);
+            return false;
+        }
+        try {
+            byte[] bytes = File.ReadAllBytes(path);
+            string text = OfficeFileSave.DecodeText(bytes);
+            this.LoadWorkflowJson(text, false);
+            this.filePath = path;
+            this.fileVersion.Capture(path, bytes);
+            this.dirty = false;
+            this.statusText = "已打开：" + Path.GetFileName(path);
+            this.toast.Show(this.statusText, OfficeToast.KindSuccess);
+            return true;
+        } catch (Exception ex) {
+            this.statusText = "打开失败：" + ex.Message;
+            this.toast.Show(this.statusText, OfficeToast.KindError);
+            return false;
+        }
+    }
+
+    public bool SaveToFile(string path, out string error) {
+        error = "";
+        if (path == null || path == "") {
+            error = "未指定保存路径";
+            return false;
+        }
+        this.CommitParamEdit();
+        string json = this.ExportWorkflowJson();
+        byte[] bytes = Encoding.GetBytes(json);
+        if (!OfficeFileSave.Write(path, bytes, this.fileVersion, out error)) {
+            this.statusText = "保存失败：" + error;
+            this.toast.Show(this.statusText, OfficeToast.KindError);
+            return false;
+        }
+        this.filePath = path;
+        this.dirty = false;
+        this.statusText = "已保存：" + Path.GetFileName(path);
+        this.toast.Show(this.statusText, OfficeToast.KindSuccess);
+        this.RequestShellRedraw();
+        return true;
+    }
+
+    public void SaveAction(bool saveAs) {
+        if (!saveAs && this.filePath != "") {
+            string err = "";
+            this.SaveToFile(this.filePath, out err);
+            return;
+        }
+        this.pickerAction = 1;
+        string dir = FilePickerModel.DefaultDirFor(this.filePath);
+        string seed = FilePickerModel.SeedNameWithExt(this.filePath, "office_flow", "zanflow.json");
+        this.filePicker.OpenFor(1, "json", dir, seed, "保存办公工作流 (.zanflow.json)");
+        this.RequestShellRedraw();
+    }
+
+    public void OpenAction() {
+        this.pickerAction = 0;
+        string dir = FilePickerModel.DefaultDirFor(this.filePath);
+        this.filePicker.OpenFor(0, "json", dir, "", "打开办公工作流 (.zanflow.json)");
+        this.RequestShellRedraw();
+    }
+
+    public void BrowseParamFile(string nodeId, string paramKey) {
+        if (this.canvas == null || this.canvas.Graph() == null) { return; }
+        WorkflowNode n = this.canvas.Graph().FindNode(nodeId);
+        if (n == null) { return; }
+        this.CommitParamEdit();
+        this.pickerAction = 2;
+        this.browseNodeId = nodeId;
+        this.browseParamKey = paramKey;
+        string cur = n.Params.ContainsKey(paramKey) ? n.Params[paramKey] : "";
+        string dir = FilePickerModel.DefaultDirFor(cur != "" ? cur : this.filePath);
+        string ext = WorkflowShell.ExtFilterForParam(paramKey);
+        int mode = paramKey.ToLower().IndexOf("out") >= 0 ? 1 : 0;
+        string seed = cur != "" ? Path.GetFileName(cur) : "";
+        this.filePicker.OpenFor(mode, ext, dir, seed, "选择参数文件：" + paramKey);
+        this.RequestShellRedraw();
+    }
+
+    public void OnFilePicked(string path) {
+        this.filePicker.visible = false;
+        if (path == null || path == "") { return; }
+        if (this.pickerAction == 0) {
+            this.LoadFromFile(path);
+        } else if (this.pickerAction == 1) {
+            string target = path;
+            if (!target.ToLower().EndsWith(".json")) {
+                target = target + ".zanflow.json";
+            }
+            string err = "";
+            this.SaveToFile(target, out err);
+        } else if (this.pickerAction == 2 && this.browseNodeId != "" && this.browseParamKey != "") {
+            if (this.canvas != null && this.canvas.Graph() != null) {
+                WorkflowNode n = this.canvas.Graph().FindNode(this.browseNodeId);
+                if (n != null) {
+                    this.canvas.PushUndoSnapshot();
+                    n.Params[this.browseParamKey] = path;
+                    this.dirty = true;
+                    this.editSeq = this.editSeq + 1;
+                    this.statusText = "已设置 " + this.browseParamKey + " = " + Path.GetFileName(path);
+                    this.toast.Show("已关联文件：" + Path.GetFileName(path), OfficeToast.KindSuccess);
+                }
+            }
+            this.browseNodeId = "";
+            this.browseParamKey = "";
+        }
+        this.RequestShellRedraw();
+    }
+
+    public void OnFilePickerClosed() {
+        this.filePicker.visible = false;
+        this.RequestShellRedraw();
+    }
+
+    public void ClosePopovers() {
+        this.CancelParamEdit();
+        this.ctxOpen = false;
+        if (this.filePicker != null) { this.filePicker.visible = false; }
+    }
+
+    public void Focus(App app) {
+        if (app != null && app.focus != null) {
+            app.focus.SetFocused(this.WidgetId(), this);
+        }
+    }
+
+    public void OnCanvasSelectionChanged() {
+        this.CommitParamEdit();
+        this.ctxOpen = false;
+        this.RequestShellRedraw();
+    }
+
+    public void OnCanvasGraphChanged() {
+        this.dirty = true;
+        this.editSeq = this.editSeq + 1;
+        this.RequestShellRedraw();
+    }
+
+    public void OnCanvasWireRejected() {
+        if (this.canvas != null && this.canvas.LastError() != "") {
+            this.statusText = "连线被拒绝：" + this.canvas.LastError();
+            this.toast.Show(this.statusText, OfficeToast.KindWarn, 2600L);
+        }
+        this.RequestShellRedraw();
+    }
+
+    public void OnCanvasContextMenu() {
+        if (this.canvas == null) { return; }
+        this.CommitParamEdit();
+        this.ctxIds.Clear();
+        this.ctxLabels.Clear();
+        this.ctxShortcuts.Clear();
+        string kind = this.canvas.ContextTargetKind;
+        if (kind == "node") {
+            this.AddCtxItem("dup", "复制节点", "Ctrl+D");
+            this.AddCtxItem("group", "编组选中", "Ctrl+G");
+            this.AddCtxItem("collapse", "折叠 / 展开节点", "双击标题");
+            this.AddCtxItem("stitch_del", "缝合删除（保留前后连通）", "Shift+Del");
+            this.AddCtxItem("del", "删除节点", "Del");
+        } else if (kind == "edge") {
+            this.AddCtxItem("del", "删除连线", "Del");
+        } else if (kind == "group") {
+            this.AddCtxItem("del", "取消分组", "Del");
+        } else {
+            this.AddCtxItem("run", "运行工作流", "F5");
+            this.AddCtxItem("layout", "自动 DAG 排版", "L");
+            this.AddCtxItem("fit", "适配全图视图", "F");
+            this.AddCtxItem("zoom_100", "重置缩放 100%", "0");
+            this.AddCtxItem("paste", "粘贴节点", "Ctrl+V");
+            this.AddCtxItem("add_ai_rows", "在此添加 AI 提取记录", "");
+            this.AddCtxItem("add_ai_text", "在此添加 AI 文本处理", "");
+            this.AddCtxItem("add_xlsx", "在此添加：读取 Excel 表格", "");
+            this.AddCtxItem("add_filter", "在此添加：筛选与统计数据行", "");
+            this.AddCtxItem("add_pdf", "在此添加：导出 PDF 文档", "");
+        }
+        App app = this.App;
+        int sc = app != null ? app.Scale(1) : 1;
+        int itemH = app != null ? app.Scale(28) : 28;
+        this.ctxW = app != null ? app.Scale(226) : 226;
+        this.ctxH = this.ctxIds.Count * itemH + (app != null ? app.Scale(10) : 10);
+        int sx = this.canvas.ContextScreenX;
+        int sy = this.canvas.ContextScreenY;
+        int W = (app != null && app.canvas != null) ? app.canvas.Width() : 1280;
+        int H = (app != null && app.canvas != null) ? app.canvas.Height() : 800;
+        if (sx + this.ctxW > W - 8 * sc) { sx = W - this.ctxW - 8 * sc; }
+        if (sy + this.ctxH > H - this.statusBarH - 8 * sc) { sy = H - this.statusBarH - this.ctxH - 8 * sc; }
+        if (sx < 4) { sx = 4; }
+        if (sy < this.bodyTop + 4) { sy = this.bodyTop + 4; }
+        this.ctxX = sx;
+        this.ctxY = sy;
+        this.ctxHoverIdx = -1;
+        this.ctxOpen = true;
+        this.RequestShellRedraw();
+    }
+
+    private void AddCtxItem(string id, string label, string shortcut) {
+        this.ctxIds.Add(id);
+        this.ctxLabels.Add(label);
+        this.ctxShortcuts.Add(shortcut);
+    }
+
+    internal void ExecuteContextCommand(string id) {
+        this.ctxOpen = false;
+        if (this.canvas == null) { return; }
+        if (id == "dup") {
+            this.canvas.DuplicateSelected();
+            this.toast.Show("已复制选中节点", OfficeToast.KindInfo, 1600L);
+        } else if (id == "group") {
+            this.DispatchToolbarCommand("group");
+        } else if (id == "collapse") {
+            WorkflowGraph g = this.canvas.Graph();
+            WorkflowNode n = g != null ? g.FindNode(this.canvas.ContextTargetId) : null;
+            if (n != null) {
+                this.canvas.PushUndoSnapshot();
+                n.Collapsed = !n.Collapsed;
+                this.canvas.SelectNode(n.Id);
+                this.dirty = true;
+                this.editSeq = this.editSeq + 1;
+            }
+        } else if (id == "stitch_del") {
+            if (this.canvas.DeleteSelection(true)) {
+                this.toast.Show("已缝合删除节点", OfficeToast.KindInfo, 1800L);
+            }
+        } else if (id == "del") {
+            if (this.canvas.DeleteSelection(false)) {
+                this.toast.Show("已删除选中对象", OfficeToast.KindInfo, 1600L);
+            }
+        } else if (id == "run") {
+            this.RunWorkflow();
+        } else if (id == "layout") {
+            this.DispatchToolbarCommand("layout");
+        } else if (id == "fit") {
+            this.canvas.FitToView();
+        } else if (id == "zoom_100") {
+            this.canvas.ResetZoom();
+        } else if (id == "paste") {
+            this.canvas.PasteJson("");
+        } else if (id == "add_ai_rows" || id == "add_ai_text") {
+            OfficeNodeDef aiDef = id == "add_ai_rows" ? WorkflowAiRunner.RowsDefinition() : WorkflowAiRunner.Definition();
+            this.SpawnCatalogNodeAtWorld(aiDef, this.canvas.ContextWorldX - 128.0, this.canvas.ContextWorldY - 40.0);
+        } else if (id == "add_xlsx") {
+            this.SpawnCatalogNodeAtWorld(OfficeWorkflowPresets.FindNodeDef("office_read_xlsx"),
+                this.canvas.ContextWorldX - 128.0, this.canvas.ContextWorldY - 40.0);
+        } else if (id == "add_filter") {
+            this.SpawnCatalogNodeAtWorld(OfficeWorkflowPresets.FindNodeDef("office_filter_rows"),
+                this.canvas.ContextWorldX - 128.0, this.canvas.ContextWorldY - 40.0);
+        } else if (id == "add_pdf") {
+            this.SpawnCatalogNodeAtWorld(OfficeWorkflowPresets.FindNodeDef("office_export_pdf"),
+                this.canvas.ContextWorldX - 128.0, this.canvas.ContextWorldY - 40.0);
+        }
+        this.RequestShellRedraw();
+    }
+
+    // 在指定世界坐标添加节点（拖拽投放 / 右键菜单共用）。
+    public WorkflowNode SpawnCatalogNodeAtWorld(OfficeNodeDef def, double wx, double wy) {
+        if (def == null || this.canvas == null || this.canvas.Graph() == null) { return null; }
+        this.CommitParamEdit();
+        WorkflowGraph g = this.canvas.Graph();
+        this.canvas.PushUndoSnapshot();
+
+        wx = WorkflowViewport.Snap(wx, 20);
+        wy = WorkflowViewport.Snap(wy, 20);
+
+        WorkflowNode node = new WorkflowNode(g.NextId("node"), def.kind, def.category, def.title, wx, wy)
+            .WithSubtitle(def.subtitle);
+        node.Width = 256.0;
+        for (int i = 0; i < def.inputs.Count; i = i + 1) {
+            OfficeNodePortDef p = def.inputs[i];
+            node.AddInput(p.id, p.label, p.dataType, p.multiple);
+        }
+        for (int i = 0; i < def.outputs.Count; i = i + 1) {
+            OfficeNodePortDef p = def.outputs[i];
+            node.AddOutput(p.id, p.label, p.dataType);
+        }
+        for (int i = 0; i < def.paramKeys.Count; i = i + 1) {
+            node.SetParam(def.paramKeys[i], def.paramDefaults[i]);
+        }
+        g.AddNode(node);
+        this.canvas.SelectNode(node.Id);
+        this.dirty = true;
+        this.editSeq = this.editSeq + 1;
+        this.statusText = "已添加节点：" + def.title;
+        this.toast.Show("已添加节点：" + def.title, OfficeToast.KindSuccess, 1600L);
+        this.RequestShellRedraw();
+        return node;
+    }
+
+    // 从左侧节点库向当前视口中央添加一个办公节点。
+    public WorkflowNode SpawnCatalogNode(OfficeNodeDef def) {
+        if (def == null || this.canvas == null || this.canvas.Graph() == null) { return null; }
+        WorkflowGraph g = this.canvas.Graph();
+        double cx = this.canvasW > 80 ? (double)this.canvasW * 0.5 : 420.0;
+        double cy = this.canvasH > 80 ? (double)this.canvasH * 0.5 : 240.0;
+        double wx = g.Viewport.ScreenToWorldX(cx) - 128.0 + (double)((g.Nodes.Count % 4) * 24);
+        double wy = g.Viewport.ScreenToWorldY(cy) - 60.0 + (double)((g.Nodes.Count % 4) * 24);
+        return this.SpawnCatalogNodeAtWorld(def, wx, wy);
+    }
+
+    public void DispatchToolbarCommand(string cmd) {
+        this.ctxOpen = false;
+        if (cmd == "toggle_palette") {
+            this.showPalette = !this.showPalette;
+            this.RequestShellRedraw();
+            return;
+        }
+        if (cmd == "toggle_insp") {
+            this.showInspector = !this.showInspector;
+            this.RequestShellRedraw();
+            return;
+        }
+        if (cmd == "preset_report") {
+            this.LoadWorkflowJson(OfficeWorkflowPresets.CreateXlsxToPdfReportJson(), true);
+            this.statusText = "已加载预置：Excel 报表转 PDF";
+            this.toast.Show(this.statusText, OfficeToast.KindInfo);
+            return;
+        }
+        if (cmd == "preset_bitable") {
+            this.LoadWorkflowJson(OfficeWorkflowPresets.CreateBitableSyncJson(), true);
+            this.statusText = "已加载预置：多维表高优任务同步";
+            this.toast.Show(this.statusText, OfficeToast.KindInfo);
+            return;
+        }
+        if (cmd == "preset_contract") {
+            this.LoadWorkflowJson(OfficeWorkflowPresets.CreateDocxBatchContractJson(), true);
+            this.statusText = "已加载预置：合同套打归档流";
+            this.toast.Show(this.statusText, OfficeToast.KindInfo);
+            return;
+        }
+        if (cmd == "preset_empty") {
+            this.LoadWorkflowJson(OfficeWorkflowPresets.CreateEmptyJson("未命名办公工作流"), true);
+            this.statusText = "已清空画布";
+            this.toast.Show("已新建空白工作流", OfficeToast.KindInfo);
+            return;
+        }
+        if (cmd == "layout") {
+            this.canvas.AutoLayout();
+            this.statusText = "已自动 DAG 拓扑排版";
+            this.toast.Show("已自动拓扑排版", OfficeToast.KindSuccess, 1600L);
+            return;
+        }
+        if (cmd == "group") {
+            WorkflowGroup g = this.canvas.GroupSelection();
+            if (g != null) {
+                this.statusText = "已编组：" + g.Title;
+                this.toast.Show(this.statusText, OfficeToast.KindSuccess, 1800L);
+            } else {
+                this.statusText = "请先选中至少一个节点再编组";
+                this.toast.Show(this.statusText, OfficeToast.KindWarn, 2000L);
+            }
+            this.RequestShellRedraw();
+            return;
+        }
+        if (cmd == "fit") { this.canvas.FitToView(); return; }
+        if (cmd == "undo") { this.canvas.Undo(); return; }
+        if (cmd == "redo") { this.canvas.Redo(); return; }
+        if (cmd == "clear_cache") {
+            this.RevokeApprovals();
+            this.runner.ClearCache();
+            this.statusText = "已清空节点运行缓存";
+            this.toast.Show("已清空运行缓存，下次运行将全量重算", OfficeToast.KindInfo);
+            this.RequestShellRedraw();
+            return;
+        }
+        if (cmd == "run") { this.RunWorkflow(); return; }
+        if (cmd == "open") { this.OpenAction(); return; }
+        if (cmd == "save") { this.SaveAction(false); return; }
+    }
+
+    public List<WorkflowRunEvent> RunWorkflow() {
+        this.CommitParamEdit();
+        this.nodeRunDetail.Clear();
+        this.nodeRunBadge.Clear();
+        long t0 = Environment.TickCount64;
+        bool hasAi = this.HasAiNodes();
+        if (hasAi) {
+            this.ClearCanvasResults(true);
+            string issue = this.aiRunner.Prepare(this.ExportWorkflowJson());
+            if (issue != "") {
+                this.lastCacheHits = 0;
+                this.lastExecuted = 0;
+                this.lastErrors = this.aiRunner.pending == null ? 1 : 0;
+                if (this.aiRunner.pending != null) {
+                    this.aiRevision = this.editSeq;
+                    string id = this.aiRunner.pending.nodeId;
+                    this.canvas.SelectNode(id);
+                    this.nodeRunBadge[id] = "等待人工确认";
+                    this.nodeRunDetail[id] = issue;
+                }
+                bool failed = this.aiRunner.pending == null;
+                string stage = failed ? "只读预跑失败" : (this.aiRunner.pending.columns == "" ? "AI 文本处理" : "AI 提取记录");
+                this.history.Record(failed ? "预跑异常" : "等待确认", stage + " · " + (Environment.TickCount64 - t0).ToString() + " ms", failed);
+                this.statusText = issue;
+                this.toast.Show(issue, this.aiRunner.pending == null ? OfficeToast.KindError : OfficeToast.KindInfo, 4000L);
+                this.RequestShellRedraw();
+                return new List<WorkflowRunEvent>();
+            }
+        } else { this.aiRunner.Clear(); }
+        // AI 回复仅在内存中，工作流原有缓存键不含回复和源文件内容。
+        bool oldCache = this.runner.EnableCache;
+        if (hasAi) { this.runner.EnableCache = false; }
+        List<WorkflowRunEvent> events = null;
+        try { events = this.canvas.RunWithEngine(this.runner); }
+        finally {
+            this.runner.EnableCache = oldCache;
+            if (hasAi) { this.ClearCanvasResults(false); }
+        }
+        long elapsedMs = Environment.TickCount64 - t0;
+        int hits = 0;
+        int ran = 0;
+        int errs = 0;
+        string firstErr = "";
+        for (int i = 0; i < events.Count; i = i + 1) {
+            WorkflowRunEvent ev = events[i];
+            if (WorkflowRunHistory.RunFailed(ev) && errs == 0) {
+                errs = 1;
+                firstErr = ev.Error != null && ev.Error != "" ? ev.Error : "流程未完成";
+            }
+            if (ev.NodeId != null && ev.NodeId != "") {
+                if (ev.EventType == "node_cached") {
+                    hits = hits + 1;
+                    this.nodeRunBadge[ev.NodeId] = "缓存命中 · " + ev.DurationMs.ToString() + "ms";
+                    this.nodeRunDetail[ev.NodeId] = (ev.Preview != null && ev.Preview != "") ? ev.Preview : "命中历史输出缓存";
+                } else if (ev.EventType == "node_done") {
+                    ran = ran + 1;
+                    this.nodeRunBadge[ev.NodeId] = "执行成功 · " + ev.DurationMs.ToString() + "ms";
+                    this.nodeRunDetail[ev.NodeId] = (ev.Preview != null && ev.Preview != "") ? ev.Preview : "节点执行完成";
+                } else if (ev.EventType == "node_error") {
+                    errs = errs + 1;
+                    this.nodeRunBadge[ev.NodeId] = "执行异常";
+                    this.nodeRunDetail[ev.NodeId] = ev.Error != "" ? ev.Error : "未知执行错误";
+                    if (firstErr == "" && ev.Error != "") { firstErr = ev.Error; }
+                }
+            } else {
+                if (ev.EventType == "node_cached") { hits = hits + 1; }
+                else if (ev.EventType == "node_done") { ran = ran + 1; }
+                else if (ev.EventType == "node_error") {
+                    errs = errs + 1;
+                    if (firstErr == "" && ev.Error != "") { firstErr = ev.Error; }
+                }
+            }
+        }
+        this.lastCacheHits = hits;
+        this.lastExecuted = ran;
+        this.lastErrors = errs;
+        this.history.Record((errs > 0 ? "运行异常" : "运行完成") + " · " + elapsedMs.ToString() + " ms",
+            "成功 " + ran.ToString() + "   缓存 " + hits.ToString() + "   异常 " + errs.ToString(), errs > 0);
+        if (errs > 0) {
+            this.statusText = "运行异常 (" + Convert.ToString(errs) + ")：" + firstErr;
+            this.toast.Show("流程异常：" + firstErr, OfficeToast.KindError, 3200L);
+        } else if (hits > 0) {
+            this.statusText = "运行完成 (" + Convert.ToString(elapsedMs) + " ms) · 缓存命中 "
+                + Convert.ToString(hits) + " / 实跑 " + Convert.ToString(ran);
+            this.toast.Show("运行完成 · 缓存 " + Convert.ToString(hits) + " / 实跑 " + Convert.ToString(ran)
+                + " (" + Convert.ToString(elapsedMs) + "ms)", OfficeToast.KindSuccess, 2600L);
+        } else {
+            this.statusText = "运行完成 (" + Convert.ToString(elapsedMs) + " ms) · 成功执行 " + Convert.ToString(ran) + " 个节点";
+            this.toast.Show("运行成功 · 执行 " + Convert.ToString(ran) + " 个节点 (" + Convert.ToString(elapsedMs) + "ms)",
+                OfficeToast.KindSuccess, 2600L);
+        }
+        this.RequestShellRedraw();
+        return events;
+    }
+
+    public void BeginParamEdit(string nodeId, string paramKey) {
+        if (this.canvas == null || this.canvas.Graph() == null) { return; }
+        WorkflowNode n = this.canvas.Graph().FindNode(nodeId);
+        if (n == null) { return; }
+        this.editingNodeId = nodeId;
+        this.editingParamKey = paramKey;
+        string cur = n.Params.ContainsKey(paramKey) ? n.Params[paramKey] : "";
+        this.paramInput.SetText(cur);
+        App app = this.App;
+        if (app != null && app.focus != null) {
+            app.focus.SetFocused(this.paramInput.WidgetId(), this.paramInput);
+        }
+        this.RequestShellRedraw();
+    }
+
+    public void CommitParamEdit() {
+        if (this.editingNodeId == "" || this.editingParamKey == "") { return; }
+        if (this.canvas != null && this.canvas.Graph() != null) {
+            WorkflowNode n = this.canvas.Graph().FindNode(this.editingNodeId);
+            if (n != null) {
+                string nextVal = this.paramInput.GetText();
+                string oldVal = n.Params.ContainsKey(this.editingParamKey) ? n.Params[this.editingParamKey] : "";
+                if (nextVal != oldVal) {
+                    this.canvas.PushUndoSnapshot();
+                    n.Params[this.editingParamKey] = nextVal;
+                    this.dirty = true;
+                    this.editSeq = this.editSeq + 1;
+                    this.statusText = "已更新参数 " + this.editingParamKey;
+                }
+            }
+        }
+        this.editingNodeId = "";
+        this.editingParamKey = "";
+        this.RequestShellRedraw();
+    }
+
+    public void CancelParamEdit() {
+        if (this.editingNodeId == "" && this.editingParamKey == "") { return; }
+        this.editingNodeId = "";
+        this.editingParamKey = "";
+        this.RequestShellRedraw();
+    }
+
+    internal void RequestShellRedraw() {
+        App app = this.App;
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+    public void Frame(App app) {
+        this.UseApp(app);
+        int top = this.embeddedHost ? this.hostTop : app.ContentTop();
+        int W = app.canvas.Width();
+        int H = app.canvas.Height();
+        this.bx = 0;
+        this.by = top;
+        this.bw = W;
+        this.bh = H - top;
+        if (this.bh < 0) { this.bh = 0; }
+
+        this.ComputeLayout(app, top, W, H);
+        this.MeasureTree(app);
+        this.RenderTree(app);
+        if (!this.embeddedHost) {
+            app.RunOverlays();
+        }
+    }
+
+    internal void ComputeLayout(App app, int top, int W, int H) {
+        this.topBarH = app.Scale(42);
+        this.statusBarH = app.Scale(26);
+        this.bodyTop = top + this.topBarH;
+        this.bodyH = H - this.bodyTop - this.statusBarH;
+        if (this.bodyH < 60) { this.bodyH = 60; }
+
+        this.paletteW = (this.showPalette && W >= app.Scale(780)) ? app.Scale(this.palettePrefDip) : 0;
+        this.inspectorW = (this.showInspector && W >= app.Scale(960)) ? app.Scale(this.inspectorPrefDip) : 0;
+        this.canvasX = this.paletteW;
+        this.canvasY = this.bodyTop;
+        this.canvasW = W - this.paletteW - this.inspectorW;
+        if (this.canvasW < 160) { this.canvasW = 160; }
+        this.canvasH = this.bodyH;
+
+        int fSm = app.Scale(12);
+        this.toolBtnY = top + app.Scale(7);
+        this.toolBtnH = app.Scale(28);
+        this.toolBtnX.Clear();
+        this.toolBtnW.Clear();
+        int cx = app.Scale(10);
+        for (int i = 0; i < this.toolLabels.Count; i = i + 1) {
+            int bw = Canvas.MeasureText(this.toolLabels[i], fSm) + app.Scale(18);
+            if (bw < app.Scale(50)) { bw = app.Scale(50); }
+            this.toolBtnX.Add(cx);
+            this.toolBtnW.Add(bw);
+            cx = cx + bw + app.Scale(6);
+        }
+
+        // 左侧搜索框几何
+        if (this.paletteW > 0) {
+            int pad = app.Scale(10);
+            int headH = app.Scale(32);
+            this.searchBoxX = pad;
+            this.searchBoxY = this.bodyTop + headH + app.Scale(6);
+            this.searchBoxW = this.paletteW - pad * 2;
+            this.searchBoxH = app.Scale(26);
+            this.searchClearSz = app.Scale(18);
+            this.searchClearX = this.searchBoxX + this.searchBoxW - this.searchClearSz - app.Scale(4);
+            this.searchClearY = this.searchBoxY + (this.searchBoxH - this.searchClearSz) / 2;
+        }
+    }
+}

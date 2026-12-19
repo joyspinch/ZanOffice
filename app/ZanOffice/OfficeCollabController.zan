@@ -1,0 +1,1271 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using Zan.Json;
+using System.Threading;
+using Zan.Office.Core;
+using Zan.Office.Collab;
+using Zan.Office.Collab.Net;
+using Zan.Bitable.Core;
+using Office.Bitable.UI;
+using Zan.Docx;
+using Zan.Pptx;
+using Zan.Xlsx.Formula;
+using Office.UI;
+using Zan.Gui;
+
+namespace Office.App;
+
+// 后台 WebSocket 线程收到远端数据包时，安全唤醒 GUI 主线程。
+public class GuiCollabWakeup : ICollabWakeup {
+    public weak App app;
+
+    public GuiCollabWakeup(App a) {
+        this.app = a;
+    }
+
+    public static void WakeNoop() {}
+
+    public override void Wake() {
+        App a = this.app;
+        if (a != null) {
+            a.Post(GuiCollabWakeup.WakeNoop);
+        }
+    }
+}
+
+// 单标签页的真实协同房间控制器（支持本地沙盒与真实 WebSocket 服务端双模式）。
+public class OfficeTabCollabRoom {
+    public int tabId;
+    public int tabKind;
+    public CollabDocKind docKind;
+    public bool wsMode;
+    public string wsUrl;
+    public string roomId;
+    public string clientId;
+    public CollabServerRoom serverRoom;
+    public InMemoryCollabBus bus;
+    public InMemoryBusTransport localTransport;
+    public WsCollabTransport wsTransport;
+    public CollabClientSession localSession;
+    public CollabClientSession peer1Session;
+    public CollabClientSession peer2Session;
+    public ICollabDocDriver uiDriver;
+    public CollabUserCtx localCtx;
+    public CollabUiState uiState;
+    public int lastLocalPulseSeq;
+    public long lastUiAppliedServerRev;
+    public int lastSyncedOpIdx;
+    public string lastLockZonesSig;
+    public string lastPeersSig;
+    public int simSeq;
+    public string lastSentCursorRef;
+    public bool lastNotifiedJoined;
+    public weak App uiApp;
+
+    public OfficeTabCollabRoom(OfficeTabHost host, int roleKind, bool collabEnabled, bool offlineSim) {
+        this.InitRoom(host, roleKind, collabEnabled, offlineSim, false, "", "", "", null);
+    }
+
+    public OfficeTabCollabRoom(OfficeTabHost host, int roleKind, bool collabEnabled, bool offlineSim,
+        bool wsMode, string wsUrl, string roomId, string userName, App uiApp) {
+        this.InitRoom(host, roleKind, collabEnabled, offlineSim, wsMode, wsUrl, roomId, userName, uiApp);
+    }
+
+    void InitRoom(OfficeTabHost host, int roleKind, bool collabEnabled, bool offlineSim,
+        bool wsMode, string wsUrl, string roomIdOverride, string userNameOverride, App uiApp) {
+        this.tabId = host.tabId;
+        this.tabKind = host.kind;
+        this.wsMode = wsMode && wsUrl != null && wsUrl != "";
+        this.wsUrl = wsUrl == null ? "" : wsUrl;
+        this.roomId = roomIdOverride != null && roomIdOverride != ""
+            ? roomIdOverride
+            : OfficeCollabController.DefaultRoomIdForHost(host);
+        this.clientId = this.wsMode
+            ? ("cli_" + AppPath.Pid().ToString() + "_" + host.tabId.ToString())
+            : "cli_local";
+        this.uiState = new CollabUiState();
+        this.lastLocalPulseSeq = 0;
+        this.lastUiAppliedServerRev = 0L;
+        this.lastSyncedOpIdx = 0;
+        this.lastLockZonesSig = "";
+        this.lastPeersSig = "";
+        this.simSeq = 1;
+        this.lastSentCursorRef = "";
+        this.lastNotifiedJoined = false;
+        this.uiApp = uiApp;
+
+        if (host.kind == OfficeTabItem.KindTable) {
+            this.docKind = CollabDocKind.Xlsx;
+            Workbook wbLive = host.tableShell != null ? host.tableShell.doc.wb : new Workbook();
+            XlsxCollabDriver liveDrv = new XlsxCollabDriver(wbLive);
+            this.uiDriver = liveDrv;
+            if (this.wsMode) {
+                this.InitWsRoom(host, roleKind, userNameOverride, offlineSim, uiApp);
+            } else {
+                string snap = liveDrv.ExportSnapshot();
+                XlsxCollabDriver srvDrv = new XlsxCollabDriver(new Workbook());
+                if (snap != "") { srvDrv.ImportSnapshot(snap); }
+                XlsxCollabDriver locDrv = new XlsxCollabDriver(new Workbook());
+                if (snap != "") { locDrv.ImportSnapshot(snap); }
+                XlsxCollabDriver p1Drv = new XlsxCollabDriver(new Workbook());
+                if (snap != "") { p1Drv.ImportSnapshot(snap); }
+                XlsxCollabDriver p2Drv = new XlsxCollabDriver(new Workbook());
+                if (snap != "") { p2Drv.ImportSnapshot(snap); }
+                this.InitRoomCore(host, roleKind, srvDrv, locDrv, p1Drv, p2Drv, offlineSim);
+            }
+        } else if (host.kind == OfficeTabItem.KindDoc) {
+            this.docKind = CollabDocKind.Docx;
+            DocDocument docLive = host.docShell != null ? host.docShell.state.doc : new DocDocument();
+            DocxCollabDriver liveDrv = new DocxCollabDriver(docLive);
+            this.uiDriver = liveDrv;
+            if (this.wsMode) {
+                this.InitWsRoom(host, roleKind, userNameOverride, offlineSim, uiApp);
+            } else {
+                string snap = liveDrv.ExportSnapshot();
+                DocxCollabDriver srvDrv = new DocxCollabDriver(null);
+                if (snap != "") { srvDrv.ImportSnapshot(snap); }
+                DocxCollabDriver locDrv = new DocxCollabDriver(null);
+                if (snap != "") { locDrv.ImportSnapshot(snap); }
+                DocxCollabDriver p1Drv = new DocxCollabDriver(null);
+                if (snap != "") { p1Drv.ImportSnapshot(snap); }
+                DocxCollabDriver p2Drv = new DocxCollabDriver(null);
+                if (snap != "") { p2Drv.ImportSnapshot(snap); }
+                this.InitRoomCore(host, roleKind, srvDrv, locDrv, p1Drv, p2Drv, offlineSim);
+            }
+        } else if (host.kind == OfficeTabItem.KindPres) {
+            this.docKind = CollabDocKind.Pptx;
+            Presentation presLive = host.presShell != null ? host.presShell.state.pres : new Presentation();
+            PptxCollabDriver liveDrv = new PptxCollabDriver(presLive);
+            this.uiDriver = liveDrv;
+            if (this.wsMode) {
+                this.InitWsRoom(host, roleKind, userNameOverride, offlineSim, uiApp);
+            } else {
+                string snap = liveDrv.ExportSnapshot();
+                PptxCollabDriver srvDrv = new PptxCollabDriver(null);
+                if (snap != "") { srvDrv.ImportSnapshot(snap); }
+                PptxCollabDriver locDrv = new PptxCollabDriver(null);
+                if (snap != "") { locDrv.ImportSnapshot(snap); }
+                PptxCollabDriver p1Drv = new PptxCollabDriver(null);
+                if (snap != "") { p1Drv.ImportSnapshot(snap); }
+                PptxCollabDriver p2Drv = new PptxCollabDriver(null);
+                if (snap != "") { p2Drv.ImportSnapshot(snap); }
+                this.InitRoomCore(host, roleKind, srvDrv, locDrv, p1Drv, p2Drv, offlineSim);
+            }
+        } else {
+            this.docKind = CollabDocKind.Bitable;
+            BitableBase baseLive = host.bitableShell != null ? host.bitableShell.model : new BitableBase("协同多维表");
+            BitableCollabDriver liveDrv = new BitableCollabDriver(baseLive);
+            this.uiDriver = liveDrv;
+            if (this.wsMode) {
+                this.InitWsRoom(host, roleKind, userNameOverride, offlineSim, uiApp);
+            } else {
+                string snap = liveDrv.ExportSnapshot();
+                BitableCollabDriver srvDrv = new BitableCollabDriver(null);
+                if (snap != "") { srvDrv.ImportSnapshot(snap); }
+                BitableCollabDriver locDrv = new BitableCollabDriver(null);
+                if (snap != "") { locDrv.ImportSnapshot(snap); }
+                BitableCollabDriver p1Drv = new BitableCollabDriver(null);
+                if (snap != "") { p1Drv.ImportSnapshot(snap); }
+                BitableCollabDriver p2Drv = new BitableCollabDriver(null);
+                if (snap != "") { p2Drv.ImportSnapshot(snap); }
+                this.InitRoomCore(host, roleKind, srvDrv, locDrv, p1Drv, p2Drv, offlineSim);
+            }
+        }
+
+        this.uiState.enabled = collabEnabled;
+        this.BindToHost(host);
+        this.SyncToUiState(host, roleKind, collabEnabled, offlineSim);
+    }
+
+    void InitWsRoom(OfficeTabHost host, int roleKind, string userNameOverride, bool offlineSim, App uiApp) {
+        string uname = (userNameOverride != null && userNameOverride != "") ? userNameOverride : OfficeI18n.DefaultUserName();
+        string uid = OfficeCollabController.StableUserIdForName(uname);
+        this.localCtx = OfficeCollabController.BuildUserCtxNamed(host, roleKind, uname, uid);
+        this.wsTransport = new WsCollabTransport(this.wsUrl);
+        if (uiApp != null) {
+            this.uiApp = uiApp;
+            this.wsTransport.SetWakeup(new GuiCollabWakeup(uiApp));
+        }
+        this.localSession = new CollabClientSession(
+            this.roomId, this.roomId, this.clientId, this.localCtx, this.uiDriver, this.wsTransport);
+        this.localSession.seedSnapshotOnJoin = true;
+        if (!offlineSim) {
+            this.wsTransport.Start();
+            this.uiState.NotifySync("正在连接协同服务端 " + this.wsUrl + " ...");
+        }
+    }
+
+    public void AttachUiApp(App uiApp) {
+        if (uiApp != null) {
+            this.uiApp = uiApp;
+        }
+        if (this.wsTransport != null && this.uiApp != null && this.wsTransport.wakeup == null) {
+            this.wsTransport.SetWakeup(new GuiCollabWakeup(this.uiApp));
+        }
+    }
+
+    public void Shutdown() {
+        if (this.wsTransport != null) {
+            if (this.wsTransport.IsConnected() && this.localSession != null) {
+                CollabEnvelope lv = new CollabEnvelope();
+                lv.kind = CollabMsgKind.Leave;
+                lv.roomId = this.roomId;
+                lv.docId = this.roomId;
+                lv.senderClientId = this.clientId;
+                lv.senderUserId = this.localCtx != null ? this.localCtx.userId : "";
+                this.wsTransport.SendEnvelope(lv);
+                Thread.Sleep(25);
+            }
+            this.wsTransport.Stop();
+            this.wsTransport.WaitStopped(800);
+            this.wsTransport.ClearCallbacks();
+        }
+    }
+
+    void InitRoomCore(OfficeTabHost host, int roleKind,
+        ICollabDocDriver srvDrv, ICollabDocDriver locDrv, ICollabDocDriver p1Drv, ICollabDocDriver p2Drv, bool offlineSim) {
+        string rid = "room_" + host.tabId.ToString();
+        string did = "doc_" + host.tabId.ToString();
+        this.serverRoom = new CollabServerRoom(rid, did, srvDrv);
+        this.bus = new InMemoryCollabBus(this.serverRoom);
+
+        this.localCtx = OfficeCollabController.BuildUserCtx(host, roleKind);
+        CollabUserCtx p1Ctx = new CollabUserCtx("u_zhang", "张敏", CollabPermBits.RoleEditor);
+        CollabUserCtx p2Ctx = new CollabUserCtx("u_li", "李伟", CollabPermBits.RoleEditor);
+
+        this.localTransport = this.bus.ConnectClient("cli_local", this.localCtx);
+        InMemoryBusTransport t1 = this.bus.ConnectClient("cli_zhang", p1Ctx);
+        InMemoryBusTransport t2 = this.bus.ConnectClient("cli_li", p2Ctx);
+
+        this.localSession = new CollabClientSession(rid, did, "cli_local", this.localCtx, locDrv, this.localTransport);
+        this.peer1Session = new CollabClientSession(rid, did, "cli_zhang", p1Ctx, p1Drv, t1);
+        this.peer2Session = new CollabClientSession(rid, did, "cli_li", p2Ctx, p2Drv, t2);
+
+        this.localSession.Join();
+        this.peer1Session.Join();
+        this.peer2Session.Join();
+        this.PublishDefaultPeerPresences(host);
+        this.lastUiAppliedServerRev = this.serverRoom.serverRev;
+        if (offlineSim) {
+            this.localTransport.SetOnline(false);
+        }
+    }
+
+    void PublishDefaultPeerPresences(OfficeTabHost host) {
+        if (host == null) { return; }
+        if (host.kind == OfficeTabItem.KindTable && host.tableShell != null) {
+            Sheet sh = host.tableShell.doc.ActiveSheet();
+            string sid = sh != null ? sh.id.ToString() : "";
+            this.peer1Session.UpdateLocalPresence(sid, "C4", "C4:D5", "");
+            this.peer2Session.UpdateLocalPresence(sid, "B7", "B7", "B7");
+        } else if (host.kind == OfficeTabItem.KindDoc) {
+            this.peer1Session.UpdateLocalPresence("", "para=0,cp=4", "", "");
+            this.peer2Session.UpdateLocalPresence("", "para=1,cp=2", "", "");
+        } else if (host.kind == OfficeTabItem.KindPres && host.presShell != null) {
+            Slide sl = host.presShell.state.pres != null && host.presShell.state.pres.slides.Count > 0
+                ? host.presShell.state.pres.slides[0] : null;
+            string s1 = (sl != null && sl.shapes.Count > 0) ? sl.shapes[0].id.ToString() : "";
+            string s2 = (sl != null && sl.shapes.Count > 1) ? sl.shapes[1].id.ToString() : "";
+            this.peer1Session.UpdateLocalPresence("0", s1 != "" ? ("shape=" + s1) : "", "", "");
+            this.peer2Session.UpdateLocalPresence("0", s2 != "" ? ("shape=" + s2) : "", "", s2);
+        } else if (host.kind == OfficeTabItem.KindBitable && host.bitableShell != null && host.bitableShell.model != null) {
+            BitableTable tbl = host.bitableShell.model.ActiveTable();
+            if (tbl != null && tbl.records.Count > 0 && tbl.fields.Count > 0) {
+                int fIdx = tbl.fields.Count > 1 ? 1 : 0;
+                string key1 = tbl.records[0].id + ":" + tbl.fields[fIdx].id;
+                this.peer1Session.UpdateLocalPresence(tbl.id, key1, key1, "");
+                if (tbl.records.Count > 1) {
+                    string key2 = tbl.records[1].id + ":" + tbl.fields[fIdx].id;
+                    this.peer2Session.UpdateLocalPresence(tbl.id, key2, key2, key2);
+                }
+            }
+        }
+    }
+
+    public void BindToHost(OfficeTabHost host) {
+        if (host == null) { return; }
+        if (host.tableShell != null) { host.tableShell.collab = this.uiState; }
+        if (host.docShell != null) { host.docShell.collab = this.uiState; }
+        if (host.presShell != null) { host.presShell.collab = this.uiState; }
+        if (host.bitableShell != null) { host.bitableShell.collab = this.uiState; }
+    }
+
+    public void ApplyRole(OfficeTabHost host, int roleKind) {
+        string uname = this.localCtx != null ? this.localCtx.userName : OfficeI18n.DefaultUserName();
+        string uid = this.localCtx != null ? this.localCtx.userId : "u_local";
+        this.localCtx = OfficeCollabController.BuildUserCtxNamed(host, roleKind, uname, uid);
+        if (this.localSession != null) { this.localSession.userCtx = this.localCtx; }
+        if (this.wsMode && this.wsTransport != null && this.wsTransport.IsConnected() && this.localSession != null) {
+            this.localSession.JoinWithSeed(false);
+        }
+        if (this.bus != null) { this.bus.authUsers["cli_local"] = this.localCtx; }
+        if (this.serverRoom != null) { this.serverRoom.RegisterMember("cli_local", this.localCtx); }
+    }
+
+    public void SetOffline(bool offline) {
+        if (this.wsMode && this.wsTransport != null) {
+            if (offline) {
+                this.wsTransport.Stop();
+                this.wsTransport.WaitStopped(500);
+                if (this.localSession != null) {
+                    this.localSession.OnTransportDisconnected();
+                }
+                if (this.uiState != null) {
+                    this.uiState.NotifySync("已进入离线编辑模式（WS 连接已暂停，变更暂存本地）");
+                }
+            } else {
+                if (this.localSession != null) {
+                    this.wsTransport.SetSink(this.localSession.sink);
+                }
+                this.AttachUiApp(this.uiApp);
+                this.wsTransport.Start();
+                if (this.uiState != null) {
+                    this.uiState.NotifySync("正在重连协同服务端并重放离线队列...");
+                }
+            }
+            return;
+        }
+        if (this.localTransport != null && this.localTransport.online == !offline) { return; }
+        if (this.localTransport != null) {
+            this.localTransport.SetOnline(!offline);
+        }
+        if (!offline && this.uiState != null && this.serverRoom != null) {
+            this.uiState.NotifySync("网络已重连，离线操作已幂等同步 (rev=" + this.serverRoom.serverRev.ToString() + ")");
+        } else if (offline && this.uiState != null) {
+            this.uiState.NotifySync("已进入离线编辑模式（变更将在本地队列暂存）");
+        }
+    }
+
+    public void SyncPulse(OfficeTabHost host, int roleKind, bool collabEnabled, bool offlineSim) {
+        this.BindToHost(host);
+        if (this.uiState.pendingLocalOps.Count > 0 || this.uiState.localEditPulseSeq != this.lastLocalPulseSeq) {
+            this.lastLocalPulseSeq = this.uiState.localEditPulseSeq;
+            List<CollabQueuedOp> batch = new List<CollabQueuedOp>();
+            if (this.uiState.pendingLocalOps.Count > 0) {
+                for (int qi = 0; qi < this.uiState.pendingLocalOps.Count; qi = qi + 1) {
+                    batch.Add(this.uiState.pendingLocalOps[qi]);
+                }
+                this.uiState.pendingLocalOps.Clear();
+            } else if (this.uiState.lastLocalOpKind != "") {
+                batch.Add(new CollabQueuedOp(
+                    this.uiState.lastLocalOpKind, this.uiState.lastLocalOpScope,
+                    this.uiState.lastLocalOpTarget, this.uiState.lastLocalOpField,
+                    this.uiState.lastLocalOpPayload));
+            }
+            if (collabEnabled && this.localSession != null) {
+                for (int bi = 0; bi < batch.Count; bi = bi + 1) {
+                    CollabQueuedOp qop = batch[bi];
+                    if (qop == null || qop.opKind == "") { continue; }
+                    if (qop.opKind == "__collab.undo") {
+                        if (this.localSession.LocalUndo()) {
+                            if (!this.wsMode && this.uiDriver != null && this.localSession.driver != null && this.uiDriver != this.localSession.driver) {
+                                string undoSnap = this.localSession.driver.ExportSnapshot();
+                                if (undoSnap != null && undoSnap != "") { this.uiDriver.ImportSnapshot(undoSnap); }
+                            }
+                            this.RebindHostAfterRemoteChange(host);
+                            this.uiState.NotifySync("已协同撤销");
+                        } else {
+                            string uErr = this.localSession.lastError != "" ? this.localSession.lastError : "当前没有可协同撤销的操作";
+                            this.uiState.NotifyBlocked(uErr);
+                        }
+                        continue;
+                    }
+                    if (qop.opKind == "__collab.redo") {
+                        if (this.localSession.LocalRedo()) {
+                            if (!this.wsMode && this.uiDriver != null && this.localSession.driver != null && this.uiDriver != this.localSession.driver) {
+                                string redoSnap = this.localSession.driver.ExportSnapshot();
+                                if (redoSnap != null && redoSnap != "") { this.uiDriver.ImportSnapshot(redoSnap); }
+                            }
+                            this.RebindHostAfterRemoteChange(host);
+                            this.uiState.NotifySync("已协同重做");
+                        } else {
+                            string rErr = this.localSession.lastError != "" ? this.localSession.lastError : "当前没有可协同重做的操作";
+                            this.uiState.NotifyBlocked(rErr);
+                        }
+                        continue;
+                    }
+                    CollabOp op = new CollabOp();
+                    op.opType = qop.opKind;
+                    op.targetScope = qop.scope;
+                    op.targetId = qop.target;
+                    op.fieldOrProp = qop.field;
+                    op.payloadJson = qop.payloadJson;
+                    if (this.wsMode) {
+                        // 在 WS 模式下，UI 已经先一步修改了 live 模型；先对本地 Session 做轻量校验并直发，
+                        // 或让 SubmitLocalOp 仅在非重入时提交（此处防止 uiDriver == live 模型重复插行/删行）。
+                        this.SubmitUiPulseOpDirectWs(host, op);
+                    } else {
+                        int beforeRejects = this.localSession.rejectCount;
+                        bool ok = this.localSession.SubmitLocalOp(op);
+                        if (!ok || this.localSession.rejectCount > beforeRejects) {
+                            if (this.localSession.lastError != "") {
+                                this.uiState.NotifyBlocked(this.localSession.lastError);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (this.wsMode) {
+            this.PollWsIncomingAndSyncUi(host);
+            this.PublishLocalPresenceIfChanged(host);
+        } else {
+            this.SyncRemoteOpsToUi(host);
+        }
+        this.SyncToUiState(host, roleKind, collabEnabled, offlineSim);
+    }
+
+    public void PollBackgroundWs(OfficeTabHost host) {
+        if (!this.wsMode || host == null) { return; }
+        this.PollWsIncomingAndSyncUi(host);
+    }
+
+    static string BuildDeterministicInvertJson(CollabOp op) {
+        if (op == null) { return ""; }
+        if (op.opType == "docx.insert_text" && op.payloadJson != null && op.payloadJson != "") {
+            JsonValue pl = CollabJsonUtil.SafeParse(op.payloadJson);
+            if (pl != null && pl.IsObject()) {
+                long off = (long)pl.Int("offset", 0);
+                string txt = pl.Str("text", "");
+                int cpLen = 0;
+                for (int bi = 0; bi < txt.Length; bi = bi + 1) {
+                    if ((txt[bi] & 0xC0) != 0x80) { cpLen = cpLen + 1; }
+                }
+                if (cpLen > 0) {
+                    JsonValue invObj = JsonValue.NewObject();
+                    invObj.PutInt("offset", off < 0L ? 0L : off);
+                    invObj.PutInt("len", (long)cpLen);
+                    return invObj.ToJson();
+                }
+            }
+        }
+        return "";
+    }
+
+    void SubmitUiPulseOpDirectWs(OfficeTabHost host, CollabOp op) {
+        if (this.localSession == null || this.uiDriver == null) { return; }
+        if (op.opId == "") { op.opId = this.localSession.idGen.NextId("op"); }
+        op.clientId = this.localSession.clientId;
+        if (this.localCtx != null) { op.userId = this.localCtx.userId; }
+        if (op.seq <= 0L) { op.seq = this.localSession.idGen.NextClock(); }
+        op.baseRev = this.localSession.confirmedRev;
+        op.docKind = this.uiDriver.DocKind();
+
+        string detInv = OfficeTabCollabRoom.BuildDeterministicInvertJson(op);
+        CollabTargetMeta meta = this.uiDriver.ExtractTargetMeta(op);
+        CollabPermResult pr = CollabPermissionEngine.CanApplyOp(this.localCtx, op, meta);
+        if (!pr.allowed) {
+            this.uiState.NotifyBlocked(pr.reason);
+            // UI 在 WS 模式下已先修改本地模型：优先使用可逆动作就地回滚该条越权操作，保留其余合法 pending/undo 队列；
+            // 仅当无法确定逆操作时回退全量重同步。
+            bool reverted = false;
+            if (detInv != "") {
+                op.invertJson = detInv;
+                reverted = this.uiDriver.ApplyInvert(op);
+                if (reverted) {
+                    this.RebindHostAfterRemoteChange(host);
+                }
+            }
+            if (!reverted) {
+                this.localSession.pendingQueue.Clear();
+                this.localSession.localUndoStack.Clear();
+                this.localSession.confirmedRev = 0L;
+                this.localSession.rejoinPending = true;
+                if (this.wsTransport != null && this.wsTransport.IsConnected()) {
+                    this.localSession.JoinWithSeed(false);
+                }
+            }
+            return;
+        }
+        // WS 脉冲上报前 UI 已直接修改活模型：仅对可由 payloadJson 无损确定逆操作的 op（如 docx.insert_text）生成 invertJson 并入个人撤销栈；
+        // 其余覆盖类 op 显式清空 invertJson 且不压入 localUndoStack，避免 LocalUndo/OpReject 将空 "{}" 误解为清空单元格/形状。
+        op.invertJson = detInv;
+        this.localSession.localRedoStack.Clear();
+        if (detInv != "") {
+            this.localSession.localUndoStack.Add(op.Clone());
+            while (this.localSession.localUndoStack.Count > 64) {
+                this.localSession.localUndoStack.RemoveAt(0);
+            }
+        }
+        this.localSession.pendingQueue.Add(op.Clone());
+        if (!this.localSession.rejoinPending && this.wsTransport != null && this.wsTransport.IsConnected()) {
+            CollabEnvelope env = new CollabEnvelope();
+            env.kind = CollabMsgKind.OpSubmit;
+            env.roomId = this.roomId;
+            env.docId = this.roomId;
+            env.senderClientId = this.clientId;
+            env.senderUserId = this.localCtx != null ? this.localCtx.userId : "";
+            env.rev = this.localSession.confirmedRev;
+            env.ops.Add(op.Clone());
+            this.wsTransport.SendEnvelope(env);
+        }
+    }
+
+    void PollWsIncomingAndSyncUi(OfficeTabHost host) {
+        if (this.wsTransport == null || this.localSession == null) { return; }
+        bool wasJoined = this.localSession.joined;
+        long prevRev = this.localSession.confirmedRev;
+        int prevRejects = this.localSession.rejectCount;
+        int prevRemoteSeq = this.localSession.remoteChangeSeq;
+        int n = this.wsTransport.PollIncoming();
+        if (n <= 0) { return; }
+
+        bool needRebind = false;
+        if (this.localSession.rejectCount > prevRejects && this.localSession.lastError != "") {
+            this.uiState.NotifyBlocked(this.localSession.lastError);
+            needRebind = true;
+        }
+        bool newlyJoined = !wasJoined && this.localSession.joined;
+        bool remoteChanged = this.localSession.remoteChangeSeq != prevRemoteSeq;
+        if (newlyJoined || remoteChanged || needRebind) {
+            this.RebindHostAfterRemoteChange(host);
+        }
+        if (newlyJoined && !this.lastNotifiedJoined) {
+            this.lastNotifiedJoined = true;
+            this.uiState.NotifySync("已连接协同房间「" + this.roomId + "」(v" + this.localSession.confirmedRev.ToString() + ")");
+        } else if (remoteChanged && this.localSession.pendingQueue.Count == 0) {
+            this.uiState.NotifySync("已同步协同更新 (v" + this.localSession.confirmedRev.ToString() + ")");
+        }
+    }
+
+    void RebindHostAfterRemoteChange(OfficeTabHost host) {
+        if (host == null || this.uiDriver == null) { return; }
+        if (host.tableShell != null && this.uiDriver is XlsxCollabDriver) {
+            XlsxCollabDriver xd = (XlsxCollabDriver)this.uiDriver;
+            if (host.tableShell.doc.wb != xd.wb && xd.wb != null) {
+                host.tableShell.doc.wb = xd.wb;
+                host.tableShell.doc.history.Clear();
+                host.tableShell.doc.engine = new FormulaEngine(xd.wb);
+                host.tableShell.doc.WireEngine();
+            }
+            host.tableShell.doc.SyncAfterHistory();
+            host.tableShell.grid.model.InvalidateExtent();
+        } else if (host.docShell != null && this.uiDriver is DocxCollabDriver) {
+            DocxCollabDriver dd = (DocxCollabDriver)this.uiDriver;
+            if (dd.doc != null) {
+                int oldPara = host.docShell.edit != null ? host.docShell.edit.caretPara : 0;
+                int oldCp = host.docShell.edit != null ? host.docShell.edit.caretCp : 0;
+                if (host.docShell.state.doc != dd.doc || host.docShell.edit == null) {
+                    host.docShell.state.doc = dd.doc;
+                    host.docShell.edit = new DocEditModel(dd.doc);
+                    host.docShell.commands.edit = host.docShell.edit;
+                }
+                int pCnt = host.docShell.edit.ParaCount();
+                if (pCnt > 0) {
+                    int clampedPara = oldPara < 0 ? 0 : (oldPara >= pCnt ? (pCnt - 1) : oldPara);
+                    int maxCp = host.docShell.edit.ParaCpLen(clampedPara);
+                    int clampedCp = oldCp < 0 ? 0 : (oldCp > maxCp ? maxCp : oldCp);
+                    host.docShell.edit.caretPara = clampedPara;
+                    host.docShell.edit.caretCp = clampedCp;
+                    host.docShell.edit.hasSelection = false;
+                }
+            }
+            host.docShell.InvalidateRemoteLayout();
+        } else if (host.presShell != null && this.uiDriver is PptxCollabDriver) {
+            PptxCollabDriver pd = (PptxCollabDriver)this.uiDriver;
+            if (pd.pres != null) {
+                int oldSlide = host.presShell.edit != null ? host.presShell.edit.slideIndex : 0;
+                if (host.presShell.state.pres != pd.pres || host.presShell.edit == null) {
+                    host.presShell.state.pres = pd.pres;
+                    host.presShell.edit = new PresEditModel(pd.pres);
+                    host.presShell.commands.edit = host.presShell.edit;
+                }
+                int sCnt = pd.pres.slides.Count;
+                if (sCnt > 0) {
+                    int clampedSlide = oldSlide < 0 ? 0 : (oldSlide >= sCnt ? (sCnt - 1) : oldSlide);
+                    host.presShell.edit.slideIndex = clampedSlide;
+                    if (host.presShell.edit.selShape >= pd.pres.slides[clampedSlide].shapes.Count) {
+                        host.presShell.edit.selShape = 0 - 1;
+                    }
+                }
+            }
+            host.presShell.InvalidateViews();
+        } else if (host.bitableShell != null && this.uiDriver is BitableCollabDriver) {
+            BitableCollabDriver bd = (BitableCollabDriver)this.uiDriver;
+            if (bd.doc != null) {
+                host.bitableShell.model = bd.doc;
+            }
+            if (host.bitableShell.model != null) {
+                host.bitableShell.model.ClearHistory();
+            }
+            host.bitableShell.InvalidateQuery();
+        }
+    }
+
+    void PublishLocalPresenceIfChanged(OfficeTabHost host) {
+        if (!this.wsMode || this.localSession == null || !this.localSession.joined || host == null) { return; }
+        if (this.wsTransport == null || !this.wsTransport.IsConnected()) { return; }
+        string scopeId = "";
+        string curRef = "";
+        if (host.kind == OfficeTabItem.KindTable && host.tableShell != null) {
+            Sheet sh = host.tableShell.doc.ActiveSheet();
+            scopeId = sh != null ? sh.id.ToString() : "1";
+            GridModel gm = host.tableShell.grid.model;
+            curRef = A1.CellName(gm.activeRow, gm.activeCol);
+        } else if (host.kind == OfficeTabItem.KindBitable && host.bitableShell != null && host.bitableShell.model != null) {
+            BitableTable tbl = host.bitableShell.model.ActiveTable();
+            BitableGridView gv = host.bitableShell.gridView;
+            if (tbl != null && gv != null && gv.activeRowIdx >= 0 && gv.activeColIdx >= 0) {
+                if (gv.activeRowIdx < gv.displayRows.Count
+                    && gv.visibleColIndices != null && gv.activeColIdx < gv.visibleColIndices.Count) {
+                    int realFieldIdx = gv.visibleColIndices[gv.activeColIdx];
+                    if (realFieldIdx >= 0 && realFieldIdx < tbl.fields.Count) {
+                        GridDisplayRow dr = gv.displayRows[gv.activeRowIdx];
+                        if (!dr.isGroupHeader && dr.recordIndex >= 0 && dr.recordIndex < tbl.records.Count) {
+                            scopeId = tbl.id;
+                            curRef = tbl.records[dr.recordIndex].id + ":" + tbl.fields[realFieldIdx].id;
+                        }
+                    }
+                } else if (host.bitableShell.dataSource != null) {
+                    BitableRecord recDt = host.bitableShell.dataSource.RecordAt(gv.activeRowIdx);
+                    FieldDef fDt = host.bitableShell.dataSource.FieldAt(gv.activeColIdx);
+                    if (recDt != null && fDt != null) {
+                        scopeId = tbl.id;
+                        curRef = recDt.id + ":" + fDt.id;
+                    }
+                }
+            }
+        } else if (host.kind == OfficeTabItem.KindPres && host.presShell != null) {
+            scopeId = host.presShell.edit.slideIndex.ToString();
+            Slide sl = host.presShell.edit.ActiveSlide();
+            int sIdx = host.presShell.edit.selShape;
+            if (sl != null && sIdx >= 0 && sIdx < sl.shapes.Count) {
+                curRef = "shape=" + sl.shapes[sIdx].id.ToString();
+            }
+        } else if (host.kind == OfficeTabItem.KindDoc && host.docShell != null) {
+            curRef = "para=" + host.docShell.edit.caretPara.ToString()
+                + ",cp=" + host.docShell.edit.caretCp.ToString();
+        }
+        if (curRef != "" && curRef != this.lastSentCursorRef) {
+            this.lastSentCursorRef = curRef;
+            this.localSession.UpdateLocalPresence(scopeId, curRef, curRef, "");
+        }
+    }
+
+    void SyncRemoteOpsToUi(OfficeTabHost host) {
+        if (this.serverRoom == null || this.uiDriver == null) { return; }
+        bool appliedAny = false;
+        int opCount = this.serverRoom.opLog.Count;
+        if (this.lastSyncedOpIdx < 0 || this.lastSyncedOpIdx > opCount) {
+            this.lastSyncedOpIdx = 0;
+        }
+        for (int i = this.lastSyncedOpIdx; i < opCount; i = i + 1) {
+            CollabOp op = this.serverRoom.opLog[i];
+            if (op.serverRev <= this.lastUiAppliedServerRev) { continue; }
+            this.lastUiAppliedServerRev = op.serverRev;
+            if (op.clientId != "cli_local") {
+                CollabApplyResult ar = this.uiDriver.ApplyOp(op);
+                if (ar.ok) { appliedAny = true; }
+            }
+        }
+        this.lastSyncedOpIdx = opCount;
+        if (appliedAny && host != null) {
+            if (host.tableShell != null) {
+                host.tableShell.doc.SyncAfterHistory();
+                host.tableShell.grid.model.InvalidateExtent();
+            } else if (host.docShell != null) {
+                host.docShell.InvalidateRemoteLayout();
+            } else if (host.presShell != null) {
+                host.presShell.InvalidateViews();
+            } else if (host.bitableShell != null) {
+                if (host.bitableShell.model != null) {
+                    host.bitableShell.model.ClearHistory();
+                }
+                host.bitableShell.InvalidateQuery();
+            }
+        }
+    }
+
+    public bool SimulateRemoteEdit(OfficeTabHost host) {
+        if (host == null || this.peer1Session == null || this.serverRoom == null) { return false; }
+        CollabOp op = new CollabOp();
+        int n = this.simSeq;
+        this.simSeq = this.simSeq + 1;
+
+        if (host.kind == OfficeTabItem.KindTable && host.tableShell != null) {
+            Sheet sh = host.tableShell.doc.ActiveSheet();
+            string sid = sh != null ? sh.id.ToString() : "1";
+            op.opType = "xlsx.set_cell";
+            op.targetScope = sid;
+            op.targetId = "C4";
+            op.payloadJson = "{\"kind\":\"text\",\"text\":\"张敏协同 #" + n.ToString() + "\"}";
+            this.peer1Session.UpdateLocalPresence(sid, "C4", "C4:D5", "");
+        } else if (host.kind == OfficeTabItem.KindDoc && host.docShell != null) {
+            op.opType = "docx.insert_text";
+            op.targetScope = "0";
+            op.payloadJson = "{\"offset\":0,\"text\":\"[协同批注#" + n.ToString() + "] \"}";
+            this.peer1Session.UpdateLocalPresence("", "para=0,cp=8", "", "");
+        } else if (host.kind == OfficeTabItem.KindPres && host.presShell != null) {
+            Presentation pres = host.presShell.state.pres;
+            Slide sl = (pres != null && pres.slides.Count > 0) ? pres.slides[0] : null;
+            if (sl != null && sl.shapes.Count > 0) {
+                int spId = sl.shapes[0].id;
+                op.opType = "pptx.set_text";
+                op.targetScope = "0";
+                op.targetId = spId.ToString();
+                op.payloadJson = "{\"text\":\"张敏协同修改 #" + n.ToString() + "\"}";
+                this.peer1Session.UpdateLocalPresence("0", "shape=" + spId.ToString(), "", "");
+            } else {
+                op.opType = "pptx.add_shape";
+                op.targetScope = "0";
+                op.payloadJson = "{\"text\":\"张敏协同文本框 #" + n.ToString() + "\"}";
+            }
+        } else if (host.kind == OfficeTabItem.KindBitable && host.bitableShell != null && host.bitableShell.model != null) {
+            BitableTable tbl = host.bitableShell.model.ActiveTable();
+            if (tbl == null || tbl.records.Count == 0 || tbl.fields.Count == 0) { return false; }
+            FieldDef targetFld = tbl.fields[0];
+            for (int fi = 0; fi < tbl.fields.Count; fi = fi + 1) {
+                if (tbl.fields[fi].kind == FieldKind.Text) { targetFld = tbl.fields[fi]; break; }
+            }
+            BitableRecord rec = tbl.records[0];
+            op.opType = "bitable.set_cell";
+            op.targetScope = tbl.id;
+            op.targetId = rec.id;
+            op.fieldOrProp = targetFld.id;
+            op.payloadJson = "{\"value\":\"协同更新 #" + n.ToString() + "\"}";
+            this.peer1Session.UpdateLocalPresence(tbl.id, rec.id + ":" + targetFld.id, rec.id + ":" + targetFld.id, "");
+        } else {
+            return false;
+        }
+
+        bool ok = this.peer1Session.SubmitLocalOp(op);
+        this.SyncRemoteOpsToUi(host);
+        this.SyncToUiState(host, this.uiState.roleKind, this.uiState.enabled, this.uiState.offlineSim);
+        if (ok) {
+            this.uiState.NotifySync("张敏 实时同步了编辑 (rev=" + this.serverRoom.serverRev.ToString() + ")");
+        }
+        return ok;
+    }
+
+    public void SyncToUiState(OfficeTabHost host, int roleKind, bool collabEnabled, bool offlineSim) {
+        CollabUiState st = this.uiState;
+        st.enabled = collabEnabled;
+        st.roleKind = roleKind;
+        st.roleName = OfficeCollabController.RoleLabel(roleKind);
+        st.offlineSim = offlineSim;
+        if (this.wsMode && this.localSession != null && this.localSession.joined && this.localSession.userCtx != null) {
+            this.localCtx = this.localSession.userCtx;
+        }
+        if (this.localCtx != null) {
+            st.baseBits = this.localCtx.baseBits;
+            st.currentUserId = this.localCtx.userId;
+            st.currentUserName = this.localCtx.userName;
+            StringBuilder lsig = new StringBuilder();
+            lsig.Append(this.localCtx.userId);
+            lsig.Append("|");
+            lsig.Append(this.localCtx.baseBits.ToString());
+            lsig.Append("|");
+            lsig.Append(this.localCtx.rules.Count.ToString());
+            for (int i = 0; i < this.localCtx.rules.Count; i = i + 1) {
+                CollabScopeRule r = this.localCtx.rules[i];
+                lsig.Append(";");
+                lsig.Append(((int)r.scopeKind).ToString());
+                lsig.Append(",");
+                lsig.Append(r.targetScope);
+                lsig.Append(",");
+                lsig.Append(r.targetId);
+                lsig.Append(",");
+                lsig.Append(r.rangeA1);
+                lsig.Append(",");
+                lsig.Append(r.ownerFieldId);
+                lsig.Append(",");
+                lsig.Append(r.matchValue);
+                lsig.Append(",");
+                lsig.Append(r.hidden ? "1" : "0");
+            }
+            string lockSig = lsig.ToString();
+            if (lockSig != this.lastLockZonesSig) {
+                this.lastLockZonesSig = lockSig;
+                st.lockZones.Clear();
+                for (int i = 0; i < this.localCtx.rules.Count; i = i + 1) {
+                    CollabScopeRule r = this.localCtx.rules[i];
+                    CollabLockZone lz = new CollabLockZone();
+                    lz.scopeKind = (int)r.scopeKind;
+                    lz.targetScope = r.targetScope;
+                    lz.targetId = r.targetId;
+                    lz.rangeA1 = r.rangeA1;
+                    lz.ownerFieldId = r.ownerFieldId;
+                    lz.matchValue = r.matchValue;
+                    lz.hidden = r.hidden;
+                    if (r.scopeKind == CollabScopeKind.SheetRange) {
+                        lz.reason = "受保护区域 " + r.rangeA1 + "（管理员已锁定）";
+                    } else if (r.scopeKind == CollabScopeKind.BitableField) {
+                        lz.reason = r.hidden ? "敏感列已脱敏隐藏，禁止查看/编辑" : "受保护字段禁止修改";
+                    } else if (r.scopeKind == CollabScopeKind.BitableRowOwner) {
+                        lz.reason = "行级权限：仅负责人本人可修改";
+                    } else if (r.scopeKind == CollabScopeKind.DocSection) {
+                        lz.reason = "首段内容已受保护锁定，禁止修改";
+                    } else if (r.scopeKind == CollabScopeKind.SlideObject) {
+                        lz.reason = "标题对象已锁定，禁止移动或编辑";
+                    }
+                    st.lockZones.Add(lz);
+                }
+            }
+        }
+        if (this.wsMode && this.localSession != null) {
+            st.serverRev = this.localSession.confirmedRev;
+        } else if (this.serverRoom != null) {
+            st.serverRev = this.serverRoom.serverRev;
+        }
+        if (this.localSession != null) {
+            st.rejectCount = this.localSession.rejectCount;
+            st.pendingCount = this.localSession.pendingQueue.Count;
+            StringBuilder psig = new StringBuilder();
+            psig.Append(this.localSession.remotePeers.Count.ToString());
+            for (int i = 0; i < this.localSession.remotePeers.Count; i = i + 1) {
+                CollabPresence p = this.localSession.remotePeers[i];
+                psig.Append(";");
+                psig.Append(p.clientId);
+                psig.Append(",");
+                psig.Append(p.userId);
+                psig.Append(",");
+                psig.Append(p.userName);
+                psig.Append(",");
+                psig.Append(p.colorArgb.ToString());
+                psig.Append(",");
+                psig.Append(p.scopeId);
+                psig.Append(",");
+                psig.Append(p.cursorRef);
+                psig.Append(",");
+                psig.Append(p.selectionRef);
+                psig.Append(",");
+                psig.Append(p.editingLockId);
+            }
+            string peerSig = psig.ToString();
+            if (peerSig != this.lastPeersSig) {
+                this.lastPeersSig = peerSig;
+                st.peers.Clear();
+                for (int i = 0; i < this.localSession.remotePeers.Count; i = i + 1) {
+                    CollabPresence p = this.localSession.remotePeers[i];
+                    CollabPeerBadge b = new CollabPeerBadge();
+                    b.clientId = p.clientId;
+                    b.userId = p.userId;
+                    b.userName = p.userName;
+                    b.initials = OfficeCollabController.FirstGlyph(p.userName);
+                    b.roleLabel = p.userId == "u_zhang" ? "编辑者" : "协作者";
+                    b.colorArgb = p.colorArgb;
+                    b.scopeId = p.scopeId;
+                    b.cursorRef = p.cursorRef;
+                    b.selectionRef = p.selectionRef;
+                    b.editingLockId = p.editingLockId;
+                    b.isOnline = true;
+                    st.peers.Add(b);
+                }
+            }
+        }
+    }
+}
+
+// 顶层协同与企业权限控制器（由 OfficeAppShell 持有）。
+public class OfficeCollabController {
+    public bool collabEnabled;
+    public int activeRoleKind;     // CollabUiState.RoleAdmin(0)..RoleViewer(3)
+    public bool offlineSim;
+    public bool wsMode;
+    public string wsServerUrl;
+    public string roomOverride;
+    public string userNameOverride;
+    public weak App uiApp;
+    public List<OfficeTabCollabRoom> rooms;
+
+    public OfficeCollabController() {
+        this.collabEnabled = false;
+        this.activeRoleKind = CollabUiState.RoleAdmin;
+        this.offlineSim = false;
+        this.wsMode = false;
+        this.wsServerUrl = "ws://127.0.0.1:9640/ws";
+        this.roomOverride = "";
+        this.userNameOverride = "";
+        this.uiApp = null;
+        this.rooms = new List<OfficeTabCollabRoom>();
+    }
+
+    public static string DefaultRoomIdForHost(OfficeTabHost host) {
+        if (host == null) { return "room_shared"; }
+        string p = host.CurrentPath();
+        if (p != null && p != "") {
+            string fn = Path.GetFileName(p);
+            if (fn != null && fn != "") {
+                return "doc_" + CollabRoomStore.SanitizeRoomKey(fn);
+            }
+        }
+        return "shared_kind_" + host.kind.ToString();
+    }
+
+    public static string RoleLabel(int roleKind) {
+        if (roleKind == CollabUiState.RoleAdmin) { return "管理员"; }
+        if (roleKind == CollabUiState.RoleEditor) { return "编辑者"; }
+        if (roleKind == CollabUiState.RoleRestricted) { return "受限协作者"; }
+        return "只读访客";
+    }
+
+    public static int RoleBadgeColor(int roleKind) {
+        if (roleKind == CollabUiState.RoleAdmin) { return 0xFF10B981; }
+        if (roleKind == CollabUiState.RoleEditor) { return 0xFF2563EB; }
+        if (roleKind == CollabUiState.RoleRestricted) { return 0xFFF59E0B; }
+        return 0xFF64748B;
+    }
+
+    public static string FirstGlyph(string s) {
+        if (s == null || s == "") { return "?"; }
+        int b0 = s[0] & 255;
+        int len = 1;
+        if (b0 >= 240) { len = 4; }
+        else if (b0 >= 224) { len = 3; }
+        else if (b0 >= 192) { len = 2; }
+        if (len > s.Length) { len = s.Length; }
+        return s.Substring(0, len).ToUpper();
+    }
+
+    static string Hex32(long v) {
+        string digits = "0123456789abcdef";
+        byte[] buf = new byte[8];
+        long x = v & 4294967295L;
+        for (int i = 7; i >= 0; i = i - 1) {
+            int d = (int)(x & 15L);
+            buf[i] = (byte)(digits[d] & 255);
+            x = x >> 4;
+        }
+        return buf.ToStr(0, 8);
+    }
+
+    public static string StableUserIdForName(string userName) {
+        string s = (userName == null || userName == "") ? OfficeI18n.DefaultUserName() : userName.Trim();
+        if (s == "") { s = OfficeI18n.DefaultUserName(); }
+        long h1 = 2166136261L;
+        long h2 = 33554467L;
+        int len = s.Length;
+        byte[] asciiBuf = new byte[len];
+        int asciiLen = 0;
+        for (int i = 0; i < len; i = i + 1) {
+            int b = s[i] & 255;
+            h1 = ((h1 ^ (long)b) * 16777619L) & 4294967295L;
+            h2 = (h2 * 131L + (long)b + 7L) & 4294967295L;
+            bool ok = (b >= 48 && b <= 57) || (b >= 65 && b <= 90)
+                || (b >= 97 && b <= 122) || b == 95 || b == 45;
+            if (ok && asciiLen < 16) {
+                asciiBuf[asciiLen] = (byte)b;
+                asciiLen = asciiLen + 1;
+            }
+        }
+        string hex = OfficeCollabController.Hex32(h1) + OfficeCollabController.Hex32(h2);
+        if (asciiLen > 0) {
+            return "u_" + asciiBuf.ToStr(0, asciiLen) + "_" + hex;
+        }
+        return "u_" + hex;
+    }
+
+    public static CollabUserCtx BuildUserCtx(OfficeTabHost host, int roleKind) {
+        return OfficeCollabController.BuildUserCtxNamed(host, roleKind, OfficeI18n.DefaultUserName(), "u_local");
+    }
+
+    public static CollabUserCtx BuildUserCtxNamed(OfficeTabHost host, int roleKind, string userName, string userId) {
+        int bits = CollabPermBits.Admin;
+        if (roleKind == CollabUiState.RoleEditor) { bits = CollabPermBits.RoleEditor; }
+        else if (roleKind == CollabUiState.RoleRestricted) { bits = CollabPermBits.RoleEditor; }
+        else if (roleKind == CollabUiState.RoleViewer) { bits = CollabPermBits.RoleViewer; }
+
+        string uid = (userId == null || userId == "") ? "u_local" : userId;
+        string uname = (userName == null || userName == "") ? OfficeI18n.DefaultUserName() : userName;
+        CollabUserCtx ctx = new CollabUserCtx(uid, uname, bits);
+        ctx.deptId = "dept_rd";
+        ctx.roles.Add(OfficeCollabController.RoleLabel(roleKind));
+
+        if (roleKind == CollabUiState.RoleRestricted && host != null) {
+            if (host.kind == OfficeTabItem.KindTable) {
+                ctx.rules.Add(CollabScopeRule.SheetLock("", "A1:C3"));
+            } else if (host.kind == OfficeTabItem.KindDoc) {
+                CollabScopeRule docRule = new CollabScopeRule();
+                docRule.scopeKind = CollabScopeKind.DocSection;
+                docRule.targetScope = "";
+                docRule.targetId = "0";
+                docRule.denyBits = CollabPermBits.Edit;
+                ctx.rules.Add(docRule);
+            } else if (host.kind == OfficeTabItem.KindPres && host.presShell != null) {
+                Presentation pres = host.presShell.state.pres;
+                Slide sl = (pres != null && pres.slides.Count > 0) ? pres.slides[0] : null;
+                string sid = (sl != null && sl.shapes.Count > 0) ? sl.shapes[0].id.ToString() : "1";
+                ctx.rules.Add(CollabScopeRule.SlideLock("0", sid));
+            } else if (host.kind == OfficeTabItem.KindBitable && host.bitableShell != null && host.bitableShell.model != null) {
+                BitableTable tbl = host.bitableShell.model.ActiveTable();
+                if (tbl != null) {
+                    string sensitiveFid = "";
+                    string ownerFid = "";
+                    for (int i = 0; i < tbl.fields.Count; i = i + 1) {
+                        FieldDef f = tbl.fields[i];
+                        if (f.kind == FieldKind.Person && ownerFid == "") { ownerFid = f.id; }
+                        if (f.kind == FieldKind.Formula && sensitiveFid == "" && i > 0) {
+                            sensitiveFid = f.id;
+                        }
+                    }
+                    if (sensitiveFid == "") {
+                        for (int i = 1; i < tbl.fields.Count; i = i + 1) {
+                            if (tbl.fields[i].kind == FieldKind.Number) {
+                                sensitiveFid = tbl.fields[i].id;
+                                break;
+                            }
+                        }
+                    }
+                    if (sensitiveFid == "" && tbl.fields.Count > 1) { sensitiveFid = tbl.fields[tbl.fields.Count - 1].id; }
+                    if (sensitiveFid != "") {
+                        ctx.rules.Add(CollabScopeRule.BitableFieldRule(tbl.id, sensitiveFid, true, true));
+                    }
+                    if (ownerFid != "") {
+                        ctx.rules.Add(CollabScopeRule.BitableRowOwnerOnly(tbl.id, ownerFid));
+                    }
+                }
+            }
+        }
+        return ctx;
+    }
+
+    public OfficeTabCollabRoom FindRoom(int tabId) {
+        for (int i = 0; i < this.rooms.Count; i = i + 1) {
+            if (this.rooms[i].tabId == tabId) {
+                return this.rooms[i];
+            }
+        }
+        return null;
+    }
+
+    public OfficeTabCollabRoom EnsureRoom(OfficeTabHost host) {
+        if (host == null || host.kind == OfficeTabItem.KindStart) { return null; }
+        for (int i = 0; i < this.rooms.Count; i = i + 1) {
+            if (this.rooms[i].tabId == host.tabId) {
+                this.rooms[i].AttachUiApp(this.uiApp);
+                return this.rooms[i];
+            }
+        }
+        string rid = this.roomOverride != "" ? this.roomOverride : OfficeCollabController.DefaultRoomIdForHost(host);
+        OfficeTabCollabRoom r = new OfficeTabCollabRoom(
+            host, this.activeRoleKind, this.collabEnabled, this.offlineSim,
+            this.wsMode, this.wsServerUrl, rid, this.userNameOverride, this.uiApp);
+        this.rooms.Add(r);
+        return r;
+    }
+
+    public void RemoveRoom(int tabId) {
+        for (int i = this.rooms.Count - 1; i >= 0; i = i - 1) {
+            if (this.rooms[i].tabId == tabId) {
+                this.rooms[i].Shutdown();
+                this.rooms.RemoveAt(i);
+            }
+        }
+    }
+
+    public void ShutdownAll() {
+        for (int i = this.rooms.Count - 1; i >= 0; i = i - 1) {
+            this.rooms[i].Shutdown();
+        }
+        this.rooms.Clear();
+    }
+
+    public void ConfigureFromSettings(OfficeSettings settings) {
+        if (settings == null) { return; }
+        if (settings.collabUserName != null && settings.collabUserName != "") {
+            this.userNameOverride = settings.collabUserName;
+        }
+        if (settings.collabServerUrl != null && settings.collabServerUrl != "") {
+            this.wsServerUrl = settings.collabServerUrl;
+            this.wsMode = true;
+            this.collabEnabled = true;
+        }
+    }
+
+    public void ToggleWsMode(OfficeTabHost host) {
+        this.wsMode = !this.wsMode;
+        if (this.wsMode) {
+            if (this.wsServerUrl == null || this.wsServerUrl == "") {
+                this.wsServerUrl = "ws://127.0.0.1:9640/ws";
+            }
+            this.collabEnabled = true;
+        }
+        this.ShutdownAll();
+        if (this.collabEnabled && host != null && host.kind != OfficeTabItem.KindStart) {
+            this.EnsureRoom(host);
+        }
+    }
+
+    public void SyncActiveHost(OfficeTabHost host) {
+        if (host == null || host.kind == OfficeTabItem.KindStart) { return; }
+        if (!this.collabEnabled && !this.wsMode) {
+            OfficeTabCollabRoom existing = this.FindRoom(host.tabId);
+            if (existing != null) {
+                existing.BindToHost(host);
+                existing.SyncToUiState(host, this.activeRoleKind, false, this.offlineSim);
+            }
+            return;
+        }
+        OfficeTabCollabRoom r = this.EnsureRoom(host);
+        if (r == null) { return; }
+        r.SyncPulse(host, this.activeRoleKind, this.collabEnabled, this.offlineSim);
+    }
+
+    public void PollBackgroundHosts(List<OfficeTabHost> hosts, OfficeTabHost activeHost) {
+        if (!this.wsMode || hosts == null) { return; }
+        int activeId = activeHost != null ? activeHost.tabId : (0 - 1);
+        for (int i = 0; i < hosts.Count; i = i + 1) {
+            OfficeTabHost h = hosts[i];
+            if (h == null || h.tabId == activeId || h.kind == OfficeTabItem.KindStart) { continue; }
+            OfficeTabCollabRoom r = this.FindRoom(h.tabId);
+            if (r != null) {
+                r.PollBackgroundWs(h);
+            }
+        }
+    }
+
+    public void SetRole(OfficeTabHost host, int roleKind) {
+        this.activeRoleKind = roleKind;
+        OfficeTabCollabRoom r = this.EnsureRoom(host);
+        if (r != null) {
+            r.ApplyRole(host, roleKind);
+            r.SyncToUiState(host, roleKind, this.collabEnabled, this.offlineSim);
+            r.uiState.NotifySync("已切换角色为「" + OfficeCollabController.RoleLabel(roleKind) + "」");
+        }
+    }
+
+    public void ToggleCollabEnabled(OfficeTabHost host) {
+        this.collabEnabled = !this.collabEnabled;
+        OfficeTabCollabRoom r = this.EnsureRoom(host);
+        if (r != null) {
+            r.SyncToUiState(host, this.activeRoleKind, this.collabEnabled, this.offlineSim);
+            r.uiState.NotifySync(this.collabEnabled ? "已开启实时协同与权限保护" : "已暂停协同模式（本地单机编辑）");
+        }
+    }
+
+    public void ToggleOffline(OfficeTabHost host) {
+        this.offlineSim = !this.offlineSim;
+        OfficeTabCollabRoom r = this.EnsureRoom(host);
+        if (r != null) {
+            r.SetOffline(this.offlineSim);
+            r.SyncToUiState(host, this.activeRoleKind, this.collabEnabled, this.offlineSim);
+        }
+    }
+
+    public void SimulateRemoteEdit(OfficeTabHost host) {
+        if (!this.collabEnabled) {
+            this.collabEnabled = true;
+        }
+        OfficeTabCollabRoom r = this.EnsureRoom(host);
+        if (r == null) { return; }
+        if (r.wsMode) {
+            if (r.localSession != null && r.wsTransport != null && r.wsTransport.IsConnected()) {
+                r.localSession.OnTransportReconnected();
+                r.uiState.NotifySync("已向 WS 服务端请求最新增量同步");
+            }
+            return;
+        }
+        r.SimulateRemoteEdit(host);
+    }
+
+    public List<CollabVersionMeta> ListVersions(OfficeTabHost host) {
+        OfficeTabCollabRoom r = this.EnsureRoom(host);
+        if (r == null) { return new List<CollabVersionMeta>(); }
+        if (!r.wsMode && r.serverRoom != null) {
+            return r.serverRoom.ListVersionMetas();
+        }
+        if (r.localSession != null) {
+            return r.localSession.knownVersions;
+        }
+        return new List<CollabVersionMeta>();
+    }
+
+    public bool CreateVersionSnapshot(OfficeTabHost host, string label) {
+        OfficeTabCollabRoom r = this.EnsureRoom(host);
+        if (r == null) { return false; }
+        if (r.wsMode) {
+            if (r.localSession != null && r.localSession.RequestCreateVersion(label)) {
+                r.uiState.NotifySync("已提交创建历史版本快照请求");
+                return true;
+            }
+            return false;
+        }
+        if (r.serverRoom == null) { return false; }
+        string uid = r.localCtx != null ? r.localCtx.userId : "u_local";
+        string uname = r.localCtx != null ? r.localCtx.userName : "当前用户";
+        CollabVersionMeta vm = r.serverRoom.CreateVersionSnapshot(label, uid, uname);
+        if (vm != null) {
+            if (r.localSession != null) {
+                r.localSession.knownVersions = r.serverRoom.ListVersionMetas();
+            }
+            r.uiState.NotifySync("已保存历史快照：" + vm.label);
+            return true;
+        }
+        return false;
+    }
+
+    public bool RestoreVersion(OfficeTabHost host, string versionId) {
+        OfficeTabCollabRoom r = this.EnsureRoom(host);
+        if (r == null || versionId == null || versionId == "") { return false; }
+        if (r.wsMode) {
+            if (r.localSession != null && r.localSession.RequestRestoreVersion(versionId)) {
+                r.uiState.NotifySync("已请求恢复历史版本 " + versionId);
+                return true;
+            }
+            return false;
+        }
+        if (r.serverRoom == null) { return false; }
+        CollabUserCtx effCtx = (r.localSession != null && r.localSession.userCtx != null)
+            ? r.localSession.userCtx : r.localCtx;
+        if (effCtx == null || !CollabPermissionEngine.HasBit(effCtx.baseBits, CollabPermBits.Manage)) {
+            r.uiState.NotifyBlocked("仅管理员可恢复历史版本");
+            return false;
+        }
+        string uid = effCtx.userId;
+        string uname = effCtx.userName;
+        List<CollabDispatchItem> outs = r.serverRoom.RestoreVersion(versionId, uid, uname);
+        if (outs.Count == 0) { return false; }
+        string mySnap = "";
+        for (int i = 0; i < outs.Count; i = i + 1) {
+            if (outs[i].targetClientId == r.clientId) {
+                if (outs[i].envelope != null && outs[i].envelope.snapshotData != null) {
+                    mySnap = outs[i].envelope.snapshotData;
+                }
+                if (r.localSession != null) {
+                    r.localSession.OnEnvelopeReceived(outs[i].envelope);
+                }
+            }
+        }
+        if (r.uiDriver != null && mySnap != "") {
+            if (r.localSession == null || r.localSession.driver != r.uiDriver) {
+                r.uiDriver.ImportSnapshot(mySnap);
+            }
+            if (host.kind == OfficeTabItem.KindDoc && host.docShell != null && r.uiDriver is DocxCollabDriver) {
+                DocxCollabDriver dd = (DocxCollabDriver)r.uiDriver;
+                host.docShell.state.doc = dd.doc;
+                host.docShell.edit = new DocEditModel(dd.doc);
+                host.docShell.commands.edit = host.docShell.edit;
+                host.docShell.InvalidateRemoteLayout();
+            } else if (host.kind == OfficeTabItem.KindPres && host.presShell != null && r.uiDriver is PptxCollabDriver) {
+                PptxCollabDriver pd = (PptxCollabDriver)r.uiDriver;
+                host.presShell.state.pres = pd.pres;
+                host.presShell.edit = new PresEditModel(pd.pres);
+                host.presShell.commands.edit = host.presShell.edit;
+                host.presShell.InvalidateViews();
+            } else if (host.kind == OfficeTabItem.KindTable && host.tableShell != null && r.uiDriver is XlsxCollabDriver) {
+                XlsxCollabDriver xd = (XlsxCollabDriver)r.uiDriver;
+                host.tableShell.doc.wb = xd.wb;
+                host.tableShell.doc.history.Clear();
+                host.tableShell.doc.engine = new FormulaEngine(xd.wb);
+                host.tableShell.doc.engine.RebuildGraph();
+                host.tableShell.doc.engine.RecalculateAll();
+                host.tableShell.doc.WireEngine();
+                host.tableShell.doc.SyncAfterHistory();
+                host.tableShell.grid.model.InvalidateExtent();
+            } else if (host.kind == OfficeTabItem.KindBitable && host.bitableShell != null && r.uiDriver is BitableCollabDriver) {
+                BitableCollabDriver bd = (BitableCollabDriver)r.uiDriver;
+                host.bitableShell.model = bd.doc;
+                host.bitableShell.InvalidateQuery();
+            }
+            App app = this.uiApp;
+            if (app != null) { app.RequestRedraw(); }
+        }
+        if (r.localSession != null) {
+            r.localSession.knownVersions = r.serverRoom.ListVersionMetas();
+        }
+        r.SyncToUiState(host, this.activeRoleKind, this.collabEnabled, this.offlineSim);
+        r.uiState.NotifySync("已恢复至历史版本 " + versionId);
+        return true;
+    }
+}
