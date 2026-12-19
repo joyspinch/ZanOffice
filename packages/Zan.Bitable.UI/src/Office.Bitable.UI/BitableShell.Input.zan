@@ -1,0 +1,1449 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using Zan.Office.Core;
+using Zan.Bitable.Core;
+using Zan.Office.Pdf;
+using Office.UI;
+using Zan.Gui;
+using Zan.Gui.Widget;
+using Zan.Gui.Backend;
+using Zan.Gui.DataTable;
+
+namespace Office.Bitable.UI;
+
+public partial class BitableShell {
+    // ---- 指针 / 键盘 / 焦点路由 ----
+
+    protected override Control HitTestCore(int x, int y, int pointerType, List<Control> excludedSubtrees) {
+        if (!this.StyleVisible()) { return null; }
+        if (!this.ContainsPoint(x, y, pointerType)) { return null; }
+        if (this.searchW > 0 && this.searchInput.ContainsPoint(x, y, pointerType)) {
+            return this.searchInput;
+        }
+        if (this.drawer.visible && this.drawer.ContainsPoint(x, y)) {
+            if (this.drawer.editingFieldId != "" && this.drawerInput.ContainsPoint(x, y, pointerType)) {
+                return this.drawerInput;
+            }
+            return this;
+        }
+        if (this.formView.editingFieldId != "" && this.formInput.ContainsPoint(x, y, pointerType)) {
+            return this.formInput;
+        }
+        if (this.workflowView != null && this.workflowView.mode != 0
+            && y >= this.bodyTop && y < this.bodyTop + this.bodyH) {
+            Control wfHit = this.workflowView.HitTest(x, y);
+            if (wfHit != null) { return wfHit; }
+            return this;
+        }
+        BitableTable tbl = this.model != null ? this.model.ActiveTable() : null;
+        BitableView view = tbl != null ? tbl.ActiveView() : null;
+        if ((view == null || view.kind == ViewKind.Grid) && this.dataTable != null
+            && y >= this.bodyTop && y < this.bodyTop + this.bodyH) {
+            Control dtHit = this.dataTable.HitTest(x, y, pointerType);
+            if (dtHit != null) { return dtHit; }
+        }
+        return this;
+    }
+
+    public override int InputFocusCapabilities() { return 1; }
+
+    public override Control FindInputFocus(App app) {
+        if (app == null) { return null; }
+        if (this.searchInput.IsFocused(app)) { return this.searchInput; }
+        if (this.formInput.IsFocused(app)) { return this.formInput; }
+        if (this.drawerInput.IsFocused(app)) { return this.drawerInput; }
+        if (this.workflowView != null && this.workflowView.mode != 0 && this.workflowView.canvas != null) {
+            return this.workflowView.canvas;
+        }
+        BitableTable tbl = this.model != null ? this.model.ActiveTable() : null;
+        BitableView view = tbl != null ? tbl.ActiveView() : null;
+        if ((view == null || view.kind == ViewKind.Grid) && this.dataTable != null) {
+            Control dtFocus = this.dataTable.FindInputFocus(app);
+            if (dtFocus != null) { return dtFocus; }
+        }
+        return this;
+    }
+
+    public override bool ContainsInputControl(Control control) {
+        if (control == null) { return false; }
+        if (control == this || control == this.searchInput || control == this.cellInput
+            || control == this.drawerInput || control == this.formInput
+            || control == this.fieldNameInput || control == this.fieldFormulaInput
+            || control == this.filterValInput || control == this.fieldEditNameInput
+            || control == this.fieldNewOptInput || control == this.viewRenameInput
+            || control == this.selectQuickOptInput || control == this.tableRenameInput) {
+            return true;
+        }
+        if (this.workflowView != null && control == this.workflowView.canvas) {
+            return true;
+        }
+        if (this.dataTable != null && this.dataTable.ContainsInputControl(control)) {
+            return true;
+        }
+        if (this.filePicker.visible && (control == this.filePicker || control == this.filePicker.nameInput)) {
+            return true;
+        }
+        return false;
+    }
+
+    public override void OnPointerMove(RoutedEventArgs e) {
+        if (e == null) { return; }
+        App app = this.App;
+        BitableTable tbl = this.model.ActiveTable();
+        BitableView view = tbl != null ? tbl.ActiveView() : null;
+        if (this.resizingColIdx >= 0 && tbl != null && this.resizingColIdx < this.gridView.visibleColIndices.Count) {
+            FieldDef f = tbl.fields[this.gridView.visibleColIndices[this.resizingColIdx]];
+            int scaleNum = app != null ? app.Scale(1000) : 1000;
+            if (scaleNum <= 0) { scaleNum = 1000; }
+            int dxLog = Units.RoundHalfUp((e.x - this.resizeStartX) * 1000.0 / scaleNum);
+            int nw = this.resizeStartW + dxLog;
+            if (nw < 72) { nw = 72; }
+            if (nw > 640) { nw = 640; }
+            if (nw != f.widthPx) {
+                if (!this.resizePushedUndo) {
+                    this.model.PushUndo("调整列宽", tbl);
+                    this.resizePushedUndo = true;
+                }
+                f.widthPx = nw;
+                this.model.dirty = true;
+                this.statusText = "列宽「" + f.name + "」: " + nw.ToString() + " px";
+                if (app != null) { app.RequestRedraw(); }
+            }
+            e.Handle();
+            return;
+        }
+        if (view != null && view.kind == ViewKind.Kanban) {
+            if (this.kanbanView.dragPending || this.kanbanView.dragActive) {
+                int dx = e.x - this.kanbanView.dragStartX;
+                int dy = e.y - this.kanbanView.dragStartY;
+                if (!this.kanbanView.dragActive && (dx * dx + dy * dy >= 36)) {
+                    this.kanbanView.dragActive = true;
+                }
+                if (this.kanbanView.dragActive) {
+                    this.kanbanView.dragMouseX = e.x;
+                    this.kanbanView.dragMouseY = e.y;
+                    this.kanbanView.dragHoverGroup = this.kanbanView.HitColumnGroup(e.x, e.y);
+                    if (app != null) { app.RequestRedraw(); }
+                }
+                e.Handle();
+                return;
+            }
+            string oldHov = this.kanbanView.hoveredRecordId;
+            this.kanbanView.hoveredRecordId = "";
+            for (int i = 0; i < this.kanbanView.cardHits.Count; i = i + 1) {
+                KanbanCardHit kh = this.kanbanView.cardHits[i];
+                if (e.x >= kh.x && e.x < kh.x + kh.w && e.y >= kh.y && e.y < kh.y + kh.h) {
+                    this.kanbanView.hoveredRecordId = kh.recordId;
+                    break;
+                }
+            }
+            if (oldHov != this.kanbanView.hoveredRecordId) {
+                if (app != null) { app.RequestRedraw(); }
+            }
+            return;
+        }
+        if (view != null && view.kind == ViewKind.Gallery) {
+            string oldHov = this.galleryView.hoveredRecordId;
+            this.galleryView.hoveredRecordId = "";
+            for (int i = 0; i < this.galleryView.cardHits.Count; i = i + 1) {
+                GalleryCardHit gh = this.galleryView.cardHits[i];
+                if (e.x >= gh.x && e.x < gh.x + gh.w && e.y >= gh.y && e.y < gh.y + gh.h) {
+                    this.galleryView.hoveredRecordId = gh.recordId;
+                    break;
+                }
+            }
+            if (oldHov != this.galleryView.hoveredRecordId) {
+                if (app != null) { app.RequestRedraw(); }
+            }
+            return;
+        }
+        if (view != null && (view.kind == ViewKind.Form || view.kind == ViewKind.Calendar || view.kind == ViewKind.Gantt || view.kind == ViewKind.Dashboard)) { return; }
+        if (this.gridView.fillDragging || this.gridView.selectingRange) {
+            int gBodyTop = this.gridView.viewY + this.gridView.headerH;
+            int relY2 = e.y - gBodyTop + this.gridView.scrollY;
+            if (relY2 >= 0 && this.gridView.rowH > 0) {
+                int vi2 = relY2 / this.gridView.rowH;
+                if (vi2 < 0) { vi2 = 0; }
+                if (vi2 >= this.gridView.displayRows.Count) { vi2 = this.gridView.displayRows.Count - 1; }
+                if (this.gridView.fillDragging) {
+                    this.gridView.fillTargetRow = vi2;
+                } else {
+                    int ci2 = this.gridView.selEndCol;
+                    for (int cIdx = 0; cIdx < this.gridView.visibleColIndices.Count; cIdx = cIdx + 1) {
+                        if (e.x >= this.gridView.colX[cIdx] && e.x < this.gridView.colX[cIdx] + this.gridView.colW[cIdx]) {
+                            ci2 = cIdx;
+                            break;
+                        }
+                    }
+                    this.gridView.selEndRow = vi2;
+                    this.gridView.selEndCol = ci2;
+                }
+                if (app != null) { app.RequestRedraw(); }
+            }
+            e.Handle();
+            return;
+        }
+        int oldDiv = this.gridView.hoverDividerCol;
+        this.gridView.hoverDividerCol = 0 - 1;
+        if (e.y >= this.gridView.viewY && e.y < this.gridView.viewY + this.gridView.headerH) {
+            int tol = app != null ? app.Scale(5) : 5;
+            for (int ci = 0; ci < this.gridView.visibleColIndices.Count; ci = ci + 1) {
+                int edgeX = this.gridView.colX[ci] + this.gridView.colW[ci];
+                if (e.x >= edgeX - tol && e.x <= edgeX + tol) {
+                    this.gridView.hoverDividerCol = ci;
+                    break;
+                }
+            }
+        }
+        int oldRow = this.gridView.hoverRowIdx;
+        this.gridView.hoverRowIdx = 0 - 1;
+        int gridBodyTop = this.gridView.viewY + this.gridView.headerH;
+        int gridBodyBot = this.gridView.viewY + this.gridView.viewH - this.gridView.summaryH;
+        if (e.y >= gridBodyTop && e.y < gridBodyBot) {
+            int rel = e.y - gridBodyTop + this.gridView.scrollY;
+            if (rel >= 0 && this.gridView.rowH > 0) {
+                this.gridView.hoverRowIdx = rel / this.gridView.rowH;
+            }
+        }
+        if (oldRow != this.gridView.hoverRowIdx || oldDiv != this.gridView.hoverDividerCol) {
+            if (app != null) { app.RequestRedraw(); }
+        }
+    }
+
+    public override void OnPointerUp(RoutedEventArgs e) {
+        App app = this.App;
+        if (this.resizingColIdx >= 0) {
+            this.resizingColIdx = 0 - 1;
+            this.gridView.resizingCol = 0 - 1;
+            this.resizePushedUndo = false;
+            if (app != null) {
+                app.ReleasePointerCapture();
+                app.RequestRedraw();
+            }
+            if (e != null) { e.Handle(); }
+            return;
+        }
+        if (this.kanbanView.dragPending || this.kanbanView.dragActive) {
+            string recId = this.kanbanView.dragRecordId;
+            string fromGrp = this.kanbanView.dragFromGroup;
+            string toGrp = this.kanbanView.dragHoverGroup;
+            bool wasDragged = this.kanbanView.dragActive;
+            this.kanbanView.ClearDrag();
+            if (app != null) { app.ReleasePointerCapture(); }
+            BitableTable tbl = this.model.ActiveTable();
+            BitableView view = tbl != null ? tbl.ActiveView() : null;
+            if (wasDragged && tbl != null && toGrp != null && toGrp != fromGrp) {
+                FieldDef gf = this.kanbanView.ResolveGroupField(tbl, view);
+                if (gf != null) {
+                    this.MoveRecordToGroup(tbl, recId, gf, toGrp);
+                }
+            } else if (!wasDragged && recId != "") {
+                this.drawer.Open(recId);
+            }
+            if (app != null) { app.RequestRedraw(); }
+            if (e != null) { e.Handle(); }
+            return;
+        }
+        if (this.gridView.fillDragging) {
+            int srcVi = this.gridView.activeRowIdx;
+            int dstVi = this.gridView.fillTargetRow;
+            int ci = this.gridView.activeColIdx;
+            this.gridView.fillDragging = false;
+            this.gridView.fillTargetRow = 0 - 1;
+            if (app != null) { app.ReleasePointerCapture(); }
+            BitableTable tbl = this.model.ActiveTable();
+            if (tbl != null && srcVi >= 0 && dstVi >= 0 && srcVi != dstVi && ci >= 0 && ci < this.gridView.visibleColIndices.Count) {
+                FieldDef ff = tbl.fields[this.gridView.visibleColIndices[ci]];
+                List<int> recList = new List<int>();
+                int mappedSrc = 0 - 1;
+                int mappedDst = 0 - 1;
+                for (int vi = 0; vi < this.gridView.displayRows.Count; vi = vi + 1) {
+                    GridDisplayRow dr = this.gridView.displayRows[vi];
+                    if (dr.isGroupHeader) { continue; }
+                    if (vi == srcVi) { mappedSrc = recList.Count; }
+                    if (vi == dstVi) { mappedDst = recList.Count; }
+                    recList.Add(dr.recordIndex);
+                }
+                if (mappedSrc >= 0 && mappedDst >= 0 && mappedSrc != mappedDst) {
+                    bool allowed = true;
+                    if (this.collab != null && this.collab.enabled && !this.collab.HasEditBit()) {
+                        this.collab.NotifyBlocked("只读权限：禁止下拉填充");
+                        this.statusText = "只读权限：禁止下拉填充";
+                        allowed = false;
+                    }
+                    int lo = mappedSrc < mappedDst ? mappedSrc : mappedDst;
+                    int hi = mappedSrc > mappedDst ? mappedSrc : mappedDst;
+                    for (int ri = lo; allowed && ri <= hi; ri = ri + 1) {
+                        if (ri == mappedSrc) { continue; }
+                        int rIdx = recList[ri];
+                        if (rIdx >= 0 && rIdx < tbl.records.Count) {
+                            if (!this.CheckBitableCellAllowed(tbl, tbl.records[rIdx], ff)) {
+                                allowed = false;
+                            }
+                        }
+                    }
+                    if (allowed) {
+                        int nFilled = this.model.FillDownColumn(tbl, recList, ff, mappedSrc, mappedDst);
+                        if (nFilled > 0) {
+                            for (int ri = lo; ri <= hi; ri = ri + 1) {
+                                if (ri == mappedSrc) { continue; }
+                                int rIdx = recList[ri];
+                                if (rIdx >= 0 && rIdx < tbl.records.Count) {
+                                    this.RecordBitableCellCollabOp(tbl, tbl.records[rIdx], ff);
+                                }
+                            }
+                            this.InvalidateQuery();
+                            this.statusText = "已自动填充 " + nFilled.ToString() + " 个单元格";
+                        }
+                    }
+                }
+            }
+            if (app != null) { app.RequestRedraw(); }
+            if (e != null) { e.Handle(); }
+            return;
+        }
+        if (this.gridView.selectingRange) {
+            this.gridView.selectingRange = false;
+            if (app != null) { app.ReleasePointerCapture(); }
+            if (e != null) { e.Handle(); }
+        }
+    }
+
+    public override void OnWheel(RoutedEventArgs e) {
+        if (e == null) { return; }
+        if (this.activePopover == 5 || this.activePopover == 7 || this.activePopover == 8) {
+            int rowStep = e.delta > 0 ? (0 - 1) : 1;
+            if (this.activePopover == 5) {
+                this.fieldOptScroll = this.fieldOptScroll + rowStep;
+                if (this.fieldOptScroll < 0) { this.fieldOptScroll = 0; }
+                if (this.fieldOptScroll > this.fieldOptMaxScroll) { this.fieldOptScroll = this.fieldOptMaxScroll; }
+            } else if (this.activePopover == 7) {
+                this.groupPopScroll = this.groupPopScroll + rowStep;
+                if (this.groupPopScroll < 0) { this.groupPopScroll = 0; }
+                if (this.groupPopScroll > this.groupPopMaxScroll) { this.groupPopScroll = this.groupPopMaxScroll; }
+            } else if (this.activePopover == 8) {
+                this.hideFldPopScroll = this.hideFldPopScroll + rowStep;
+                if (this.hideFldPopScroll < 0) { this.hideFldPopScroll = 0; }
+                if (this.hideFldPopScroll > this.hideFldPopMaxScroll) { this.hideFldPopScroll = this.hideFldPopMaxScroll; }
+            }
+            e.Handle();
+            App appPop = this.App;
+            if (appPop != null) { appPop.RequestRedraw(); }
+            return;
+        }
+        int step = e.delta > 0 ? (0 - 48) : 48;
+        bool shift = Modifiers.HasShift(e.modifiers);
+        if (this.drawer.visible && this.drawer.ContainsPoint(e.x, e.y)) {
+            this.drawer.scrollY = this.drawer.scrollY + step;
+            if (this.drawer.scrollY < 0) { this.drawer.scrollY = 0; }
+            if (this.drawer.scrollY > this.drawer.maxScrollY) { this.drawer.scrollY = this.drawer.maxScrollY; }
+        } else {
+            BitableTable tbl = this.model.ActiveTable();
+            BitableView view = tbl != null ? tbl.ActiveView() : null;
+            if (view != null && view.kind == ViewKind.Kanban) {
+                if (shift) {
+                    this.kanbanView.scrollY = this.kanbanView.scrollY + step;
+                    if (this.kanbanView.scrollY < 0) { this.kanbanView.scrollY = 0; }
+                    if (this.kanbanView.scrollY > this.kanbanView.maxScrollY) { this.kanbanView.scrollY = this.kanbanView.maxScrollY; }
+                } else {
+                    this.kanbanView.scrollX = this.kanbanView.scrollX + step;
+                    if (this.kanbanView.scrollX < 0) { this.kanbanView.scrollX = 0; }
+                    if (this.kanbanView.scrollX > this.kanbanView.maxScrollX) { this.kanbanView.scrollX = this.kanbanView.maxScrollX; }
+                }
+            } else if (view != null && view.kind == ViewKind.Gallery) {
+                this.galleryView.scrollY = this.galleryView.scrollY + step;
+                if (this.galleryView.scrollY < 0) { this.galleryView.scrollY = 0; }
+                if (this.galleryView.scrollY > this.galleryView.maxScrollY) { this.galleryView.scrollY = this.galleryView.maxScrollY; }
+            } else if (view != null && view.kind == ViewKind.Form) {
+                this.formView.scrollY = this.formView.scrollY + step;
+                if (this.formView.scrollY < 0) { this.formView.scrollY = 0; }
+                if (this.formView.scrollY > this.formView.maxScrollY) { this.formView.scrollY = this.formView.maxScrollY; }
+            } else if (view != null && view.kind == ViewKind.Gantt) {
+                if (shift) {
+                    this.ganttView.scrollX = this.ganttView.scrollX + step;
+                    if (this.ganttView.scrollX < 0) { this.ganttView.scrollX = 0; }
+                    if (this.ganttView.scrollX > this.ganttView.maxScrollX) { this.ganttView.scrollX = this.ganttView.maxScrollX; }
+                } else {
+                    this.ganttView.scrollY = this.ganttView.scrollY + step;
+                    if (this.ganttView.scrollY < 0) { this.ganttView.scrollY = 0; }
+                    if (this.ganttView.scrollY > this.ganttView.maxScrollY) { this.ganttView.scrollY = this.ganttView.maxScrollY; }
+                }
+            } else if (view != null && view.kind == ViewKind.Dashboard) {
+                this.dashboardView.scrollY = this.dashboardView.scrollY + step;
+                if (this.dashboardView.scrollY < 0) { this.dashboardView.scrollY = 0; }
+                if (this.dashboardView.scrollY > this.dashboardView.maxScrollY) { this.dashboardView.scrollY = this.dashboardView.maxScrollY; }
+            } else if (view != null && view.kind == ViewKind.Calendar) {
+                if (step < 0) { this.calendarView.PrevMonth(); } else { this.calendarView.NextMonth(); }
+            } else {
+                if (shift) {
+                    this.gridView.scrollX = this.gridView.scrollX + step;
+                    if (this.gridView.scrollX < 0) { this.gridView.scrollX = 0; }
+                    if (this.gridView.scrollX > this.gridView.maxScrollX) {
+                        this.gridView.scrollX = this.gridView.maxScrollX;
+                    }
+                } else {
+                    this.gridView.scrollY = this.gridView.scrollY + step;
+                    if (this.gridView.scrollY < 0) { this.gridView.scrollY = 0; }
+                    if (this.gridView.scrollY > this.gridView.maxScrollY) {
+                        this.gridView.scrollY = this.gridView.maxScrollY;
+                    }
+                }
+            }
+        }
+        e.Handle();
+        App app = this.App;
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+    public override void OnPointerDown(RoutedEventArgs e) {
+        if (e == null || e.handled) { return; }
+        App app = this.App;
+        int x = e.x;
+        int y = e.y;
+        BitableTable tbl = this.model.ActiveTable();
+        BitableView view = tbl != null ? tbl.ActiveView() : null;
+
+        if (this.gridView.editing) {
+            this.CommitInlineEdit(false);
+        }
+        if (this.formView.editingFieldId != "") {
+            this.CommitFormEdit(false);
+        }
+        if (this.drawer.visible && this.drawer.editingFieldId != "") {
+            this.CommitDrawerEdit();
+        }
+
+        // 1. 弹出浮层优先拦截
+        if (this.activePopover == 1) {
+            if (this.HandleAddFieldClick(app, x, y)) { e.Handle(); return; }
+        } else if (this.activePopover == 2) {
+            if (this.HandleFilterClick(app, tbl, x, y)) { e.Handle(); return; }
+        } else if (this.activePopover == 3) {
+            if (this.HandleSortClick(app, tbl, x, y)) { e.Handle(); return; }
+        } else if (this.activePopover == 5) {
+            if (this.HandleFieldEditorClick(app, tbl, x, y)) { e.Handle(); return; }
+        } else if (this.activePopover == 6) {
+            if (this.HandleViewMenuClick(app, tbl, x, y)) { e.Handle(); return; }
+        } else if (this.activePopover == 7) {
+            if (this.HandleGroupPopoverClick(app, tbl, view, x, y)) { e.Handle(); return; }
+        } else if (this.activePopover == 8) {
+            if (this.HandleFieldVisibilityClick(app, tbl, view, x, y)) { e.Handle(); return; }
+        } else if (this.activePopover == 9) {
+            if (this.HandleTableMenuClick(app, x, y)) { e.Handle(); return; }
+        } else if (this.activePopover == 10) {
+            if (this.HandleRelationPickerClick(app, tbl, x, y)) { e.Handle(); return; }
+        } else if (this.activePopover == 11) {
+            if (this.HandleAutomationPopoverClick(app, tbl, x, y)) { e.Handle(); return; }
+        }
+
+        // 2. 选项下拉浮层 / 聚合统计浮层拦截
+        if (this.gridView.selectPopupOpen) {
+            if (this.HandleSelectPopupClick(app, tbl, x, y)) { e.Handle(); return; }
+        }
+        if (this.gridView.summaryPopupOpen) {
+            if (this.HandleSummaryPopupClick(app, tbl, view, x, y)) { e.Handle(); return; }
+        }
+
+        // 3. 详情抽屉拦截
+        if (this.drawer.visible && this.drawer.ContainsPoint(x, y)) {
+            this.HandleDrawerClick(app, tbl, x, y);
+            e.Handle();
+            return;
+        }
+
+        // 4. 顶部表条 / 视图条 / 工具条
+        if (y >= this.by && y < this.bodyTop) {
+            this.HandleTopBarsClick(app, tbl, view, x, y);
+            this.SyncPopoverOverlay(app);
+            e.Handle();
+            return;
+        }
+
+        // 5. 视图主画布（自动化/表关系画布 / 看板 / 画廊 / 表单 / 日历 / 甘特 / 仪表盘 / 表格）
+        if (this.workflowView != null && this.workflowView.mode != 0) {
+            string wfMsg = "";
+            if (this.workflowView.HandleBarClick(x, y, this.model, out wfMsg)) {
+                if (wfMsg != "") { this.statusText = wfMsg; }
+                this.InvalidateQuery();
+                if (app != null) { app.RequestRedraw(); }
+                e.Handle();
+                return;
+            }
+        }
+        bool rightClick = app != null && app.window.EventButton() == 1;
+        bool shiftDown = Modifiers.HasShift(e.modifiers);
+        if (view != null && view.kind == ViewKind.Kanban) {
+            this.HandleKanbanClick(app, tbl, view, x, y);
+        } else if (view != null && view.kind == ViewKind.Gallery) {
+            this.HandleGalleryClick(app, tbl, x, y);
+        } else if (view != null && view.kind == ViewKind.Form) {
+            this.HandleFormClick(app, tbl, x, y);
+        } else if (view != null && view.kind == ViewKind.Calendar) {
+            this.HandleCalendarClick(app, tbl, view, x, y);
+        } else if (view != null && view.kind == ViewKind.Gantt) {
+            this.HandleGanttClick(app, tbl, view, x, y);
+        } else if (view != null && view.kind == ViewKind.Dashboard) {
+            // 仪表盘仅需滚动交互
+        } else {
+            // 表格视图由 DataTableControl 原生路由；兜底同步弹层状态
+        }
+        this.SyncPopoverOverlay(app);
+        e.Handle();
+    }
+
+    void HandleTopBarsClick(App app, BitableTable tbl, BitableView view, int x, int y) {
+        // 顶部栏
+        if (y < this.by + this.topBarH) {
+            bool rightClickTbl = app != null && app.window.EventButton() == 1;
+            for (int i = 0; i < this.tableTabX.Count && i < this.model.tables.Count; i = i + 1) {
+                if (x >= this.tableTabX[i] && x < this.tableTabX[i] + this.tableTabW[i]) {
+                    BitableTable clickedTbl = this.model.tables[i];
+                    bool isActTbl = tbl != null && clickedTbl.id == tbl.id;
+                    int menuBtnLeft = this.tableTabX[i] + this.tableTabW[i] - app.Scale(22);
+                    if (rightClickTbl || (isActTbl && x >= menuBtnLeft)) {
+                        this.menuTableId = clickedTbl.id;
+                        this.popX = this.tableTabX[i];
+                        this.tableRenameInput.SetText(clickedTbl.name);
+                        this.activePopover = (this.activePopover == 9) ? 0 : 9;
+                        if (this.activePopover == 9) {
+                            this.tableRenameInput.Focus();
+                            this.tableRenameInput.SelectAll();
+                        }
+                        if (app != null) { app.RequestRedraw(); }
+                        return;
+                    }
+                    this.model.activeTableId = clickedTbl.id;
+                    this.drawer.Close();
+                    this.activePopover = 0;
+                    this.InvalidateQuery();
+                    if (app != null) { app.RequestRedraw(); }
+                    return;
+                }
+            }
+            if (this.addTableBtnW > 0 && x >= this.addTableBtnX && x < this.addTableBtnX + this.addTableBtnW
+                && this.addTableBtnX + this.addTableBtnW < this.undoBtnX - app.Scale(4)) {
+                if (this.CheckBitableStructuralAllowed()) {
+                    BitableTable nt = this.model.CreateStarterTable("数据表 " + (this.model.tables.Count + 1).ToString());
+                    this.drawer.Close();
+                    this.activePopover = 0;
+                    this.InvalidateQuery();
+                    this.statusText = "已新建数据表「" + nt.name + "」";
+                }
+                if (app != null) { app.RequestRedraw(); }
+                return;
+            }
+            if (x >= this.undoBtnX && x < this.undoBtnX + this.undoBtnW) {
+                this.TryBitableUndo();
+            } else if (x >= this.redoBtnX && x < this.redoBtnX + this.redoBtnW) {
+                this.TryBitableRedo();
+            } else if (x >= this.openBtnX && x < this.openBtnX + this.openBtnW) {
+                this.OpenAction();
+            } else if (x >= this.saveBtnX && x < this.saveBtnX + this.saveBtnW) {
+                this.SaveAction(false);
+            } else if (x >= this.exportBtnX && x < this.exportBtnX + this.exportBtnW) {
+                if (this.CheckBitableExportAllowed()) {
+                    this.pickerMode = 2;
+                    this.activePopover = 4;
+                    this.filePicker.OpenFor(2, "xlsx", Directory.GetCurrentDirectory(), "bitable_export.xlsx", "导出为 Excel (.xlsx)");
+                }
+            } else if (x >= this.exportCsvBtnX && x < this.exportCsvBtnX + this.exportCsvBtnW) {
+                if (this.CheckBitableExportAllowed()) {
+                    this.pickerMode = 4;
+                    this.activePopover = 4;
+                    this.filePicker.OpenFor(2, "csv", Directory.GetCurrentDirectory(), "bitable_export.csv", "导出为 CSV (.csv)");
+                }
+            } else if (x >= this.exportPdfBtnX && x < this.exportPdfBtnX + this.exportPdfBtnW) {
+                if (this.CheckBitableExportAllowed()) {
+                    this.pickerMode = 5;
+                    this.activePopover = 4;
+                    this.filePicker.OpenFor(2, "pdf", Directory.GetCurrentDirectory(), "bitable_export.pdf", "导出当前视图为 PDF (.pdf)");
+                }
+            } else if (x >= this.importBtnX && x < this.importBtnX + this.importBtnW) {
+                if (this.CheckBitableStructuralAllowed()) {
+                    this.pickerMode = 3;
+                    this.activePopover = 4;
+                    this.filePicker.OpenFor(0, "xlsx;csv", Directory.GetCurrentDirectory(), "", "导入 Excel / CSV");
+                }
+            }
+            if (app != null) { app.RequestRedraw(); }
+            return;
+        }
+        // 视图条
+        int vy0 = this.by + this.topBarH;
+        if (y >= vy0 && y < vy0 + this.viewBarH && tbl != null) {
+            bool rightClick = app != null && app.window.EventButton() == 1;
+            for (int i = 0; i < this.viewTabX.Count && i < tbl.views.Count; i = i + 1) {
+                if (x >= this.viewTabX[i] && x < this.viewTabX[i] + this.viewTabW[i]) {
+                    BitableView clickedView = tbl.views[i];
+                    bool isAct = view != null && clickedView.id == view.id;
+                    int menuBtnLeft = this.viewTabX[i] + this.viewTabW[i] - app.Scale(22);
+                    if (rightClick || (isAct && x >= menuBtnLeft)) {
+                        this.menuViewId = clickedView.id;
+                        this.popX = this.viewTabX[i];
+                        this.viewRenameInput.SetText(clickedView.name);
+                        this.activePopover = (this.activePopover == 6) ? 0 : 6;
+                        if (this.activePopover == 6) {
+                            this.viewRenameInput.Focus();
+                            this.viewRenameInput.SelectAll();
+                        }
+                        if (app != null) { app.RequestRedraw(); }
+                        return;
+                    }
+                    tbl.activeViewId = clickedView.id;
+                    this.InvalidateQuery();
+                    this.statusText = "已切换至 " + clickedView.name;
+                    if (app != null) { app.RequestRedraw(); }
+                    return;
+                }
+            }
+            if (x >= this.addGridViewX && x < this.addGridViewX + this.addGridViewW) {
+                if (this.CheckBitableStructuralAllowed()) {
+                    this.model.PushUndo("新建表格视图", tbl);
+                    BitableView nv = tbl.AddView("表格视图 " + (tbl.views.Count + 1).ToString(), ViewKind.Grid);
+                    tbl.activeViewId = nv.id;
+                    this.model.dirty = true;
+                    this.InvalidateQuery();
+                    this.statusText = "已新建「" + nv.name + "」";
+                }
+            } else if (x >= this.addKanbanViewX && x < this.addKanbanViewX + this.addKanbanViewW) {
+                if (this.CheckBitableStructuralAllowed()) {
+                    this.model.PushUndo("新建看板视图", tbl);
+                    BitableView kv = tbl.AddView("看板视图 " + (tbl.views.Count + 1).ToString(), ViewKind.Kanban);
+                    FieldDef gf = this.kanbanView.ResolveGroupField(tbl, kv);
+                    if (gf != null) { kv.kanbanFieldId = gf.id; kv.groupByFieldId = gf.id; }
+                    tbl.activeViewId = kv.id;
+                    this.model.dirty = true;
+                    this.InvalidateQuery();
+                    this.statusText = "已新建「" + kv.name + "」";
+                }
+            } else if (x >= this.addGalleryViewX && x < this.addGalleryViewX + this.addGalleryViewW) {
+                if (this.CheckBitableStructuralAllowed()) {
+                    this.model.PushUndo("新建画廊视图", tbl);
+                    BitableView gv = tbl.AddView("画廊视图 " + (tbl.views.Count + 1).ToString(), ViewKind.Gallery);
+                    tbl.activeViewId = gv.id;
+                    this.model.dirty = true;
+                    this.InvalidateQuery();
+                    this.statusText = "已新建「" + gv.name + "」";
+                }
+            } else if (x >= this.addFormViewX && x < this.addFormViewX + this.addFormViewW) {
+                if (this.CheckBitableStructuralAllowed()) {
+                    this.model.PushUndo("新建表单视图", tbl);
+                    BitableView fv = tbl.AddView("表单视图 " + (tbl.views.Count + 1).ToString(), ViewKind.Form);
+                    tbl.activeViewId = fv.id;
+                    this.model.dirty = true;
+                    this.InvalidateQuery();
+                    this.statusText = "已新建「" + fv.name + "」";
+                }
+            } else if (x >= this.addCalViewX && x < this.addCalViewX + this.addCalViewW) {
+                if (this.CheckBitableStructuralAllowed()) {
+                    this.model.PushUndo("新建日历视图", tbl);
+                    BitableView cv = tbl.AddView("日历视图 " + (tbl.views.Count + 1).ToString(), ViewKind.Calendar);
+                    FieldDef df = this.calendarView.ResolveDateField(tbl, cv);
+                    if (df != null) { cv.dateFieldId = df.id; }
+                    tbl.activeViewId = cv.id;
+                    this.calendarView.monthInitialized = false;
+                    this.model.dirty = true;
+                    this.InvalidateQuery();
+                    this.statusText = "已新建「" + cv.name + "」";
+                }
+            } else if (x >= this.addGanttViewX && x < this.addGanttViewX + this.addGanttViewW) {
+                if (this.CheckBitableStructuralAllowed()) {
+                    this.model.PushUndo("新建甘特视图", tbl);
+                    BitableView gtv = tbl.AddView("甘特视图 " + (tbl.views.Count + 1).ToString(), ViewKind.Gantt);
+                    FieldDef sf0 = this.ganttView.ResolveStartDateField(tbl, gtv);
+                    if (sf0 != null) { gtv.dateFieldId = sf0.id; }
+                    FieldDef ef0 = this.ganttView.ResolveEndDateField(tbl, gtv, sf0);
+                    if (ef0 != null) { gtv.endDateFieldId = ef0.id; }
+                    tbl.activeViewId = gtv.id;
+                    this.model.dirty = true;
+                    this.InvalidateQuery();
+                    this.statusText = "已新建「" + gtv.name + "」";
+                }
+            } else if (x >= this.addDashViewX && x < this.addDashViewX + this.addDashViewW) {
+                if (this.CheckBitableStructuralAllowed()) {
+                    this.model.PushUndo("新建仪表盘", tbl);
+                    BitableView dv = tbl.AddView("仪表盘 " + (tbl.views.Count + 1).ToString(), ViewKind.Dashboard);
+                    tbl.activeViewId = dv.id;
+                    this.model.dirty = true;
+                    this.InvalidateQuery();
+                    this.statusText = "已新建「" + dv.name + "」";
+                }
+            }
+            if (app != null) { app.RequestRedraw(); }
+            return;
+        }
+        // 工具条
+        if (x >= this.addRecBtnX && x < this.addRecBtnX + this.addRecBtnW) {
+            this.AddNewRecord("", "");
+        } else if (x >= this.addFldBtnX && x < this.addFldBtnX + this.addFldBtnW) {
+            if (this.CheckBitableStructuralAllowed()) {
+                this.activePopover = (this.activePopover == 1) ? 0 : 1;
+                if (this.activePopover == 1) { this.fieldNameInput.Focus(); }
+            }
+        } else if (x >= this.fltBtnX && x < this.fltBtnX + this.fltBtnW) {
+            this.activePopover = (this.activePopover == 2) ? 0 : 2;
+        } else if (x >= this.srtBtnX && x < this.srtBtnX + this.srtBtnW) {
+            this.activePopover = (this.activePopover == 3) ? 0 : 3;
+        } else if (x >= this.grpBtnX && x < this.grpBtnX + this.grpBtnW && view != null && tbl != null) {
+            this.groupPopScroll = 0;
+            this.activePopover = (this.activePopover == 7) ? 0 : 7;
+        } else if (x >= this.hideFldBtnX && x < this.hideFldBtnX + this.hideFldBtnW && view != null && tbl != null) {
+            this.hideFldPopScroll = 0;
+            this.activePopover = (this.activePopover == 8) ? 0 : 8;
+        } else if (x >= this.rowHBtnX && x < this.rowHBtnX + this.rowHBtnW && view != null) {
+            view.rowHeightMode = (view.rowHeightMode + 1) % 3;
+            this.model.dirty = true;
+        } else if (x >= this.autoBtnX && x < this.autoBtnX + this.autoBtnW && tbl != null) {
+            this.activePopover = (this.activePopover == 11) ? 0 : 11;
+        } else if (x >= this.autoFlowBtnX && x < this.autoFlowBtnX + this.autoFlowBtnW && this.workflowView != null) {
+            this.activePopover = 0;
+            if (this.workflowView.mode == 1) {
+                this.workflowView.Close();
+                this.statusText = "已返回数据视图";
+            } else {
+                this.workflowView.OpenAutomation(this.model);
+                this.statusText = this.workflowView.lastMessage;
+            }
+        } else if (x >= this.schemaBtnX && x < this.schemaBtnX + this.schemaBtnW && this.workflowView != null) {
+            this.activePopover = 0;
+            if (this.workflowView.mode == 2) {
+                this.workflowView.Close();
+                this.statusText = "已返回数据视图";
+            } else {
+                this.workflowView.OpenSchema(this.model);
+                this.statusText = this.workflowView.lastMessage;
+            }
+        }
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+    bool HandleAddFieldClick(App app, int x, int y) {
+        if (x < this.popX || x >= this.popX + this.popW || y < this.popY || y >= this.popY + this.popH) {
+            this.activePopover = 0;
+            if (app != null) { app.RequestRedraw(); }
+            return false;
+        }
+        int px = this.popX + app.Scale(18);
+        int pw = this.popW - app.Scale(36);
+        int chipW = (pw - app.Scale(16)) / 5;
+        int chipH = app.Scale(26);
+        for (int i = 0; i < 17; i = i + 1) {
+            int row = i / 5;
+            int col = i % 5;
+            int cx = px + col * (chipW + app.Scale(4));
+            int cy = this.popY + app.Scale(120) + row * (chipH + app.Scale(6));
+            if (x >= cx && x < cx + chipW && y >= cy && y < cy + chipH) {
+                this.addFieldKind = FieldKindUtil.FromInt(i);
+                if (app != null) { app.RequestRedraw(); }
+                return true;
+            }
+        }
+        int extraY = this.popY + app.Scale(254);
+        if (y >= extraY + app.Scale(18) && y < extraY + app.Scale(46)) {
+            if (this.addFieldKind == FieldKind.Relation) {
+                int halfW = (pw - app.Scale(8)) / 2;
+                if (x >= px && x < px + halfW && this.model.tables.Count > 0) {
+                    this.addRelTargetTblIdx = (this.addRelTargetTblIdx + 1) % this.model.tables.Count;
+                    if (app != null) { app.RequestRedraw(); }
+                    return true;
+                }
+                if (x >= px + halfW + app.Scale(8) && x < px + pw) {
+                    this.addRelBidirectional = !this.addRelBidirectional;
+                    if (app != null) { app.RequestRedraw(); }
+                    return true;
+                }
+            } else if (this.addFieldKind == FieldKind.Lookup || this.addFieldKind == FieldKind.Rollup) {
+                int cols = this.addFieldKind == FieldKind.Rollup ? 3 : 2;
+                int segW = (pw - app.Scale(6) * (cols - 1)) / cols;
+                int x2 = px + segW + app.Scale(6);
+                int x3 = x2 + segW + app.Scale(6);
+                if (x >= px && x < px + segW) {
+                    this.addLookupRelFldIdx = this.addLookupRelFldIdx + 1;
+                    this.addLookupTargetFldIdx = 0;
+                    if (app != null) { app.RequestRedraw(); }
+                    return true;
+                }
+                if (x >= x2 && x < x2 + segW) {
+                    this.addLookupTargetFldIdx = this.addLookupTargetFldIdx + 1;
+                    if (app != null) { app.RequestRedraw(); }
+                    return true;
+                }
+                if (cols == 3 && x >= x3 && x < x3 + segW) {
+                    this.addRollupAggIdx = (this.addRollupAggIdx + 1) % 7;
+                    if (app != null) { app.RequestRedraw(); }
+                    return true;
+                }
+            }
+        }
+        int btnY = this.popY + this.popH - app.Scale(40);
+        int btnW = app.Scale(80);
+        int btnH = app.Scale(28);
+        int cancelX = this.popX + this.popW - app.Scale(18) - btnW * 2 - app.Scale(8);
+        int okX = this.popX + this.popW - app.Scale(18) - btnW;
+        if (y >= btnY && y < btnY + btnH) {
+            if (x >= cancelX && x < cancelX + btnW) {
+                this.activePopover = 0;
+                if (app != null) { app.RequestRedraw(); }
+                return true;
+            }
+            if (x >= okX && x < okX + btnW) {
+                this.ConfirmAddField();
+                return true;
+            }
+        }
+        return true;
+    }
+
+    bool HandleFilterClick(App app, BitableTable tbl, int x, int y) {
+        if (x < this.popX || x >= this.popX + this.popW || y < this.popY || y >= this.popY + this.popH) {
+            this.activePopover = 0;
+            if (app != null) { app.RequestRedraw(); }
+            return false;
+        }
+        BitableView view = tbl != null ? tbl.ActiveView() : null;
+        int px = this.popX + app.Scale(14);
+        int pw = this.popW - app.Scale(28);
+        int conjW = app.Scale(116);
+        int conjX = px + pw - conjW;
+        if (view != null && x >= conjX && x < conjX + conjW && y >= this.popY + app.Scale(8) && y < this.popY + app.Scale(32)) {
+            bool wasOr = view.filterConjunction != null && view.filterConjunction.ToLower() == "or";
+            view.filterConjunction = wasOr ? "and" : "or";
+            this.model.dirty = true;
+            this.InvalidateQuery();
+            this.statusText = wasOr ? "筛选组合切换为：满足全部 (AND)" : "筛选组合切换为：满足任一 (OR)";
+            if (app != null) { app.RequestRedraw(); }
+            return true;
+        }
+        int ruleCnt = view != null ? view.filters.Count : 0;
+        int showRules = ruleCnt > 5 ? 5 : ruleCnt;
+        int ruleRowH = app.Scale(26);
+        int curY = this.popY + app.Scale(40);
+        if (view != null && showRules > 0) {
+            int delW = app.Scale(22);
+            for (int i = 0; i < showRules; i = i + 1) {
+                if (y >= curY && y < curY + ruleRowH && x >= px + pw - delW && x < px + pw) {
+                    view.filters.RemoveAt(i);
+                    this.model.dirty = true;
+                    this.InvalidateQuery();
+                    this.statusText = "已移除筛选条件";
+                    if (app != null) { app.RequestRedraw(); }
+                    return true;
+                }
+                curY = curY + ruleRowH;
+            }
+            curY = curY + app.Scale(8);
+        }
+        int halfW = (pw - app.Scale(8)) / 2;
+        if (y >= curY && y < curY + app.Scale(28)) {
+            if (x >= px && x < px + halfW && tbl != null && tbl.fields.Count > 0) {
+                this.filterFieldIdx = (this.filterFieldIdx + 1) % tbl.fields.Count;
+            } else if (x >= px + halfW + app.Scale(8)) {
+                this.filterOpIdx = (this.filterOpIdx + 1) % 14;
+            }
+            if (app != null) { app.RequestRedraw(); }
+            return true;
+        }
+        int btnY = curY + app.Scale(82);
+        int bw = app.Scale(96);
+        int bh = app.Scale(28);
+        if (y >= btnY && y < btnY + bh) {
+            if (x >= px && x < px + bw) {
+                if (view != null) { view.filters.Clear(); this.model.dirty = true; }
+                this.activePopover = 0;
+                this.InvalidateQuery();
+                this.statusText = "已清除全部筛选";
+                if (app != null) { app.RequestRedraw(); }
+            } else if (x >= px + pw - bw) {
+                this.ApplyQuickFilter();
+            }
+        }
+        return true;
+    }
+
+    bool HandleSortClick(App app, BitableTable tbl, int x, int y) {
+        if (x < this.popX || x >= this.popX + this.popW || y < this.popY || y >= this.popY + this.popH) {
+            this.activePopover = 0;
+            if (app != null) { app.RequestRedraw(); }
+            return false;
+        }
+        BitableView view = tbl != null ? tbl.ActiveView() : null;
+        int px = this.popX + app.Scale(14);
+        int pw = this.popW - app.Scale(28);
+        int sortCnt = view != null ? view.sorts.Count : 0;
+        int showSorts = sortCnt > 5 ? 5 : sortCnt;
+        int ruleRowH = app.Scale(26);
+        int curY = this.popY + app.Scale(40);
+        if (view != null && showSorts > 0) {
+            int delW = app.Scale(22);
+            int dirW = app.Scale(54);
+            int nameW = pw - dirW - delW - app.Scale(8);
+            int dirX = px + nameW + app.Scale(4);
+            int delX = dirX + dirW + app.Scale(4);
+            for (int i = 0; i < showSorts; i = i + 1) {
+                if (y >= curY && y < curY + ruleRowH) {
+                    if (x >= dirX && x < dirX + dirW) {
+                        view.sorts[i].descending = !view.sorts[i].descending;
+                        this.model.dirty = true;
+                        this.InvalidateQuery();
+                        if (app != null) { app.RequestRedraw(); }
+                        return true;
+                    }
+                    if (x >= delX && x < delX + delW) {
+                        view.sorts.RemoveAt(i);
+                        this.model.dirty = true;
+                        this.InvalidateQuery();
+                        this.statusText = "已移除排序规则";
+                        if (app != null) { app.RequestRedraw(); }
+                        return true;
+                    }
+                }
+                curY = curY + ruleRowH;
+            }
+            curY = curY + app.Scale(8);
+        }
+        int halfW = (pw - app.Scale(8)) / 2;
+        if (y >= curY && y < curY + app.Scale(28)) {
+            if (x >= px && x < px + halfW && tbl != null && tbl.fields.Count > 0) {
+                this.sortFieldIdx = (this.sortFieldIdx + 1) % tbl.fields.Count;
+            } else if (x >= px + halfW + app.Scale(8)) {
+                this.sortDesc = !this.sortDesc;
+            }
+            if (app != null) { app.RequestRedraw(); }
+            return true;
+        }
+        int btnY = curY + app.Scale(46);
+        int bw = app.Scale(96);
+        int bh = app.Scale(28);
+        if (y >= btnY && y < btnY + bh) {
+            if (x >= px && x < px + bw) {
+                if (view != null) { view.sorts.Clear(); this.model.dirty = true; }
+                this.activePopover = 0;
+                this.InvalidateQuery();
+                this.statusText = "已清除全部排序";
+                if (app != null) { app.RequestRedraw(); }
+            } else if (x >= px + pw - bw) {
+                this.ApplyQuickSort();
+            }
+        }
+        return true;
+    }
+
+    public void OpenFieldEditor(FieldDef f) {
+        if (f == null) { return; }
+        this.editingFieldId = f.id;
+        this.fieldOptScroll = 0;
+        this.activePopover = 5;
+        this.fieldEditNameInput.SetText(f.name);
+        this.fieldNewOptInput.SetText("");
+        if (f.kind == FieldKind.Formula) {
+            this.fieldFormulaInput.SetText(f.formula);
+        }
+        this.fieldEditNameInput.Focus();
+        this.fieldEditNameInput.SelectAll();
+        App app = this.App;
+        this.SyncPopoverOverlay(app);
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+    public void ConfirmRenameField() {
+        if (!this.CheckBitableStructuralAllowed()) {
+            App app0 = this.App;
+            if (app0 != null) { app0.RequestRedraw(); }
+            return;
+        }
+        BitableTable tbl = this.model.ActiveTable();
+        FieldDef f = tbl != null ? tbl.GetField(this.editingFieldId) : null;
+        if (tbl == null || f == null) { return; }
+        string nm = this.fieldEditNameInput.GetText();
+        string clean = nm == null ? "" : nm.Trim();
+        if (clean == "" || clean == f.name) { return; }
+        this.model.PushUndo("重命名字段", tbl);
+        if (tbl.RenameField(f.id, clean)) {
+            this.model.dirty = true;
+            this.InvalidateQuery();
+            this.statusText = "字段已重命名为「" + clean + "」";
+        } else {
+            this.statusText = "字段名无效或已存在：" + clean;
+        }
+        App app = this.App;
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+    public void AddOptionToEditField() {
+        if (!this.CheckBitableStructuralAllowed()) {
+            App app0 = this.App;
+            if (app0 != null) { app0.RequestRedraw(); }
+            return;
+        }
+        BitableTable tbl = this.model.ActiveTable();
+        FieldDef f = tbl != null ? tbl.GetField(this.editingFieldId) : null;
+        if (tbl == null || f == null) { return; }
+        if (f.kind != FieldKind.SingleSelect && f.kind != FieldKind.MultiSelect) { return; }
+        string raw = this.fieldNewOptInput.GetText();
+        string clean = raw == null ? "" : raw.Trim();
+        if (clean == "") { return; }
+        this.model.PushUndo("新增选项", tbl);
+        f.EnsureOption(clean);
+        this.fieldNewOptInput.SetText("");
+        this.model.dirty = true;
+        this.InvalidateQuery();
+        this.statusText = "已添加选项「" + clean + "」";
+        App app = this.App;
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+    bool HandleFieldEditorClick(App app, BitableTable tbl, int x, int y) {
+        if (x < this.popX || x >= this.popX + this.popW || y < this.popY || y >= this.popY + this.popH) {
+            this.activePopover = 0;
+            if (app != null) { app.RequestRedraw(); }
+            return false;
+        }
+        FieldDef f = tbl != null ? tbl.GetField(this.editingFieldId) : null;
+        if (f == null) { this.activePopover = 0; return true; }
+        int px = this.popX + app.Scale(18);
+        int pw = this.popW - app.Scale(36);
+        int saveNameW = app.Scale(74);
+        if (y >= this.popY + app.Scale(60) && y < this.popY + app.Scale(88)
+            && x >= px + pw - saveNameW && x < px + pw) {
+            this.ConfirmRenameField();
+            return true;
+        }
+
+        bool isSelect = (f.kind == FieldKind.SingleSelect || f.kind == FieldKind.MultiSelect);
+        bool isFormula = f.kind == FieldKind.Formula;
+        int curY = this.popY + app.Scale(98);
+        if (isSelect) {
+            int optVisCap = 6;
+            int maxShow = f.options.Count > optVisCap ? optVisCap : f.options.Count;
+            this.fieldOptMaxScroll = f.options.Count > optVisCap ? (f.options.Count - optVisCap) : 0;
+            if (this.fieldOptScroll < 0) { this.fieldOptScroll = 0; }
+            if (this.fieldOptScroll > this.fieldOptMaxScroll) { this.fieldOptScroll = this.fieldOptMaxScroll; }
+            if (this.fieldOptMaxScroll > 0) {
+                int navW = app.Scale(20);
+                int navH = app.Scale(16);
+                int downX = px + pw - navW;
+                int upX = downX - navW - app.Scale(4);
+                if (y >= curY && y < curY + navH) {
+                    if (x >= upX && x < upX + navW) {
+                        if (this.fieldOptScroll > 0) { this.fieldOptScroll = this.fieldOptScroll - 1; }
+                        if (app != null) { app.RequestRedraw(); }
+                        return true;
+                    }
+                    if (x >= downX && x < downX + navW) {
+                        if (this.fieldOptScroll < this.fieldOptMaxScroll) { this.fieldOptScroll = this.fieldOptScroll + 1; }
+                        if (app != null) { app.RequestRedraw(); }
+                        return true;
+                    }
+                }
+            }
+            curY = curY + app.Scale(20);
+            int rowH = app.Scale(26);
+            int colBoxW = app.Scale(22);
+            int delW = app.Scale(24);
+            for (int vi = 0; vi < maxShow; vi = vi + 1) {
+                int i = this.fieldOptScroll + vi;
+                if (i >= f.options.Count) { break; }
+                if (y >= curY && y < curY + rowH) {
+                    if (x >= px && x < px + colBoxW) {
+                        if (!this.CheckBitableStructuralAllowed()) { if (app != null) { app.RequestRedraw(); } return true; }
+                        this.model.PushUndo("修改选项颜色", tbl);
+                        SelectOption opt = f.options[i];
+                        int curIdx = 0;
+                        for (int k = 0; k < 8; k = k + 1) {
+                            if (SelectOption.PresetColor(k).value == opt.color.value) { curIdx = k; break; }
+                        }
+                        opt.color = SelectOption.PresetColor((curIdx + 1) % 8);
+                        this.model.dirty = true;
+                        this.InvalidateQuery();
+                        if (app != null) { app.RequestRedraw(); }
+                        return true;
+                    }
+                    if (x >= px + pw - delW && x < px + pw) {
+                        if (!this.CheckBitableStructuralAllowed()) { if (app != null) { app.RequestRedraw(); } return true; }
+                        this.model.PushUndo("删除选项", tbl);
+                        string removedName = f.options[i].name;
+                        f.options.RemoveAt(i);
+                        if (this.fieldOptScroll > 0 && this.fieldOptScroll + optVisCap > f.options.Count) {
+                            this.fieldOptScroll = this.fieldOptScroll - 1;
+                        }
+                        this.model.dirty = true;
+                        this.InvalidateQuery();
+                        this.statusText = "已删除选项「" + removedName + "」";
+                        if (app != null) { app.RequestRedraw(); }
+                        return true;
+                    }
+                }
+                curY = curY + app.Scale(30);
+            }
+            int addOptW = app.Scale(78);
+            if (y >= curY + app.Scale(4) && y < curY + app.Scale(32)
+                && x >= px + pw - addOptW && x < px + pw) {
+                this.AddOptionToEditField();
+                return true;
+            }
+        } else if (isFormula) {
+            int updW = app.Scale(74);
+            if (y >= curY + app.Scale(18) && y < curY + app.Scale(46)
+                && x >= px + pw - updW && x < px + pw) {
+                this.ConfirmUpdateFieldFormula();
+                return true;
+            }
+        }
+
+        int btnY = this.popY + this.popH - app.Scale(40);
+        int btnW = app.Scale(84);
+        int btnH = app.Scale(28);
+        if (y >= btnY && y < btnY + btnH) {
+            if (x >= px && x < px + btnW) {
+                if (!this.CheckBitableStructuralAllowed()) { if (app != null) { app.RequestRedraw(); } return true; }
+                bool canDel = tbl.fields.Count > 1 && tbl.fields[0].id != f.id;
+                if (canDel) {
+                    this.model.PushUndo("删除字段", tbl);
+                    string oldName = f.name;
+                    tbl.RemoveField(f.id);
+                    this.activePopover = 0;
+                    this.model.dirty = true;
+                    BitableFormulaEngine.RecalcAll(tbl);
+                    this.InvalidateQuery();
+                    this.statusText = "已删除字段「" + oldName + "」";
+                    if (app != null) { app.RequestRedraw(); }
+                } else {
+                    this.statusText = "主字段不可删除";
+                    if (app != null) { app.RequestRedraw(); }
+                }
+                return true;
+            }
+            if (x >= px + pw - btnW && x < px + pw) {
+                this.ConfirmRenameField();
+                this.activePopover = 0;
+                if (app != null) { app.RequestRedraw(); }
+                return true;
+            }
+        }
+        return true;
+    }
+
+    bool HandleViewMenuClick(App app, BitableTable tbl, int x, int y) {
+        if (x < this.popX || x >= this.popX + this.popW || y < this.popY || y >= this.popY + this.popH) {
+            this.activePopover = 0;
+            if (app != null) { app.RequestRedraw(); }
+            return false;
+        }
+        if (tbl == null) { this.activePopover = 0; return true; }
+        int px = this.popX + app.Scale(12);
+        int pw = this.popW - app.Scale(24);
+        int renW = app.Scale(58);
+        if (y >= this.popY + app.Scale(32) && y < this.popY + app.Scale(60)
+            && x >= px + pw - renW && x < px + pw) {
+            this.ConfirmRenameView();
+            return true;
+        }
+        int rowH2 = app.Scale(34);
+        int y1 = this.popY + app.Scale(72);
+        int y2 = y1 + rowH2 + app.Scale(8);
+        int y3 = y2 + rowH2 + app.Scale(8);
+        if (x >= px && x < px + pw) {
+            if (y >= y1 && y < y1 + rowH2) {
+                this.model.PushUndo("复制视图", tbl);
+                BitableView dup = tbl.DuplicateView(this.menuViewId);
+                this.activePopover = 0;
+                this.InvalidateQuery();
+                if (dup != null) { this.statusText = "已复制视图「" + dup.name + "」"; }
+                if (app != null) { app.RequestRedraw(); }
+                return true;
+            }
+            if (y >= y2 && y < y2 + rowH2) {
+                tbl.activeViewId = this.menuViewId;
+                this.activePopover = 8;
+                if (app != null) { app.RequestRedraw(); }
+                return true;
+            }
+            if (y >= y3 && y < y3 + rowH2) {
+                if (tbl.views.Count > 1) {
+                    this.model.PushUndo("删除视图", tbl);
+                    tbl.RemoveView(this.menuViewId);
+                    this.activePopover = 0;
+                    this.InvalidateQuery();
+                    this.statusText = "已删除视图";
+                } else {
+                    this.statusText = "至少需保留一个视图";
+                }
+                if (app != null) { app.RequestRedraw(); }
+                return true;
+            }
+        }
+        return true;
+    }
+
+    bool HandleGroupPopoverClick(App app, BitableTable tbl, BitableView view, int x, int y) {
+        if (x < this.popX || x >= this.popX + this.popW || y < this.popY || y >= this.popY + this.popH) {
+            this.activePopover = 0;
+            if (app != null) { app.RequestRedraw(); }
+            return false;
+        }
+        if (tbl == null || view == null) { this.activePopover = 0; return true; }
+        int visCap = 8;
+        int showFields = tbl.fields.Count > visCap ? visCap : tbl.fields.Count;
+        this.groupPopMaxScroll = tbl.fields.Count > visCap ? (tbl.fields.Count - visCap) : 0;
+        if (this.groupPopMaxScroll > 0) {
+            int px = this.popX + app.Scale(12);
+            int pw = this.popW - app.Scale(24);
+            int navW = app.Scale(18);
+            int navH = app.Scale(16);
+            int downX = px + pw - navW;
+            int upX = downX - navW - app.Scale(4);
+            if (y >= this.popY + app.Scale(11) && y < this.popY + app.Scale(11) + navH) {
+                if (x >= upX && x < upX + navW) {
+                    if (this.groupPopScroll > 0) { this.groupPopScroll = this.groupPopScroll - 1; }
+                    if (app != null) { app.RequestRedraw(); }
+                    return true;
+                }
+                if (x >= downX && x < downX + navW) {
+                    if (this.groupPopScroll < this.groupPopMaxScroll) { this.groupPopScroll = this.groupPopScroll + 1; }
+                    if (app != null) { app.RequestRedraw(); }
+                    return true;
+                }
+            }
+        }
+        int rowH2 = app.Scale(30);
+        int idx = (y - (this.popY + app.Scale(38))) / rowH2;
+        if (y < this.popY + app.Scale(38)) { return true; }
+        if (idx == 0) {
+            if (view.kind == ViewKind.Kanban) {
+                view.kanbanFieldId = "";
+            }
+            view.groupByFieldId = "";
+            this.model.dirty = true;
+            this.activePopover = 0;
+            this.InvalidateQuery();
+            this.statusText = "已取消分组";
+            if (app != null) { app.RequestRedraw(); }
+        } else if (idx >= 1 && idx <= showFields) {
+            int realIdx = this.groupPopScroll + idx - 1;
+            if (realIdx >= 0 && realIdx < tbl.fields.Count) {
+                FieldDef gf = tbl.fields[realIdx];
+                view.groupByFieldId = gf.id;
+                if (view.kind == ViewKind.Kanban) {
+                    view.kanbanFieldId = gf.id;
+                }
+                this.model.dirty = true;
+                this.activePopover = 0;
+                this.InvalidateQuery();
+                this.statusText = "按「" + gf.name + "」分组";
+                if (app != null) { app.RequestRedraw(); }
+            }
+        }
+        return true;
+    }
+
+    bool HandleFieldVisibilityClick(App app, BitableTable tbl, BitableView view, int x, int y) {
+        if (x < this.popX || x >= this.popX + this.popW || y < this.popY || y >= this.popY + this.popH) {
+            this.activePopover = 0;
+            if (app != null) { app.RequestRedraw(); }
+            return false;
+        }
+        if (tbl == null || view == null) { this.activePopover = 0; return true; }
+        int rowH2 = app.Scale(28);
+        int visCap = 11;
+        int showFields = tbl.fields.Count > visCap ? visCap : tbl.fields.Count;
+        this.hideFldPopMaxScroll = tbl.fields.Count > visCap ? (tbl.fields.Count - visCap) : 0;
+        if (this.hideFldPopMaxScroll > 0) {
+            int px = this.popX + app.Scale(12);
+            int pw = this.popW - app.Scale(24);
+            int navW = app.Scale(18);
+            int navH = app.Scale(16);
+            int downX = px + pw - navW;
+            int upX = downX - navW - app.Scale(4);
+            if (y >= this.popY + app.Scale(11) && y < this.popY + app.Scale(11) + navH) {
+                if (x >= upX && x < upX + navW) {
+                    if (this.hideFldPopScroll > 0) { this.hideFldPopScroll = this.hideFldPopScroll - 1; }
+                    if (app != null) { app.RequestRedraw(); }
+                    return true;
+                }
+                if (x >= downX && x < downX + navW) {
+                    if (this.hideFldPopScroll < this.hideFldPopMaxScroll) { this.hideFldPopScroll = this.hideFldPopScroll + 1; }
+                    if (app != null) { app.RequestRedraw(); }
+                    return true;
+                }
+            }
+        }
+        int footY = this.popY + this.popH - app.Scale(34);
+        if (y >= footY && y < footY + app.Scale(26)) {
+            view.hiddenFieldIds.Clear();
+            this.model.dirty = true;
+            this.InvalidateQuery();
+            this.statusText = "已显示全部字段";
+            if (app != null) { app.RequestRedraw(); }
+            return true;
+        }
+        if (y < this.popY + app.Scale(38)) { return true; }
+        int idx = (y - (this.popY + app.Scale(38))) / rowH2;
+        if (idx >= 0 && idx < showFields) {
+            int realIdx = this.hideFldPopScroll + idx;
+            if (realIdx == 0) {
+                this.statusText = "主字段必须保持显示";
+            } else if (realIdx > 0 && realIdx < tbl.fields.Count) {
+                FieldDef f = tbl.fields[realIdx];
+                bool currentlyHidden = view.IsFieldHidden(f.id);
+                view.SetFieldHidden(f.id, !currentlyHidden);
+                this.model.dirty = true;
+                this.InvalidateQuery();
+                this.statusText = (currentlyHidden ? "已显示「" : "已隐藏「") + f.name + "」";
+            }
+            if (app != null) { app.RequestRedraw(); }
+        }
+        return true;
+    }
+
+    bool HandleTableMenuClick(App app, int x, int y) {
+        if (x < this.popX || x >= this.popX + this.popW || y < this.popY || y >= this.popY + this.popH) {
+            this.activePopover = 0;
+            if (app != null) { app.RequestRedraw(); }
+            return false;
+        }
+        int px = this.popX + app.Scale(12);
+        int pw = this.popW - app.Scale(24);
+        int btnY = this.popY + app.Scale(64);
+        int delY = this.popY + app.Scale(96);
+        if (x >= px && x < px + pw && y >= btnY && y < btnY + app.Scale(26)) {
+            this.ConfirmRenameTable();
+            return true;
+        }
+        if (x >= px && x < px + pw && y >= delY && y < delY + app.Scale(26)) {
+            this.DeleteMenuTable();
+            return true;
+        }
+        return true;
+    }
+
+    bool HandleRelationPickerClick(App app, BitableTable tbl, int x, int y) {
+        if (x < this.popX || x >= this.popX + this.popW || y < this.popY || y >= this.popY + this.popH) {
+            this.activePopover = 0;
+            if (app != null) { app.RequestRedraw(); }
+            return false;
+        }
+        FieldDef relF = tbl != null ? tbl.GetField(this.relPickFieldId) : null;
+        BitableRecord rec = tbl != null ? tbl.GetRecord(this.relPickRecordId) : null;
+        BitableTable tgtTbl = (relF != null && relF.kind == FieldKind.Relation) ? this.model.GetTable(relF.relationTableId) : null;
+        if (relF == null || rec == null || tgtTbl == null) {
+            this.activePopover = 0;
+            if (app != null) { app.RequestRedraw(); }
+            return true;
+        }
+        int rowH2 = app.Scale(28);
+        int listTop = this.popY + app.Scale(32);
+        int showCnt = tgtTbl.records.Count > 10 ? 10 : tgtTbl.records.Count;
+        if (y >= listTop) {
+            int idx = (y - listTop) / rowH2;
+            if (idx >= 0 && idx < showCnt) {
+                BitableRecord tr = tgtTbl.records[idx];
+                CellData cur = rec.GetCell(relF.id);
+                List<string> nextIds = new List<string>();
+                bool removed = false;
+                if (cur != null) {
+                    for (int i = 0; i < cur.selected.Count; i = i + 1) {
+                        if (cur.selected[i] == tr.id) { removed = true; }
+                        else { nextIds.Add(cur.selected[i]); }
+                    }
+                }
+                if (!removed) {
+                    if (!relF.relationAllowMulti) { nextIds.Clear(); }
+                    nextIds.Add(tr.id);
+                }
+                this.model.SetRelationLinks(tbl, rec.id, relF.id, nextIds);
+                this.InvalidateQuery();
+                this.statusText = "已更新关联记录";
+                if (!relF.relationAllowMulti) { this.activePopover = 0; }
+            } else if (idx == showCnt) {
+                this.model.SetRelationLinks(tbl, rec.id, relF.id, new List<string>());
+                this.InvalidateQuery();
+                this.statusText = "已清空关联记录";
+                this.activePopover = 0;
+            }
+        }
+        if (app != null) { app.RequestRedraw(); }
+        return true;
+    }
+
+    bool HandleSummaryPopupClick(App app, BitableTable tbl, BitableView view, int x, int y) {
+        if (x < this.gridView.summaryPopupX || x >= this.gridView.summaryPopupX + this.gridView.summaryPopupW
+            || y < this.gridView.summaryPopupY || y >= this.gridView.summaryPopupY + this.gridView.summaryPopupH) {
+            this.gridView.summaryPopupOpen = false;
+            if (app != null) { app.RequestRedraw(); }
+            return false;
+        }
+        FieldDef f = tbl != null ? tbl.GetField(this.gridView.summaryPopupFieldId) : null;
+        if (f != null && view != null) {
+            bool isNum = f.kind == FieldKind.Number || f.kind == FieldKind.Rating || f.kind == FieldKind.Formula || f.kind == FieldKind.Rollup;
+            int itemCnt = isNum ? 7 : 3;
+            int pad = app.Scale(8);
+            int rowH2 = app.Scale(28);
+            int idx = (y - this.gridView.summaryPopupY - pad) / rowH2;
+            if (idx >= 0 && idx < itemCnt) {
+                this.gridView.SetSummaryMode(view, f, idx);
+                this.model.dirty = true;
+                this.gridView.summaryPopupOpen = false;
+                this.statusText = "已更新「" + f.name + "」汇总方式";
+            }
+        }
+        if (app != null) { app.RequestRedraw(); }
+        return true;
+    }
+
+    bool HandleSelectPopupClick(App app, BitableTable tbl, int x, int y) {
+        if (x < this.gridView.popupX || x >= this.gridView.popupX + this.gridView.popupW
+            || y < this.gridView.popupY || y >= this.gridView.popupY + this.gridView.popupH) {
+            this.gridView.selectPopupOpen = false;
+            if (app != null) { app.RequestRedraw(); }
+            return false;
+        }
+        FieldDef f = tbl != null ? tbl.GetField(this.gridView.popupFieldId) : null;
+        BitableRecord rec = tbl != null ? tbl.GetRecord(this.gridView.popupRecordId) : null;
+        if (f != null && rec != null) {
+            int pad = app.Scale(8);
+            int optH = app.Scale(28);
+            int idx = (y - this.gridView.popupY - pad) / optH;
+            if (idx >= 0 && idx <= f.options.Count && !this.CheckBitableCellAllowed(tbl, rec, f)) {
+                this.gridView.selectPopupOpen = false;
+                if (app != null) { app.RequestRedraw(); }
+                return true;
+            }
+            if (idx >= 0 && idx < f.options.Count) {
+                CellData prevCell = rec.GetCell(f.id);
+                string optName = f.options[idx].name;
+                if (f.kind == FieldKind.SingleSelect) {
+                    rec.SetCell(f.id, CellData.FromSingleSelect(optName));
+                    this.gridView.selectPopupOpen = false;
+                } else {
+                    CellData cur = rec.GetCell(f.id);
+                    List<string> next = new List<string>();
+                    bool removed = false;
+                    if (cur != null) {
+                        for (int i = 0; i < cur.selected.Count; i = i + 1) {
+                            if (cur.selected[i] == optName) { removed = true; }
+                            else { next.Add(cur.selected[i]); }
+                        }
+                    }
+                    if (!removed) { next.Add(optName); }
+                    rec.SetCell(f.id, CellData.FromMultiSelect(next));
+                }
+                this.model.PushCellUndo("选择标签", tbl, rec.id, f.id, prevCell, rec.GetCell(f.id));
+                this.model.RecalcAfterCellEdit(tbl, rec);
+                this.InvalidateQuery();
+                this.RecordBitableCellCollabOp(tbl, rec, f);
+            } else if (idx == f.options.Count) {
+                CellData prevCell = rec.GetCell(f.id);
+                rec.SetCell(f.id, CellData.Empty());
+                this.model.PushCellUndo("清空选项", tbl, rec.id, f.id, prevCell, rec.GetCell(f.id));
+                this.model.RecalcAfterCellEdit(tbl, rec);
+                this.InvalidateQuery();
+                this.RecordBitableCellCollabOp(tbl, rec, f);
+                this.gridView.selectPopupOpen = false;
+            }
+        }
+        if (app != null) { app.RequestRedraw(); }
+        return true;
+    }
+
+}

@@ -1,0 +1,651 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using Zan.Json;
+using Zan.Office.Core;
+using Zan.Office.Core.Commands;
+using Zan.Office.Format;
+using Zan.Xlsx.Formula;
+using Zan.Gui;
+using Zan.Gui.Widget;
+using Zan.Gui.Backend;
+
+namespace Office.UI;
+
+// 公式栏输入框：Input 之上补全局键（Ctrl+S/Z/Y + Tab 补全函数名），避免焦点在公式栏时
+// 保存/撤销丢失。Enter 提交由 Input.Submit 承接。shell 为 weak 背向引用
+// （外壳强持有输入框；weak 断环——ARC 纪律，W7）。
+public class FormulaInput : OfficeInput {
+    public weak EditorShell shell;
+
+    public FormulaInput(EditorShell s) : base("") {
+        this.shell = s;
+        this.SetHint("输入内容或公式（= 开头），Enter 提交");
+    }
+
+    public override void OnKeyDown(RoutedEventArgs e) {
+        if (e.handled) { return; }
+        bool ctrl = Modifiers.HasCtrl(e.modifiers);
+        bool shift = Modifiers.HasShift(e.modifiers);
+        if (ctrl) {
+            EditorShell sh = this.shell;
+            if (sh != null) {
+                if (e.keyCode == 83) {
+                    e.Handle();
+                    if (shift) { sh.RunCommand(ShellCmd.FileSaveAs); }
+                    else { sh.SaveDocument(); }
+                    return;
+                }
+                if (e.keyCode == 80) { e.Handle(); sh.RunCommand(ShellCmd.FilePrint); return; }
+                if (e.keyCode == 90) { e.Handle(); sh.Undo(); return; }
+                if (e.keyCode == 89) { e.Handle(); sh.Redo(); return; }
+            }
+        }
+        if (e.keyCode == 9) {
+            EditorShell sh2 = this.shell;
+            if (sh2 != null && sh2.TryAcceptFormulaHint()) {
+                e.Handle();
+                return;
+            }
+        }
+        base.OnKeyDown(e);
+    }
+}
+
+// 公式函数自动补全与参数提示目录（headless 可测）。
+public class FormulaHintEntry {
+    public string name;
+    public string sig;
+    public string desc;
+
+    public FormulaHintEntry(string n, string s, string d) {
+        this.name = n;
+        this.sig = s;
+        this.desc = d;
+    }
+}
+
+public static class FormulaHintCatalog {
+    public static List<FormulaHintEntry> BuildAll() {
+        List<FormulaHintEntry> list = new List<FormulaHintEntry>();
+        list.Add(new FormulaHintEntry("SUM", "SUM(数值1, [数值2], ...)", "区域/数值求和"));
+        list.Add(new FormulaHintEntry("AVERAGE", "AVERAGE(数值1, [数值2], ...)", "求算术平均值"));
+        list.Add(new FormulaHintEntry("COUNT", "COUNT(值1, [值2], ...)", "统计数字单元格个数"));
+        list.Add(new FormulaHintEntry("COUNTA", "COUNTA(值1, [值2], ...)", "统计非空单元格个数"));
+        list.Add(new FormulaHintEntry("MIN", "MIN(数值1, [数值2], ...)", "求最小值"));
+        list.Add(new FormulaHintEntry("MAX", "MAX(数值1, [数值2], ...)", "求最大值"));
+        list.Add(new FormulaHintEntry("IF", "IF(条件, 真值, [假值])", "条件分支判断"));
+        list.Add(new FormulaHintEntry("IFS", "IFS(条件1, 值1, [条件2, 值2], ...)", "多条件分支判断"));
+        list.Add(new FormulaHintEntry("IFERROR", "IFERROR(值, 错误替代值)", "捕获错误返回默认值"));
+        list.Add(new FormulaHintEntry("AND", "AND(条件1, [条件2], ...)", "全部为真返回 TRUE"));
+        list.Add(new FormulaHintEntry("OR", "OR(条件1, [条件2], ...)", "任一为真返回 TRUE"));
+        list.Add(new FormulaHintEntry("VLOOKUP", "VLOOKUP(查找值, 表区域, 列序号, [精确=FALSE])", "纵向查找匹配列"));
+        list.Add(new FormulaHintEntry("INDEX", "INDEX(区域, 行号, [列号])", "按行列返回引用值"));
+        list.Add(new FormulaHintEntry("MATCH", "MATCH(查找值, 区域, [匹配模式])", "查找值在区域中的位置"));
+        list.Add(new FormulaHintEntry("HYPERLINK", "HYPERLINK(链接地址, [显示文本])", "创建可点击的网页或工作簿链接"));
+        list.Add(new FormulaHintEntry("SUMIF", "SUMIF(条件区, 条件, [求和区])", "单条件求和"));
+        list.Add(new FormulaHintEntry("SUMIFS", "SUMIFS(求和区, 条件区1, 条件1, ...)", "多条件求和"));
+        list.Add(new FormulaHintEntry("COUNTIF", "COUNTIF(区域, 条件)", "单条件计数"));
+        list.Add(new FormulaHintEntry("COUNTIFS", "COUNTIFS(条件区1, 条件1, ...)", "多条件计数"));
+        list.Add(new FormulaHintEntry("AVERAGEIF", "AVERAGEIF(条件区, 条件, [均值区])", "单条件求平均"));
+        list.Add(new FormulaHintEntry("SUMPRODUCT", "SUMPRODUCT(数组1, [数组2], ...)", "乘积之和"));
+        list.Add(new FormulaHintEntry("ROUND", "ROUND(数值, 小数位数)", "四舍五入"));
+        list.Add(new FormulaHintEntry("ROUNDUP", "ROUNDUP(数值, 小数位数)", "向上舍入"));
+        list.Add(new FormulaHintEntry("ROUNDDOWN", "ROUNDDOWN(数值, 小数位数)", "向下舍入"));
+        list.Add(new FormulaHintEntry("ABS", "ABS(数值)", "求绝对值"));
+        list.Add(new FormulaHintEntry("LEFT", "LEFT(文本, [字符数])", "从左侧截取文本"));
+        list.Add(new FormulaHintEntry("RIGHT", "RIGHT(文本, [字符数])", "从右侧截取文本"));
+        list.Add(new FormulaHintEntry("MID", "MID(文本, 起始位, 长度)", "从中间截取文本"));
+        list.Add(new FormulaHintEntry("LEN", "LEN(文本)", "返回文本字符数"));
+        list.Add(new FormulaHintEntry("TRIM", "TRIM(文本)", "清除首尾及多余空格"));
+        list.Add(new FormulaHintEntry("CONCAT", "CONCAT(文本1, [文本2], ...)", "拼接多个文本"));
+        list.Add(new FormulaHintEntry("TEXT", "TEXT(值, 格式文本)", "按格式代码将数值转为文本"));
+        list.Add(new FormulaHintEntry("TEXTJOIN", "TEXTJOIN(分隔符, 忽略空, 文本1, ...)", "按分隔符拼接区域文本"));
+        list.Add(new FormulaHintEntry("SUBSTITUTE", "SUBSTITUTE(文本, 旧文本, 新文本)", "替换指定文本"));
+        list.Add(new FormulaHintEntry("TODAY", "TODAY()", "返回当天日期"));
+        list.Add(new FormulaHintEntry("NOW", "NOW()", "返回当前日期时间"));
+        list.Add(new FormulaHintEntry("DATE", "DATE(年, 月, 日)", "构造日期值"));
+        list.Add(new FormulaHintEntry("TIME", "TIME(时, 分, 秒)", "构造时间小数"));
+        list.Add(new FormulaHintEntry("DATEDIF", "DATEDIF(开始日, 结束日, 单位)", "计算日期差"));
+        list.Add(new FormulaHintEntry("DAYS", "DAYS(结束日, 开始日)", "两日期间隔天数"));
+        list.Add(new FormulaHintEntry("NETWORKDAYS", "NETWORKDAYS(开始日, 结束日, [节假日])", "计算工作日天数"));
+        list.Add(new FormulaHintEntry("WORKDAY", "WORKDAY(开始日, 天数, [节假日])", "计算偏移后工作日"));
+        list.Add(new FormulaHintEntry("XLOOKUP", "XLOOKUP(查找值, 查找区, 返回区, [未找到], [匹配], [搜索])", "现代双向查找"));
+        list.Add(new FormulaHintEntry("XMATCH", "XMATCH(查找值, 查找区, [匹配], [搜索])", "现代位置匹配"));
+        list.Add(new FormulaHintEntry("IFNA", "IFNA(值, #N/A 替代值)", "捕获 #N/A 返回替代值"));
+        list.Add(new FormulaHintEntry("CHOOSE", "CHOOSE(索引, 值1, [值2], ...)", "按索引选择第 N 个值"));
+        list.Add(new FormulaHintEntry("ROW", "ROW([引用])", "返回行号（1 基）"));
+        list.Add(new FormulaHintEntry("COLUMN", "COLUMN([引用])", "返回列号（1 基）"));
+        list.Add(new FormulaHintEntry("ROWS", "ROWS(区域)", "返回区域行数"));
+        list.Add(new FormulaHintEntry("COLUMNS", "COLUMNS(区域)", "返回区域列数"));
+        list.Add(new FormulaHintEntry("SUBTOTAL", "SUBTOTAL(功能号, 引用1, ...)", "分类汇总（101-111忽略隐藏行）"));
+        list.Add(new FormulaHintEntry("STDEV.S", "STDEV.S(数值1, ...)", "样本标准差"));
+        list.Add(new FormulaHintEntry("STDEV.P", "STDEV.P(数值1, ...)", "总体标准差"));
+        list.Add(new FormulaHintEntry("VAR.S", "VAR.S(数值1, ...)", "样本方差"));
+        list.Add(new FormulaHintEntry("VAR.P", "VAR.P(数值1, ...)", "总体方差"));
+        list.Add(new FormulaHintEntry("PMT", "PMT(利率, 期数, 现值, [终值], [期初])", "每期等额还款额"));
+        list.Add(new FormulaHintEntry("PV", "PV(利率, 期数, 每期付款, [终值], [期初])", "投资现值"));
+        list.Add(new FormulaHintEntry("FV", "FV(利率, 期数, 每期付款, [现值], [期初])", "投资终值"));
+        list.Add(new FormulaHintEntry("SIN", "SIN(弧度)", "正弦函数"));
+        list.Add(new FormulaHintEntry("COS", "COS(弧度)", "余弦函数"));
+        list.Add(new FormulaHintEntry("TAN", "TAN(弧度)", "正切函数"));
+        list.Add(new FormulaHintEntry("SEQUENCE", "SEQUENCE(行数, [列数], [起始], [步长])", "生成等差二维数字序列"));
+        list.Add(new FormulaHintEntry("RANDARRAY", "RANDARRAY([行数], [列数], [最小], [最大], [整数])", "生成随机数字数组"));
+        list.Add(new FormulaHintEntry("TRANSPOSE", "TRANSPOSE(数组)", "行列转置数组"));
+        list.Add(new FormulaHintEntry("UNIQUE", "UNIQUE(数组, [按列], [仅出现一次])", "提取唯一值列表"));
+        list.Add(new FormulaHintEntry("SORT", "SORT(数组, [排序索引], [升序1/降序-1], [按列])", "按列或行排序数组"));
+        list.Add(new FormulaHintEntry("SORTBY", "SORTBY(数组, 依据数组1, [顺序1], ...)", "按一个或多个依据数组排序"));
+        list.Add(new FormulaHintEntry("FILTER", "FILTER(数组, 条件数组, [无结果返回值])", "按条件筛选动态数组"));
+        list.Add(new FormulaHintEntry("TEXTSPLIT", "TEXTSPLIT(文本, 列分隔符, [行分隔符], [忽略空])", "按分隔符拆分为动态数组"));
+        list.Add(new FormulaHintEntry("HSTACK", "HSTACK(数组1, [数组2], ...)", "水平拼接多个数组"));
+        list.Add(new FormulaHintEntry("VSTACK", "VSTACK(数组1, [数组2], ...)", "垂直堆叠多个数组"));
+        list.Add(new FormulaHintEntry("TOCOL", "TOCOL(数组, [忽略空/错], [按列扫描])", "将二维数组展开为单列"));
+        list.Add(new FormulaHintEntry("TOROW", "TOROW(数组, [忽略空/错], [按列扫描])", "将二维数组展开为单行"));
+        list.Add(new FormulaHintEntry("INDIRECT", "INDIRECT(引用文本, [A1样式])", "按文本动态解析单元格或区域引用"));
+        list.Add(new FormulaHintEntry("OFFSET", "OFFSET(基准引用, 行偏移, 列偏移, [高度], [宽度])", "按偏移与宽高返回动态引用区域"));
+        return list;
+    }
+
+    public static FormulaHintEntry FindExact(string name) {
+        return FormulaHintCatalog.FindExactIn(FormulaHintCatalog.BuildAll(), name);
+    }
+
+    public static FormulaHintEntry FindExactIn(List<FormulaHintEntry> all, string name) {
+        if (all == null || name == null || name == "") { return null; }
+        string u = name.ToUpper();
+        for (int i = 0; i < all.Count; i = i + 1) {
+            if (all[i].name == u) { return all[i]; }
+        }
+        return null;
+    }
+
+    public static List<FormulaHintEntry> MatchPrefix(string prefix, int cap) {
+        return FormulaHintCatalog.MatchPrefixIn(FormulaHintCatalog.BuildAll(), prefix, cap);
+    }
+
+    public static List<FormulaHintEntry> MatchPrefixIn(List<FormulaHintEntry> all, string prefix, int cap) {
+        List<FormulaHintEntry> res = new List<FormulaHintEntry>();
+        if (all == null || prefix == null || prefix == "") { return res; }
+        string u = prefix.ToUpper();
+        for (int i = 0; i < all.Count; i = i + 1) {
+            if (all[i].name.StartsWith(u)) {
+                res.Add(all[i]);
+                if (res.Count >= cap) { return res; }
+            }
+        }
+        return res;
+    }
+
+    // 解析正在输入的公式前缀或当前所处函数调用：
+    // mode 0 = 无提示；1 = 函数名前缀补全；2 = 括号内参数提示。
+    public static int Analyze(string text, out string token, out int tokenStart, out FormulaHintEntry callEntry) {
+        return FormulaHintCatalog.AnalyzeIn(FormulaHintCatalog.BuildAll(), text, out token, out tokenStart, out callEntry);
+    }
+
+    public static int AnalyzeIn(List<FormulaHintEntry> all, string text, out string token, out int tokenStart, out FormulaHintEntry callEntry) {
+        token = "";
+        tokenStart = 0;
+        callEntry = null;
+        if (text == null || !text.StartsWith("=")) { return 0; }
+        int len = text.Length;
+        int i = len - 1;
+        while (i >= 1) {
+            int ch = (int)text[i];
+            bool isAlpha = (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122);
+            if (!isAlpha) { break; }
+            i = i - 1;
+        }
+        int tokStart = i + 1;
+        if (tokStart < len) {
+            int prev = (int)text[tokStart - 1];
+            bool delim = prev == 61 || prev == 40 || prev == 44 || prev == 59
+                || prev == 43 || prev == 45 || prev == 42 || prev == 47 || prev == 32;
+            if (delim) {
+                string pref = text.Substring(tokStart, len - tokStart);
+                if (FormulaHintCatalog.MatchPrefixIn(all, pref, 1).Count > 0) {
+                    token = pref;
+                    tokenStart = tokStart;
+                    return 1;
+                }
+            }
+        }
+        // 查找最近未闭合的 "(" 前的函数名。
+        int depth = 0;
+        for (int k = len - 1; k >= 1; k = k - 1) {
+            int c = (int)text[k];
+            if (c == 41) { depth = depth + 1; }
+            else if (c == 40) {
+                if (depth > 0) { depth = depth - 1; }
+                else {
+                    int endFn = k;
+                    int stFn = k - 1;
+                    while (stFn >= 1) {
+                        int ch2 = (int)text[stFn];
+                        bool isAlpha2 = (ch2 >= 65 && ch2 <= 90) || (ch2 >= 97 && ch2 <= 122);
+                        if (!isAlpha2) { break; }
+                        stFn = stFn - 1;
+                    }
+                    int fnStart = stFn + 1;
+                    if (fnStart < endFn) {
+                        FormulaHintEntry hit = FormulaHintCatalog.FindExactIn(all, text.Substring(fnStart, endFn - fnStart));
+                        if (hit != null) {
+                            callEntry = hit;
+                            return 2;
+                        }
+                    }
+                    return 0;
+                }
+            }
+        }
+        return 0;
+    }
+}
+
+// 名称框地址输入框：Esc 取消，Enter 走 Input.Submit 跳转单元格/区域。
+public class NameBoxInput : OfficeInput {
+    public weak EditorShell shell;
+
+    public NameBoxInput(EditorShell s) : base("") {
+        this.shell = s;
+        this.SetHint("输入地址如 B5 或 A1:D4");
+    }
+
+    public override void OnKeyDown(RoutedEventArgs e) {
+        if (!e.handled) {
+            EditorShell sh = this.shell;
+            if (sh != null && e.keyCode == 27) {
+                e.Handle();
+                sh.CancelNameBox();
+                return;
+            }
+            if (sh != null && e.keyCode == 13) {
+                e.Handle();
+                sh.CommitNameBox();
+                return;
+            }
+        }
+        base.OnKeyDown(e);
+    }
+}
+
+public class FxPickerItem {
+    public string category;
+    public string name;
+    public string sig;
+    public string desc;
+
+    public FxPickerItem(string cat, string n, string s, string d) {
+        this.category = cat;
+        this.name = n;
+        this.sig = s;
+        this.desc = d;
+    }
+}
+
+public class FxPickerRelay {
+    weak FxPickerPanel owner;
+
+    public FxPickerRelay(FxPickerPanel p) {
+        this.owner = p;
+    }
+
+    public void SearchChanged() {
+        FxPickerPanel p = this.owner;
+        if (p != null) { p.RefreshFilter(); }
+    }
+}
+
+public class FxSearchInput : OfficeInput {
+    public weak FxPickerPanel panel;
+
+    public FxSearchInput(FxPickerPanel p) : base("") {
+        this.panel = p;
+        this.SetHint("搜索函数名或说明（如 SUM、查找）");
+    }
+
+    public override void OnKeyDown(RoutedEventArgs e) {
+        if (!e.handled) {
+            FxPickerPanel p = this.panel;
+            if (p != null) {
+                if (e.keyCode == 27) { e.Handle(); p.Close(); return; }
+                if (e.keyCode == 13) { e.Handle(); p.OnConfirm(); return; }
+                if (e.keyCode == 38) { e.Handle(); p.MoveSelection(0 - 1); return; }
+                if (e.keyCode == 40) { e.Handle(); p.MoveSelection(1); return; }
+            }
+        }
+        base.OnKeyDown(e);
+    }
+}
+
+// fx 函数向导浮层（仅收录 FormulaFuncs / FormulaFuncsExt 实际已实现的函数）。
+public class FxPickerPanel : ShellDialog {
+    public FxSearchInput searchInput;
+    public string[] categories;
+    public int selCatIdx;
+    public List<FxPickerItem> allItems;
+    public List<FxPickerItem> filtered;
+    public int selectedIdx;
+    public int scrollOffset;
+
+    int searchY;
+    int catY;
+    int catH;
+    int listY;
+    int listRowH;
+    int visibleRows;
+    int listH;
+    int descY;
+
+    public FxPickerPanel() : base("插入函数", 430, 368) {
+        this.basePad = 12;
+        this.categories = new string[6];
+        this.categories[0] = "全部";
+        this.categories[1] = "统计";
+        this.categories[2] = "逻辑";
+        this.categories[3] = "查找";
+        this.categories[4] = "文本";
+        this.categories[5] = "日期";
+        this.selCatIdx = 0;
+        this.allItems = FxPickerPanel.BuildCatalog();
+        this.filtered = new List<FxPickerItem>();
+        this.selectedIdx = 0;
+        this.scrollOffset = 0;
+        this.searchInput = new FxSearchInput(this);
+        FxPickerRelay relay = new FxPickerRelay(this);
+        this.searchInput.Change += relay.SearchChanged;
+        this.confirmLabel = "插入";
+        this.cancelLabel = "取消";
+        this.SyncScale();
+        this.RefreshFilter();
+    }
+
+    static List<FxPickerItem> BuildCatalog() {
+        List<FxPickerItem> list = new List<FxPickerItem>();
+        list.Add(new FxPickerItem("统计", "SUM", "SUM(数值1, [数值2], ...)", "计算单元格区域或数值之和"));
+        list.Add(new FxPickerItem("统计", "AVERAGE", "AVERAGE(数值1, [数值2], ...)", "计算算术平均值"));
+        list.Add(new FxPickerItem("统计", "COUNT", "COUNT(值1, [值2], ...)", "统计包含数字的单元格个数"));
+        list.Add(new FxPickerItem("统计", "COUNTA", "COUNTA(值1, [值2], ...)", "统计非空单元格个数"));
+        list.Add(new FxPickerItem("统计", "MIN", "MIN(数值1, [数值2], ...)", "求最小值"));
+        list.Add(new FxPickerItem("统计", "MAX", "MAX(数值1, [数值2], ...)", "求最大值"));
+        list.Add(new FxPickerItem("统计", "ROUND", "ROUND(数值, 小数位数)", "按指定位数四舍五入"));
+        list.Add(new FxPickerItem("统计", "COUNTIF", "COUNTIF(区域, 条件)", "按单条件统计符合的单元格数"));
+        list.Add(new FxPickerItem("统计", "SUMIF", "SUMIF(条件区, 条件, [求和区])", "按单条件对区域求和"));
+        list.Add(new FxPickerItem("统计", "SUMIFS", "SUMIFS(求和区, 条件区1, 条件1, ...)", "按多条件对区域求和"));
+        list.Add(new FxPickerItem("逻辑", "IF", "IF(条件, 真值, [假值])", "根据条件真假返回不同结果"));
+        list.Add(new FxPickerItem("逻辑", "AND", "AND(条件1, [条件2], ...)", "所有参数为真时返回 TRUE"));
+        list.Add(new FxPickerItem("逻辑", "OR", "OR(条件1, [条件2], ...)", "任一参数为真时返回 TRUE"));
+        list.Add(new FxPickerItem("逻辑", "IFERROR", "IFERROR(值, 错误替代值)", "表达式出错时返回指定替代值"));
+        list.Add(new FxPickerItem("查找", "VLOOKUP", "VLOOKUP(查找值, 表区域, 列序号, [精确=FALSE])", "在首列查找并返回同行指定列的值"));
+        list.Add(new FxPickerItem("查找", "INDEX", "INDEX(区域, 行号, [列号])", "按行列索引返回区域中的值"));
+        list.Add(new FxPickerItem("查找", "MATCH", "MATCH(查找值, 区域, [匹配模式])", "返回查找值在区域中的相对位置"));
+        list.Add(new FxPickerItem("查找", "HYPERLINK", "HYPERLINK(链接地址, [显示文本])", "创建可点击的网页或工作簿链接"));
+        list.Add(new FxPickerItem("文本", "LEFT", "LEFT(文本, [字符数])", "从文本左侧截取指定数量字符"));
+        list.Add(new FxPickerItem("文本", "RIGHT", "RIGHT(文本, [字符数])", "从文本右侧截取指定数量字符"));
+        list.Add(new FxPickerItem("文本", "MID", "MID(文本, 起始位, 长度)", "从指定起始位置截取定长文本"));
+        list.Add(new FxPickerItem("文本", "CONCAT", "CONCAT(文本1, [文本2], ...)", "拼接多个文本或区域内容"));
+        list.Add(new FxPickerItem("文本", "TEXT", "TEXT(值, 格式文本)", "按指定数字格式将数值转为文本"));
+        list.Add(new FxPickerItem("日期", "TODAY", "TODAY()", "返回当前日期序列号"));
+        list.Add(new FxPickerItem("日期", "NOW", "NOW()", "返回当前日期时间序列号"));
+        list.Add(new FxPickerItem("日期", "DATE", "DATE(年, 月, 日)", "由年月日构造日期值"));
+        return list;
+    }
+
+    public override void SyncScale() {
+        base.SyncScale();
+        this.searchY = this.DpiPx(38);
+        this.catY = this.DpiPx(70);
+        this.catH = this.DpiPx(22);
+        this.listY = this.DpiPx(98);
+        this.listRowH = this.DpiPx(24);
+        this.visibleRows = 7;
+        this.listH = this.listRowH * this.visibleRows;
+        this.descY = this.listY + this.listH + this.DpiPx(8);
+    }
+
+    public override string Kind() { return "FxPickerPanel"; }
+
+    public void Open(App app) {
+        this.selCatIdx = 0;
+        this.searchInput.SetText("");
+        this.RefreshFilter();
+        this.visible = true;
+        if (app != null) {
+            this.searchInput.UseApp(app);
+        }
+        this.searchInput.Focus();
+    }
+
+    public void RefreshFilter() {
+        this.filtered = new List<FxPickerItem>();
+        string cat = this.categories[this.selCatIdx];
+        string q = this.searchInput.GetText();
+        string qUp = q == null ? "" : q.Trim().ToUpper();
+        string qRaw = q == null ? "" : q.Trim();
+        for (int i = 0; i < this.allItems.Count; i = i + 1) {
+            FxPickerItem it = this.allItems[i];
+            if (cat != "全部" && it.category != cat) { continue; }
+            if (qUp != "") {
+                bool matchName = it.name.Contains(qUp);
+                bool matchDesc = it.desc.Contains(qRaw);
+                if (!matchName && !matchDesc) { continue; }
+            }
+            this.filtered.Add(it);
+        }
+        this.selectedIdx = this.filtered.Count > 0 ? 0 : (0 - 1);
+        this.scrollOffset = 0;
+    }
+
+    public void MoveSelection(int delta) {
+        if (this.filtered == null || this.filtered.Count == 0) { return; }
+        int next = this.selectedIdx + delta;
+        if (next < 0) { next = 0; }
+        if (next >= this.filtered.Count) { next = this.filtered.Count - 1; }
+        this.selectedIdx = next;
+        if (this.selectedIdx < this.scrollOffset) {
+            this.scrollOffset = this.selectedIdx;
+        } else if (this.selectedIdx >= this.scrollOffset + this.visibleRows) {
+            this.scrollOffset = this.selectedIdx - this.visibleRows + 1;
+        }
+        App app = this.App;
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+    public FxPickerItem SelectedItem() {
+        if (this.filtered == null || this.selectedIdx < 0 || this.selectedIdx >= this.filtered.Count) {
+            return null;
+        }
+        return this.filtered[this.selectedIdx];
+    }
+
+    public void Render(App app, int x, int y) {
+        base.Render(app, x, y);
+        int iw = this.pw - this.pad * 2;
+        this.searchInput.Render(app, x + this.pad, y + this.searchY, iw, this.DpiPx(26));
+    }
+
+    public override void PaintContent(App app) {
+        Canvas c = app.canvas;
+        Theme t = app.theme;
+        int x0 = this.bx;
+        int y0 = this.by;
+        int df = this.DpiFont(13);
+        int sm = this.DpiFont(12);
+        int accentInk = UiTheme.SkinAccentInk(t.primary, t.bgPrimary, UiTheme.AppExcel);
+        int selFill = UiTheme.SkinSelectionFill(t.primary, t.bgPrimary, UiTheme.AppExcel);
+
+        int iw = this.pw - this.pad * 2;
+        int gap = this.DpiPx(4);
+        int catCount = this.categories.Length;
+        int catW = (iw - gap * (catCount - 1)) / catCount;
+        for (int i = 0; i < catCount; i = i + 1) {
+            int cx = x0 + this.pad + i * (catW + gap);
+            bool on = i == this.selCatIdx;
+            c.SurfaceRoundRect(cx, y0 + this.catY, catW, this.catH, this.DpiPx(4),
+                on ? selFill : t.bgSecondary, on ? accentInk : t.borderSecondary, 1);
+            c.DrawTextCentered(cx, y0 + this.catY, catW, this.catH,
+                this.categories[i], on ? accentInk : t.textSecondary, sm);
+        }
+
+        c.SurfaceRoundRect(x0 + this.pad, y0 + this.listY, iw, this.listH, this.DpiPx(4),
+            t.bgPrimary, t.borderSecondary, 1);
+        c.PushClip(x0 + this.pad + 1, y0 + this.listY + 1, iw - 2, this.listH - 2);
+        if (this.filtered.Count == 0) {
+            c.DrawTextCentered(x0 + this.pad, y0 + this.listY, iw, this.listH,
+                "未匹配到函数", t.textSecondary, sm);
+        } else {
+            for (int r = 0; r < this.visibleRows; r = r + 1) {
+                int idx = this.scrollOffset + r;
+                if (idx >= this.filtered.Count) { break; }
+                FxPickerItem it = this.filtered[idx];
+                int ry = y0 + this.listY + r * this.listRowH;
+                if (idx == this.selectedIdx) {
+                    c.FillRect(x0 + this.pad + 1, ry, iw - 2, this.listRowH, selFill);
+                }
+                int nameX = x0 + this.pad + this.DpiPx(8);
+                int nameW = this.DpiPx(88);
+                int cy = Canvas.CenterTextY(ry, this.listRowH, df);
+                c.DrawTextBold(nameX, cy, it.name, accentInk, df);
+                c.DrawText(nameX + nameW, Canvas.CenterTextY(ry, this.listRowH, sm),
+                    it.desc, t.textSecondary, sm);
+            }
+        }
+        c.PopClip();
+
+        FxPickerItem sel = this.SelectedItem();
+        if (sel != null) {
+            c.DrawTextBold(x0 + this.pad, y0 + this.descY, sel.sig, accentInk, sm);
+            c.DrawText(x0 + this.pad, y0 + this.descY + this.DpiPx(18), sel.desc, t.textSecondary, sm);
+        }
+    }
+
+    public override void OnContentDown(int lx, int ly) {
+        int iw = this.pw - this.pad * 2;
+        if (ly >= this.catY && ly < this.catY + this.catH) {
+            int gap = this.DpiPx(4);
+            int catCount = this.categories.Length;
+            int catW = (iw - gap * (catCount - 1)) / catCount;
+            for (int i = 0; i < catCount; i = i + 1) {
+                int cx = this.pad + i * (catW + gap);
+                if (lx >= cx && lx < cx + catW) {
+                    this.selCatIdx = i;
+                    this.RefreshFilter();
+                    return;
+                }
+            }
+        }
+        if (ly >= this.listY && ly < this.listY + this.listH
+            && lx >= this.pad && lx < this.pad + iw) {
+            int row = (ly - this.listY) / this.listRowH;
+            int idx = this.scrollOffset + row;
+            if (idx >= 0 && idx < this.filtered.Count) {
+                this.selectedIdx = idx;
+            }
+        }
+    }
+
+    public override void OnContentDouble(int lx, int ly) {
+        int iw = this.pw - this.pad * 2;
+        if (ly >= this.listY && ly < this.listY + this.listH
+            && lx >= this.pad && lx < this.pad + iw) {
+            int row = (ly - this.listY) / this.listRowH;
+            int idx = this.scrollOffset + row;
+            if (idx >= 0 && idx < this.filtered.Count) {
+                this.selectedIdx = idx;
+                this.OnConfirm();
+            }
+        }
+    }
+
+    public override void OnWheel(RoutedEventArgs e) {
+        if (e == null || this.filtered == null) { return; }
+        int maxOff = this.filtered.Count - this.visibleRows;
+        if (maxOff < 0) { maxOff = 0; }
+        int step = e.delta > 0 ? (0 - 1) : 1;
+        this.scrollOffset = this.scrollOffset + step;
+        if (this.scrollOffset < 0) { this.scrollOffset = 0; }
+        if (this.scrollOffset > maxOff) { this.scrollOffset = maxOff; }
+        e.Handle();
+        App app = this.App;
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+    public override void OnConfirm() {
+        FxPickerItem sel = this.SelectedItem();
+        if (sel == null) { this.Close(); return; }
+        EditorShell sh = this.shell;
+        if (sh != null) {
+            sh.InsertFunctionFromWizard(sel.name);
+            return;
+        }
+        this.Close();
+    }
+}
+
+// 表重命名输入框：Esc 取消，Enter 走 Input.Submit。
+public class RenameInput : OfficeInput {
+    public weak EditorShell shell;
+
+    public RenameInput(EditorShell s) : base("") {
+        this.shell = s;
+        this.SetHint("表名");
+    }
+
+    public override void OnKeyDown(RoutedEventArgs e) {
+        if (!e.handled) {
+            EditorShell sh = this.shell;
+            if (sh != null && e.keyCode == 27) {
+                e.Handle();
+                sh.CancelRename();
+                return;
+            }
+        }
+        base.OnKeyDown(e);
+    }
+}
+
+// 输入框 Submit relay：weak 外壳转发（避免 输入框→委托→外壳 强环；
+// gui ARC 纪律——父→子强、子→父 weak）。
+public class ShellEventRelay {
+    weak EditorShell owner;
+
+    public ShellEventRelay(EditorShell s) {
+        this.owner = s;
+    }
+
+    public void FormulaSubmit() {
+        EditorShell sh = this.owner;
+        if (sh != null) { sh.OnFormulaSubmit(); }
+    }
+
+    public void RenameSubmit() {
+        EditorShell sh = this.owner;
+        if (sh != null) { sh.CommitRename(); }
+    }
+
+    public void NameBoxSubmit() {
+        EditorShell sh = this.owner;
+        if (sh != null) { sh.CommitNameBox(); }
+    }
+}
+
+// 文件选择器 relay（W8）：面板确认/取消 → weak 外壳转发（FilePickerPanel
+// 三壳共用，ShellDialog.shell 只认 EditorShell——经本 relay 背向接线，
+// 壳→面板→委托→relay→(weak)壳 无强环）。
+public class FilePickerRelay {
+    weak EditorShell owner;
+
+    public FilePickerRelay(EditorShell s) {
+        this.owner = s;
+    }
+
+    public void Confirmed(string path) {
+        EditorShell sh = this.owner;
+        if (sh != null) { sh.OnFilePicked(path); }
+    }
+
+    public void Cancelled(string path) {
+        EditorShell sh = this.owner;
+        if (sh != null) { sh.OnFilePickerClosed(); }
+    }
+}
+

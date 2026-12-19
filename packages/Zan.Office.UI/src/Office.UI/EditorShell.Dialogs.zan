@@ -1,0 +1,1205 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using Zan.Json;
+using Zan.Office.Core;
+using Zan.Office.Core.Commands;
+using Zan.Office.Format;
+using Zan.Xlsx.Formula;
+using Zan.Gui;
+using Zan.Gui.Widget;
+using Zan.Gui.Backend;
+
+namespace Office.UI;
+
+public partial class EditorShell {
+    // ---- W5b：查找替换浮层 ----
+
+    // Ctrl+F（focusReplace=false）/ Ctrl+H（true）：打开查找面板。
+    // 查找框为空时以活动格展示文本预填（Office 惯例）。
+    public void ShowFind(bool focusReplace) {
+        this.HidePanels();
+        this.findPanel.visible = true;
+        string cur = this.findPanel.searchInput.GetText();
+        if (cur == null || cur == "") {
+            Sheet sheet = this.model.Sheet();
+            string seed = GridMetrics.CellDisplay(this.doc.wb, sheet,
+                this.model.activeRow, this.model.activeCol);
+            if (seed != null && seed != "") { this.findPanel.searchInput.SetText(seed); }
+        }
+        this.findPanel.Open(focusReplace);
+        App app = this.App;
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+    // 浮层关闭回调（面板 Close 统一收口）：焦点回网格。
+    public void OnOverlayClosed() {
+        App app = this.App;
+        if (app != null) {
+            this.grid.Focus(app);
+            app.RequestRedraw();
+        }
+    }
+
+    void HidePanels() {
+        this.findPanel.visible = false;
+        this.formatPanel.visible = false;
+        this.zoomPanel.visible = false;
+        this.sizePanel.visible = false;
+        this.sortPanel.visible = false;
+        this.filterPanel.visible = false;
+        this.condFormatPanel.visible = false;
+        this.validationPanel.visible = false;
+        this.chartPanel.visible = false;
+        this.fxPanel.visible = false;
+        this.pageSetupPanel.visible = false;
+        this.commentPanel.visible = false;
+        this.hyperlinkPanel.visible = false;
+        this.nameManagerPanel.visible = false;
+        this.pivotPanel.visible = false;
+        this.protectPanel.visible = false;
+        this.removeDupPanel.visible = false;
+        this.textToColsPanel.visible = false;
+        this.goalSeekPanel.visible = false;
+        this.sparklinePanel.visible = false;
+        this.filePanel.visible = false;
+        this.nameBoxEditing = false;
+        this.editingChartIdx = 0 - 1;
+    }
+
+    // Esc（网格焦点时）：关全部浮层。返回是否有浮层被关。
+    public bool CloseOverlays() {
+        bool any = this.findPanel.visible || this.formatPanel.visible
+            || this.filePanel.visible || this.zoomPanel.visible
+            || this.sizePanel.visible || this.sortPanel.visible
+            || this.filterPanel.visible || this.condFormatPanel.visible
+            || this.validationPanel.visible || this.chartPanel.visible
+            || this.fxPanel.visible || this.pageSetupPanel.visible
+            || this.commentPanel.visible || this.hyperlinkPanel.visible
+            || this.nameManagerPanel.visible || this.pivotPanel.visible
+            || this.protectPanel.visible || this.removeDupPanel.visible
+            || this.textToColsPanel.visible || this.goalSeekPanel.visible
+            || this.sparklinePanel.visible
+            || this.nameBoxEditing;
+        this.HidePanels();
+        if (any) {
+            App app = this.App;
+            if (app != null) {
+                this.grid.Focus(app);
+                app.RequestRedraw();
+            }
+        }
+        return any;
+    }
+
+    // ---- W8：文件选择器（打开/另存为统一浮层）----
+
+    // 打开浮层（命令中心 overlay=4/5 胶水）：xlsx 过滤；默认目录 = 当前文档
+    // 所在目录（新建/无路径 = 工作目录）；保存模式种子名 = 当前文件名或
+    // untitled.xlsx。确认/取消经 FilePickerRelay 回 OnFilePicked/
+    // OnFilePickerClosed。
+    public void ShowFilePicker(bool saveMode) {
+        this.HidePanels();
+        string seedDir = FilePickerModel.DefaultDirFor(this.doc.filePath);
+        string seedName = "";
+        if (saveMode) {
+            seedName = this.doc.filePath == null || this.doc.filePath == ""
+                ? "untitled.xlsx" : Path.GetFileName(this.doc.filePath);
+        }
+        this.filePanel.OpenFor(saveMode ? 1 : 0, saveMode ? "xlsx;csv;tsv" : "xlsx;csv;tsv", seedDir, seedName,
+            saveMode ? "另存为" : "打开");
+        App app = this.App;
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+    public void ShowExportPdfPicker() {
+        this.HidePanels();
+        string seedDir = FilePickerModel.DefaultDirFor(this.doc.filePath);
+        string seedName = FilePickerModel.PdfSeedName(this.doc.filePath, "untitled");
+        this.filePanel.OpenFor(2, "pdf", seedDir, seedName, "导出 PDF");
+        App app = this.App;
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+    public void PrintDocumentDialog() {
+        App app = this.App;
+        nint hwnd = (app != null && app.window != null) ? app.window.GetHandle() : 0;
+        Workbook wb = this.doc != null ? this.doc.wb : null;
+        string title = (this.doc != null && this.doc.filePath != null && this.doc.filePath != "")
+            ? Path.GetFileName(this.doc.filePath) : "Zan Office 工作簿";
+        PrintJobResult res = OfficePrint.PrintWorkbook(wb, title, hwnd);
+        this.statusText = res.ok
+            ? ("已发送打印：" + res.pageCount.ToString() + " 页"
+                + (res.printerName != "" ? ("（" + res.printerName + "）") : ""))
+            : res.error;
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+    public void ShowExportCsvPicker() {
+        this.HidePanels();
+        string seedDir = FilePickerModel.DefaultDirFor(this.doc.filePath);
+        string seedName = FilePickerModel.CsvSeedName(this.doc.filePath, "untitled");
+        this.filePanel.OpenFor(2, "csv", seedDir, seedName, "导出 CSV");
+        App app = this.App;
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+    // 选择器确认（relay）：打开 = OpenFile + 换档重挂（失败留开 + 错误行）；
+    // 保存 = SaveTo 用户选路径（SaveTo 已切 filePath）；导出 = ExportPdfToPath / ExportCsvToPath。
+    public void OnFilePicked(string path) {
+        FilePickerModel m = this.filePanel.model;
+        if ((m.mode == 1 || m.mode == 2) && this.collab != null && this.collab.enabled) {
+            string permErr = "";
+            if (!this.collab.CanExport(out permErr)) {
+                m.lastError = permErr;
+                this.DenyCollab(permErr);
+                return;
+            }
+        }
+        try {
+            if (m.mode == 2) {
+                CmdResult r = m.filterExt == "csv"
+                    ? this.commands.ExportCsvToPath(path)
+                    : this.commands.ExportPdfToPath(path);
+                if (r.ok) {
+                    this.filePanel.visible = false;
+                    this.FocusGrid();
+                } else {
+                    m.lastError = r.status;
+                }
+                this.statusText = r.status;
+            } else if (m.mode == 1) {
+                if (this.doc.SaveTo(path)) {
+                    this.filePanel.visible = false;
+                    this.statusText = "已另存为 " + path;
+                    this.FocusGrid();
+                } else {
+                    m.lastError = "保存失败：" + this.doc.lastError;
+                }
+            } else {
+                EditorDoc nd = EditorDoc.OpenFile(path);
+                if (nd.lastError == "") {
+                    this.filePanel.visible = false;
+                    this.commands.doc = nd;
+                    this.commands.model = new GridModel(nd);
+                    this.RebindDocument(nd);
+                    this.statusText = "已打开 " + path;
+                    this.FocusGrid();
+                } else {
+                    m.lastError = "打开失败：" + path + "（" + nd.lastError + "）";
+                }
+            }
+        } catch (Exception ex) {
+            m.lastError = "文件操作异常：" + ex.Message;
+            this.statusText = m.lastError;
+        }
+        App app = this.App;
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+    // 选择器取消/关闭（relay）：焦点回网格。
+    public void OnFilePickerClosed() {
+        this.FocusGrid();
+        App app = this.App;
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+    // 查找下一个（Enter/按钮）：从活动格之后行主序扫描，命中跳格并滚入视口。
+    public void FindNextAction() {
+        FindQuery q = this.findPanel.BuildQuery();
+        if (q.text == "") {
+            this.statusText = "请输入查找内容";
+            App app0 = this.App;
+            if (app0 != null) { app0.RequestRedraw(); }
+            return;
+        }
+        int fr;
+        int fc;
+        bool found = FindReplace.FindNext(this.doc.wb, this.model.Sheet(), q,
+            this.model.activeRow, this.model.activeCol, out fr, out fc);
+        if (found) {
+            this.model.JumpTo(fr, fc);
+            this.model.EnsureVisibleIn(fr, fc, this.grid.ViewW(), this.grid.ViewH());
+            this.SyncFormulaBar();
+        } else {
+            this.statusText = "未找到 \"" + q.text + "\"";
+        }
+        App app = this.App;
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+    // 全部替换（按钮）：一个撤销单元（headless 引擎保证）。
+    public void ReplaceAllAction() {
+        Sheet shRep = this.model.Sheet();
+        if (shRep != null) {
+            int mr = shRep.maxRow >= 0 ? shRep.maxRow : 0;
+            int mc = shRep.maxCol >= 0 ? shRep.maxCol : 0;
+            string permErr = "";
+            if (!this.RequireCollabRange(shRep, RangeRef.Rect(0, 0, mr, mc), out permErr)) {
+                return;
+            }
+        }
+        FindQuery q = this.findPanel.BuildQuery();
+        if (q.text == "") {
+            this.statusText = "请输入查找内容";
+            App app0 = this.App;
+            if (app0 != null) { app0.RequestRedraw(); }
+            return;
+        }
+        int n = FindReplace.ReplaceAll(this.doc, this.model.sheetId, q,
+            this.findPanel.replaceInput.GetText());
+        if (n < 0) {
+            this.statusText = "替换失败";
+        } else if (n == 0) {
+            this.statusText = "无命中";
+        } else {
+            this.statusText = "已替换 " + n.ToString() + " 格（一次撤销）";
+            this.model.InvalidateExtent();
+            this.SyncFormulaBar();
+        }
+        App app = this.App;
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+    // ---- W5b：单元格格式对话框（Ctrl+1）----
+
+    public void ToggleFormatDialog() {
+        if (this.formatPanel.visible) { this.CloseOverlays(); return; }
+        this.HidePanels();
+        this.formatPanel.visible = true;
+        this.formatPanel.LoadFromActiveCell();
+        App app = this.App;
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+    // 应用（对话框按钮/Enter）：样式命令进撤销域（多格选区一次命令），应用后关闭。
+    public void ApplyFormatAction() {
+        string permErr = "";
+        if (!this.RequireCollabRange(this.model.Sheet(), this.model.Selection(), out permErr)) {
+            this.formatPanel.visible = false;
+            return;
+        }
+        StyleApplySpec spec = this.formatPanel.BuildSpec();
+        if (this.doc.ApplyStyle(this.model.sheetId, this.model.Selection(), spec)) {
+            this.statusText = "已应用格式（一次撤销）";
+            this.model.InvalidateExtent();
+        } else {
+            this.statusText = "应用失败：" + this.doc.lastError;
+        }
+        this.formatPanel.visible = false;
+        App app = this.App;
+        if (app != null) {
+            this.grid.Focus(app);
+            app.RequestRedraw();
+        }
+    }
+
+    // ---- W12c：缩放 / 行高列宽对话框 ----
+
+    // 打开缩放对话框（预选当前缩放）。
+    public void ShowZoomDialog() {
+        this.HidePanels();
+        this.zoomPanel.OpenFor(this.model.zoomPct);
+        App app = this.App;
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+    // 缩放确认：写回视图模型（缩放是视图属性，不进撤销域）。
+    public void ApplyZoom(int pct) {
+        this.model.SetZoom(pct);
+        this.zoomPanel.visible = false;
+        this.statusText = "缩放 " + this.model.ZoomLabel();
+        this.model.InvalidateExtent();
+        App app = this.App;
+        if (app != null) {
+            this.grid.Focus(app);
+            app.RequestRedraw();
+        }
+    }
+
+    // 打开行高/列宽对话框（rowMode=true 行高；false 列宽）。
+    // 预填 = 活动行/列的当前值；作用范围 = 选区覆盖的所有行/列。
+    public void ShowSizeDialog(bool rowMode) {
+        this.HidePanels();
+        RangeRef sel = this.model.Selection();
+        int count = rowMode ? sel.RowCount() : sel.ColCount();
+        double cur = rowMode ? this.model.CurrentRowHeight() : this.model.CurrentColWidth();
+        this.sizePanel.OpenFor(rowMode, cur, count);
+        App app = this.App;
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+    // 行高确认：应用到选区覆盖的所有行（一个撤销单元）。
+    public void ApplyRowHeight(double points) {
+        string permErr = "";
+        if (!this.RequireCollabRange(this.model.Sheet(), this.model.Selection(), out permErr)) {
+            this.sizePanel.visible = false;
+            return;
+        }
+        Sheet shProt = this.model.Sheet();
+        if (shProt != null && shProt.protection != null && shProt.protection.enabled && !shProt.protection.formatRows) {
+            this.sizePanel.visible = false;
+            this.statusText = "工作表受保护，禁止调整行高";
+            App appP = this.App;
+            if (appP != null) { appP.RequestRedraw(); }
+            return;
+        }
+        if (!this.model.SetRowHeightSelection(points)) {
+            this.statusText = "行高需在 0..409 磅之间";
+            App app0 = this.App;
+            if (app0 != null) { app0.RequestRedraw(); }
+            return;
+        }
+        this.sizePanel.visible = false;
+        this.statusText = "行高已设为 " + FormatCode.General(points) + " 磅";
+        this.model.InvalidateExtent();
+        App app = this.App;
+        if (app != null) {
+            this.grid.Focus(app);
+            app.RequestRedraw();
+        }
+    }
+
+    // 列宽确认：应用到选区覆盖的所有列（一个撤销单元）。
+    public void ApplyColWidth(double chars) {
+        string permErr = "";
+        if (!this.RequireCollabRange(this.model.Sheet(), this.model.Selection(), out permErr)) {
+            this.sizePanel.visible = false;
+            return;
+        }
+        Sheet shProt = this.model.Sheet();
+        if (shProt != null && shProt.protection != null && shProt.protection.enabled && !shProt.protection.formatColumns) {
+            this.sizePanel.visible = false;
+            this.statusText = "工作表受保护，禁止调整列宽";
+            App appP = this.App;
+            if (appP != null) { appP.RequestRedraw(); }
+            return;
+        }
+        if (!this.model.SetColWidthSelection(chars)) {
+            this.statusText = "列宽需在 0..255 字符之间";
+            App app0 = this.App;
+            if (app0 != null) { app0.RequestRedraw(); }
+            return;
+        }
+        this.sizePanel.visible = false;
+        this.statusText = "列宽已设为 " + FormatCode.General(chars) + " 字符";
+        this.model.InvalidateExtent();
+        App app = this.App;
+        if (app != null) {
+            this.grid.Focus(app);
+            app.RequestRedraw();
+        }
+    }
+
+    // ---- W12d/W12e：排序 / 自动筛选对话框 ----
+
+    public void ShowSortDialog() {
+        Sheet sheet = this.model.Sheet();
+        if (sheet != null && sheet.protection != null && sheet.protection.enabled && !sheet.protection.sort) {
+            this.statusText = "工作表受保护，禁止排序";
+            App appP = this.App;
+            if (appP != null) { appP.RequestRedraw(); }
+            return;
+        }
+        RangeRef range;
+        string err;
+        if (!SheetSort.ResolveSortRange(sheet, this.model.Selection(),
+            this.model.activeRow, this.model.activeCol, out range, out err)) {
+            this.statusText = err;
+            App app0 = this.App;
+            if (app0 != null) { app0.RequestRedraw(); }
+            return;
+        }
+        if (!SheetSort.CanSort(sheet, range, false, out err)) {
+            this.statusText = err;
+            App app1 = this.App;
+            if (app1 != null) { app1.RequestRedraw(); }
+            return;
+        }
+        this.HidePanels();
+        this.sortPanel.OpenFor(this.doc.wb, sheet, range, this.model.activeCol);
+        App app = this.App;
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+    public void ApplySort(RangeRef range, int sortCol, bool ascending, bool hasHeader) {
+        string permErr = "";
+        if (!this.RequireCollabRange(this.model.Sheet(), range, out permErr)) {
+            this.sortPanel.visible = false;
+            return;
+        }
+        SheetSortSpec spec = new SheetSortSpec();
+        spec.range = range;
+        spec.sortCol = sortCol;
+        spec.ascending = ascending;
+        spec.hasHeader = hasHeader;
+        string err;
+        if (!SheetSort.Apply(this.doc, this.model.sheetId, spec, out err)) {
+            this.statusText = err;
+            App app0 = this.App;
+            if (app0 != null) { app0.RequestRedraw(); }
+            return;
+        }
+        this.sortPanel.visible = false;
+        if (this.model.filter != null && this.model.filter.active) {
+            this.model.filter.Recompute(this.doc.wb, this.model.Sheet());
+        }
+        this.model.InvalidateExtent();
+        this.SyncFormulaBar();
+        this.statusText = "已按列 " + A1.ColumnName(sortCol)
+            + (ascending ? " 升序" : " 降序") + "排序（一次撤销）";
+        App app = this.App;
+        if (app != null) {
+            this.grid.Focus(app);
+            app.RequestRedraw();
+        }
+    }
+
+    public void ShowFilterDialog(int col) {
+        Sheet sheet = this.model.Sheet();
+        if (sheet != null && sheet.protection != null && sheet.protection.enabled && !sheet.protection.autoFilter) {
+            this.statusText = "工作表受保护，禁止自动筛选";
+            App appP = this.App;
+            if (appP != null) { appP.RequestRedraw(); }
+            return;
+        }
+        if (!this.model.filter.active) {
+            RangeRef region;
+            if (!SheetDataOps.DetectRegion(sheet, this.model.activeRow,
+                this.model.activeCol, out region) || region.RowCount() < 2) {
+                this.statusText = "未找到可筛选的数据区域";
+                App app0 = this.App;
+                if (app0 != null) { app0.RequestRedraw(); }
+                return;
+            }
+            this.model.filter.Enable(sheet, region);
+        }
+        this.HidePanels();
+        this.filterPanel.OpenFor(this.doc.wb, sheet, this.model.filter, col);
+        App app = this.App;
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+    public void ApplyFilter(int col, string searchSub, List<string> allowed, bool useAllowed) {
+        Sheet sheet = this.model.Sheet();
+        this.model.filter.SetColFilter(this.doc.wb, sheet, col, searchSub, allowed, useAllowed);
+        this.filterPanel.visible = false;
+        if (this.model.IsRowHidden(sheet, this.model.activeRow)) {
+            this.model.activeRow = this.model.filter.range.minRow;
+            this.model.anchorRow = this.model.activeRow;
+        }
+        this.model.InvalidateExtent();
+        this.SyncFormulaBar();
+        this.statusText = "已筛选：显示 " + this.model.filter.VisibleDataCount().ToString()
+            + " / " + this.model.filter.TotalDataCount().ToString() + " 条记录";
+        App app = this.App;
+        if (app != null) {
+            this.grid.Focus(app);
+            app.RequestRedraw();
+        }
+    }
+
+    public void ClearColFilter(int col) {
+        Sheet sheet = this.model.Sheet();
+        this.model.filter.ClearColFilter(this.doc.wb, sheet, col);
+        this.filterPanel.visible = false;
+        this.model.InvalidateExtent();
+        this.statusText = "已清除列 " + A1.ColumnName(col) + " 筛选（显示 "
+            + this.model.filter.VisibleDataCount().ToString() + " / "
+            + this.model.filter.TotalDataCount().ToString() + " 条）";
+        App app = this.App;
+        if (app != null) {
+            this.grid.Focus(app);
+            app.RequestRedraw();
+        }
+    }
+
+    // ---- Wave 3：条件格式 / 数据验证 / 内置图表弹窗回调 ----
+
+    public void ShowCondFormatDialog() {
+        this.HidePanels();
+        this.condFormatPanel.OpenFor(this.model.Selection());
+        App app = this.App;
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+    public void ApplyCondFormatRule(CondFormatRule rule) {
+        string permErr = "";
+        RangeRef cr = rule != null ? rule.range : this.model.Selection();
+        if (!this.RequireCollabRange(this.model.Sheet(), cr, out permErr)) {
+            this.condFormatPanel.visible = false;
+            return;
+        }
+        if (this.doc.AddCondFormatRule(this.model.sheetId, rule)) {
+            this.condFormatPanel.visible = false;
+            this.statusText = "已添加条件格式规则（" + A1.RangeName(rule.range) + "）";
+            this.FocusGrid();
+        } else {
+            this.statusText = "添加条件格式失败";
+        }
+    }
+
+    public void ShowValidationDialog() {
+        this.HidePanels();
+        this.validationPanel.OpenFor(this.model.Sheet(), this.model.activeRow,
+            this.model.activeCol, this.model.Selection());
+        App app = this.App;
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+    public void ApplyValidationRule(DataValidationRule rule) {
+        string permErr = "";
+        RangeRef vr = rule != null ? rule.range : this.model.Selection();
+        if (!this.RequireCollabRange(this.model.Sheet(), vr, out permErr)) {
+            this.validationPanel.visible = false;
+            return;
+        }
+        if (this.doc.SetDataValidation(this.model.sheetId, rule)) {
+            this.validationPanel.visible = false;
+            this.statusText = "已设置数据验证（" + A1.RangeName(rule.range) + "）";
+            this.FocusGrid();
+        } else {
+            this.statusText = "设置数据验证失败";
+        }
+    }
+
+    public void ShowPageSetupDialog() {
+        this.HidePanels();
+        App app = this.App;
+        if (app != null) {
+            this.pageSetupPanel.areaInput.UseApp(app);
+            this.pageSetupPanel.titleRowsInput.UseApp(app);
+            this.pageSetupPanel.titleColsInput.UseApp(app);
+        }
+        this.pageSetupPanel.OpenFor(this.doc.wb, this.model.Sheet());
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+    static void UpsertSheetBuiltinName(List<DefinedName> list, string builtinName, int sheetId, string refersTo) {
+        string low = builtinName.ToLower();
+        for (int i = list.Count - 1; i >= 0; i = i - 1) {
+            DefinedName dn = list[i];
+            if (dn != null && dn.name != null && dn.name.ToLower() == low && dn.scopeSheetId == sheetId) {
+                list.RemoveAt(i);
+            }
+        }
+        if (refersTo != null && refersTo != "") {
+            list.Add(new DefinedName(builtinName, refersTo, sheetId));
+        }
+    }
+
+    public void ApplySheetPageSetup(int orientation, int paperSize, int marginPreset,
+        bool fitToWidth, bool repeatHeaderRows, bool printGridlines,
+        string areaText, string titleRowsText, string titleColsText) {
+        string permErr = "";
+        if (!this.RequireCollabStructural(out permErr)) {
+            this.pageSetupPanel.visible = false;
+            return;
+        }
+        Sheet s = this.model.Sheet();
+        if (s != null) {
+            string paRef = "";
+            string paErr = "";
+            if (!Workbook.TryBuildPrintAreaRef(s.name, areaText, out paRef, out paErr)) {
+                this.pageSetupPanel.errorText = paErr;
+                App appE = this.App;
+                if (appE != null) { appE.RequestRedraw(); }
+                return;
+            }
+            string ptRef = "";
+            string ptErr = "";
+            if (!Workbook.TryBuildPrintTitlesRef(s.name, titleRowsText, titleColsText, out ptRef, out ptErr)) {
+                this.pageSetupPanel.errorText = ptErr;
+                App appE2 = this.App;
+                if (appE2 != null) { appE2.RequestRedraw(); }
+                return;
+            }
+
+            int orient = orientation == 1 ? 1 : 2;
+            int paper = paperSize == 1 ? 1 : 9;
+            double mTop = 0.75; double mBot = 0.75; double mLeft = 0.70; double mRight = 0.70;
+            if (marginPreset == 1) {
+                mTop = 0.35; mBot = 0.35; mLeft = 0.35; mRight = 0.35;
+            } else if (marginPreset == 2) {
+                mTop = 1.0; mBot = 1.0; mLeft = 1.0; mRight = 1.0;
+            }
+            int fit = fitToWidth ? 1 : 0;
+
+            DefinedName curPa = this.doc.wb.FindScopedPrintDefinedName("_xlnm.Print_Area", s);
+            DefinedName curPt = this.doc.wb.FindScopedPrintDefinedName("_xlnm.Print_Titles", s);
+            string curPaStr = (curPa != null && curPa.refersTo != null) ? curPa.refersTo : "";
+            string curPtStr = (curPt != null && curPt.refersTo != null) ? curPt.refersTo : "";
+            bool namesChanged = (paRef != curPaStr) || (ptRef != curPtStr);
+
+            SetSheetPageSetupCommand psCmd = new SetSheetPageSetupCommand(s.id,
+                orient, paper, mTop, mBot, mLeft, mRight, fit, repeatHeaderRows, printGridlines, "页面设置");
+            if (namesChanged) {
+                List<DefinedName> nextNames = this.doc.wb.CloneDefinedNames();
+                EditorShell.UpsertSheetBuiltinName(nextNames, "_xlnm.Print_Area", s.id, paRef);
+                EditorShell.UpsertSheetBuiltinName(nextNames, "_xlnm.Print_Titles", s.id, ptRef);
+                CompositeCommand grp = new CompositeCommand("页面设置");
+                grp.Add(psCmd);
+                grp.Add(new ReplaceDefinedNamesCommand(s.id, "更新打印区域与标题", nextNames));
+                if (!this.doc.history.Execute(this.doc.wb, grp)) {
+                    this.pageSetupPanel.errorText = grp.message;
+                    App appE3 = this.App;
+                    if (appE3 != null) { appE3.RequestRedraw(); }
+                    return;
+                }
+            } else {
+                this.doc.history.Execute(this.doc.wb, psCmd);
+            }
+            this.doc.SyncAfterHistory();
+            this.statusText = "已更新页面设置（"
+                + (s.pageOrientation == 1 ? "纵向" : "横向") + " · "
+                + (s.pagePaperSize == 1 ? "Letter" : "A4")
+                + (s.fitToWidth == 1 ? " · 一页宽" : "")
+                + (s.printGridlines ? " · 打印网格线" : "")
+                + (paRef != "" ? " · 打印区域" : "")
+                + "）";
+        }
+        this.pageSetupPanel.errorText = "";
+        this.pageSetupPanel.visible = false;
+        this.FocusGrid();
+    }
+
+    public void ShowCommentDialog() {
+        this.HidePanels();
+        App app = this.App;
+        if (app != null) {
+            this.commentPanel.authorInput.UseApp(app);
+            this.commentPanel.textInput.UseApp(app);
+        }
+        this.commentPanel.OpenFor(this.model.Sheet(), this.model.activeRow, this.model.activeCol);
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+    public void ApplyCellComment(string author, string text) {
+        int r0 = this.model.activeRow;
+        int c0 = this.model.activeCol;
+        string permErr = "";
+        if (!this.RequireCollabRange(this.model.Sheet(), RangeRef.Cell(r0, c0), out permErr)) {
+            this.commentPanel.visible = false;
+            return;
+        }
+        if (this.doc.SetCellComment(this.model.sheetId, r0, c0, author, text)) {
+            this.commentPanel.visible = false;
+            if (this.collab != null && this.collab.enabled) {
+                JsonValue cpl = JsonValue.NewObject();
+                cpl.PutStr("author", author == null ? "" : author);
+                cpl.PutStr("text", text == null ? "" : text);
+                this.collab.RecordLocalOp("xlsx.set_comment", this.model.sheetId.ToString(), A1.CellName(r0, c0), "", cpl.ToJson());
+            }
+            string trimTxt = text == null ? "" : text.Trim();
+            this.statusText = trimTxt == ""
+                ? ("已删除 " + A1.CellName(r0, c0) + " 批注")
+                : ("已保存 " + A1.CellName(r0, c0) + " 批注");
+            this.FocusGrid();
+        } else {
+            this.statusText = "保存批注失败";
+        }
+    }
+
+    public void ShowHyperlinkDialog() {
+        this.HidePanels();
+        App app = this.App;
+        if (app != null) {
+            this.hyperlinkPanel.addrInput.UseApp(app);
+            this.hyperlinkPanel.dispInput.UseApp(app);
+            this.hyperlinkPanel.tipInput.UseApp(app);
+        }
+        this.hyperlinkPanel.OpenFor(this.doc.wb, this.model.Sheet(),
+            this.model.activeRow, this.model.activeCol);
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+    public void ApplyCellHyperlink(string target, string location, string tooltip, string display) {
+        int r0 = this.model.activeRow;
+        int c0 = this.model.activeCol;
+        string permErr = "";
+        if (!this.RequireCollabRange(this.model.Sheet(), RangeRef.Cell(r0, c0), out permErr)) {
+            this.hyperlinkPanel.visible = false;
+            return;
+        }
+        if (this.doc.SetCellHyperlink(this.model.sheetId, r0, c0, target, location, tooltip, display)) {
+            this.hyperlinkPanel.visible = false;
+            bool hasDest = (target != null && target.Trim() != "")
+                || (location != null && location.Trim() != "");
+            this.statusText = hasDest
+                ? ("已保存 " + A1.CellName(r0, c0) + " 超链接")
+                : ("已取消 " + A1.CellName(r0, c0) + " 超链接");
+            this.SyncFormulaBar();
+            this.FocusGrid();
+        } else {
+            this.statusText = "设置超链接失败：" + this.doc.lastError;
+        }
+    }
+
+    public void ShowNameManagerDialog() {
+        this.HidePanels();
+        App app = this.App;
+        if (app != null) {
+            this.nameManagerPanel.nameInput.UseApp(app);
+            this.nameManagerPanel.refersInput.UseApp(app);
+        }
+        this.nameManagerPanel.OpenFor(this.doc.wb, this.model.Sheet(), this.model.Selection());
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+    public void ApplyDefinedNames(List<DefinedName> nextNames) {
+        string permErr = "";
+        if (!this.RequireCollabStructural(out permErr)) {
+            this.nameManagerPanel.visible = false;
+            return;
+        }
+        if (this.doc.ApplyDefinedNames(nextNames, "更新定义名称")) {
+            this.nameManagerPanel.visible = false;
+            this.SyncFormulaBar();
+            this.statusText = "已更新定义名称并重算公式（共 " + this.doc.wb.definedNames.Count.ToString() + " 项）";
+            this.FocusGrid();
+        } else {
+            this.statusText = "更新定义名称失败：" + this.doc.lastError;
+        }
+    }
+
+    public void JumpToDefinedName(DefinedName dn) {
+        if (dn == null || this.doc == null || this.doc.wb == null) { return; }
+        int dnSid;
+        RangeRef dnRr;
+        if (!FormulaEngine.TryResolveDefinedRange(this.doc.wb, this.model.sheetId, dn, out dnSid, out dnRr)) {
+            this.nameManagerPanel.errorText = "无法解析引用位置：" + (dn.refersTo != null ? dn.refersTo : "");
+            App appErr = this.App;
+            if (appErr != null) { appErr.RequestRedraw(); }
+            return;
+        }
+        int dnIdx = this.doc.wb.IndexOfSheet(dnSid);
+        if (dnIdx >= 0 && dnSid != this.model.sheetId) {
+            this.ActivateSheet(dnIdx);
+        }
+        if (this.model.editing) { this.model.CancelEdit(); }
+        dnRr = dnRr.Normalized();
+        if (dnRr.minRow < 0) { dnRr.minRow = 0; }
+        if (dnRr.minCol < 0) { dnRr.minCol = 0; }
+        if (dnRr.maxRow >= Sheet.MaxRows) { dnRr.maxRow = Sheet.MaxRows - 1; }
+        if (dnRr.maxCol >= Sheet.MaxCols) { dnRr.maxCol = Sheet.MaxCols - 1; }
+        if (dnRr.minRow > dnRr.maxRow) { dnRr.minRow = dnRr.maxRow; }
+        if (dnRr.minCol > dnRr.maxCol) { dnRr.minCol = dnRr.maxCol; }
+        this.model.anchorRow = dnRr.minRow;
+        this.model.anchorCol = dnRr.minCol;
+        this.model.activeRow = dnRr.maxRow;
+        this.model.activeCol = dnRr.maxCol;
+        this.model.EnsureVisibleIn(dnRr.minRow, dnRr.minCol, this.grid.ViewW(), this.grid.ViewH());
+        this.SyncFormulaBar();
+        this.statusText = "已定位到名称 " + dn.name + " (" + A1.RangeName(dnRr) + ")";
+        App app = this.App;
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+    public void ShowChartDialog() {
+        this.HidePanels();
+        this.editingChartIdx = 0 - 1;
+        this.chartPanel.title = "插入图表";
+        this.chartPanel.confirmLabel = "插入";
+        this.chartPanel.OpenFor(this.model.Sheet(), this.model.Selection());
+        App app = this.App;
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+    public void ShowEditChartDialog(int chartIdx) {
+        Sheet sh = this.model.Sheet();
+        if (sh == null || sh.charts == null || chartIdx < 0 || chartIdx >= sh.charts.Count) {
+            this.statusText = "请先点击选中一个图表";
+            App app0 = this.App;
+            if (app0 != null) { app0.RequestRedraw(); }
+            return;
+        }
+        SheetChart ch = sh.charts[chartIdx];
+        if (ch == null) { return; }
+        this.HidePanels();
+        this.editingChartIdx = chartIdx;
+        this.grid.selectedChartIdx = chartIdx;
+        this.chartPanel.title = "编辑图表";
+        this.chartPanel.confirmLabel = "保存";
+        App appPre = this.App;
+        if (appPre != null) { this.chartPanel.titleInput.UseApp(appPre); }
+        this.chartPanel.OpenFor(sh, ch.dataRange);
+        this.chartPanel.titleInput.SetText(ch.title == null ? "" : ch.title);
+        this.chartPanel.titleInput.SelectAll();
+        this.chartPanel.chartKind = ch.chartKind;
+        if (ch.dataRange.maxRow >= ch.dataRange.minRow && ch.dataRange.maxCol >= ch.dataRange.minCol) {
+            this.chartPanel.rangeInput.SetText(A1.RangeName(ch.dataRange));
+        }
+        App app = this.App;
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+    public void InsertChartFromDialog(SheetChart ch) {
+        string permErr = "";
+        RangeRef chRng = ch != null ? ch.dataRange : this.model.Selection();
+        if (!this.RequireCollabRange(this.model.Sheet(), chRng, out permErr)) {
+            this.chartPanel.visible = false;
+            this.editingChartIdx = 0 - 1;
+            return;
+        }
+        if (this.editingChartIdx >= 0) {
+            Sheet sh = this.model.Sheet();
+            if (sh != null && sh.charts != null && this.editingChartIdx < sh.charts.Count) {
+                if (this.doc.history.Execute(this.doc.wb, new EditChartCommand(sh.id,
+                    this.editingChartIdx, ch.title, ch.chartKind, ch.dataRange))) {
+                    this.grid.selectedChartIdx = this.editingChartIdx;
+                    this.editingChartIdx = 0 - 1;
+                    this.chartPanel.visible = false;
+                    this.statusText = "已更新图表：" + ch.title;
+                    this.FocusGrid();
+                    return;
+                }
+            }
+            this.editingChartIdx = 0 - 1;
+            this.chartPanel.visible = false;
+            this.statusText = "编辑图表失败";
+            return;
+        }
+        if (this.doc.AddChart(this.model.sheetId, ch)) {
+            Sheet sh = this.model.Sheet();
+            if (sh != null && sh.charts != null) {
+                this.grid.selectedChartIdx = sh.charts.Count - 1;
+            }
+            this.chartPanel.visible = false;
+            this.statusText = "已插入图表：" + ch.title;
+            this.FocusGrid();
+        } else {
+            this.statusText = "插入图表失败";
+        }
+    }
+
+    public void ShowPivotTableDialog(bool editCurrent) {
+        this.HidePanels();
+        App appPre = this.App;
+        if (appPre != null) {
+            this.pivotPanel.srcInput.UseApp(appPre);
+            this.pivotPanel.destInput.UseApp(appPre);
+            this.pivotPanel.filterInput.UseApp(appPre);
+        }
+        Sheet sh = this.model.Sheet();
+        int editIdx = 0 - 1;
+        if (editCurrent && sh != null && sh.pivotTables != null) {
+            editIdx = sh.FindPivotIndexAt(this.model.activeRow, this.model.activeCol);
+            if (editIdx < 0 && sh.pivotTables.Count == 1) { editIdx = 0; }
+        }
+        this.pivotPanel.OpenFor(this.doc.wb, sh, this.model.Selection(), editIdx);
+        this.pivotPanel.visible = true;
+        App app = this.App;
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+    public bool ApplyPivotTableFromDialog(int targetSheetId, int editIdx, PivotTableDef pt,
+        bool createNewSheet, out string err) {
+        err = "";
+        if (!this.RequireCollabStructural(out err)) { return false; }
+        int outSid = targetSheetId;
+        RangeRef outLoc = RangeRef.Cell(0, 0);
+        if (!this.doc.ApplyPivotTable(targetSheetId, editIdx, pt, createNewSheet, "",
+            out outSid, out outLoc, out err)) {
+            return false;
+        }
+        if (outSid > 0 && outSid != this.model.sheetId) {
+            this.model.ResetView(outSid);
+        }
+        this.model.SelectCellOrMerge(outLoc.minRow, outLoc.minCol, false);
+        this.model.InvalidateExtent();
+        this.doc.SyncAfterHistory();
+        this.SyncFormulaBar();
+        this.statusText = (editIdx >= 0 ? "已更新数据透视表：" : "已创建数据透视表：") + pt.name;
+        this.FocusGrid();
+        return true;
+    }
+
+    public void DeletePivotTableFromDialog(int targetSheetId, int editIdx) {
+        string permErr = "";
+        if (!this.RequireCollabStructural(out permErr)) {
+            this.pivotPanel.visible = false;
+            return;
+        }
+        if (this.doc.DeletePivotTable(targetSheetId, editIdx)) {
+            this.pivotPanel.visible = false;
+            this.model.InvalidateExtent();
+            this.doc.SyncAfterHistory();
+            this.SyncFormulaBar();
+            this.statusText = "已删除数据透视表";
+            this.FocusGrid();
+        } else {
+            this.pivotPanel.errorText = "删除数据透视表失败";
+        }
+    }
+
+    public void ShowProtectSheetDialog() {
+        this.HidePanels();
+        App appPre = this.App;
+        if (appPre != null) { this.protectPanel.pwdInput.UseApp(appPre); }
+        this.protectPanel.OpenFor(this.model.Sheet());
+        this.protectPanel.visible = true;
+        App app = this.App;
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+    public bool ApplySheetProtectionFromDialog(bool isUnprotect, string pwd,
+        bool selLocked, bool selUnlocked, bool fmtCells, bool insRows,
+        bool delRows, bool allowSort, bool allowFilter, out string err) {
+        err = "";
+        if (!this.RequireCollabStructural(out err)) { return false; }
+        Sheet sh = this.model.Sheet();
+        if (sh == null) { err = "无活动工作表"; return false; }
+        SheetProtection next = sh.protection != null ? sh.protection.Clone() : new SheetProtection();
+        if (isUnprotect) {
+            if (!next.VerifyPassword(pwd)) {
+                err = "密码错误，无法撤销工作表保护";
+                return false;
+            }
+            next.enabled = false;
+            next.passwordHash = "";
+        } else {
+            next.enabled = true;
+            next.SetPassword(pwd);
+            next.selectLockedCells = selLocked;
+            next.selectUnlockedCells = selUnlocked;
+            next.formatCells = fmtCells;
+            next.insertRows = insRows;
+            next.insertColumns = insRows;
+            next.deleteRows = delRows;
+            next.deleteColumns = delRows;
+            next.sort = allowSort;
+            next.autoFilter = allowFilter;
+        }
+        SetSheetProtectionCommand cmd = new SetSheetProtectionCommand(sh.id, next,
+            isUnprotect ? "撤销工作表保护" : "保护工作表");
+        if (!this.doc.history.Execute(this.doc.wb, cmd)) {
+            err = "更新工作表保护失败";
+            return false;
+        }
+        this.SyncFormulaBar();
+        this.statusText = isUnprotect ? "已撤销工作表保护" : "已开启工作表保护";
+        this.FocusGrid();
+        return true;
+    }
+
+    public void ShowRemoveDuplicatesDialog() {
+        this.HidePanels();
+        this.removeDupPanel.OpenFor(this.model.Sheet(), this.model.Selection());
+        this.removeDupPanel.visible = true;
+        App app = this.App;
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+    public bool ApplyRemoveDuplicatesFromDialog(RangeRef range, bool hasHeader,
+        List<int> keyRelCols, out string err) {
+        err = "";
+        Sheet sh = this.model.Sheet();
+        if (sh == null) { err = "无活动工作表"; return false; }
+        if (!this.RequireCollabRange(sh, range, out err)) { return false; }
+        if (sh.IsRangeHasLockedCell(this.doc.wb, range)) {
+            err = "工作表受保护，无法修改锁定单元格";
+            return false;
+        }
+        string st = "";
+        int dupCount = XlsxDataTools.RemoveDuplicates(this.doc.wb, this.doc.history, sh.id, range,
+            hasHeader, keyRelCols, out st);
+        if (dupCount < 0) {
+            err = st != "" ? st : "删除重复项失败";
+            return false;
+        }
+        if (dupCount > 0) {
+            this.doc.engine.RebuildGraph();
+            this.doc.engine.RecalculateAll();
+        }
+        this.model.InvalidateExtent();
+        this.SyncFormulaBar();
+        this.statusText = st;
+        this.FocusGrid();
+        return true;
+    }
+
+    public void ShowTextToColumnsDialog() {
+        this.HidePanels();
+        App appPre = this.App;
+        if (appPre != null) { this.textToColsPanel.argInput.UseApp(appPre); }
+        this.textToColsPanel.OpenFor(this.model.Selection());
+        this.textToColsPanel.visible = true;
+        App app = this.App;
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+    public bool ApplyTextToColumnsFromDialog(RangeRef range, string sep,
+        bool treatConsecutive, int fixedWidth, out string err) {
+        err = "";
+        Sheet sh = this.model.Sheet();
+        if (sh == null) { err = "无活动工作表"; return false; }
+        if (!this.RequireCollabRange(sh, range, out err)) { return false; }
+        if (sh.IsRangeHasLockedCell(this.doc.wb, range)) {
+            err = "工作表受保护，无法修改锁定单元格";
+            return false;
+        }
+        string st = "";
+        int splitCnt = XlsxDataTools.TextToColumns(this.doc.wb, this.doc.history, sh.id, range,
+            sep, treatConsecutive, fixedWidth, out st);
+        if (splitCnt < 0) {
+            err = st != "" ? st : "分列失败";
+            return false;
+        }
+        if (splitCnt > 0) {
+            this.doc.engine.RebuildGraph();
+            this.doc.engine.RecalculateAll();
+        }
+        this.model.InvalidateExtent();
+        this.SyncFormulaBar();
+        this.statusText = st;
+        this.FocusGrid();
+        return true;
+    }
+
+    public void ShowGoalSeekDialog() {
+        this.HidePanels();
+        App appPre = this.App;
+        if (appPre != null) {
+            this.goalSeekPanel.targetInput.UseApp(appPre);
+            this.goalSeekPanel.valInput.UseApp(appPre);
+            this.goalSeekPanel.varInput.UseApp(appPre);
+        }
+        this.goalSeekPanel.OpenFor(this.model.activeRow, this.model.activeCol);
+        this.goalSeekPanel.visible = true;
+        App app = this.App;
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+    public bool ApplyGoalSeekFromDialog(string targetText, double targetValue,
+        string varText, out string err) {
+        err = "";
+        Sheet tSh = null;
+        RangeRef tRng = RangeRef.Cell(0, 0);
+        if (!PivotTablePanel.TryParseSheetAndRange(this.doc.wb, this.model.sheetId, targetText, out tSh, out tRng)) {
+            err = "目标单元格地址无效";
+            return false;
+        }
+        Sheet vSh = null;
+        RangeRef vRng = RangeRef.Cell(0, 0);
+        if (!PivotTablePanel.TryParseSheetAndRange(this.doc.wb, this.model.sheetId, varText, out vSh, out vRng)) {
+            err = "可变单元格地址无效";
+            return false;
+        }
+        if (vSh.IsCellLocked(this.doc.wb, vRng.minRow, vRng.minCol)) {
+            err = "工作表受保护，可变单元格已锁定";
+            return false;
+        }
+        if (!this.RequireCollabRange(vSh, RangeRef.Cell(vRng.minRow, vRng.minCol), out err)) {
+            return false;
+        }
+        GoalSeekResult res = XlsxDataTools.GoalSeek(this.doc.wb, this.doc.engine, this.doc.history,
+            tSh.id, tRng.minRow, tRng.minCol, targetValue,
+            vSh.id, vRng.minRow, vRng.minCol);
+        if (!res.converged && res.iterations == 0) {
+            err = res.message != "" ? res.message : "单变量求解失败";
+            return false;
+        }
+        this.model.InvalidateExtent();
+        this.SyncFormulaBar();
+        this.statusText = res.message;
+        this.FocusGrid();
+        return true;
+    }
+
+    public void ShowSparklineDialog() {
+        this.HidePanels();
+        App appPre = this.App;
+        if (appPre != null) {
+            this.sparklinePanel.dataInput.UseApp(appPre);
+            this.sparklinePanel.locInput.UseApp(appPre);
+        }
+        this.sparklinePanel.OpenFor(this.model.Sheet(), this.model.Selection());
+        this.sparklinePanel.visible = true;
+        App app = this.App;
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+    public bool ApplySparklineFromDialog(string dataText, string locText, int kind,
+        bool showHigh, bool showLow, bool showMarkers, bool showNeg, bool showAxis,
+        out string err) {
+        err = "";
+        Sheet sh = this.model.Sheet();
+        if (sh == null) { err = "无活动工作表"; return false; }
+        Sheet dataSh = null;
+        RangeRef dataRng = RangeRef.Cell(0, 0);
+        if (!PivotTablePanel.TryParseSheetAndRange(this.doc.wb, sh.id, dataText, out dataSh, out dataRng)) {
+            err = "数据范围格式无效，请使用如 B2:E2 或 B2:E5";
+            return false;
+        }
+        Sheet locSh = null;
+        RangeRef locRng = RangeRef.Cell(0, 0);
+        if (!PivotTablePanel.TryParseSheetAndRange(this.doc.wb, sh.id, locText, out locSh, out locRng)) {
+            err = "放置位置格式无效，请使用如 F2 或 F2:F5";
+            return false;
+        }
+        if (!this.RequireCollabRange(locSh, locRng, out err)) { return false; }
+        int nLocR = locRng.RowCount();
+        int nLocC = locRng.ColCount();
+        int nDatR = dataRng.RowCount();
+        int nDatC = dataRng.ColCount();
+        SparklineGroup grp = new SparklineGroup();
+        grp.kind = kind;
+        grp.showHigh = showHigh;
+        grp.showLow = showLow;
+        grp.showMarkers = showMarkers;
+        grp.showNegative = showNeg;
+        grp.showAxis = showAxis;
+        if (nLocR == 1 && nLocC == 1) {
+            SparklineItem it = new SparklineItem(dataRng, locRng.minRow, locRng.minCol);
+            it.dataSheetId = dataSh.id == locSh.id ? 0 : dataSh.id;
+            grp.items.Add(it);
+        } else if (nLocC == 1 && nLocR == nDatR) {
+            for (int i = 0; i < nLocR; i = i + 1) {
+                RangeRef rowRng = RangeRef.Rect(dataRng.minRow + i, dataRng.minCol,
+                    dataRng.minRow + i, dataRng.maxCol);
+                SparklineItem it = new SparklineItem(rowRng, locRng.minRow + i, locRng.minCol);
+                it.dataSheetId = dataSh.id == locSh.id ? 0 : dataSh.id;
+                grp.items.Add(it);
+            }
+        } else if (nLocR == 1 && nLocC == nDatC) {
+            for (int j = 0; j < nLocC; j = j + 1) {
+                RangeRef colRng = RangeRef.Rect(dataRng.minRow, dataRng.minCol + j,
+                    dataRng.maxRow, dataRng.minCol + j);
+                SparklineItem it = new SparklineItem(colRng, locRng.minRow, locRng.minCol + j);
+                it.dataSheetId = dataSh.id == locSh.id ? 0 : dataSh.id;
+                grp.items.Add(it);
+            }
+        } else {
+            err = "放置位置行数或列数需与数据范围匹配（或为单个单元格）";
+            return false;
+        }
+        List<SparklineGroup> next = new List<SparklineGroup>();
+        if (locSh.sparklines != null) {
+            for (int gi = 0; gi < locSh.sparklines.Count; gi = gi + 1) {
+                SparklineGroup og = locSh.sparklines[gi];
+                if (og == null) { continue; }
+                SparklineGroup ng = og.Clone();
+                ng.items.Clear();
+                for (int ii = 0; ii < og.items.Count; ii = ii + 1) {
+                    SparklineItem oit = og.items[ii];
+                    if (oit == null) { continue; }
+                    if (!locRng.Contains(oit.row, oit.col)) {
+                        ng.items.Add(oit.Clone());
+                    }
+                }
+                if (ng.items.Count > 0) { next.Add(ng); }
+            }
+        }
+        next.Add(grp);
+        ReplaceSparklinesCommand cmd = new ReplaceSparklinesCommand(locSh.id, next, "插入迷你图");
+        if (!this.doc.history.Execute(this.doc.wb, cmd)) {
+            err = "插入迷你图失败";
+            return false;
+        }
+        this.model.InvalidateExtent();
+        this.SyncFormulaBar();
+        this.statusText = "已插入 " + grp.items.Count.ToString() + " 个迷你图（可撤销）";
+        this.FocusGrid();
+        return true;
+    }
+}

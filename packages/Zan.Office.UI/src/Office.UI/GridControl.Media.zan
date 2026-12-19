@@ -1,0 +1,851 @@
+using System;
+using System.Diagnostics;
+using Zan.Office.Core;
+using Zan.Office.Core.Commands;
+using Zan.Office.Format;
+using Zan.Xlsx.Formula;
+using Zan.Gui;
+using Zan.Gui.Backend;
+
+namespace Office.UI;
+
+public partial class GridControl {
+    // ---- Wave 3 & 4E：嵌入式图片 / 嵌入式图表 / 数据验证下拉渲染 ----
+
+    public void EvictPictures() {
+        if (this.loadedPicKeys == null) { return; }
+        for (int i = 0; i < this.loadedPicKeys.Count; i = i + 1) {
+            Canvas.EvictImage(this.loadedPicKeys[i]);
+        }
+        this.loadedPicKeys.Clear();
+    }
+
+    static int HashPicBytes(byte[] data) {
+        if (data == null) { return 0; }
+        long h = 2166136261;
+        int step = data.Length > 256 ? (data.Length / 256) : 1;
+        for (int i = 0; i < data.Length; i = i + step) {
+            h = (h ^ (long)((int)data[i] & 255)) * 16777619;
+            h = h & 0x7FFFFFFF;
+        }
+        return (int)h;
+    }
+
+    string EnsurePicKey(int sheetId, int idx, byte[] data) {
+        if (data == null || data.Length < 4) { return ""; }
+        int h = GridControl.HashPicBytes(data);
+        string key = "mem:xlsx_pic_" + sheetId.ToString() + "_" + idx.ToString()
+            + "_" + data.Length.ToString() + "_" + h.ToString();
+        for (int i = 0; i < this.loadedPicKeys.Count; i = i + 1) {
+            if (this.loadedPicKeys[i] == key) { return key; }
+        }
+        if (this.loadedPicKeys.Count >= 128) {
+            this.EvictPictures();
+        }
+        int w = Canvas.ImageLoadMem(key, data, data.Length);
+        if (w <= 0) { return ""; }
+        this.loadedPicKeys.Add(key);
+        return key;
+    }
+
+    void PaintPictures(App app, Canvas c, Sheet sheet, int gx, int gy, int gw, int gh) {
+        if (sheet == null || sheet.pictures == null || sheet.pictures.Count == 0) { return; }
+        int fr = model.freezeRows;
+        int fc = model.freezeCols;
+        for (int i = 0; i < sheet.pictures.Count; i = i + 1) {
+            SheetPicture pic = sheet.pictures[i];
+            if (pic == null || pic.data == null || pic.data.Length < 4) { continue; }
+            int endRow = pic.toRow >= pic.anchorRow ? pic.toRow : (pic.anchorRow + 64);
+            int endCol = pic.toCol >= pic.anchorCol ? pic.toCol : (pic.anchorCol + 32);
+            bool rowHit = (pic.anchorRow < fr) || (endRow >= model.firstRow && pic.anchorRow <= this.visMaxRow);
+            bool colHit = (pic.anchorCol < fc) || (endCol >= model.firstCol && pic.anchorCol <= this.visMaxCol);
+            if (!rowHit || !colHit) { continue; }
+            int px0 = gx + this.ColLeftX(sheet, pic.anchorCol) + model.ScalePx((int)(pic.colOffEmu / 9525.0));
+            int py0 = gy + this.RowTopY(sheet, pic.anchorRow) + model.ScalePx((int)(pic.rowOffEmu / 9525.0));
+            int pw = model.ScalePx((int)pic.wPx);
+            int ph = model.ScalePx((int)pic.hPx);
+            if (pic.toCol >= pic.anchorCol && pic.toRow >= pic.anchorRow) {
+                int px1 = gx + this.ColLeftX(sheet, pic.toCol) + model.ScalePx((int)(pic.toColOffEmu / 9525.0));
+                int py1 = gy + this.RowTopY(sheet, pic.toRow) + model.ScalePx((int)(pic.toRowOffEmu / 9525.0));
+                if (px1 - px0 > 4) { pw = px1 - px0; }
+                if (py1 - py0 > 4) { ph = py1 - py0; }
+            }
+            if (pw <= 4) { pw = this.DpiPx(120); }
+            if (ph <= 4) { ph = this.DpiPx(90); }
+            if (px0 + pw <= gx || py0 + ph <= gy || px0 >= gx + gw || py0 >= gy + gh) { continue; }
+            string mkey = this.EnsurePicKey(sheet.id, i, pic.data);
+            if (mkey != "" && Canvas.ImageWidth(mkey) > 0) {
+                c.BlitImage(mkey, px0, py0, pw, ph, 0, 0, 0, 0);
+            } else {
+                c.FillRect(px0, py0, pw, ph, 0xFFE5E7EB);
+                c.DrawRect(px0, py0, pw, ph, 0xFFCBD5E1, 1);
+            }
+        }
+    }
+
+    void ChartRectPx(SheetChart ch, int gx, int gy, out int cx, out int cy, out int cw, out int chh) {
+        cx = gx + model.ScalePx((int)ch.xPx) - model.HScrollPosPx();
+        cy = gy + model.ScalePx((int)ch.yPx) - model.VScrollPosPx();
+        cw = model.ScalePx((int)ch.wPx);
+        chh = model.ScalePx((int)ch.hPx);
+        int minW = this.DpiPx(160);
+        int minH = this.DpiPx(110);
+        if (cw < minW) { cw = minW; }
+        if (chh < minH) { chh = minH; }
+    }
+
+    void PaintCharts(App app, Canvas c, Sheet sheet, int gx, int gy, int gw, int gh) {
+        if (sheet == null || sheet.charts == null || sheet.charts.Count == 0) { return; }
+        Theme t = app.theme;
+        bool dark = UiTheme.IsDark(this.colWhite);
+        int cardBg = dark ? 0xFF23252C : 0xFFFFFFFF;
+        int cardBorder = dark ? 0xFF3E424D : 0xFFD0D5DD;
+        int titleCol = dark ? 0xFFF1F5F9 : 0xFF1E293B;
+        int mutedCol = dark ? 0xFF94A3B8 : 0xFF64748B;
+        int gridLineCol = dark ? 0xFF333742 : 0xFFE2E8F0;
+        int[] palette = new int[6];
+        palette[0] = (t != null && t.chart1 != 0) ? t.chart1 : 0xFF2563EB;
+        palette[1] = (t != null && t.chart2 != 0) ? t.chart2 : 0xFF10B981;
+        palette[2] = (t != null && t.chart3 != 0) ? t.chart3 : 0xFFF59E0B;
+        palette[3] = (t != null && t.chart4 != 0) ? t.chart4 : 0xFFEF4444;
+        palette[4] = (t != null && t.chart5 != 0) ? t.chart5 : 0xFF8B5CF6;
+        palette[5] = (t != null && t.chart6 != 0) ? t.chart6 : 0xFF06B6D4;
+
+        int rad = this.DpiPx(8);
+        int tf = this.DpiPx(13); if (tf < 10) { tf = 10; }
+        int sm = this.DpiPx(10); if (sm < 8) { sm = 8; }
+        int pad = this.DpiPx(12);
+
+        for (int i = 0; i < sheet.charts.Count; i = i + 1) {
+            SheetChart ch = sheet.charts[i];
+            int cx; int cy; int cw; int chh;
+            this.ChartRectPx(ch, gx, gy, out cx, out cy, out cw, out chh);
+            if (cx + cw <= gx || cy + chh <= gy || cx >= gx + gw || cy >= gy + gh) { continue; }
+            bool sel = i == this.selectedChartIdx;
+
+            c.ShadowRoundRect(cx + 1, cy + this.DpiPx(3), cw, chh, rad, this.DpiPx(10), 0x22000000);
+            c.SurfaceRoundRect(cx, cy, cw, chh, rad, cardBg, sel ? colSelBorder : cardBorder, sel ? 2 : 1);
+
+            SheetChartData cd = OfficePlot.SheetData(sheet, ch);
+            bool shared = !dark && OfficePlot.PaintSheet(c, ch, cd, cx + 2, cy + 2, cw - 4, chh - 4, this.DpiPx(12) / 10.0);
+            if (!shared) {
+                string title = (ch.title != null && ch.title != "") ? ch.title : "图表";
+                c.DrawTextBold(cx + pad, cy + this.DpiPx(10), UiText.Ellipsize(title, cw - 2 * pad, tf), titleCol, tf);
+            }
+            int px = cx + this.DpiPx(36);
+            int py = cy + this.DpiPx(34);
+            int pw = cw - this.DpiPx(50);
+            int ph = chh - this.DpiPx(60);
+            if (!shared && cd.series.Count > 0 && cd.labels.Count > 0 && pw > 24 && ph > 24) {
+                List<string> labels = cd.labels;
+                List<double> values = cd.series[0].values;
+                double maxV = cd.maxV;
+                c.PushClip(cx + 2, cy + 2, cw - 4, chh - 4);
+                if (ch.chartKind == SheetChartKind.Pie) {
+                    double total = 0.0;
+                    for (int k = 0; k < values.Count; k = k + 1) {
+                        if (values[k] > 0.0) { total = total + values[k]; }
+                    }
+                    if (total > 0.0) {
+                        int minSide = pw < ph ? pw : ph;
+                        int radius = (int)(minSide * 0.44);
+                        int pcx = cx + pad + radius + this.DpiPx(8);
+                        int pcy = py + ph / 2;
+                        double acc = 0.0;
+                        for (int k = 0; k < values.Count; k = k + 1) {
+                            if (values[k] <= 0.0) { continue; }
+                            double a0 = (acc / total) * 360.0;
+                            acc = acc + values[k];
+                            double a1 = (acc / total) * 360.0;
+                            OfficePie.Slice(c, pcx, pcy, radius, a0, a1, palette[k % 6]);
+                        }
+                        int lx = pcx + radius + this.DpiPx(14);
+                        int ly = py + this.DpiPx(4);
+                        int rowH = this.DpiPx(16);
+                        int boxSz = this.DpiPx(8);
+                        for (int k = 0; k < values.Count && ly + rowH <= cy + chh - pad; k = k + 1) {
+                            c.FillRoundRect(lx, ly + (rowH - boxSz) / 2, boxSz, boxSz, 2, palette[k % 6]);
+                            c.DrawText(lx + boxSz + this.DpiPx(5), ly + 1, labels[k], mutedCol, sm);
+                            ly = ly + rowH;
+                        }
+                    }
+                } else if (ch.chartKind == SheetChartKind.Radar) {
+                    int n = labels.Count;
+                    if (n >= 3) {
+                        int minSide = pw < ph ? pw : ph;
+                        int radR = (int)(minSide * 0.40);
+                        int rcx = px + pw / 2;
+                        int rcy = py + ph / 2 + this.DpiPx(4);
+                        // 同心多边形参考网格（3 层）+ 辐射轴线
+                        for (int ring = 1; ring <= 3; ring = ring + 1) {
+                            int rr = (radR * ring) / 3;
+                            List<int> rxs = new List<int>();
+                            List<int> rys = new List<int>();
+                            for (int k = 0; k <= n; k = k + 1) {
+                                double ang = -1.57079632679 + (6.28318530718 * (k % n)) / (double)n;
+                                rxs.Add(rcx + (int)Math.Round((double)rr * Math.Cos(ang)));
+                                rys.Add(rcy + (int)Math.Round((double)rr * Math.Sin(ang)));
+                            }
+                            c.DrawPolyline(rxs, rys, gridLineCol, 1);
+                        }
+                        for (int k = 0; k < n; k = k + 1) {
+                            double ang = -1.57079632679 + (6.28318530718 * k) / (double)n;
+                            int ex = rcx + (int)Math.Round((double)radR * Math.Cos(ang));
+                            int ey = rcy + (int)Math.Round((double)radR * Math.Sin(ang));
+                            c.DrawLine(rcx, rcy, ex, ey, gridLineCol, 1);
+                            int lx = rcx + (int)Math.Round((double)(radR + this.DpiPx(10)) * Math.Cos(ang)) - this.DpiPx(10);
+                            int ly = rcy + (int)Math.Round((double)(radR + this.DpiPx(8)) * Math.Sin(ang)) - this.DpiPx(5);
+                            if (k % Math.Max(1, (n + 15) / 16) == 0) {
+                                c.DrawText(lx, ly, UiText.Ellipsize(labels[k], this.DpiPx(40), sm), mutedCol, sm);
+                            }
+                        }
+                        int dotR = this.DpiPx(3); if (dotR < 2) { dotR = 2; }
+                        for (int si = 0; si < cd.series.Count; si = si + 1) {
+                            List<double> sv = cd.series[si].values;
+                            List<int> pxs = new List<int>();
+                            List<int> pys = new List<int>();
+                            List<int> cxs = new List<int>();
+                            List<int> cys = new List<int>();
+                            for (int k = 0; k < n; k = k + 1) {
+                                double frac = sv[k] > 0.0 ? (sv[k] / maxV) : 0.0;
+                                if (frac > 1.0) { frac = 1.0; }
+                                double ang = -1.57079632679 + (6.28318530718 * k) / (double)n;
+                                int vx = rcx + (int)Math.Round((double)radR * frac * Math.Cos(ang));
+                                int vy = rcy + (int)Math.Round((double)radR * frac * Math.Sin(ang));
+                                pxs.Add(vx); pys.Add(vy);
+                                cxs.Add(vx); cys.Add(vy);
+                            }
+                            int sCol = palette[si % 6];
+                            int fillCol = (0x44 << 24) | (sCol & 0x00FFFFFF);
+                            GridControl.FillScanPolygon(c, pxs, pys, fillCol);
+                            cxs.Add(pxs[0]); cys.Add(pys[0]);
+                            c.DrawPolyline(cxs, cys, sCol, this.DpiPx(2) > 1 ? this.DpiPx(2) : 2);
+                            for (int k = 0; k < pxs.Count; k = k + 1) {
+                                c.FillCircle(pxs[k], pys[k], dotR, sCol);
+                            }
+                        }
+                    }
+                } else {
+                    double yMin = cd.minV < 0.0 ? cd.minV : 0.0;
+                    double yMax = cd.maxV > 0.0 ? cd.maxV : 0.0;
+                    double ySpan = yMax - yMin;
+                    if (ySpan <= 0.0) { yMin = 0.0; yMax = 1.0; ySpan = 1.0; }
+                    int zeroY = py + ph - (int)Math.Round(((0.0 - yMin) / ySpan) * ph);
+                    if (zeroY < py) { zeroY = py; }
+                    if (zeroY > py + ph) { zeroY = py + ph; }
+                    // 3 条参考水平刻度线 + 轴线（含负值零线）。
+                    for (int g = 0; g <= 3; g = g + 1) {
+                        int gy2 = py + ph - (ph * g) / 3;
+                        c.DrawLine(px, gy2, px + pw, gy2, g == 0 ? cardBorder : gridLineCol, 1);
+                    }
+                    if (yMin < 0.0 && yMax > 0.0) {
+                        c.DrawLine(px, zeroY, px + pw, zeroY, cardBorder, 1);
+                    }
+                    c.DrawText(cx + this.DpiPx(6), py - this.DpiPx(4), FormatCode.General(Math.Round(yMax)), mutedCol, sm);
+                    c.DrawText(cx + this.DpiPx(6), py + ph - this.DpiPx(6), FormatCode.General(Math.Round(yMin)), mutedCol, sm);
+
+                    if (ch.chartKind == SheetChartKind.Scatter) {
+                        double xSpan = cd.maxX - cd.minX;
+                        if (xSpan <= 0.0) { xSpan = 1.0; }
+                        int dotR = this.DpiPx(4); if (dotR < 3) { dotR = 3; }
+                        for (int si = 0; si < cd.series.Count; si = si + 1) {
+                            List<double> sv = cd.series[si].values;
+                            int sCol = palette[si % 6];
+                            for (int k = 0; k < sv.Count; k = k + 1) {
+                                int ptX = px + (int)Math.Round(((cd.xValues[k] - cd.minX) / xSpan) * pw);
+                                int ptY = py + ph - (int)Math.Round(((sv[k] - yMin) / ySpan) * ph);
+                                if (ptY < py) { ptY = py; }
+                                if (ptY > py + ph) { ptY = py + ph; }
+                                c.FillCircle(ptX, ptY, dotR + 1, cardBg);
+                                c.FillCircle(ptX, ptY, dotR, sCol);
+                            }
+                        }
+                        c.DrawText(px, py + ph + this.DpiPx(4), FormatCode.General(Math.Round(cd.minX)), mutedCol, sm);
+                        c.DrawText(px + pw - this.DpiPx(24), py + ph + this.DpiPx(4), FormatCode.General(Math.Round(cd.maxX)), mutedCol, sm);
+                    } else if (ch.chartKind == SheetChartKind.Area || ch.chartKind == SheetChartKind.Line) {
+                        bool isArea = ch.chartKind == SheetChartKind.Area;
+                        int dotR = this.DpiPx(3); if (dotR < 2) { dotR = 2; }
+                        List<int> lastPtsX = null;
+                        for (int si = 0; si < cd.series.Count; si = si + 1) {
+                            List<double> sv = cd.series[si].values;
+                            List<int> ptsX = new List<int>();
+                            List<int> ptsY = new List<int>();
+                            for (int k = 0; k < sv.Count; k = k + 1) {
+                                int ptX = sv.Count == 1 ? (px + pw / 2) : (px + (int)Math.Round((double)pw * k / (sv.Count - 1)));
+                                int ptY = py + ph - (int)Math.Round(((sv[k] - yMin) / ySpan) * ph);
+                                if (ptY < py) { ptY = py; }
+                                if (ptY > py + ph) { ptY = py + ph; }
+                                ptsX.Add(ptX);
+                                ptsY.Add(ptY);
+                            }
+                            int sCol = palette[si % 6];
+                            if (isArea && ptsX.Count >= 2) {
+                                int fillCol = (0x55 << 24) | (sCol & 0x00FFFFFF);
+                                GridControl.FillAreaUnderPolyline(c, ptsX, ptsY, zeroY, fillCol);
+                            }
+                            if (ptsX.Count >= 2) {
+                                c.DrawPolyline(ptsX, ptsY, sCol, this.DpiPx(2) > 1 ? this.DpiPx(2) : 2);
+                            }
+                            for (int k = 0; k < ptsX.Count; k = k + 1) {
+                                c.FillCircle(ptsX[k], ptsY[k], dotR + 1, cardBg);
+                                c.FillCircle(ptsX[k], ptsY[k], dotR, sCol);
+                            }
+                            if (si == 0) { lastPtsX = ptsX; }
+                        }
+                        if (lastPtsX != null) {
+                            int capacity = Math.Max(1, pw / (sm * 4));
+                            int step = Math.Max(1, (labels.Count + capacity - 1) / capacity);
+                            for (int k = 0; k < labels.Count; k = k + step) {
+                                c.DrawText(lastPtsX[k] - this.DpiPx(10), py + ph + this.DpiPx(5),
+                                    UiText.Ellipsize(labels[k], sm * 4 - 2, sm), mutedCol, sm);
+                            }
+                        }
+                    } else if (ch.chartKind == SheetChartKind.Combo) {
+                        int n = labels.Count;
+                        double slotW = (double)pw / n;
+                        int barSeriesCount = cd.series.Count > 1 ? (cd.series.Count - 1) : 1;
+                        double barStep = slotW * 0.75 / barSeriesCount;
+                        int singleBarW = Math.Max(1, (int)Math.Floor(barStep));
+                        for (int si = 0; si < barSeriesCount; si = si + 1) {
+                            List<double> sv = cd.series[si].values;
+                            for (int k = 0; k < n; k = k + 1) {
+                                int vy2 = py + ph - (int)Math.Round(((sv[k] - yMin) / ySpan) * ph);
+                                if (vy2 < py) { vy2 = py; }
+                                if (vy2 > py + ph) { vy2 = py + ph; }
+                                int by2 = vy2 < zeroY ? vy2 : zeroY;
+                                int bh2 = vy2 < zeroY ? (zeroY - vy2) : (vy2 - zeroY);
+                                if (bh2 < 2 && sv[k] != 0.0) { bh2 = 2; }
+                                int bx2 = px + Math.Min(pw - singleBarW, (int)Math.Round((k + 0.125) * slotW + si * barStep));
+                                c.FillRoundRectIn(bx2, by2, singleBarW, bh2, 2, sv[k] >= 0.0 ? Corner.Top() : Corner.Bottom(), palette[si % 6]);
+                            }
+                        }
+                        this.DrawChartCategories(c, labels, px, py + ph, pw, mutedCol, sm);
+                        if (cd.series.Count > 1) {
+                            int lineSi = cd.series.Count - 1;
+                            List<double> lsv = cd.series[lineSi].values;
+                            double sMin = cd.hasSecAxis ? (cd.secMinV < 0.0 ? cd.secMinV : 0.0) : yMin;
+                            double sMax = cd.hasSecAxis ? (cd.secMaxV > 0.0 ? cd.secMaxV : 0.0) : yMax;
+                            double sSpan = sMax - sMin;
+                            if (sSpan <= 0.0) { sMin = 0.0; sMax = 1.0; sSpan = 1.0; }
+                            List<int> ptsX = new List<int>();
+                            List<int> ptsY = new List<int>();
+                            for (int k = 0; k < n; k = k + 1) {
+                                int ptX = px + (int)Math.Round((k + 0.5) * slotW);
+                                int ptY = py + ph - (int)Math.Round(((lsv[k] - sMin) / sSpan) * ph);
+                                if (ptY < py) { ptY = py; }
+                                if (ptY > py + ph) { ptY = py + ph; }
+                                ptsX.Add(ptX); ptsY.Add(ptY);
+                            }
+                            int lCol = palette[lineSi % 6];
+                            if (ptsX.Count >= 2) {
+                                c.DrawPolyline(ptsX, ptsY, lCol, this.DpiPx(2) > 1 ? this.DpiPx(2) : 2);
+                            }
+                            int dotR = this.DpiPx(3); if (dotR < 2) { dotR = 2; }
+                            for (int k = 0; k < ptsX.Count; k = k + 1) {
+                                c.FillCircle(ptsX[k], ptsY[k], dotR + 1, cardBg);
+                                c.FillCircle(ptsX[k], ptsY[k], dotR, lCol);
+                            }
+                            if (cd.hasSecAxis) {
+                                c.DrawLine(px + pw, py, px + pw, py + ph, lCol, 1);
+                                c.DrawText(px + pw + 3, py, ((long)Math.Round(sMax)).ToString(), lCol, sm);
+                                c.DrawText(px + pw + 3, py + ph - this.DpiPx(10), ((long)Math.Round(sMin)).ToString(), lCol, sm);
+                            }
+                        }
+                    } else {
+                        int n = labels.Count;
+                        double slotW = (double)pw / n;
+                        int sc = cd.series.Count;
+                        double barStep = slotW * 0.75 / sc;
+                        int singleBarW = Math.Max(1, (int)Math.Floor(barStep));
+                        for (int si = 0; si < sc; si = si + 1) {
+                            List<double> sv = cd.series[si].values;
+                            for (int k = 0; k < n; k = k + 1) {
+                                int vy2 = py + ph - (int)Math.Round(((sv[k] - yMin) / ySpan) * ph);
+                                if (vy2 < py) { vy2 = py; }
+                                if (vy2 > py + ph) { vy2 = py + ph; }
+                                int by2 = vy2 < zeroY ? vy2 : zeroY;
+                                int bh2 = vy2 < zeroY ? (zeroY - vy2) : (vy2 - zeroY);
+                                if (bh2 < 2 && sv[k] != 0.0) { bh2 = 2; }
+                                int bx2 = px + Math.Min(pw - singleBarW, (int)Math.Round((k + 0.125) * slotW + si * barStep));
+                                int barCol = sc == 1 ? palette[k % 6] : palette[si % 6];
+                                c.FillRoundRectIn(bx2, by2, singleBarW, bh2, 3, sv[k] >= 0.0 ? Corner.Top() : Corner.Bottom(), barCol);
+                            }
+                        }
+                        this.DrawChartCategories(c, labels, px, py + ph, pw, mutedCol, sm);
+                    }
+                    // 线性趋势线叠加绘制（红虚线）。
+                    if (ch.showTrendline && ch.trendlineSeries >= 0 && ch.trendlineSeries < cd.series.Count && labels.Count >= 2) {
+                        double slp = 0.0; double icp = 0.0; double r2 = 0.0;
+                        if (SheetChartData.ComputeLinearTrend(cd.series[ch.trendlineSeries].values, out slp, out icp, out r2)) {
+                            int nT = labels.Count;
+                            double slotT = (double)pw / nT;
+                            bool onSec = cd.hasSecAxis && ch.trendlineSeries == cd.series.Count - 1;
+                            double tMin = onSec ? (cd.secMinV < 0.0 ? cd.secMinV : 0.0) : yMin;
+                            double tMax = onSec ? (cd.secMaxV > 0.0 ? cd.secMaxV : 0.0) : yMax;
+                            double tSpan = tMax - tMin;
+                            if (tSpan <= 0.0) { tMin = 0.0; tSpan = 1.0; }
+                            int tx0 = px + (int)Math.Round(slotT / 2.0);
+                            int tx1 = px + pw - (int)Math.Round(slotT / 2.0);
+                            int ty0 = py + ph - (int)Math.Round(((icp - tMin) / tSpan) * ph);
+                            int ty1 = py + ph - (int)Math.Round((((slp * (double)(nT - 1) + icp) - tMin) / tSpan) * ph);
+                            if (ty0 < py) { ty0 = py; }
+                            if (ty0 > py + ph) { ty0 = py + ph; }
+                            if (ty1 < py) { ty1 = py; }
+                            if (ty1 > py + ph) { ty1 = py + ph; }
+                            c.DrawLine(tx0, ty0, tx1, ty1, 0xFFDC2626, 2);
+                        }
+                    }
+                }
+                c.PopClip();
+            }
+
+            if (sel) {
+                int hs = this.DpiPx(7);
+                int half = hs / 2;
+                c.FillRect(cx - half, cy - half, hs, hs, cardBg);
+                c.DrawRect(cx - half, cy - half, hs, hs, colSelBorder, 1);
+                c.FillRect(cx + cw - half, cy - half, hs, hs, cardBg);
+                c.DrawRect(cx + cw - half, cy - half, hs, hs, colSelBorder, 1);
+                c.FillRect(cx - half, cy + chh - half, hs, hs, cardBg);
+                c.DrawRect(cx - half, cy + chh - half, hs, hs, colSelBorder, 1);
+                this.chartResX = cx + cw - half;
+                this.chartResY = cy + chh - half;
+                this.chartResSz = hs;
+                c.FillRect(this.chartResX, this.chartResY, hs, hs, colSelBorder);
+
+                this.chartDelSz = this.DpiPx(18);
+                this.chartDelX = cx + cw - this.chartDelSz - this.DpiPx(6);
+                this.chartDelY = cy + this.DpiPx(6);
+                this.chartEditW = this.DpiPx(34);
+                this.chartEditH = this.chartDelSz;
+                this.chartEditX = this.chartDelX - this.chartEditW - this.DpiPx(4);
+                this.chartEditY = this.chartDelY;
+                c.SurfaceRoundRect(this.chartEditX, this.chartEditY, this.chartEditW, this.chartEditH,
+                    4, cardBg, colSelBorder, 1);
+                c.DrawTextCentered(this.chartEditX, this.chartEditY, this.chartEditW, this.chartEditH,
+                    "编辑", colSelBorder, sm);
+                c.SurfaceRoundRect(this.chartDelX, this.chartDelY, this.chartDelSz, this.chartDelSz,
+                    4, dark ? 0xFF3A2424 : 0xFFFEE2E2, 0xFFEF4444, 1);
+                c.DrawGlyphIn("close", this.chartDelX, this.chartDelY, this.chartDelSz, this.chartDelSz,
+                    this.DpiPx(11), 0xFFEF4444);
+            }
+        }
+    }
+
+    void DrawChartCategories(Canvas c, List<string> labels, int x, int y, int width, int color, int font) {
+        int capacity = Math.Max(1, width / (font * 4));
+        int stride = Math.Max(1, (labels.Count + capacity - 1) / capacity);
+        double slot = (double)width / labels.Count;
+        int box = Math.Max(1, (int)Math.Floor(stride * slot) - 3);
+        for (int k = 0; k < labels.Count; k += stride) {
+            int center = x + (int)Math.Round((k + 0.5) * slot);
+            c.DrawTextCentered(center - box / 2, y + this.DpiPx(4), box, this.DpiPx(14),
+                UiText.Ellipsize(labels[k], box, font), color, font);
+        }
+    }
+
+    public static void FillAreaUnderPolyline(Canvas c, List<int> ptsX, List<int> ptsY, int baseY, int color) {
+        if (ptsX.Count < 2) { return; }
+        for (int i = 0; i < ptsX.Count - 1; i = i + 1) {
+            int x0 = ptsX[i]; int y0 = ptsY[i];
+            int x1 = ptsX[i + 1]; int y1 = ptsY[i + 1];
+            int dx = x1 - x0;
+            if (dx <= 0) {
+                int h0 = baseY - y0;
+                if (h0 > 0) { c.FillRect(x0, y0, 1, h0, color); }
+                continue;
+            }
+            for (int x = x0; x < x1; x = x + 1) {
+                double t = (double)(x - x0) / (double)dx;
+                int y = y0 + (int)Math.Round((double)(y1 - y0) * t);
+                int h = baseY - y;
+                if (h > 0) { c.FillRect(x, y, 1, h, color); }
+            }
+        }
+        int lastH = baseY - ptsY[ptsY.Count - 1];
+        if (lastH > 0) { c.FillRect(ptsX[ptsX.Count - 1], ptsY[ptsY.Count - 1], 1, lastH, color); }
+    }
+
+    public static void FillScanPolygon(Canvas c, List<int> pxs, List<int> pys, int color) {
+        int n = pxs.Count;
+        if (n < 3) { return; }
+        int minY = pys[0]; int maxY = pys[0];
+        for (int i = 1; i < n; i = i + 1) {
+            if (pys[i] < minY) { minY = pys[i]; }
+            if (pys[i] > maxY) { maxY = pys[i]; }
+        }
+        List<int> xs = new List<int>();
+        for (int y = minY; y <= maxY; y = y + 1) {
+            xs.Clear();
+            for (int i = 0; i < n; i = i + 1) {
+                int j = (i + 1) % n;
+                int yi = pys[i]; int yj = pys[j];
+                if ((yi <= y && yj > y) || (yj <= y && yi > y)) {
+                    int xi = pxs[i]; int xj = pxs[j];
+                    int xHit = xi + ((y - yi) * (xj - xi)) / (yj - yi);
+                    xs.Add(xHit);
+                }
+            }
+            if (xs.Count < 2) { continue; }
+            for (int a = 1; a < xs.Count; a = a + 1) {
+                int key = xs[a]; int b = a - 1;
+                while (b >= 0 && xs[b] > key) { xs[b + 1] = xs[b]; b = b - 1; }
+                xs[b + 1] = key;
+            }
+            for (int k = 0; k + 1 < xs.Count; k = k + 2) {
+                int w = xs[k + 1] - xs[k] + 1;
+                if (w > 0) { c.FillRect(xs[k], y, w, 1, color); }
+            }
+        }
+    }
+
+    void PaintValidationButton(App app, Canvas c, Sheet sheet, int gx, int gy, int gw, int gh) {
+        this.dvBtnW = 0;
+        this.dvBtnH = 0;
+        if (sheet == null || model.editing) { return; }
+        DataValidationRule dv = sheet.FindValidation(model.activeRow, model.activeCol);
+        if (dv == null || dv.kind != ValidationKind.List || !dv.showDropDown) { return; }
+        RangeRef span = model.ActiveCellSpan();
+        int ax = gx + ColLeftX(sheet, span.minCol);
+        int ay = gy + RowTopY(sheet, span.minRow);
+        int aw = this.SpanW(sheet, span.minCol, span.maxCol);
+        int ah = this.SpanH(sheet, span.minRow, span.maxRow);
+        if (ax + aw <= gx || ay + ah <= gy || ax >= gx + gw || ay >= gy + gh) { return; }
+        int btnSz = this.DpiPx(18);
+        if (btnSz > ah - 2) { btnSz = ah - 2; }
+        if (btnSz < 10) { return; }
+        this.dvBtnW = btnSz;
+        this.dvBtnH = btnSz;
+        this.dvBtnX = ax + aw + 1;
+        if (this.dvBtnX + btnSz > gx + gw) { this.dvBtnX = ax + aw - btnSz - 1; }
+        this.dvBtnY = ay + (ah - btnSz) / 2;
+        Theme t = app.theme;
+        int sm = this.DpiPx(10); if (sm < 8) { sm = 8; }
+        c.SurfaceRoundRect(this.dvBtnX, this.dvBtnY, btnSz, btnSz, this.DpiPx(3),
+            this.dvDropOpen ? colSelBorder : (t != null ? t.bgPrimary : colHeaderBg),
+            colSelBorder, 1);
+        c.DrawGlyphIn("chevron-down", this.dvBtnX, this.dvBtnY, btnSz, btnSz,
+            this.DpiPx(11), this.dvDropOpen ? 0xFFFFFFFF : colSelBorder);
+    }
+
+    void PaintValidationPopup(App app, Canvas c, Sheet sheet, int gx, int gy, int gw, int gh) {
+        if (!this.dvDropOpen || this.dvDropOptions == null || this.dvDropOptions.Count == 0) { return; }
+        RangeRef span = model.ActiveCellSpan();
+        int ax = gx + ColLeftX(sheet, this.dvDropCol);
+        int ay = gy + RowTopY(sheet, this.dvDropRow);
+        int aw = this.SpanW(sheet, span.minCol, span.maxCol);
+        int ah = this.SpanH(sheet, span.minRow, span.maxRow);
+        int rowH = this.DpiPx(24);
+        int pad = this.DpiPx(4);
+        int maxVis = this.dvDropOptions.Count < 8 ? this.dvDropOptions.Count : 8;
+        int pw = aw < this.DpiPx(130) ? this.DpiPx(130) : aw;
+        int font = this.DpiPx(12); if (font < 9) { font = 9; }
+        for (int i = 0; i < maxVis; i = i + 1) {
+            int tw = Canvas.MeasureText(this.dvDropOptions[i], font) + this.DpiPx(28);
+            if (tw > pw) { pw = tw; }
+        }
+        int ph = maxVis * rowH + pad * 2;
+        int px = ax;
+        int py = ay + ah + 2;
+        if (py + ph > gy + gh && ay - ph - 2 >= gy) { py = ay - ph - 2; }
+        if (px + pw > gx + gw) { px = gx + gw - pw - 2; }
+        if (px < gx) { px = gx + 2; }
+        this.dvPopX = px;
+        this.dvPopY = py;
+        this.dvPopW = pw;
+        this.dvPopH = ph;
+        this.dvPopItemH = rowH;
+
+        Theme t = app.theme;
+        int bg = t != null ? t.bgPrimary : colWhite;
+        int bd = t != null ? t.borderPrimary : colHeaderLine;
+        int fg = t != null ? t.textPrimary : colText;
+        c.ShadowRoundRect(px + 1, py + this.DpiPx(2), pw, ph, 6, this.DpiPx(8), 0x28000000);
+        c.SurfaceRoundRect(px, py, pw, ph, 6, bg, bd, 1);
+        string curVal = GridMetrics.CellDisplay(model.doc.wb, sheet, this.dvDropRow, this.dvDropCol);
+        for (int i = 0; i < maxVis; i = i + 1) {
+            int ry = py + pad + i * rowH;
+            string opt = this.dvDropOptions[i];
+            bool hot = i == this.dvDropHover;
+            bool cur = opt == curVal;
+            if (hot || cur) {
+                c.FillRoundRect(px + pad, ry, pw - pad * 2, rowH, 4,
+                    hot ? colSelFill : UiTheme.WithAlpha(colSelBorder, 18));
+            }
+            if (cur) {
+                c.DrawGlyphIn("check", px + pad + this.DpiPx(2), ry, this.DpiPx(14), rowH, this.DpiPx(11), colSelBorder);
+            }
+            c.DrawText(px + pad + this.DpiPx(18), Canvas.CenterTextY(ry, rowH, font),
+                opt, hot || cur ? colSelBorder : fg, font);
+        }
+    }
+
+    void PaintHeaders(App app, Canvas c, Sheet sheet, RangeRef sel,
+        int gx, int gy, int gw, int gh) {
+        int x0 = bx;
+        int y0 = by;
+        c.FillRect(x0 + headerW, y0, gw, headerH, colHeaderBg);
+        c.FillRect(x0, y0 + headerH, headerW, gh, colHeaderBg);
+        c.FillRect(x0, y0, headerW, headerH, colHeaderBg);
+        int triR = x0 + headerW - 4;
+        int triB = y0 + headerH - 4;
+        for (int k = 0; k < 6; k = k + 1) {
+            c.DrawLine(triR - k, triB, triR, triB - k, colHeaderLine, 1);
+        }
+        int fc = sheet != null && sheet.freezeCols > 0 ? sheet.freezeCols : 0;
+        int fr = sheet != null && sheet.freezeRows > 0 ? sheet.freezeRows : 0;
+        // 列头：先裁到可滚动区画非冻结列，再覆盖绘制冻结列头，杜绝滚动列压盖冻结列头。
+        if (this.visFrozenW > 0 && gw > this.visFrozenW) {
+            c.PushClip(x0 + headerW + this.visFrozenW, y0, gw - this.visFrozenW, headerH);
+            for (int ci = 0; ci < this.visCols.Count; ci = ci + 1) {
+                int col = this.visCols[ci];
+                if (col < fc) { continue; }
+                int x = this.visColXs[ci];
+                int w = this.visColWs[ci];
+                bool on = sel.minCol <= col && col <= sel.maxCol;
+                if (on) {
+                    c.FillRect(x, y0, w, headerH, colHeadSelBg);
+                    c.FillRect(x, y0 + headerH - 2, w, 2, colSelBorder);
+                }
+                c.DrawTextCentered(x, y0, w, headerH, A1.ColumnName(col),
+                    on ? colHeaderTextSel : colHeaderText, headFont);
+                c.DrawLine(x + w, y0, x + w, y0 + headerH, colHeaderLine, 1);
+            }
+            c.PopClip();
+            c.PushClip(x0 + headerW, y0, this.visFrozenW, headerH);
+            for (int ci = 0; ci < this.visCols.Count; ci = ci + 1) {
+                int col = this.visCols[ci];
+                if (col >= fc) { continue; }
+                int x = this.visColXs[ci];
+                int w = this.visColWs[ci];
+                bool on = sel.minCol <= col && col <= sel.maxCol;
+                if (on) {
+                    c.FillRect(x, y0, w, headerH, colHeadSelBg);
+                    c.FillRect(x, y0 + headerH - 2, w, 2, colSelBorder);
+                }
+                c.DrawTextCentered(x, y0, w, headerH, A1.ColumnName(col),
+                    on ? colHeaderTextSel : colHeaderText, headFont);
+                c.DrawLine(x + w, y0, x + w, y0 + headerH, colHeaderLine, 1);
+            }
+            c.PopClip();
+        } else {
+            for (int ci = 0; ci < this.visCols.Count; ci = ci + 1) {
+                int col = this.visCols[ci];
+                int x = this.visColXs[ci];
+                int w = this.visColWs[ci];
+                bool on = sel.minCol <= col && col <= sel.maxCol;
+                if (on) {
+                    c.FillRect(x, y0, w, headerH, colHeadSelBg);
+                    c.FillRect(x, y0 + headerH - 2, w, 2, colSelBorder);
+                }
+                c.DrawTextCentered(x, y0, w, headerH, A1.ColumnName(col),
+                    on ? colHeaderTextSel : colHeaderText, headFont);
+                c.DrawLine(x + w, y0, x + w, y0 + headerH, colHeaderLine, 1);
+            }
+        }
+        // 行头：同列头，冻结行优先覆盖，滚动行裁剪到冻结分割线下方。
+        if (this.visFrozenH > 0 && gh > this.visFrozenH) {
+            c.PushClip(x0, y0 + headerH + this.visFrozenH, headerW, gh - this.visFrozenH);
+            for (int ri = 0; ri < this.visRows.Count; ri = ri + 1) {
+                int row = this.visRows[ri];
+                if (row < fr) { continue; }
+                int y = this.visRowYs[ri];
+                int h = this.visRowHs[ri];
+                bool on = sel.minRow <= row && row <= sel.maxRow;
+                if (on) {
+                    c.FillRect(x0, y, headerW, h, colHeadSelBg);
+                    c.FillRect(x0 + headerW - 2, y, 2, h, colSelBorder);
+                }
+                c.DrawTextCentered(x0, y, headerW, h, (row + 1).ToString(),
+                    on ? colHeaderTextSel : colHeaderText, headFont);
+                c.DrawLine(x0, y + h, x0 + headerW, y + h, colHeaderLine, 1);
+            }
+            c.PopClip();
+            c.PushClip(x0, y0 + headerH, headerW, this.visFrozenH);
+            for (int ri = 0; ri < this.visRows.Count; ri = ri + 1) {
+                int row = this.visRows[ri];
+                if (row >= fr) { continue; }
+                int y = this.visRowYs[ri];
+                int h = this.visRowHs[ri];
+                bool on = sel.minRow <= row && row <= sel.maxRow;
+                if (on) {
+                    c.FillRect(x0, y, headerW, h, colHeadSelBg);
+                    c.FillRect(x0 + headerW - 2, y, 2, h, colSelBorder);
+                }
+                c.DrawTextCentered(x0, y, headerW, h, (row + 1).ToString(),
+                    on ? colHeaderTextSel : colHeaderText, headFont);
+                c.DrawLine(x0, y + h, x0 + headerW, y + h, colHeaderLine, 1);
+            }
+            c.PopClip();
+        } else {
+            for (int ri = 0; ri < this.visRows.Count; ri = ri + 1) {
+                int row = this.visRows[ri];
+                int y = this.visRowYs[ri];
+                int h = this.visRowHs[ri];
+                bool on = sel.minRow <= row && row <= sel.maxRow;
+                if (on) {
+                    c.FillRect(x0, y, headerW, h, colHeadSelBg);
+                    c.FillRect(x0 + headerW - 2, y, 2, h, colSelBorder);
+                }
+                c.DrawTextCentered(x0, y, headerW, h, (row + 1).ToString(),
+                    on ? colHeaderTextSel : colHeaderText, headFont);
+                c.DrawLine(x0, y + h, x0 + headerW, y + h, colHeaderLine, 1);
+            }
+        }
+        c.DrawLine(x0, y0 + headerH, x0 + headerW + gw, y0 + headerH, colHeaderLine, 1);
+        c.DrawLine(x0 + headerW, y0, x0 + headerW, y0 + headerH + gh, colHeaderLine, 1);
+    }
+
+    void PaintSelectionBorder(App app, Canvas c, Sheet sheet, RangeRef sel,
+        int gx, int gy, int gw, int gh) {
+        int fc = sheet != null && sheet.freezeCols > 0 ? sheet.freezeCols : 0;
+        int fr = sheet != null && sheet.freezeRows > 0 ? sheet.freezeRows : 0;
+        int rx;
+        int ry;
+        int rw;
+        int rh;
+        this.SelRect(sheet, sel, gx, gy, gw, gh, out rx, out ry, out rw, out rh);
+        if (rw <= 0 || rh <= 0) { return; }
+        if (model.HasRange()) {
+            int minX = (sel.minCol >= fc && this.visFrozenW > 0) ? (gx + this.visFrozenW) : gx;
+            int minY = (sel.minRow >= fr && this.visFrozenH > 0) ? (gy + this.visFrozenH) : gy;
+            int x0 = rx > minX ? rx : minX;
+            int y0 = ry > minY ? ry : minY;
+            int x1 = rx + rw < gx + gw ? rx + rw : gx + gw;
+            int y1 = ry + rh < gy + gh ? ry + rh : gy + gh;
+            if (x1 > x0 && y1 > y0) {
+                c.DrawRect(x0, y0, x1 - x0, y1 - y0, colSelBorder, 2);
+            }
+        }
+        // 活动格边框（2px 视觉重点；合并单元格包住整个跨度；按冻结象限裁剪）。
+        RangeRef span = model.ActiveCellSpan();
+        int aMinX = (span.minCol >= fc && this.visFrozenW > 0) ? (gx + this.visFrozenW) : gx;
+        int aMinY = (span.minRow >= fr && this.visFrozenH > 0) ? (gy + this.visFrozenH) : gy;
+        int ax = gx + ColLeftX(sheet, span.minCol);
+        int ay = gy + RowTopY(sheet, span.minRow);
+        int aw = this.SpanW(sheet, span.minCol, span.maxCol);
+        int ah = this.SpanH(sheet, span.minRow, span.maxRow);
+        if (ax + aw > aMinX && ay + ah > aMinY && ax < gx + gw && ay < gy + gh) {
+            c.PushClip(aMinX, aMinY, gx + gw - aMinX, gy + gh - aMinY);
+            c.DrawRect(ax, ay, aw, ah, colActiveBorder, 2);
+            c.PopClip();
+        }
+        // 右下填充柄：多格选区锚定选区右下角，单格锚定活动格/合并跨度右下角（O(1) 视口裁剪，整列/整行选中不遍历百万行）。
+        RangeRef selRef = model.Selection();
+        RangeRef fSpan = (selRef.minRow == selRef.maxRow && selRef.minCol == selRef.maxCol) ? span : selRef;
+        bool fColVis = fSpan.maxCol < fc || (fSpan.maxCol >= model.firstCol && fSpan.maxCol <= this.visMaxCol);
+        bool fRowVis = fSpan.maxRow < fr || (fSpan.maxRow >= model.firstRow && fSpan.maxRow <= this.visMaxRow);
+        if (fColVis && fRowVis) {
+            int fMinX = (fSpan.maxCol >= fc && this.visFrozenW > 0) ? (gx + this.visFrozenW) : gx;
+            int fMinY = (fSpan.maxRow >= fr && this.visFrozenH > 0) ? (gy + this.visFrozenH) : gy;
+            int fbrX = gx + ColLeftX(sheet, fSpan.maxCol) + model.ColWAt(sheet, fSpan.maxCol);
+            int fbrY = gy + RowTopY(sheet, fSpan.maxRow) + model.RowHAt(sheet, fSpan.maxRow);
+            if (fbrX > fMinX && fbrY > fMinY && fbrX <= gx + gw + 4 && fbrY <= gy + gh + 4) {
+                int hs = app != null ? app.Scale(6) : 6;
+                int half = hs / 2;
+                c.FillRect(fbrX - half - 1, fbrY - half - 1, hs, hs, colSelBorder);
+            }
+        }
+    }
+
+    void PaintEditBox(App app, Canvas c, Sheet sheet, int gx, int gy, int gw, int gh) {
+        int row = model.editRow;
+        int col = model.editCol;
+        int fc = sheet != null && sheet.freezeCols > 0 ? sheet.freezeCols : 0;
+        int fr = sheet != null && sheet.freezeRows > 0 ? sheet.freezeRows : 0;
+        int minX = (col >= fc && this.visFrozenW > 0) ? (gx + this.visFrozenW) : gx;
+        int minY = (row >= fr && this.visFrozenH > 0) ? (gy + this.visFrozenH) : gy;
+        RangeRef span = RangeRef.Cell(row, col);
+        RangeRef mr;
+        if (model.TryGetMerge(row, col, out mr)) { span = mr; }
+        int x = gx + ColLeftX(sheet, span.minCol);
+        int y = gy + RowTopY(sheet, span.minRow);
+        int w = this.SpanW(sheet, span.minCol, span.maxCol);
+        int h = this.SpanH(sheet, span.minRow, span.maxRow);
+        if (x + w <= minX || y + h <= minY || x >= gx + gw || y >= gy + gh) { return; }
+        if (x < minX) { w = w - (minX - x); x = minX; }
+        if (y < minY) { h = h - (minY - y); y = minY; }
+        int fs = model.FontPx(cellFont);
+        int fh = Canvas.FontHeight(fs);
+        int pad = app != null ? app.Scale(4) : 4;
+        int vpad = app != null ? app.Scale(4) : 4;
+        int caretPad = app != null ? app.Scale(3) : 3;
+        string et = model.editText != null ? model.editText : "";
+        int caret = model.editCaret;
+        if (caret < 0) { caret = 0; }
+        if (caret > et.Length) { caret = et.Length; }
+        bool hasNl = et.IndexOf("\n") >= 0;
+        if (!hasNl) {
+            int minH = fh + (app != null ? app.Scale(8) : 8);
+            if (h < minH) { h = minH; }
+            // 宽：随内容扩展到视口右缘（Office 编辑框溢出惯例）。
+            int need = Canvas.MeasureText(et, fs) + (app != null ? app.Scale(14) : 14);
+            if (w < need) { w = need; }
+            if (x + w > gx + gw) { w = gx + gw - x; }
+            if (y + h > gy + gh) { h = gy + gh - y; }
+            if (w <= 4 || h <= 4) { return; }
+            c.FillRect(x, y, w, h, colWhite);
+            c.DrawRect(x, y, w, h, colEditBorder, 1);
+            int ty = Canvas.CenterTextY(y, h, fs);
+            c.DrawText(x + pad, ty, et, colText, fs);
+            // 插入点（1px 竖线；前缀按字节截取到码点边界）。
+            int cx = x + pad + Canvas.MeasureText(et.Substring(0, caret), fs);
+            c.DrawLine(cx, y + caretPad, cx, y + h - caretPad, colCaret, 1);
+            if (this.IsFocused(app)) {
+                InputRenderCompat.DrawImePreedit(c, cx, y, fs, h, colText, 0xFFE8F1FC, colEditBorder);
+            }
+            return;
+        }
+        List<string> editLines = new List<string>();
+        List<int> lineStarts = new List<int>();
+        int ls = 0;
+        int elen = et.Length;
+        for (int li = 0; li <= elen; li = li + 1) {
+            if (li == elen || (int)et[li] == 10) {
+                lineStarts.Add(ls);
+                editLines.Add(et.Substring(ls, li - ls));
+                ls = li + 1;
+            }
+        }
+        int lineStep = fh + (app != null ? app.Scale(2) : 2);
+        int maxLineW = 0;
+        for (int li = 0; li < editLines.Count; li = li + 1) {
+            int lw = Canvas.MeasureText(editLines[li], fs);
+            if (lw > maxLineW) { maxLineW = lw; }
+        }
+        int needW = maxLineW + (app != null ? app.Scale(14) : 14);
+        int needH = editLines.Count * lineStep + vpad * 2;
+        if (w < needW) { w = needW; }
+        if (h < needH) { h = needH; }
+        if (x + w > gx + gw) { w = gx + gw - x; }
+        if (y + h > gy + gh) { h = gy + gh - y; }
+        if (w <= 4 || h <= 4) { return; }
+        c.FillRect(x, y, w, h, colWhite);
+        c.DrawRect(x, y, w, h, colEditBorder, 1);
+        c.PushClip(x + 1, y + 1, w - 2, h - 2);
+        int caretLine = 0;
+        int caretColOff = 0;
+        for (int li = 0; li < editLines.Count; li = li + 1) {
+            int ly = y + vpad + li * lineStep;
+            c.DrawText(x + pad, ly, editLines[li], colText, fs);
+            int lStart = lineStarts[li];
+            int lEnd = lStart + editLines[li].Length;
+            if (caret >= lStart && caret <= lEnd) {
+                caretLine = li;
+                caretColOff = caret - lStart;
+            }
+        }
+        if (caretColOff > editLines[caretLine].Length) {
+            caretColOff = editLines[caretLine].Length;
+        }
+        string caretPrefix = editLines[caretLine].Substring(0, caretColOff);
+        int mcx = x + pad + Canvas.MeasureText(caretPrefix, fs);
+        int mcy = y + vpad + caretLine * lineStep;
+        c.DrawLine(mcx, mcy, mcx, mcy + fh, colCaret, 1);
+        c.PopClip();
+        if (this.IsFocused(app)) {
+            InputRenderCompat.DrawImePreedit(c, mcx, mcy, fs, fh, colText, 0xFFE8F1FC, colEditBorder);
+        }
+    }
+
+}

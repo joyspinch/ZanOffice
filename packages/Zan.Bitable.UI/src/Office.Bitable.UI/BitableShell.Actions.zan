@@ -1,0 +1,736 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using Zan.Office.Core;
+using Zan.Bitable.Core;
+using Zan.Office.Pdf;
+using Office.UI;
+using Zan.Gui;
+using Zan.Gui.Widget;
+using Zan.Gui.Backend;
+using Zan.Gui.DataTable;
+
+namespace Office.Bitable.UI;
+
+public partial class BitableShell {
+    // ---- 交互动作 ----
+
+    public void OnSearchChanged() {
+        string q = this.searchInput.GetText();
+        this.searchQuery = q == null ? "" : q;
+        this.InvalidateQuery();
+        App app = this.App;
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+    public void ClosePopovers() {
+        this.activePopover = 0;
+        if (this.filePicker != null) { this.filePicker.visible = false; }
+        this.gridView.selectPopupOpen = false;
+        this.gridView.summaryPopupOpen = false;
+        App app = this.App;
+        if (app != null && app.overlayHost != null) {
+            if (app.overlayHost.ActiveRoot() == this.popoverOverlay) {
+                app.overlayHost.Hide(this.popoverOverlay);
+            } else if (app.overlayHost.HasActive()) {
+                app.overlayHost.DismissAll();
+            }
+        }
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+    public void ConfirmRenameTable() {
+        string nm = this.tableRenameInput.GetText();
+        if (nm != null && nm.Trim() != "") {
+            if (this.model.RenameTable(this.menuTableId, nm)) {
+                this.statusText = "数据表已重命名为「" + nm.Trim() + "」";
+            }
+        }
+        this.activePopover = 0;
+        App app = this.App;
+        if (app != null) {
+            this.Focus(app);
+            app.RequestRedraw();
+        }
+    }
+
+    public void DeleteMenuTable() {
+        if (this.model.tables.Count <= 1) {
+            this.statusText = "至少需保留一张数据表";
+            this.activePopover = 0;
+            return;
+        }
+        BitableTable mt = this.model.GetTable(this.menuTableId);
+        string name = mt != null ? mt.name : "";
+        if (this.model.RemoveTable(this.menuTableId)) {
+            this.drawer.Close();
+            this.InvalidateQuery();
+            this.statusText = "已删除数据表「" + name + "」";
+        }
+        this.activePopover = 0;
+        App app = this.App;
+        if (app != null) {
+            this.Focus(app);
+            app.RequestRedraw();
+        }
+    }
+
+    public void ConfirmRenameView() {
+        BitableTable tbl = this.model.ActiveTable();
+        if (tbl == null) { return; }
+        string nm = this.viewRenameInput.GetText();
+        if (nm != null && nm.Trim() != "") {
+            this.model.PushUndo("重命名视图", tbl);
+            if (tbl.RenameView(this.menuViewId, nm)) {
+                this.model.dirty = true;
+                this.statusText = "视图已重命名为「" + nm.Trim() + "」";
+            }
+        }
+        this.activePopover = 0;
+        App app = this.App;
+        if (app != null) {
+            this.Focus(app);
+            app.RequestRedraw();
+        }
+    }
+
+    public void AddQuickOptionFromPopup() {
+        BitableTable tbl = this.model.ActiveTable();
+        if (tbl == null || !this.gridView.selectPopupOpen) { return; }
+        FieldDef f = tbl.GetField(this.gridView.popupFieldId);
+        BitableRecord rec = tbl.GetRecord(this.gridView.popupRecordId);
+        string raw = this.selectQuickOptInput.GetText();
+        string clean = raw == null ? "" : raw.Trim();
+        if (f == null || rec == null || clean == "") { return; }
+        if (!this.CheckBitableCellAllowed(tbl, rec, f)) {
+            this.gridView.selectPopupOpen = false;
+            App app0 = this.App;
+            if (app0 != null) { app0.RequestRedraw(); }
+            return;
+        }
+
+        this.model.PushUndo("新建并选择选项", tbl);
+        f.EnsureOption(clean);
+        if (f.kind == FieldKind.SingleSelect) {
+            rec.SetCell(f.id, CellData.FromSingleSelect(clean));
+            this.gridView.selectPopupOpen = false;
+        } else {
+            CellData cur = rec.GetCell(f.id);
+            List<string> next = new List<string>();
+            bool dup = false;
+            if (cur != null) {
+                for (int i = 0; i < cur.selected.Count; i = i + 1) {
+                    next.Add(cur.selected[i]);
+                    if (cur.selected[i] == clean) { dup = true; }
+                }
+            }
+            if (!dup) { next.Add(clean); }
+            rec.SetCell(f.id, CellData.FromMultiSelect(next));
+        }
+        this.selectQuickOptInput.SetText("");
+        BitableFormulaEngine.RecalcAll(tbl);
+        this.InvalidateQuery();
+        this.RecordBitableCellCollabOp(tbl, rec, f);
+        this.statusText = "已新增选项「" + clean + "」";
+        App app = this.App;
+        if (app != null) {
+            if (!this.gridView.selectPopupOpen) { this.Focus(app); }
+            app.RequestRedraw();
+        }
+    }
+
+    public void CommitFormEdit(bool advanceNext) {
+        if (this.formView.editingFieldId == "") { return; }
+        BitableTable tbl = this.model.ActiveTable();
+        BitableView view = tbl != null ? tbl.ActiveView() : null;
+        if (tbl != null) {
+            FieldDef f = tbl.GetField(this.formView.editingFieldId);
+            if (f != null) {
+                string txt = this.formInput.GetText();
+                this.formView.SetDraft(f.id, CellData.ParseInput(f, txt));
+            }
+        }
+        string prevFid = this.formView.editingFieldId;
+        this.formView.editingFieldId = "";
+        if (advanceNext && tbl != null) {
+            List<FieldDef> ef = this.formView.EditableFields(tbl, view);
+            bool found = false;
+            for (int i = 0; i < ef.Count; i = i + 1) {
+                if (found && ef[i].kind != FieldKind.Checkbox && ef[i].kind != FieldKind.Rating
+                    && ef[i].kind != FieldKind.SingleSelect && ef[i].kind != FieldKind.MultiSelect) {
+                    this.StartFormFieldEdit(ef[i]);
+                    return;
+                }
+                if (ef[i].id == prevFid) { found = true; }
+            }
+        }
+        App app = this.App;
+        if (app != null) {
+            this.Focus(app);
+            app.RequestRedraw();
+        }
+    }
+
+    public void CancelFormEdit() {
+        this.formView.editingFieldId = "";
+        App app = this.App;
+        if (app != null) {
+            this.Focus(app);
+            app.RequestRedraw();
+        }
+    }
+
+    void StartFormFieldEdit(FieldDef f) {
+        if (f == null) { return; }
+        this.formView.editingFieldId = f.id;
+        CellData cd = this.formView.GetDraft(f.id);
+        string init = "";
+        if (cd != null && cd.hasValue) {
+            init = f.kind == FieldKind.Number ? Zan.Xlsx.NumText.Encode(cd.number) : cd.DisplayText(f);
+        }
+        this.formInput.SetText(init);
+        this.formInput.Focus();
+        this.formInput.SelectAll();
+        App app = this.App;
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+    public void SubmitFormRecord() {
+        this.CommitFormEdit(false);
+        BitableTable tbl = this.model.ActiveTable();
+        if (tbl == null) { return; }
+        BitableView view = tbl.ActiveView();
+        if (this.collab != null && this.collab.enabled && !this.collab.HasEditBit()) {
+            this.collab.NotifyBlocked("只读权限：禁止提交新记录");
+            this.statusText = "只读权限：禁止提交新记录";
+            App app0 = this.App;
+            if (app0 != null) { app0.RequestRedraw(); }
+            return;
+        }
+        this.formView.collab = this.collab;
+        string valErr = "";
+        if (!this.formView.ValidateRequired(tbl, view, out valErr)) {
+            this.statusText = "提交失败：" + valErr;
+            App appErr = this.App;
+            if (appErr != null) { appErr.RequestRedraw(); }
+            return;
+        }
+        if (this.collab != null && this.collab.enabled) {
+            string draftOwner = "";
+            string ownerFid = this.collab.BitableOwnerFieldId(tbl.id);
+            if (ownerFid != "") {
+                CellData ocd = this.formView.GetDraft(ownerFid);
+                if (ocd != null && ocd.hasValue) { draftOwner = ocd.text; }
+            }
+            for (int ci = 0; ci < tbl.fields.Count; ci = ci + 1) {
+                FieldDef cf = tbl.fields[ci];
+                if (FieldKindUtil.IsComputed(cf.kind)) { continue; }
+                if (this.collab.IsBitableFieldHidden(tbl.id, cf.id)) { continue; }
+                CellData ccd = this.formView.GetDraft(cf.id);
+                if (ccd == null || !ccd.hasValue) { continue; }
+                string fReason = "";
+                if (!this.collab.CanEditBitableCell(tbl.id, cf.id, draftOwner, out fReason)) {
+                    this.collab.NotifyBlocked(fReason);
+                    this.statusText = fReason;
+                    App appB = this.App;
+                    if (appB != null) { appB.RequestRedraw(); }
+                    return;
+                }
+            }
+        }
+        bool hasAuto = this.model.automations != null && this.model.automations.Count > 0;
+        if (hasAuto) {
+            this.model.PushUndo("表单提交记录", tbl);
+        }
+        BitableRecord rec = tbl.AddRecord();
+        int addedIdx = tbl.records.Count - 1;
+        for (int i = 0; i < tbl.fields.Count; i = i + 1) {
+            FieldDef f = tbl.fields[i];
+            if (FieldKindUtil.IsComputed(f.kind)) { continue; }
+            if (this.collab != null && this.collab.IsBitableFieldHidden(tbl.id, f.id)) { continue; }
+            CellData cd = this.formView.GetDraft(f.id);
+            if (cd != null && cd.hasValue) {
+                rec.SetCell(f.id, cd.Clone());
+            }
+        }
+        this.model.RecalcAfterCellEdit(tbl, rec);
+        this.model.NotifyRecordCreated(tbl, rec);
+        if (!hasAuto) {
+            this.model.PushAddRecordUndo("表单提交记录", tbl, rec, addedIdx);
+        }
+        this.InvalidateQuery();
+        this.RecordAddRecordCollabOp(tbl, rec);
+        this.formView.ResetDraft();
+        this.formView.lastSubmittedMsg = "✓ 已提交 " + rec.id;
+        this.statusText = "表单已提交新记录 " + rec.id;
+        App app = this.App;
+        if (app != null) {
+            this.Focus(app);
+            app.RequestRedraw();
+        }
+    }
+
+    public void AddNewRecord(string presetGroupFieldId, string presetGroupVal) {
+        BitableTable tbl = this.model.ActiveTable();
+        if (tbl == null) { return; }
+        if (this.collab != null && this.collab.enabled && !this.collab.HasEditBit()) {
+            this.collab.NotifyBlocked("只读权限：禁止新增记录");
+            this.statusText = "只读权限：禁止新增记录";
+            App app0 = this.App;
+            if (app0 != null) { app0.RequestRedraw(); }
+            return;
+        }
+        bool hasAuto = this.model.automations != null && this.model.automations.Count > 0;
+        if (hasAuto) {
+            this.model.PushUndo("新增记录", tbl);
+        }
+        BitableRecord rec = tbl.AddRecord();
+        int addedIdx = tbl.records.Count - 1;
+        if (tbl.fields.Count > 0 && tbl.fields[0].kind == FieldKind.Text) {
+            rec.SetCell(tbl.fields[0].id, CellData.FromText("新任务 " + tbl.records.Count.ToString()));
+        }
+        if (presetGroupFieldId != null && presetGroupFieldId != "" && presetGroupVal != null && presetGroupVal != "") {
+            FieldDef gf = tbl.GetField(presetGroupFieldId);
+            if (gf != null) {
+                rec.SetCell(gf.id, CellData.ParseInput(gf, presetGroupVal));
+            }
+        }
+        this.model.RecalcAfterCellEdit(tbl, rec);
+        this.model.NotifyRecordCreated(tbl, rec);
+        if (!hasAuto) {
+            this.model.PushAddRecordUndo("新增记录", tbl, rec, addedIdx);
+        }
+        this.InvalidateQuery();
+        this.RecordAddRecordCollabOp(tbl, rec);
+        this.statusText = "已新增记录 " + rec.id;
+        App app = this.App;
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+    public void ConfirmAddField() {
+        if (!this.CheckBitableStructuralAllowed()) {
+            this.activePopover = 0;
+            App app0 = this.App;
+            if (app0 != null) { app0.RequestRedraw(); }
+            return;
+        }
+        BitableTable tbl = this.model.ActiveTable();
+        if (tbl == null) { return; }
+        string name = this.fieldNameInput.GetText();
+        if (name == null || name.Trim() == "") {
+            name = FieldKindUtil.Label(this.addFieldKind) + "字段";
+        }
+        this.model.PushUndo("添加字段", tbl);
+        FieldDef f = null;
+        if (this.addFieldKind == FieldKind.Relation) {
+            int tCnt = this.model.tables.Count;
+            BitableTable tgtTbl = tCnt > 0 ? this.model.tables[this.addRelTargetTblIdx % tCnt] : tbl;
+            string backName = (this.addRelBidirectional && tgtTbl.id != tbl.id) ? (tbl.name + "关联") : "";
+            f = this.model.CreateBidirectionalRelation(tbl, name, tgtTbl, backName, true);
+            this.model.RecalcRelations();
+        } else {
+            f = tbl.AddField(name, this.addFieldKind);
+            if (this.addFieldKind == FieldKind.Formula) {
+                string fx = this.fieldFormulaInput.GetText();
+                f.formula = fx == null ? "" : fx.Trim();
+                BitableFormulaEngine.RecalcAll(tbl);
+            } else if (this.addFieldKind == FieldKind.Lookup || this.addFieldKind == FieldKind.Rollup) {
+                FieldDef relF = this.ResolveAddLookupRelField(tbl);
+                if (relF != null) {
+                    f.lookupRelationFieldId = relF.id;
+                    BitableTable tgtTbl = this.model.GetTable(relF.relationTableId);
+                    FieldDef tgtF = this.ResolveAddLookupTargetField(tgtTbl);
+                    if (tgtF != null) { f.lookupTargetFieldId = tgtF.id; }
+                }
+                if (this.addFieldKind == FieldKind.Rollup) {
+                    f.rollupAgg = BitableShell.RollupAggCode(this.addRollupAggIdx);
+                }
+                this.model.RecalcRelations();
+            }
+            if (this.collab != null && this.collab.enabled && f != null) {
+                Zan.Json.JsonValue apl = Zan.Json.JsonValue.NewObject();
+                apl.PutStr("name", f.name);
+                apl.PutInt("kind", (long)((int)f.kind));
+                if (f.formula != null && f.formula != "") { apl.PutStr("formula", f.formula); }
+                this.collab.RecordLocalOp("bitable.add_field", tbl.id, f.id, f.id, apl.ToJson());
+            }
+        }
+        this.fieldNameInput.SetText("");
+        this.fieldFormulaInput.SetText("");
+        this.activePopover = 0;
+        this.InvalidateQuery();
+        this.statusText = "已添加字段「" + f.name + "」";
+        App app = this.App;
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+    public void ApplyQuickFilter() {
+        BitableTable tbl = this.model.ActiveTable();
+        BitableView view = tbl != null ? tbl.ActiveView() : null;
+        if (tbl == null || view == null || tbl.fields.Count == 0) { return; }
+        if (this.filterFieldIdx >= tbl.fields.Count) { this.filterFieldIdx = 0; }
+        FieldDef ff = tbl.fields[this.filterFieldIdx];
+        FilterOp op = FilterOpUtil.FromInt(this.filterOpIdx);
+        string val = this.filterValInput.GetText();
+        view.filters.Add(new FilterRule(ff.id, op, val == null ? "" : val.Trim()));
+        this.filterValInput.SetText("");
+        this.model.dirty = true;
+        this.InvalidateQuery();
+        this.statusText = "已添加筛选条件（共 " + view.filters.Count.ToString() + " 条）：" + ff.name + " " + FilterOpUtil.Label(op);
+        App app = this.App;
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+    public void ApplyQuickSort() {
+        BitableTable tbl = this.model.ActiveTable();
+        BitableView view = tbl != null ? tbl.ActiveView() : null;
+        if (tbl == null || view == null || tbl.fields.Count == 0) { return; }
+        if (this.sortFieldIdx >= tbl.fields.Count) { this.sortFieldIdx = 0; }
+        FieldDef sf = tbl.fields[this.sortFieldIdx];
+        bool replaced = false;
+        for (int i = 0; i < view.sorts.Count; i = i + 1) {
+            if (view.sorts[i].fieldId == sf.id) {
+                view.sorts[i].descending = this.sortDesc;
+                replaced = true;
+                break;
+            }
+        }
+        if (!replaced) {
+            view.sorts.Add(new SortRule(sf.id, this.sortDesc));
+        }
+        this.model.dirty = true;
+        this.InvalidateQuery();
+        this.statusText = "已更新排序规则（共 " + view.sorts.Count.ToString() + " 列）";
+        App app = this.App;
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+    public void StartInlineEdit(string recId, string fieldId) {
+        BitableTable tbl = this.model.ActiveTable();
+        if (tbl == null) { return; }
+        BitableRecord rec = tbl.GetRecord(recId);
+        FieldDef f = tbl.GetField(fieldId);
+        if (rec == null || f == null) { return; }
+        if (!this.CheckBitableCellAllowed(tbl, rec, f)) {
+            App app0 = this.App;
+            if (app0 != null) { app0.RequestRedraw(); }
+            return;
+        }
+        if (FieldKindUtil.IsComputed(f.kind)) {
+            this.statusText = FieldKindUtil.Label(f.kind) + "列为自动计算字段，不可直接编辑";
+            return;
+        }
+        if (f.kind == FieldKind.Relation) {
+            this.statusText = "请单击关联单元格选择关联记录";
+            return;
+        }
+        CellData cd = rec.GetCell(f.id);
+        string initial = cd != null ? cd.DisplayText(f) : "";
+        if (f.kind == FieldKind.Number && cd != null && cd.hasValue) {
+            initial = Zan.Xlsx.NumText.Encode(cd.number);
+        }
+        this.gridView.editing = true;
+        this.gridView.editRecordId = recId;
+        this.gridView.editFieldId = fieldId;
+        this.cellInput.SetText(initial);
+        this.cellInput.Focus();
+        this.cellInput.SelectAll();
+        App app = this.App;
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+    public void CommitInlineEdit(bool advanceTab) {
+        if (!this.gridView.editing) { return; }
+        BitableTable tbl = this.model.ActiveTable();
+        if (tbl != null) {
+            BitableRecord rec = tbl.GetRecord(this.gridView.editRecordId);
+            FieldDef f = tbl.GetField(this.gridView.editFieldId);
+            if (rec != null && f != null && this.CheckBitableCellAllowed(tbl, rec, f)) {
+                CellData prevCell = rec.GetCell(f.id);
+                string txt = this.cellInput.GetText();
+                CellData nextCell = CellData.ParseInput(f, txt);
+                rec.SetCell(f.id, nextCell);
+                this.model.PushCellUndo("编辑单元格", tbl, rec.id, f.id, prevCell, nextCell);
+                this.model.RecalcAfterCellEdit(tbl, rec);
+                this.model.NotifyCellEdited(tbl, rec, f, prevCell, nextCell, this.CurrentAuthorName());
+                this.InvalidateQuery();
+                this.RecordBitableCellCollabOp(tbl, rec, f);
+                this.statusText = "已更新 " + f.name;
+            }
+        }
+        this.gridView.editing = false;
+        if (advanceTab && this.gridView.activeColIdx + 1 < this.gridView.visibleColIndices.Count) {
+            this.gridView.activeColIdx = this.gridView.activeColIdx + 1;
+        }
+        App app = this.App;
+        if (app != null) {
+            this.Focus(app);
+            app.RequestRedraw();
+        }
+    }
+
+    public void CancelInlineEdit() {
+        this.gridView.editing = false;
+        App app = this.App;
+        if (app != null) {
+            this.Focus(app);
+            app.RequestRedraw();
+        }
+    }
+
+    public void CommitDrawerEdit() {
+        if (!this.drawer.visible || this.drawer.editingFieldId == "") { return; }
+        BitableTable tbl = this.model.ActiveTable();
+        if (tbl != null) {
+            BitableRecord rec = tbl.GetRecord(this.drawer.recordId);
+            if (this.drawer.editingFieldId == "__comment__" && rec != null) {
+                if (!this.CheckBitableCommentAllowed()) {
+                    this.drawer.editingFieldId = "";
+                    App appCB = this.App;
+                    if (appCB != null) { appCB.RequestRedraw(); }
+                    return;
+                }
+                string body = this.drawerInput.GetText();
+                if (body != null && body.Trim() != "") {
+                    BitableComment cm = this.model.AddRecordComment(tbl.id, rec.id, this.CurrentAuthorName(), body.Trim());
+                    if (cm != null && this.collab != null && this.collab.enabled) {
+                        Zan.Json.JsonValue pl = Zan.Json.JsonValue.NewObject();
+                        pl.PutStr("author", cm.author);
+                        pl.PutStr("body", cm.body);
+                        this.collab.RecordLocalOp("bitable.add_comment", tbl.id, rec.id, "", pl.ToJson());
+                    }
+                    this.statusText = "已发表记录评论";
+                }
+                this.drawer.editingFieldId = "";
+                App appC = this.App;
+                if (appC != null) { appC.RequestRedraw(); }
+                return;
+            }
+            FieldDef f = tbl.GetField(this.drawer.editingFieldId);
+            if (rec != null && f != null) {
+                bool ok = f.kind == FieldKind.Formula
+                    ? this.CheckBitableStructuralAllowed()
+                    : this.CheckBitableCellAllowed(tbl, rec, f);
+                if (ok) {
+                    string txt = this.drawerInput.GetText();
+                    if (f.kind == FieldKind.Formula) {
+                        this.model.PushUndo("修改公式", tbl);
+                        f.formula = txt == null ? "" : txt.Trim();
+                        BitableFormulaEngine.RecalcAll(tbl);
+                        if (this.model.HasAnyRelationFields()) { this.model.RecalcRelations(); }
+                        if (this.collab != null && this.collab.enabled) {
+                            Zan.Json.JsonValue fpl = Zan.Json.JsonValue.NewObject();
+                            fpl.PutStr("formula", f.formula);
+                            this.collab.RecordLocalOp("bitable.set_formula", tbl.id, f.id, f.id, fpl.ToJson());
+                        }
+                    } else {
+                        CellData prevCell = rec.GetCell(f.id);
+                        CellData nextCell = CellData.ParseInput(f, txt);
+                        rec.SetCell(f.id, nextCell);
+                        this.model.PushCellUndo("修改字段", tbl, rec.id, f.id, prevCell, nextCell);
+                        this.model.RecalcAfterCellEdit(tbl, rec);
+                        this.model.NotifyCellEdited(tbl, rec, f, prevCell, nextCell, this.CurrentAuthorName());
+                        this.RecordBitableCellCollabOp(tbl, rec, f);
+                    }
+                    this.InvalidateQuery();
+                    this.statusText = "已保存 " + f.name;
+                }
+            }
+        }
+        this.drawer.editingFieldId = "";
+        App app = this.App;
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+    public void CancelDrawerEdit() {
+        this.drawer.editingFieldId = "";
+        App app = this.App;
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+    public void OpenAction() {
+        this.pickerMode = 0;
+        this.activePopover = 4;
+        string seed = Directory.GetCurrentDirectory();
+        this.filePicker.OpenFor(0, "zbit", seed, "", "打开多维表格 (.zbit)");
+        App app = this.App;
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+    public bool SaveAction(bool saveAs) {
+        if (!this.CheckBitableExportAllowed()) {
+            App appDeny = this.App;
+            if (appDeny != null) { appDeny.RequestRedraw(); }
+            return false;
+        }
+        if (saveAs || this.filePath == "") {
+            this.pickerMode = 1;
+            this.activePopover = 4;
+            string seed = Directory.GetCurrentDirectory();
+            this.filePicker.OpenFor(1, "zbit", seed, "bitable_base.zbit", "保存多维表格 (.zbit)");
+            App app = this.App;
+            if (app != null) { app.RequestRedraw(); }
+            return false;
+        }
+        string err = "";
+        BitableBase exportModel = this.BuildRedactedExportBase();
+        if (BitableCodec.SaveVersionedFile(exportModel, this.filePath, this.fileVersion, out err)) {
+            this.model.dirty = false;
+            this.statusText = "已保存 " + this.filePath;
+            return true;
+        }
+        this.statusText = "保存失败: " + err;
+        return false;
+    }
+
+    public void OnFilePicked(string path) {
+        if (path == null || path == "") { return; }
+        string err = "";
+        if (this.pickerMode == 0) {
+            if (this.model != null && this.model.dirty) {
+                this.statusText = "当前多维表有未保存修改，请先保存（Ctrl+S）后再打开其他文件";
+            } else {
+                BitableBase loaded = BitableCodec.LoadVersionedFile(path, this.fileVersion, out err);
+                if (loaded != null) {
+                    this.model = loaded;
+                    this.filePath = path;
+                    this.drawer.Close();
+                    this.formView.ResetDraft();
+                    this.formView.lastSubmittedMsg = "";
+                    this.InvalidateQuery();
+                    this.statusText = "已打开 " + path;
+                } else {
+                    this.statusText = "打开失败: " + err;
+                }
+            }
+        } else if (this.pickerMode == 1) {
+            if (!this.CheckBitableExportAllowed()) {
+                this.pickerMode = 0;
+                App appS1 = this.App;
+                if (appS1 != null) { appS1.RequestRedraw(); }
+                return;
+            }
+            BitableBase exportModel = this.BuildRedactedExportBase();
+            if (BitableCodec.SaveVersionedFile(exportModel, path, this.fileVersion, out err)) {
+                this.filePath = path;
+                this.model.dirty = false;
+                this.statusText = "已保存 " + path;
+            } else {
+                this.statusText = "保存失败: " + err;
+            }
+        } else if (this.pickerMode == 2) {
+            if (!this.CheckBitableExportAllowed()) {
+                this.pickerMode = 0;
+                App appS2 = this.App;
+                if (appS2 != null) { appS2.RequestRedraw(); }
+                return;
+            }
+            BitableBase exportModel2 = this.BuildRedactedExportBase();
+            if (BitableXlsxBridge.ExportXlsxFile(exportModel2, path, out err)) {
+                this.statusText = "已导出 xlsx: " + path;
+            } else {
+                this.statusText = "导出失败: " + err;
+            }
+        } else if (this.pickerMode == 3) {
+            if (this.model != null && this.model.dirty) {
+                this.statusText = "当前多维表有未保存修改，请先保存（Ctrl+S）后再导入覆盖";
+            } else {
+                bool isCsv = path.ToLower().EndsWith(".csv");
+                BitableBase imported = isCsv
+                    ? BitableXlsxBridge.ImportCsvFile(path, out err)
+                    : BitableXlsxBridge.ImportXlsxFile(path, out err);
+                if (imported != null) {
+                    this.model = imported;
+                    this.filePath = "";
+                    this.drawer.Close();
+                    this.formView.ResetDraft();
+                    this.formView.lastSubmittedMsg = "";
+                    this.InvalidateQuery();
+                    this.statusText = (isCsv ? "已从 CSV 导入: " : "已从 xlsx 导入: ") + path;
+                } else {
+                    this.statusText = "导入失败: " + err;
+                }
+            }
+        } else if (this.pickerMode == 4) {
+            if (!this.CheckBitableExportAllowed()) {
+                this.pickerMode = 0;
+                App appS4 = this.App;
+                if (appS4 != null) { appS4.RequestRedraw(); }
+                return;
+            }
+            BitableBase exportModel4 = this.BuildRedactedExportBase();
+            BitableTable tbl = exportModel4 != null ? exportModel4.ActiveTable() : null;
+            BitableView view = tbl != null ? tbl.ActiveView() : null;
+            bool ok = tbl != null
+                ? BitableXlsxBridge.ExportViewCsvFile(tbl, view, path, out err)
+                : BitableXlsxBridge.ExportCsvFile(exportModel4, path, out err);
+            if (ok) {
+                this.statusText = "已导出 CSV: " + path;
+            } else {
+                this.statusText = "导出 CSV 失败: " + err;
+            }
+        } else if (this.pickerMode == 5) {
+            if (!this.CheckBitableExportAllowed()) {
+                this.pickerMode = 0;
+                App appExp = this.App;
+                if (appExp != null) { appExp.RequestRedraw(); }
+                return;
+            }
+            BitableBase exportModel5 = this.BuildRedactedExportBase();
+            BitableTable tbl = exportModel5 != null ? exportModel5.ActiveTable() : null;
+            BitableView view = tbl != null ? tbl.ActiveView() : null;
+            Workbook wb = tbl != null
+                ? BitableXlsxBridge.ExportViewToWorkbook(tbl, view)
+                : BitableXlsxBridge.ExportBaseToWorkbook(exportModel5);
+            PdfExportResult pdfRes = null;
+            byte[] pdfBytes = XlsxPdfExporter.ExportToBytes(wb, out pdfRes);
+            if (pdfBytes != null && pdfBytes.Length > 0) {
+                string wErr = "";
+                if (BitableXlsxBridge.AtomicWriteFile(path, pdfBytes, out wErr)) {
+                    this.statusText = "已导出 PDF (" + (pdfRes != null ? pdfRes.pageCount.ToString() : "1") + " 页): " + path;
+                } else {
+                    this.statusText = "导出 PDF 失败: " + wErr;
+                }
+            } else {
+                this.statusText = "导出 PDF 失败: " + (pdfRes != null ? pdfRes.error : "生成空文档");
+            }
+        } else if (this.pickerMode == 6) {
+            BitableTable tbl = this.model != null ? this.model.ActiveTable() : null;
+            BitableRecord rec = tbl != null ? tbl.GetRecord(this.attPickRecordId) : null;
+            FieldDef af = tbl != null ? tbl.GetField(this.attPickFieldId) : null;
+            if (tbl != null && rec != null && af != null && this.CheckBitableCellAllowed(tbl, rec, af)) {
+                CellData prevCell = rec.GetCell(af.id);
+                List<string> paths = new List<string>();
+                if (prevCell != null && prevCell.hasValue) {
+                    for (int i = 0; i < prevCell.selected.Count; i = i + 1) { paths.Add(prevCell.selected[i]); }
+                    if (paths.Count == 0 && prevCell.text != "") { paths.Add(prevCell.text); }
+                }
+                bool exists = false;
+                for (int i = 0; i < paths.Count; i = i + 1) {
+                    if (paths[i] == path) { exists = true; break; }
+                }
+                if (!exists) { paths.Add(path); }
+                CellData nextCell = CellData.FromAttachments(paths);
+                rec.SetCell(af.id, nextCell);
+                this.model.PushCellUndo("添加附件", tbl, rec.id, af.id, prevCell, nextCell);
+                this.model.RecalcAfterCellEdit(tbl, rec);
+                this.InvalidateQuery();
+                this.RecordBitableCellCollabOp(tbl, rec, af);
+                this.statusText = "已添加附件：" + BitableUtil.BaseFileName(path);
+            }
+        }
+        this.filePicker.visible = false;
+        this.activePopover = 0;
+        App app = this.App;
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+    public void OnFilePickerClosed() {
+        this.filePicker.visible = false;
+        this.activePopover = 0;
+        App app = this.App;
+        this.SyncPopoverOverlay(app);
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+}

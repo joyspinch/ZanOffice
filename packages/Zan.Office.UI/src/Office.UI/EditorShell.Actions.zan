@@ -1,0 +1,917 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using Zan.Json;
+using Zan.Office.Core;
+using Zan.Office.Core.Commands;
+using Zan.Office.Format;
+using Zan.Xlsx.Formula;
+using Zan.Gui;
+using Zan.Gui.Widget;
+using Zan.Gui.Backend;
+
+namespace Office.UI;
+
+public partial class EditorShell {
+    // ---- 动作 ----
+
+    // 切换活动表。
+    public void ActivateSheet(int index) {
+        Sheet s = this.doc.wb.SheetAt(index);
+        if (s == null) { return; }
+        if (s.id == this.model.sheetId && this.doc.wb.activeSheetId == s.id) { return; }
+        this.doc.SetActiveSheet(index);
+        this.model.ResetView(s.id);
+        this.SyncFormulaBar();
+        App app = this.App;
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+    // 新增表（标签带 "+"）：与菜单"插入工作表"同一命令。
+    public void AddSheetAction() {
+        this.RunCommand(ShellCmd.InsertSheet);
+    }
+
+    // 双击标签进入重命名。
+    public void BeginRename(int sheetId) {
+        Sheet s = this.doc.wb.GetSheet(sheetId);
+        if (s == null) { return; }
+        this.renameVisible = true;
+        this.renameSheetId = sheetId;
+        this.renameInput.SetText(s.name == null ? "" : s.name);
+        this.renameInput.SelectAll();
+        this.renameInput.Focus();
+        App app = this.App;
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+    public void CancelRename() {
+        this.renameVisible = false;
+        this.renameSheetId = 0 - 1;
+        App app = this.App;
+        if (app != null) {
+            this.grid.Focus(app);
+            app.RequestRedraw();
+        }
+    }
+
+    bool DenyCollab(string permErr) {
+        this.statusText = permErr;
+        if (this.collab != null) { this.collab.NotifyBlocked(permErr); }
+        App appB = this.App;
+        if (appB != null) { appB.RequestRedraw(); }
+        return false;
+    }
+
+    bool RequireCollabStructural(out string permErr) {
+        permErr = "";
+        if (this.collab == null || !this.collab.enabled) { return true; }
+        if (!this.collab.CanStructuralEdit(out permErr)) {
+            return this.DenyCollab(permErr);
+        }
+        return true;
+    }
+
+    bool RequireCollabRange(Sheet sh, RangeRef rng, out string permErr) {
+        permErr = "";
+        if (this.collab == null || !this.collab.enabled) { return true; }
+        string sid = sh != null ? sh.id.ToString() : "";
+        if (!this.collab.CanEditXlsxRange(sid, rng, out permErr)) {
+            return this.DenyCollab(permErr);
+        }
+        return true;
+    }
+
+    // 重命名提交（Enter 或点击框外；Enter 经 Submit relay 转入）。
+    public void CommitRename() {
+        if (!this.renameVisible) { return; }
+        string permErr = "";
+        if (!this.RequireCollabStructural(out permErr)) {
+            this.renameVisible = false;
+            this.renameSheetId = 0 - 1;
+            return;
+        }
+        string name = this.renameInput.GetText();
+        if (name != null && name != "") {
+            if (this.doc.RenameSheet(this.renameSheetId, name)) {
+                this.statusText = "已重命名";
+            }
+        }
+        this.renameVisible = false;
+        this.renameSheetId = 0 - 1;
+        App app = this.App;
+        if (app != null) {
+            this.grid.Focus(app);
+            app.RequestRedraw();
+        }
+    }
+
+    // 公式栏 Enter：提交到活动格，选区下移，焦点回网格。
+    void OnFormulaSubmit() {
+        string text = this.formulaInput.GetText();
+        int ar = this.model.activeRow;
+        int ac = this.model.activeCol;
+        Sheet shProt = this.model.Sheet();
+        if (shProt != null && shProt.IsCellLocked(this.doc.wb, ar, ac)) {
+            this.statusText = "工作表受保护，单元格已锁定，无法编辑";
+            this.SyncFormulaBar();
+            App appProt = this.App;
+            if (appProt != null) { this.grid.Focus(appProt); appProt.RequestRedraw(); }
+            return;
+        }
+        if (this.collab != null && this.collab.enabled) {
+            string rsn = "";
+            Sheet shCur = this.model.Sheet();
+            string sidStr = shCur != null ? shCur.id.ToString() : "";
+            if (!this.collab.CanEditXlsxCell(sidStr, ar, ac, out rsn)) {
+                this.statusText = rsn;
+                this.collab.NotifyBlocked(rsn);
+                this.SyncFormulaBar();
+                App appBlk = this.App;
+                if (appBlk != null) { this.grid.Focus(appBlk); appBlk.RequestRedraw(); }
+                return;
+            }
+        }
+        bool ok = this.model.SubmitText(ar, ac, text);
+        if (ok) {
+            if (this.collab != null && this.collab.enabled) {
+                Sheet shOk = this.model.Sheet();
+                string sidOk = shOk != null ? shOk.id.ToString() : "";
+                this.RecordXlsxCellCollabOp(sidOk, ar, ac);
+            }
+            this.model.MoveActive(1, 0, false, false);
+        } else if (this.doc.lastError != null && this.doc.lastError != "") {
+            this.statusText = this.doc.lastError;
+        }
+        App app = this.App;
+        if (app != null) {
+            this.grid.Focus(app);
+            this.SyncFormulaBar();
+            app.RequestRedraw();
+        }
+    }
+
+    public void RecordXlsxCellCollabOp(string sheetIdStr, int row, int col) {
+        if (this.collab == null || !this.collab.enabled) { return; }
+        Sheet s = this.model.Sheet();
+        if (s == null) { return; }
+        string a1 = A1.CellName(row, col);
+        string f = s.GetFormula(row, col);
+        JsonValue plObj = JsonValue.NewObject();
+        if (f != null && f != "") {
+            plObj.PutStr("kind", "formula");
+            plObj.PutStr("formula", f);
+        } else {
+            CellValue v = s.GetCellValue(row, col);
+            if (v.kind == CellValueKind.Number) {
+                plObj.PutStr("kind", "num");
+                plObj.PutDouble("num", v.number);
+            } else if (v.kind == CellValueKind.Bool) {
+                plObj.PutStr("kind", "bool");
+                plObj.PutBool("flag", v.flag);
+            } else if (v.kind == CellValueKind.Blank) {
+                plObj.PutStr("kind", "blank");
+            } else {
+                plObj.PutStr("kind", "text");
+                plObj.PutStr("text", v.text == null ? "" : v.text);
+            }
+        }
+        this.collab.RecordLocalOp("xlsx.set_cell", sheetIdStr, a1, "", plObj.ToJson());
+    }
+
+    // 网格变化（选区/编辑/命令）后由 GridControl 回调。
+    public void OnGridChanged() {
+        if (this.nameBoxEditing) {
+            App app = this.App;
+            if (app == null || !this.nameInput.IsFocused(app)) {
+                this.nameBoxEditing = false;
+            }
+        }
+        this.SyncFormulaBar();
+    }
+
+    // Wave 48：将表格结构/样式/批量格命令全量同步至协同层（XlsxCollabDriver）。
+    void EmitCollabAfterCommand(string id, int preSheetId, int preActiveRow, int preActiveCol,
+        RangeRef preSel, bool hadMergeBefore, RangeRef preMergeRng) {
+        if (this.collab == null || !this.collab.enabled || this.model == null || this.doc == null) { return; }
+        Sheet s = this.doc.wb != null ? this.doc.wb.GetSheet(preSheetId) : null;
+        if (s == null) { s = this.model.Sheet(); }
+        if (s == null) { return; }
+        string sidStr = s.id.ToString();
+        if (id == ShellCmd.InsertRow) {
+            JsonValue pl = JsonValue.NewObject();
+            pl.PutInt("rowIndex", (long)preActiveRow);
+            pl.PutInt("count", 1L);
+            this.collab.RecordLocalOp("xlsx.insert_rows", sidStr, "", "", pl.ToJson());
+            return;
+        }
+        if (id == ShellCmd.RowDelete) {
+            JsonValue pl = JsonValue.NewObject();
+            pl.PutInt("rowIndex", (long)preSel.minRow);
+            pl.PutInt("count", (long)preSel.RowCount());
+            this.collab.RecordLocalOp("xlsx.delete_rows", sidStr, "", "", pl.ToJson());
+            return;
+        }
+        if (id == ShellCmd.InsertCol) {
+            JsonValue pl = JsonValue.NewObject();
+            pl.PutInt("colIndex", (long)preActiveCol);
+            pl.PutInt("count", 1L);
+            this.collab.RecordLocalOp("xlsx.insert_cols", sidStr, "", "", pl.ToJson());
+            return;
+        }
+        if (id == ShellCmd.ColDelete) {
+            JsonValue pl = JsonValue.NewObject();
+            pl.PutInt("colIndex", (long)preSel.minCol);
+            pl.PutInt("count", (long)preSel.ColCount());
+            this.collab.RecordLocalOp("xlsx.delete_cols", sidStr, "", "", pl.ToJson());
+            return;
+        }
+        if (id == ShellCmd.FormatMerge) {
+            RangeRef mr = hadMergeBefore ? preMergeRng : preSel;
+            string rngA1 = A1.CellName(mr.minRow, mr.minCol) + ":" + A1.CellName(mr.maxRow, mr.maxCol);
+            this.collab.RecordLocalOp(hadMergeBefore ? "xlsx.unmerge" : "xlsx.merge", sidStr, rngA1, "", "{}");
+            return;
+        }
+        bool isStyleCmd = id == ShellCmd.FormatBold || id == ShellCmd.FormatItalic || id == ShellCmd.FormatUnderline
+            || id == ShellCmd.FormatWrapText || id == ShellCmd.FormatQuickFill
+            || id == ShellCmd.FormatAlignLeft || id == ShellCmd.FormatAlignCenter || id == ShellCmd.FormatAlignRight
+            || id == ShellCmd.FormatNumPercent || id == ShellCmd.FormatNumComma
+            || id == ShellCmd.FormatNumCurrency || id == ShellCmd.FormatDecimalInc || id == ShellCmd.FormatDecimalDec
+            || id == ShellCmd.CellClearFormat
+            || id.StartsWith(ShellCmd.FormatNumFmt + ":")
+            || id.StartsWith(ShellCmd.FormatFontSize + ":")
+            || id.StartsWith(ShellCmd.FormatFontColor + ":")
+            || id.StartsWith(ShellCmd.FormatFillColor + ":");
+        if (isStyleCmd) {
+            int emitted = 0;
+            int rMax = preSel.maxRow;
+            int cMax = preSel.maxCol;
+            for (int r = preSel.minRow; r <= rMax && emitted < 256; r = r + 1) {
+                for (int c = preSel.minCol; c <= cMax && emitted < 256; c = c + 1) {
+                    int stId = s.GetStyleId(r, c);
+                    CellStyle st = this.doc.wb.styles.Get(stId);
+                    JsonValue spl = JsonValue.NewObject();
+                    spl.PutBool("bold", st != null && st.bold);
+                    spl.PutBool("italic", st != null && st.italic);
+                    spl.PutBool("strikeout", st != null && st.strikeout);
+                    spl.PutInt("underline", st != null ? (long)((int)st.underline) : 0L);
+                    spl.PutBool("wrapText", st != null && st.wrapText);
+                    spl.PutInt("fillColor", st != null ? (long)st.fillColor.value : 0L);
+                    spl.PutInt("fontColor", st != null ? (long)st.fontColor.value : 0L);
+                    spl.PutDouble("fontSize", st != null ? st.fontSize : 0.0);
+                    spl.PutStr("fontName", (st != null && st.fontName != null) ? st.fontName : "");
+                    spl.PutInt("horizontal", st != null ? (long)((int)st.horizontal) : 0L);
+                    spl.PutInt("vertical", st != null ? (long)((int)st.vertical) : 0L);
+                    spl.PutStr("numberFormat", (st != null && st.numberFormat != null) ? st.numberFormat : "");
+                    this.collab.RecordLocalOp("xlsx.set_style", sidStr, A1.CellName(r, c), "", spl.ToJson());
+                    emitted = emitted + 1;
+                }
+            }
+            return;
+        }
+        bool isCellBatchCmd = id == ShellCmd.EditCut || id == ShellCmd.EditPaste
+            || id == ShellCmd.CellClear || id == ShellCmd.InsertAutoSum;
+        if (isCellBatchCmd) {
+            RangeRef eff = this.model.Selection().Normalized();
+            int r0 = preSel.minRow < eff.minRow ? preSel.minRow : eff.minRow;
+            int c0 = preSel.minCol < eff.minCol ? preSel.minCol : eff.minCol;
+            int r1 = preSel.maxRow > eff.maxRow ? preSel.maxRow : eff.maxRow;
+            int c1 = preSel.maxCol > eff.maxCol ? preSel.maxCol : eff.maxCol;
+            int emitted = 0;
+            for (int r = r0; r <= r1 && emitted < 256; r = r + 1) {
+                for (int c = c0; c <= c1 && emitted < 256; c = c + 1) {
+                    JsonValue cpl = JsonValue.NewObject();
+                    string fm = s.GetFormula(r, c);
+                    if (fm != null && fm != "") {
+                        cpl.PutStr("kind", "formula");
+                        cpl.PutStr("formula", fm);
+                    } else {
+                        CellValue v = s.GetCellValue(r, c);
+                        if (v.kind == CellValueKind.Number) {
+                            cpl.PutStr("kind", "num");
+                            cpl.PutDouble("num", v.number);
+                        } else if (v.kind == CellValueKind.Bool) {
+                            cpl.PutStr("kind", "bool");
+                            cpl.PutBool("flag", v.flag);
+                        } else if (v.kind == CellValueKind.Blank) {
+                            cpl.PutStr("kind", "blank");
+                        } else {
+                            cpl.PutStr("kind", "text");
+                            cpl.PutStr("text", v.text == null ? "" : v.text);
+                        }
+                    }
+                    this.collab.RecordLocalOp("xlsx.set_cell", sidStr, A1.CellName(r, c), "", cpl.ToJson());
+                    emitted = emitted + 1;
+                }
+            }
+        }
+    }
+
+    // ---- 名称框地址跳转与 fx 函数向导 ----
+
+    public void BeginNameBox() {
+        this.HidePanels();
+        this.nameBoxEditing = true;
+        this.nameInput.SetText(this.NameBoxText());
+        App app = this.App;
+        if (app != null) {
+            this.nameInput.UseApp(app);
+        }
+        this.nameInput.Focus();
+        this.nameInput.SelectAll();
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+    public void CancelNameBox() {
+        this.nameBoxEditing = false;
+        this.SyncFormulaBar();
+        App app = this.App;
+        if (app != null) {
+            this.grid.Focus(app);
+            app.RequestRedraw();
+        }
+    }
+
+    public void CommitNameBox() {
+        if (!this.nameBoxEditing) { return; }
+        string text = this.nameInput.GetText();
+        this.nameBoxEditing = false;
+        if (text != null && text.Trim() != "") {
+            if (!this.NavigateNameBox(text)) {
+                this.statusText = "无效地址：" + text.Trim();
+            }
+        }
+        App app = this.App;
+        if (app != null) {
+            this.grid.Focus(app);
+            app.RequestRedraw();
+        }
+    }
+
+    public bool NavigateNameBox(string raw) {
+        if (raw == null) { return false; }
+        string s = raw.Trim();
+        if (s == "") { return false; }
+        string sheetPart = "";
+        string addrPart = s;
+        int bang = s.IndexOf("!");
+        if (bang >= 0) {
+            sheetPart = s.Substring(0, bang).Trim();
+            addrPart = s.Substring(bang + 1).Trim();
+            if (sheetPart.Length >= 2 && sheetPart.StartsWith("'") && sheetPart.EndsWith("'")) {
+                sheetPart = sheetPart.Substring(1, sheetPart.Length - 2).Replace("''", "'");
+            }
+            if (sheetPart == "") { return false; }
+        }
+        addrPart = addrPart.Replace("$", "").Trim();
+        if (addrPart == "") { return false; }
+
+        int targetSheetIdx = this.doc.ActiveSheetIndex();
+        if (sheetPart != "") {
+            targetSheetIdx = 0 - 1;
+            string lowTarget = sheetPart.ToLower();
+            int count = this.doc.wb.SheetCount;
+            for (int i = 0; i < count; i = i + 1) {
+                Sheet sh = this.doc.wb.SheetAt(i);
+                if (sh != null && sh.name != null && sh.name.ToLower() == lowTarget) {
+                    targetSheetIdx = i;
+                    break;
+                }
+            }
+            if (targetSheetIdx < 0) { return false; }
+        }
+
+        RangeRef rr;
+        int pr;
+        int pc;
+        if (A1.TryParseCell(addrPart, out pr, out pc)) {
+            rr = RangeRef.Cell(pr, pc);
+        } else if (!DataValidationRule.TryParseA1Range(addrPart, out rr)) {
+            if (bang < 0 && this.doc != null && this.doc.wb != null) {
+                DefinedName dn = this.doc.wb.FindDefinedName(s, this.model.sheetId);
+                if (dn != null) {
+                    int dnSid;
+                    RangeRef dnRr;
+                    if (FormulaEngine.TryResolveDefinedRange(this.doc.wb, this.model.sheetId, dn,
+                        out dnSid, out dnRr)) {
+                        int dnIdx = this.doc.wb.IndexOfSheet(dnSid);
+                        if (dnIdx >= 0 && dnSid != this.model.sheetId) {
+                            this.ActivateSheet(dnIdx);
+                        }
+                        if (this.model.editing) { this.model.CancelEdit(); }
+                        dnRr = dnRr.Normalized();
+                        if (dnRr.minRow < 0) { dnRr.minRow = 0; }
+                        if (dnRr.minCol < 0) { dnRr.minCol = 0; }
+                        if (dnRr.maxRow >= Sheet.MaxRows) { dnRr.maxRow = Sheet.MaxRows - 1; }
+                        if (dnRr.maxCol >= Sheet.MaxCols) { dnRr.maxCol = Sheet.MaxCols - 1; }
+                        if (dnRr.minRow > dnRr.maxRow) { dnRr.minRow = dnRr.maxRow; }
+                        if (dnRr.minCol > dnRr.maxCol) { dnRr.minCol = dnRr.maxCol; }
+                        this.model.anchorRow = dnRr.minRow;
+                        this.model.anchorCol = dnRr.minCol;
+                        this.model.activeRow = dnRr.maxRow;
+                        this.model.activeCol = dnRr.maxCol;
+                        this.model.EnsureVisibleIn(dnRr.minRow, dnRr.minCol, this.grid.ViewW(), this.grid.ViewH());
+                        this.SyncFormulaBar();
+                        this.statusText = "已定位到名称 " + dn.name + " (" + A1.RangeName(dnRr) + ")";
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+        rr = rr.Normalized();
+        if (rr.minRow < 0) { rr.minRow = 0; }
+        if (rr.minCol < 0) { rr.minCol = 0; }
+        if (rr.maxRow >= Sheet.MaxRows) { rr.maxRow = Sheet.MaxRows - 1; }
+        if (rr.maxCol >= Sheet.MaxCols) { rr.maxCol = Sheet.MaxCols - 1; }
+
+        if (sheetPart != "") {
+            this.ActivateSheet(targetSheetIdx);
+        }
+        if (this.model.editing) {
+            this.model.CancelEdit();
+        }
+        this.model.anchorRow = rr.minRow;
+        this.model.anchorCol = rr.minCol;
+        this.model.activeRow = rr.minRow;
+        this.model.activeCol = rr.minCol;
+        if (rr.maxRow != rr.minRow || rr.maxCol != rr.minCol) {
+            this.model.activeRow = rr.maxRow;
+            this.model.activeCol = rr.maxCol;
+        }
+        this.model.EnsureVisibleIn(rr.minRow, rr.minCol, this.grid.ViewW(), this.grid.ViewH());
+        this.SyncFormulaBar();
+        this.statusText = "已定位到 " + (sheetPart != "" ? sheetPart + "!" : "") + A1.RangeName(this.model.Selection());
+        return true;
+    }
+
+    public void ShowFxWizard() {
+        this.HidePanels();
+        this.fxPanel.Open(this.App);
+        App app = this.App;
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+    public void InsertFunctionFromWizard(string funcName) {
+        if (funcName == null || funcName == "") { return; }
+        this.fxPanel.visible = false;
+        if (this.model.editing) {
+            string curEdit = this.model.editText == null ? "" : this.model.editText;
+            if (curEdit == "" || !curEdit.StartsWith("=")) {
+                this.model.editText = "=" + funcName + "(";
+            } else {
+                this.model.editText = curEdit + funcName + "(";
+            }
+            this.formulaInput.SetText(this.model.editText);
+        } else {
+            string curBar = this.formulaInput.GetText();
+            string next;
+            if (curBar != null && curBar.StartsWith("=")) {
+                next = curBar + funcName + "(";
+            } else {
+                next = "=" + funcName + "(";
+            }
+            this.formulaInput.SetText(next);
+        }
+        App app = this.App;
+        if (app != null) {
+            this.formulaInput.UseApp(app);
+            this.formulaInput.Focus();
+            app.RequestRedraw();
+        } else {
+            this.formulaInput.Focus();
+        }
+        this.statusText = "已插入函数 " + funcName + "()";
+    }
+
+    // 名称框与公式栏同步自活动格（若当前选区精准匹配定义名称，名称框回显名称）。
+    public void SyncFormulaBar() {
+        Sheet sheet = this.model.Sheet();
+        string name;
+        if (this.model.HasRange()) {
+            name = A1.RangeName(this.model.Selection());
+        } else {
+            name = A1.CellName(this.model.activeRow, this.model.activeCol);
+        }
+        if (this.doc != null && this.doc.wb != null && this.doc.wb.definedNames != null
+            && this.doc.wb.definedNames.Count > 0) {
+            RangeRef selNorm = this.model.Selection().Normalized();
+            string matchedName = this.FindMatchingDefinedName(this.model.sheetId, selNorm);
+            if (matchedName != "") { name = matchedName; }
+        }
+        string barText = GridMetrics.BarText(this.doc.wb, sheet,
+            this.model.activeRow, this.model.activeCol);
+        string cur = this.formulaInput.GetText();
+        if (cur != barText) { this.formulaInput.SetText(barText); }
+        this.nameText = name;
+    }
+
+    string FindMatchingDefinedName(int curSid, RangeRef selNorm) {
+        string globalMatch = "";
+        List<DefinedName> list = this.doc.wb.definedNames;
+        for (int i = 0; i < list.Count; i = i + 1) {
+            DefinedName dn = list[i];
+            if (dn == null || dn.hidden || dn.name == null || dn.name == "") { continue; }
+            if (dn.name.StartsWith("_xlnm.")) { continue; }
+            if (dn.scopeSheetId >= 0 && dn.scopeSheetId != curSid) { continue; }
+            int outSid;
+            RangeRef outRr;
+            if (!FormulaEngine.TryResolveDefinedRange(this.doc.wb, curSid, dn, out outSid, out outRr)) {
+                continue;
+            }
+            if (outSid == curSid && outRr.minRow == selNorm.minRow && outRr.maxRow == selNorm.maxRow
+                && outRr.minCol == selNorm.minCol && outRr.maxCol == selNorm.maxCol) {
+                if (dn.scopeSheetId == curSid) { return dn.name; }
+                if (globalMatch == "") { globalMatch = dn.name; }
+            }
+        }
+        return globalMatch;
+    }
+
+    // ---- 公式自动补全与参数提示 ----
+
+    void UpdateAndPaintFormulaHint(App app, int hx, int hy, int winW) {
+        this.hintMode = 0;
+        this.hintItems = null;
+        this.hintCall = null;
+        if (app == null) { return; }
+        bool barFocused = this.formulaInput.IsFocused(app);
+        bool gridFormula = !barFocused && this.model.editing
+            && this.model.editText != null && this.model.editText.StartsWith("=");
+        if (!barFocused && !gridFormula) { return; }
+        string txt = barFocused ? this.formulaInput.GetText() : this.model.editText;
+        string tok;
+        int tokStart;
+        FormulaHintEntry callEntry;
+        int mode = FormulaHintCatalog.AnalyzeIn(this.hintCatalog, txt, out tok, out tokStart, out callEntry);
+        if (mode == 0) { return; }
+        Canvas c = app.canvas;
+        Theme t = app.theme;
+        int accentInk = UiTheme.SkinAccentInk(t.primary, t.bgPrimary, UiTheme.AppExcel);
+        int selFill = UiTheme.SkinSelectionFill(t.primary, t.bgPrimary, UiTheme.AppExcel);
+        int font = app.Scale(13);
+        if (font < 10) { font = 10; }
+        int subFont = app.Scale(12);
+        if (subFont < 9) { subFont = 9; }
+        int pad = app.Scale(8);
+        if (mode == 1) {
+            List<FormulaHintEntry> matches = FormulaHintCatalog.MatchPrefixIn(this.hintCatalog, tok, 6);
+            if (this.doc != null && this.doc.wb != null && this.doc.wb.definedNames != null
+                && tok != null && tok != "") {
+                string tokUp = tok.ToUpper();
+                int curSid = this.model.sheetId;
+                List<DefinedName> dns = this.doc.wb.definedNames;
+                for (int di = 0; di < dns.Count; di = di + 1) {
+                    if (matches.Count >= 6) { break; }
+                    DefinedName dn = dns[di];
+                    if (dn == null || dn.hidden || dn.name == null || dn.name == "") { continue; }
+                    if (dn.name.StartsWith("_xlnm.")) { continue; }
+                    if (dn.scopeSheetId >= 0 && dn.scopeSheetId != curSid) { continue; }
+                    if (dn.name.ToUpper().StartsWith(tokUp)) {
+                        matches.Add(new FormulaHintEntry(dn.name, "[定义名称]",
+                            "定义名称 (" + (dn.refersTo != null ? dn.refersTo : "") + ")"));
+                    }
+                }
+            }
+            if (matches.Count == 0) { return; }
+            this.hintMode = 1;
+            this.hintTokenStart = tokStart;
+            this.hintItems = matches;
+            this.hintRowH = app.Scale(24);
+            int maxW = app.Scale(320);
+            for (int i = 0; i < matches.Count; i = i + 1) {
+                int wNeed = Canvas.MeasureText(matches[i].name + "  " + matches[i].desc, font) + pad * 3;
+                if (wNeed > maxW) { maxW = wNeed; }
+            }
+            if (maxW > winW - hx - pad) { maxW = winW - hx - pad; }
+            if (maxW < app.Scale(200)) { maxW = app.Scale(200); }
+            this.hintX = hx;
+            this.hintY = hy;
+            this.hintW = maxW;
+            this.hintH = matches.Count * this.hintRowH + app.Scale(8);
+            c.ShadowRoundRect(this.hintX + 1, this.hintY + app.Scale(2), this.hintW, this.hintH,
+                app.Scale(6), app.Scale(8), 0x24000000);
+            c.SurfaceRoundRect(this.hintX, this.hintY, this.hintW, this.hintH,
+                app.Scale(6), t.bgPrimary, t.borderPrimary, 1);
+            c.PushClip(this.hintX + 2, this.hintY + 2, this.hintW - 4, this.hintH - 4);
+            for (int i = 0; i < matches.Count; i = i + 1) {
+                int ry = this.hintY + app.Scale(4) + i * this.hintRowH;
+                FormulaHintEntry it = matches[i];
+                if (i == 0) {
+                    c.FillRoundRect(this.hintX + app.Scale(4), ry, this.hintW - app.Scale(8),
+                        this.hintRowH, app.Scale(4), selFill);
+                }
+                int nw = Canvas.MeasureText(it.name, font);
+                int cy = Canvas.CenterTextY(ry, this.hintRowH, font);
+                c.DrawTextBold(this.hintX + pad, cy, it.name, accentInk, font);
+                c.DrawText(this.hintX + pad + nw + app.Scale(10),
+                    Canvas.CenterTextY(ry, this.hintRowH, subFont), it.desc, t.textSecondary, subFont);
+            }
+            c.PopClip();
+            return;
+        }
+        if (mode == 2 && callEntry != null) {
+            this.hintMode = 2;
+            this.hintCall = callEntry;
+            string line = callEntry.sig + "  —  " + callEntry.desc;
+            int wNeed = Canvas.MeasureText(line, font) + pad * 2;
+            if (wNeed > winW - hx - pad) { wNeed = winW - hx - pad; }
+            if (wNeed < app.Scale(180)) { wNeed = app.Scale(180); }
+            int hNeed = app.Scale(26);
+            this.hintX = hx;
+            this.hintY = hy;
+            this.hintW = wNeed;
+            this.hintH = hNeed;
+            c.ShadowRoundRect(this.hintX + 1, this.hintY + app.Scale(2), this.hintW, this.hintH,
+                app.Scale(5), app.Scale(6), 0x20000000);
+            c.SurfaceRoundRect(this.hintX, this.hintY, this.hintW, this.hintH,
+                app.Scale(5), t.bgPrimary, accentInk, 1);
+            c.PushClip(this.hintX + 2, this.hintY + 2, this.hintW - 4, this.hintH - 4);
+            c.DrawText(this.hintX + pad, Canvas.CenterTextY(this.hintY, this.hintH, font),
+                line, t.textPrimary, font);
+            c.PopClip();
+        }
+    }
+
+    public bool TryAcceptFormulaHint() {
+        if (this.hintMode != 1 || this.hintItems == null || this.hintItems.Count == 0) {
+            return false;
+        }
+        this.AcceptFormulaHint(this.hintItems[0]);
+        return true;
+    }
+
+    void AcceptFormulaHint(FormulaHintEntry entry) {
+        if (entry == null) { return; }
+        string cur = this.formulaInput.GetText();
+        if (cur == null) { cur = ""; }
+        int cut = this.hintTokenStart;
+        if (cut < 0 || cut > cur.Length) { cut = cur.Length; }
+        string suffix = entry.sig == "[定义名称]" ? "" : "(";
+        string next = cur.Substring(0, cut) + entry.name + suffix;
+        this.formulaInput.SetText(next);
+        this.formulaInput.Focus();
+        App app = this.App;
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+    string NameBoxText() {
+        if (this.nameText == null || this.nameText == "") { return "A1"; }
+        return this.nameText;
+    }
+
+    // 撤销/重做（公式栏 Ctrl+Z/Y 与网格共用；经命令中心分发）。
+    public void Undo() {
+        this.RunCommand(ShellCmd.EditUndo);
+    }
+
+    public void Redo() {
+        this.RunCommand(ShellCmd.EditRedo);
+    }
+
+    // Ctrl+S / 菜单"保存"：经命令中心分发（无路径落 untitled.xlsx）。
+    public void SaveDocument() {
+        this.RunCommand(ShellCmd.FileSave);
+    }
+
+    // ---- W7：命令分发（壳层 Gui 胶水，语义全在 ShellCommandCenter）----
+
+    // 菜单/工具栏/右键/快捷键统一入口：headless 分发 + 胶水位转交。
+    public void RunCommand(string id) {
+        string paste = "";
+        string pasteHtml = "";
+        if (id == ShellCmd.EditPaste) {
+            paste = Clipboard.GetText();
+            pasteHtml = ClipboardWin32.GetHtml();
+        }
+        if (this.collab != null && this.collab.enabled) {
+            string permErr = "";
+            if (id == ShellCmd.FileSave || id == ShellCmd.FileSaveAs
+                || id == ShellCmd.FileExportPdf || id == ShellCmd.FileExportCsv || id == ShellCmd.FilePrint) {
+                if (!this.collab.CanExport(out permErr)) {
+                    this.DenyCollab(permErr);
+                    return;
+                }
+            } else if (id == ShellCmd.InsertRow || id == ShellCmd.InsertCol
+                || id == ShellCmd.RowDelete || id == ShellCmd.ColDelete
+                || id == ShellCmd.InsertSheet
+                || id == ShellCmd.SheetRename || id == ShellCmd.SheetDuplicate || id == ShellCmd.SheetDelete
+                || id == ShellCmd.SheetMoveLeft || id == ShellCmd.SheetMoveRight) {
+                if (!this.collab.CanStructuralEdit(out permErr)) {
+                    this.DenyCollab(permErr);
+                    return;
+                }
+            } else if (id == ShellCmd.EditCut || id == ShellCmd.EditPaste
+                || id == ShellCmd.CellClear || id == ShellCmd.CellClearFormat
+                || id == ShellCmd.FormatCell || id == ShellCmd.FormatBold || id == ShellCmd.FormatItalic
+                || id == ShellCmd.FormatQuickFill || id == ShellCmd.FormatWrapText || id == ShellCmd.FormatMerge
+                || id == ShellCmd.FormatCondFormat || id == ShellCmd.FormatCondClear
+                || id == ShellCmd.FormatAlignLeft || id == ShellCmd.FormatAlignCenter || id == ShellCmd.FormatAlignRight
+                || id == ShellCmd.FormatNumPercent || id == ShellCmd.FormatNumComma
+                || id == ShellCmd.FormatNumCurrency || id == ShellCmd.FormatDecimalInc
+                || id == ShellCmd.FormatDecimalDec || id == ShellCmd.InsertAutoSum
+                || id == ShellCmd.PageSetup || id == ShellCmd.PageOrient || id == ShellCmd.PageRepeatHeader
+                || id == ShellCmd.PagePrintArea || id == ShellCmd.PagePrintAreaSet
+                || id == ShellCmd.PagePrintAreaClear || id == ShellCmd.PagePrintGridlines
+                || id == ShellCmd.DataSort || id == ShellCmd.DataValidation || id == ShellCmd.DataValidationClear
+                || id == ShellCmd.DataRemoveDuplicates || id == ShellCmd.DataTextToColumns
+                || id == ShellCmd.DataGoalSeek || id == ShellCmd.InsertSparkline || id == ShellCmd.SparklineClear
+                || id == ShellCmd.ReviewProtectSheet
+                || id == ShellCmd.InsertHyperlink || id == ShellCmd.DeleteHyperlink
+                || id == ShellCmd.InsertChart || id == ShellCmd.ChartEdit || id == ShellCmd.ChartDelete
+                || id == ShellCmd.InsertPivotTable || id == ShellCmd.PivotEdit
+                || id == ShellCmd.PivotRefresh || id == ShellCmd.PivotDelete
+                || id == ShellCmd.InsertTable || id == ShellCmd.TableToggleTotals
+                || id == ShellCmd.EditUndo || id == ShellCmd.EditRedo
+                || id.StartsWith(ShellCmd.FormatBorders + ":")
+                || id.StartsWith(ShellCmd.FormatNumFmt + ":")
+                || id.StartsWith(ShellCmd.FormatFontSize + ":")
+                || id.StartsWith(ShellCmd.FormatFontColor + ":")
+                || id.StartsWith(ShellCmd.FormatFillColor + ":")) {
+                Sheet sc = this.model.Sheet();
+                string sidC = sc != null ? sc.id.ToString() : "";
+                RangeRef checkRng = this.model.Selection().Normalized();
+                if (id == ShellCmd.EditPaste) {
+                    int pRows = 1;
+                    int pCols = 1;
+                    if (pasteHtml != null && pasteHtml != "") {
+                        List<List<HtmlClipCell>> hm = ClipboardHtml.ParseHtmlTable(pasteHtml);
+                        if (hm != null && hm.Count > 0) {
+                            pRows = hm.Count;
+                            for (int hi = 0; hi < hm.Count; hi = hi + 1) {
+                                if (hm[hi] != null && hm[hi].Count > pCols) { pCols = hm[hi].Count; }
+                            }
+                        }
+                    }
+                    if (pRows == 1 && pCols == 1 && paste != null && paste != "") {
+                        List<List<string>> tm = ClipboardOps.ParseMatrix(paste);
+                        if (tm != null && tm.Count > 0) {
+                            pRows = tm.Count;
+                            for (int ti = 0; ti < tm.Count; ti = ti + 1) {
+                                if (tm[ti] != null && tm[ti].Count > pCols) { pCols = tm[ti].Count; }
+                            }
+                        }
+                    }
+                    int endR = checkRng.minRow + pRows - 1;
+                    int endC = checkRng.minCol + pCols - 1;
+                    if (endR < checkRng.maxRow) { endR = checkRng.maxRow; }
+                    if (endC < checkRng.maxCol) { endC = checkRng.maxCol; }
+                    if (endR >= Sheet.MaxRows) { endR = Sheet.MaxRows - 1; }
+                    if (endC >= Sheet.MaxCols) { endC = Sheet.MaxCols - 1; }
+                    checkRng = RangeRef.Rect(checkRng.minRow, checkRng.minCol, endR, endC);
+                } else if ((id == ShellCmd.ChartEdit || id == ShellCmd.ChartDelete)
+                    && sc != null && sc.charts != null
+                    && this.model.selectedChartIdx >= 0
+                    && this.model.selectedChartIdx < sc.charts.Count) {
+                    SheetChart chChk = sc.charts[this.model.selectedChartIdx];
+                    if (chChk != null && chChk.dataRange.maxRow >= chChk.dataRange.minRow
+                        && chChk.dataRange.maxCol >= chChk.dataRange.minCol) {
+                        checkRng = chChk.dataRange;
+                    }
+                }
+                if (!this.collab.CanEditXlsxRange(sidC, checkRng, out permErr)) {
+                    this.DenyCollab(permErr);
+                    return;
+                }
+                if (id == ShellCmd.EditUndo || id == ShellCmd.EditRedo) {
+                    this.collab.RecordLocalOp(id == ShellCmd.EditUndo ? "__collab.undo" : "__collab.redo", "", "", "", "{}");
+                    this.statusText = id == ShellCmd.EditUndo ? "已发起协同撤销" : "已发起协同重做";
+                    App appCu = this.App;
+                    if (appCu != null) { appCu.RequestRedraw(); }
+                    return;
+                }
+            }
+        }
+        int preSheetId = this.model != null ? this.model.sheetId : 0;
+        int preActiveRow = this.model != null ? this.model.activeRow : 0;
+        int preActiveCol = this.model != null ? this.model.activeCol : 0;
+        RangeRef preSel = this.model != null ? this.model.Selection().Normalized() : RangeRef.Cell(0, 0);
+        bool hadMergeBefore = false;
+        RangeRef preMergeRng = preSel;
+        if (id == ShellCmd.FormatMerge && this.model != null) {
+            Sheet shPre = this.model.Sheet();
+            if (shPre != null) {
+                for (int mi = 0; mi < shPre.merges.Count; mi = mi + 1) {
+                    RangeRef mr = shPre.merges[mi];
+                    if (mr.minRow <= preSel.maxRow && mr.maxRow >= preSel.minRow
+                        && mr.minCol <= preSel.maxCol && mr.maxCol >= preSel.minCol) {
+                        hadMergeBefore = true;
+                        preMergeRng = mr;
+                        break;
+                    }
+                }
+            }
+        }
+        CmdResult r = this.commands.RunWithHtml(id, paste, pasteHtml);
+        if (!r.handled) { return; }
+        if ((r.clipboardOut != null && r.clipboardOut != "")
+            || (r.clipboardHtmlOut != null && r.clipboardHtmlOut != "")) {
+            string clipTxt = r.clipboardOut != null ? r.clipboardOut : "";
+            if (r.clipboardHtmlOut != null && r.clipboardHtmlOut != "") {
+                ClipboardWin32.SetTextAndHtml(clipTxt, r.clipboardHtmlOut);
+            } else {
+                Clipboard.SetText(clipTxt);
+            }
+        }
+        if (r.status != null && r.status != "") {
+            this.statusText = r.status;
+        }
+        if (r.overlay == 1) { this.ShowFind(false); }
+        else if (r.overlay == 2) { this.ShowFind(true); }
+        else if (r.overlay == 3) { this.ToggleFormatDialog(); }
+        else if (r.overlay == 4) { this.ShowFilePicker(false); }
+        else if (r.overlay == 5) { this.ShowFilePicker(true); }
+        else if (r.overlay == 6) { this.ShowZoomDialog(); }
+        else if (r.overlay == 7) { this.ShowSizeDialog(true); }
+        else if (r.overlay == 8) { this.ShowSizeDialog(false); }
+        else if (r.overlay == 9) { this.ShowSortDialog(); }
+        else if (r.overlay == 10) { this.ShowFilterDialog(this.model.activeCol); }
+        else if (r.overlay == 13) { this.ShowExportPdfPicker(); }
+        else if (r.overlay == 14) { this.ShowCondFormatDialog(); }
+        else if (r.overlay == 15) { this.ShowValidationDialog(); }
+        else if (r.overlay == 16) { this.ShowChartDialog(); }
+        else if (r.overlay == 17) {
+            int sid = this.commands.contextSheetId > 0 ? this.commands.contextSheetId : this.model.sheetId;
+            this.commands.contextSheetId = 0 - 1;
+            this.BeginRename(sid);
+        } else if (r.overlay == 18) { this.ShowExportCsvPicker(); }
+        else if (r.overlay == 19) { this.ShowFxWizard(); }
+        else if (r.overlay == 20) { this.ShowEditChartDialog(this.grid.selectedChartIdx); }
+        else if (r.overlay == 21) { this.ShowPageSetupDialog(); }
+        else if (r.overlay == 22) { this.ShowCommentDialog(); }
+        else if (r.overlay == 23) {
+            if (this.embeddedHost) { this.pendingTabCmd = 4; }
+            else { this.PrintDocumentDialog(); }
+        }
+        else if (r.overlay == 24) { this.ShowHyperlinkDialog(); }
+        else if (r.overlay == 25) { this.ShowNameManagerDialog(); }
+        else if (r.overlay == 26) { this.ShowPivotTableDialog(false); }
+        else if (r.overlay == 27) { this.ShowPivotTableDialog(true); }
+        else if (r.overlay == 28) { this.ShowProtectSheetDialog(); }
+        else if (r.overlay == 29) { this.ShowRemoveDuplicatesDialog(); }
+        else if (r.overlay == 30) { this.ShowTextToColumnsDialog(); }
+        else if (r.overlay == 31) { this.ShowGoalSeekDialog(); }
+        else if (r.overlay == 32) { this.ShowSparklineDialog(); }
+        if (r.overlay != 17) {
+            this.commands.contextSheetId = 0 - 1;
+        }
+        if (r.changed) {
+            this.model.InvalidateExtent();
+            if (id == ShellCmd.FormatWrapText || id.StartsWith(ShellCmd.FormatFontSize + ":")) {
+                this.grid.AutoFitWrappedRows(this.model.Selection(), true);
+            }
+            this.EmitCollabAfterCommand(id, preSheetId, preActiveRow, preActiveCol, preSel, hadMergeBefore, preMergeRng);
+            this.SyncFormulaBar();
+        }
+        if (r.rebindNew) { this.RebindDocument(this.commands.doc); }
+        if (r.exit) {
+            this.pendingExit = true;
+            if (!this.embeddedHost) {
+                App appExit = this.App;
+                if (appExit != null) { appExit.RequestClose(); }
+            }
+        }
+        App app = this.App;
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+    // 新建/换档：把命令中心的新文档重新挂进全部宿主件（网格/状态栏）。
+    public void RebindDocument(EditorDoc newDoc) {
+        if (this.grid != null) { this.grid.EvictPictures(); }
+        this.doc = newDoc;
+        this.model = this.commands.model;
+        this.grid.model = this.model;
+        this.statusBar.doc = newDoc;
+        this.statusBar.model = this.model;
+        this.SyncFormulaBar();
+    }
+
+    // 状态栏点击回落焦点（ShellStatusBar 经 weak host 调用）。
+    public void FocusGrid() {
+        App app = this.App;
+        if (app != null) {
+            this.grid.Focus(app);
+            app.RequestRedraw();
+        }
+    }
+
+    // ---- W7：菜单键盘路由（网格焦点时经 GridControl 转入）----
+
+    // 菜单是否要接键盘（菜单/右键打开 → 全部键；Alt 按下 → 助记激活位）。
+    public bool MenuWantsKeys(int keyCode, bool alt) {
+        if (this.menuBar.model.IsOpen()) { return true; }
+        return alt;
+    }
+
+    // 路由菜单键盘。返回是否消费。
+    public bool HandleMenuKeys(App app, int keyCode, bool alt) {
+        if (this.menuBar.model.IsOpen()) {
+            return this.menuBar.HandleMenuKey(app, keyCode);
+        }
+        if (alt) {
+            return this.menuBar.ActivateAlt(app, keyCode);
+        }
+        return false;
+    }
+
+}

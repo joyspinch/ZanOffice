@@ -1,0 +1,1826 @@
+using System;
+using System.Diagnostics;
+using Zan.Office.Core;
+using Zan.Office.Core.Commands;
+using Zan.Office.Format;
+using Zan.Xlsx.Formula;
+using Zan.Gui;
+using Zan.Gui.Backend;
+
+namespace Office.UI;
+
+public partial class GridControl {
+    // ---- 绘制 ----
+
+    // 主题适配色板：自动融合系统皮肤主色与深浅明度，浅色保持纸面清晰感，深色切入低眩光暗表。
+    void SyncTheme(Theme t) {
+        bool dark = t != null && UiTheme.IsDark(t.bgPrimary);
+        int primary = (t != null && t.primary != 0) ? t.primary : (dark ? 0xFF54C085 : 0xFF217346);
+        int pressed = (t != null && t.primaryPressed != 0) ? t.primaryPressed : primary;
+        int rgb = primary & 0x00FFFFFF;
+        if (dark) {
+            this.colWhite = (t != null && t.bgPrimary != 0) ? t.bgPrimary : 0xFF1A1B1E;
+            int div = (t != null && t.divider != 0) ? t.divider : 0xFF32343A;
+            this.colGridLine = this.showGridlines ? div : this.colWhite;
+            this.colHeaderBg = (t != null && t.bgSecondary != 0) ? t.bgSecondary : 0xFF25262B;
+            this.colHeaderText = (t != null && t.textSecondary != 0) ? t.textSecondary : 0xFFA6ACB6;
+            this.colHeaderLine = (t != null && t.borderPrimary != 0) ? t.borderPrimary : 0xFF3B3E46;
+            this.colSelFill = rgb | 0x30000000;
+            this.colSelBorder = primary;
+            this.colActiveBorder = primary;
+            this.colHeaderTextSel = primary;
+            this.colHeadSelBg = UiTheme.BlendArgb(this.colHeaderBg, primary, 22);
+            this.colText = (t != null && t.textPrimary != 0) ? t.textPrimary : 0xFFE8EAEE;
+            this.colEditBorder = primary;
+            this.colCaret = this.colText;
+            this.colScrollTrack = this.colHeaderBg;
+            this.colScrollThumb = (t != null && t.scrollbar != 0) ? t.scrollbar : 0xFF4C4F59;
+            this.colScrollThumbHot = (t != null && t.scrollbarHover != 0) ? t.scrollbarHover : 0xFF666B78;
+            this.colScrollLine = div;
+            this.colFillPreview = rgb | 0x3A000000;
+        } else {
+            this.colWhite = 0xFFFFFFFF;
+            this.colGridLine = this.showGridlines ? 0xFFE2E6EC : 0xFFFFFFFF;
+            this.colHeaderBg = (t != null && t.bgSecondary != 0) ? t.bgSecondary : 0xFFF5F6F8;
+            this.colHeaderText = (t != null && t.textSecondary != 0) ? t.textSecondary : 0xFF5A6270;
+            this.colHeaderLine = (t != null && t.divider != 0) ? t.divider : 0xFFD0D5DD;
+            this.colSelFill = rgb | 0x1E000000;
+            this.colSelBorder = primary;
+            this.colActiveBorder = pressed;
+            this.colHeaderTextSel = primary;
+            this.colHeadSelBg = UiTheme.BlendArgb(this.colHeaderBg, primary, 14);
+            this.colText = 0xFF1F2329;
+            this.colEditBorder = primary;
+            this.colCaret = 0xFF111111;
+            this.colScrollTrack = this.colHeaderBg;
+            this.colScrollThumb = (t != null && t.scrollbar != 0) ? t.scrollbar : 0xFFC5CBD3;
+            this.colScrollThumbHot = (t != null && t.scrollbarHover != 0) ? t.scrollbarHover : 0xFF98A2B3;
+            this.colScrollLine = this.colHeaderLine;
+            this.colFillPreview = rgb | 0x2E000000;
+        }
+    }
+
+    void BuildFrameViewport(Sheet sheet, int gx, int gy, int gw, int gh) {
+        this.visCols.Clear();
+        this.visColXs.Clear();
+        this.visColWs.Clear();
+        this.visRows.Clear();
+        this.visRowYs.Clear();
+        this.visRowHs.Clear();
+        this.visMerges.Clear();
+        this.visMergeXs.Clear();
+        this.visMergeYs.Clear();
+        this.visMergeWs.Clear();
+        this.visMergeHs.Clear();
+        this.visCF.Clear();
+        this.visStyles.Clear();
+        this.visFrozenW = 0;
+        this.visFrozenH = 0;
+        this.visMaxCol = 0;
+        this.visMaxRow = 0;
+        if (sheet == null) { return; }
+
+        int fc = model.freezeCols;
+        int fr = model.freezeRows;
+        int frozenW = 0;
+        for (int i = 0; i < fc; i = i + 1) {
+            int cw = model.ColWAt(sheet, i);
+            if (cw > 0 && gx + frozenW < gx + gw) {
+                this.visCols.Add(i);
+                this.visColXs.Add(gx + frozenW);
+                this.visColWs.Add(cw);
+                if (i > this.visMaxCol) { this.visMaxCol = i; }
+            }
+            frozenW = frozenW + cw;
+        }
+        this.visFrozenW = frozenW;
+        int x = gx + frozenW - model.firstColOff;
+        for (int col = model.firstCol; col < Sheet.MaxCols && x < gx + gw; col = col + 1) {
+            int w = model.ColWAt(sheet, col);
+            if (x + w > gx + frozenW && w > 0) {
+                this.visCols.Add(col);
+                this.visColXs.Add(x);
+                this.visColWs.Add(w);
+                if (col > this.visMaxCol) { this.visMaxCol = col; }
+            }
+            x = x + w;
+        }
+
+        int frozenH = 0;
+        for (int i = 0; i < fr; i = i + 1) {
+            int rh = model.RowHAt(sheet, i);
+            if (rh > 0) {
+                if (gy + frozenH < gy + gh) {
+                    this.visRows.Add(i);
+                    this.visRowYs.Add(gy + frozenH);
+                    this.visRowHs.Add(rh);
+                    if (i > this.visMaxRow) { this.visMaxRow = i; }
+                }
+                frozenH = frozenH + rh;
+            }
+        }
+        this.visFrozenH = frozenH;
+        int y = gy + frozenH - model.firstRowOff;
+        for (int row = model.firstRow; row < Sheet.MaxRows && y < gy + gh; row = row + 1) {
+            int rh = model.RowHAt(sheet, row);
+            if (rh > 0) {
+                if (y + rh > gy + frozenH) {
+                    this.visRows.Add(row);
+                    this.visRowYs.Add(y);
+                    this.visRowHs.Add(rh);
+                    if (row > this.visMaxRow) { this.visMaxRow = row; }
+                }
+                y = y + rh;
+            }
+        }
+
+        if (sheet.merges != null && sheet.merges.Count > 0) {
+            for (int i = 0; i < sheet.merges.Count; i = i + 1) {
+                RangeRef m = sheet.merges[i];
+                bool rowHit = (m.minRow < fr) || (m.maxRow >= model.firstRow && m.minRow <= this.visMaxRow);
+                bool colHit = (m.minCol < fc) || (m.maxCol >= model.firstCol && m.minCol <= this.visMaxCol);
+                if (!rowHit || !colHit) { continue; }
+                int mw = this.SpanW(sheet, m.minCol, m.maxCol);
+                int mh = this.SpanH(sheet, m.minRow, m.maxRow);
+                if (mw <= 0 || mh <= 0) { continue; }
+                int mx = gx + this.ColLeftX(sheet, m.minCol);
+                int my = gy + this.RowTopY(sheet, m.minRow);
+                if (mx + mw <= gx || my + mh <= gy || mx >= gx + gw || my >= gy + gh) { continue; }
+                this.visMerges.Add(m);
+                this.visMergeXs.Add(mx);
+                this.visMergeYs.Add(my);
+                this.visMergeWs.Add(mw);
+                this.visMergeHs.Add(mh);
+            }
+        }
+    }
+
+    bool FindVisMerge(int row, int col, out RangeRef mr) {
+        mr = RangeRef.Cell(row, col);
+        for (int i = 0; i < this.visMerges.Count; i = i + 1) {
+            if (this.visMerges[i].Contains(row, col)) {
+                mr = this.visMerges[i];
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private void SyncA11yValue(Sheet sheet) {
+        if (this.model == null || this.model.doc == null || sheet == null) { return; }
+        int r = this.model.activeRow;
+        int c = this.model.activeCol;
+        string addr = Workbook.FormatAbsCell(r, c).Replace("$", "");
+        string val = this.model.editing ? this.model.editText : GridMetrics.CellDisplay(this.model.doc.wb, sheet, r, c);
+        if (val == null) { val = ""; }
+        if (val.Length > 64) { val = val.Substring(0, 64); }
+        string sName = sheet.name != null ? sheet.name : "";
+        string next = sName + " " + addr + (val != "" ? (": " + val) : "");
+        if (this.A11yValue != next) {
+            this.A11yValue = next;
+        }
+    }
+
+    public override void OnPaint(App app) {
+        Sheet sheet = model.Sheet();
+        this.SyncA11yValue(sheet);
+        this.showGridlines = sheet == null || sheet.showGridlines;
+        this.SyncTheme(app.theme);
+        Canvas c = app.canvas;
+        int gx = bx + BodyX();
+        int gy = by + BodyY();
+        int gw = ViewW();
+        int gh = ViewH();
+        if (gw <= 0 || gh <= 0) { return; }
+        RangeRef sel = model.Selection();
+        this.BuildFrameViewport(sheet, gx, gy, gw, gh);
+
+        // 1) 网格体底色 + 裁剪（后续单元格层都不出界）。
+        c.FillRect(gx, gy, gw, gh, colWhite);
+        c.PushClip(gx, gy, gw, gh);
+
+        // 1.5) 单元格背景填充 + 条件格式（底色 / 数据条 / 字体色预评估）。
+        this.PaintCellFillsAndCondFormats(app, c, sheet, gx, gy, gw, gh);
+
+        // 2) 选区底色 + 公式引用区域高亮。
+        this.PaintSelectionFill(app, c, sheet, sel, gx, gy, gw, gh);
+        this.PaintFormulaRefs(app, c, sheet, gx, gy, gw, gh);
+
+        // 3) 网格线 + 冻结分割线。
+        this.PaintGridLines(app, c, sheet, gx, gy, gw, gh);
+
+        // 3.5) 合并单元格内部网格线遮罩 + 合并区填充/选区底色。
+        this.PaintMergedOverlays(app, c, sheet, sel, gx, gy, gw, gh);
+
+        // 3.6) 单元格迷你图（Sparklines：在网格线之上、边框与文本之下）。
+        this.PaintSparklines(app, c, sheet, gx, gy, gw, gh);
+
+        // 4) 单遍单元格文本 + 四边边框 + 合并主格 + 筛选按钮。
+        this.PaintCellsAndBorders(app, c, sheet, gx, gy, gw, gh);
+        this.PaintCommentIndicators(app, c, sheet, gx, gy, gw, gh);
+
+        // 4.4) Wave 4E：工作表嵌入式图片（xl/drawings 解析出的 SheetPicture）。
+        this.PaintPictures(app, c, sheet, gx, gy, gw, gh);
+
+        // 4.5) 工作表内置图表（支持选中与拖拽缩放）。
+        this.PaintCharts(app, c, sheet, gx, gy, gw, gh);
+
+        // 4.8) Wave 5 协同远端协作者选区/光标与管理员锁区蒙层。
+        this.PaintCollabOverlays(app, c, sheet, gx, gy, gw, gh);
+
+        // 4.9) Wave 10F 打印区域虚线框与打印标题分隔线 + Wave 10G 数据透视表边框指示 + Wave 11A 动态数组溢出边界 + Wave 11B 结构化表格边框。
+        this.PaintPrintAreaOverlay(app, c, sheet, gx, gy, gw, gh);
+        this.PaintPivotTableOverlay(app, c, sheet, gx, gy, gw, gh);
+        this.PaintTableOverlay(app, c, sheet, gx, gy, gw, gh);
+        this.PaintSpillOverlay(app, c, sheet, gx, gy, gw, gh);
+
+        c.PopClip();
+
+        // 5) 行列头（使用同帧缓存几何，消除重复查表）。
+        this.PaintHeaders(app, c, sheet, sel, gx, gy, BodyW(), BodyH());
+
+        // 6) 选区边框 + 活动格边框 + 数据验证下拉触发按钮。
+        this.PaintSelectionBorder(app, c, sheet, sel, gx, gy, gw, gh);
+        this.PaintValidationButton(app, c, sheet, gx, gy, gw, gh);
+
+        // 6.5) 填充目标预览（拖拽填充中）。
+        if (this.fillActive) {
+            this.PaintFillPreview(app, c, sheet, gx, gy, gw, gh);
+        }
+
+        // 7) 编辑框 / 数据验证下拉浮层。
+        if (model.editing) {
+            this.PaintEditBox(app, c, sheet, gx, gy, gw, gh);
+        }
+        if (this.dvDropOpen) {
+            this.PaintValidationPopup(app, c, sheet, gx, gy, gw, gh);
+        } else if (!model.editing && this.hoverCommentRow >= 0 && this.hoverCommentCol >= 0) {
+            this.PaintCommentTooltip(app, c, sheet, gx, gy, gw, gh);
+        } else if (!model.editing && this.hoverLinkRow >= 0 && this.hoverLinkCol >= 0) {
+            this.PaintHyperlinkTooltip(app, c, model.doc.wb, sheet, gx, gy, gw, gh);
+        }
+
+        // 8) 悬浮圆角胶囊滚动条（视图层：轨道 + thumb，状态单一事实源在 GridModel）。
+        this.PaintScrollbars(app, c, sheet);
+
+        // 9) W8 列宽/行高拖拽预览线（压在滚动条之上，横贯头带 + 网格体）。
+        if (this.sizeDrag == 1) {
+            int px2 = bx + this.sizeDragBase + this.sizeDragPx;
+            c.DrawLine(px2, by, px2, by + bh, colSelBorder, 2);
+        } else if (this.sizeDrag == 2) {
+            int py2 = by + this.sizeDragBase + this.sizeDragPx;
+            c.DrawLine(bx, py2, bx + bw, py2, colSelBorder, 2);
+        }
+    }
+
+    // 滚动条：4px~6px 圆角胶囊滑块 + 悬停加粗加亮。
+    void PaintScrollbars(App app, Canvas c, Sheet sheet) {
+        int viewW = ViewW();
+        int viewH = ViewH();
+        int vx = bx + headerW + viewW;
+        int vy = by + headerH;
+        int hx = bx + headerW;
+        int hy = by + headerH + viewH;
+        c.FillRect(vx, vy, scrollBarPx, viewH, colScrollTrack);
+        c.FillRect(hx, hy, viewW, scrollBarPx, colScrollTrack);
+        c.FillRect(vx, hy, scrollBarPx, scrollBarPx, colHeaderBg);
+        c.DrawLine(vx, vy, vx, vy + viewH, colScrollLine, 1);
+        c.DrawLine(hx, hy, hx + viewW, hy, colScrollLine, 1);
+
+        bool vHot = this.scrollDrag == 1 || this.hoverScroll == 1;
+        bool hHot = this.scrollDrag == 2 || this.hoverScroll == 2;
+        int sbPadV = vHot ? (app != null ? app.Scale(2) : 2) : (app != null ? app.Scale(3) : 3);
+        int sbPadH = hHot ? (app != null ? app.Scale(2) : 2) : (app != null ? app.Scale(3) : 3);
+
+        int ty;
+        int th;
+        if (model.VScrollMaxPx(viewH) > 0) {
+            this.VThumbGeom(vy, viewH, out ty, out th);
+            int vtw = scrollBarPx - sbPadV * 2;
+            if (vtw < 3) { vtw = 3; }
+            c.FillRoundRect(vx + sbPadV, ty + 1, vtw, th > 2 ? th - 2 : th, vtw / 2,
+                vHot ? colScrollThumbHot : colScrollThumb);
+        }
+
+        int tx;
+        int tw;
+        if (model.HScrollMaxPx(viewW) > 0) {
+            this.HThumbGeom(hx, viewW, out tx, out tw);
+            int hth = scrollBarPx - sbPadH * 2;
+            if (hth < 3) { hth = 3; }
+            c.FillRoundRect(tx + 1, hy + sbPadH, tw > 2 ? tw - 2 : tw, hth, hth / 2,
+                hHot ? colScrollThumbHot : colScrollThumb);
+        }
+    }
+
+    // 填充目标预览：目标区（含源）半透明底色 + 边框，钳到可视区。
+    void PaintFillPreview(App app, Canvas c, Sheet sheet, int gx, int gy, int gw, int gh) {
+        RangeRef t = this.fillPreview;
+        int x0 = gx + ColLeftX(sheet, t.minCol);
+        int y0 = gy + RowTopY(sheet, t.minRow);
+        int x1 = gx + ColLeftX(sheet, t.maxCol) + model.ColWAt(sheet, t.maxCol);
+        int y1 = gy + RowTopY(sheet, t.maxRow) + model.RowHAt(sheet, t.maxRow);
+        int l = x0 > gx ? x0 : gx;
+        int tp = y0 > gy ? y0 : gy;
+        int r = x1 < gx + gw ? x1 : gx + gw;
+        int btm = y1 < gy + gh ? y1 : gy + gh;
+        if (r <= l || btm <= tp) { return; }
+        c.FillRect(l, tp, r - l, btm - tp, colFillPreview);
+        c.DrawRect(l, tp, r - l, btm - tp, colSelBorder, 2);
+    }
+
+    void PaintCollabOverlays(App app, Canvas c, Sheet sheet, int gx, int gy, int gw, int gh) {
+        EditorShell sh = this.shell;
+        if (sh == null || sh.collab == null || !sh.collab.enabled || sheet == null) { return; }
+        CollabUiState cs = sh.collab;
+        string sidStr = sheet.id.ToString();
+        int badgeFont = app != null ? app.Scale(11) : 11;
+        if (badgeFont < 9) { badgeFont = 9; }
+
+        for (int i = 0; i < cs.lockZones.Count; i = i + 1) {
+            CollabLockZone lz = cs.lockZones[i];
+            if (lz.scopeKind != 1) { continue; }
+            if (lz.targetScope != "" && lz.targetScope != sidStr) { continue; }
+            RangeRef lr = new RangeRef(0, 0, 0 - 1, 0 - 1);
+            if (!CollabUiState.TryParseA1Range(lz.rangeA1, out lr)) { continue; }
+            int x0 = gx + this.ColLeftX(sheet, lr.minCol);
+            int y0 = gy + this.RowTopY(sheet, lr.minRow);
+            int x1 = gx + this.ColLeftX(sheet, lr.maxCol) + model.ColWAt(sheet, lr.maxCol);
+            int y1 = gy + this.RowTopY(sheet, lr.maxRow) + model.RowHAt(sheet, lr.maxRow);
+            if (x1 <= gx || y1 <= gy || x0 >= gx + gw || y0 >= gy + gh) { continue; }
+            string lockLbl = cs.HasManageBit() ? ("🔒 " + lz.rangeA1 + " 保护区") : ("🔒 " + lz.rangeA1 + " 已锁定");
+            CollabOverlayPainter.DrawLockOverlay(c, x0, y0, x1 - x0, y1 - y0, lockLbl, badgeFont);
+        }
+
+        for (int pi = 0; pi < cs.peers.Count; pi = pi + 1) {
+            CollabPeerBadge peer = cs.peers[pi];
+            if (!peer.isOnline || peer.cursorRef == "") { continue; }
+            if (peer.scopeId != "" && peer.scopeId != sidStr) { continue; }
+            RangeRef pr = new RangeRef(0, 0, 0 - 1, 0 - 1);
+            string refStr = peer.selectionRef != "" ? peer.selectionRef : peer.cursorRef;
+            if (!CollabUiState.TryParseA1Range(refStr, out pr)) { continue; }
+            int x0 = gx + this.ColLeftX(sheet, pr.minCol);
+            int y0 = gy + this.RowTopY(sheet, pr.minRow);
+            int x1 = gx + this.ColLeftX(sheet, pr.maxCol) + model.ColWAt(sheet, pr.maxCol);
+            int y1 = gy + this.RowTopY(sheet, pr.maxRow) + model.RowHAt(sheet, pr.maxRow);
+            if (x1 <= gx || y1 <= gy || x0 >= gx + gw || y0 >= gy + gh) { continue; }
+            CollabOverlayPainter.DrawRemoteCellOverlay(c, x0, y0, x1 - x0, y1 - y0,
+                peer.colorArgb, peer.userName, badgeFont, peer.editingLockId != "");
+        }
+    }
+
+    int SpanW(Sheet sheet, int minCol, int maxCol) {
+        int w = 0;
+        for (int c = minCol; c <= maxCol; c = c + 1) { w = w + model.ColWAt(sheet, c); }
+        return w;
+    }
+
+    int SpanH(Sheet sheet, int minRow, int maxRow) {
+        int h = 0;
+        for (int r = minRow; r <= maxRow; r = r + 1) { h = h + model.RowHAt(sheet, r); }
+        return h;
+    }
+
+    void PaintCellStyleBg(Canvas c, CellStyle st, int x, int y, int w, int h) {
+        if (st == null || w <= 0 || h <= 0) { return; }
+        if (st.fillGradient && !st.fillGradStart.IsNone() && !st.fillGradEnd.IsNone()) {
+            int dir = ((st.fillGradAngle >= 45.0 && st.fillGradAngle < 135.0)
+                || (st.fillGradAngle >= 225.0 && st.fillGradAngle < 315.0)) ? 0 : 1;
+            c.FillGradMask(x, y, w, h, 0, 0, dir, st.fillGradStart.value, 0, st.fillGradEnd.value);
+        } else if (!st.fillColor.IsNone()) {
+            c.FillRect(x, y, w, h, st.fillColor.value);
+        }
+        string pt = st.fillPatternType;
+        if (pt != null && pt != "" && pt != "none" && pt != "solid" && !st.fillFgColor.IsNone()) {
+            int fg = st.fillFgColor.value;
+            c.PushClip(x, y, w, h);
+            if (pt == "darkHorizontal" || pt == "lightHorizontal") {
+                int step = pt == "darkHorizontal" ? 3 : 5;
+                for (int py = y + 1; py < y + h; py = py + step) {
+                    c.DrawLine(x, py, x + w, py, fg, 1);
+                }
+            } else if (pt == "darkVertical" || pt == "lightVertical") {
+                int step = pt == "darkVertical" ? 3 : 5;
+                for (int px = x + 1; px < x + w; px = px + step) {
+                    c.DrawLine(px, y, px, y + h, fg, 1);
+                }
+            } else if (pt == "darkGrid" || pt == "lightGrid") {
+                int step = pt == "darkGrid" ? 4 : 6;
+                for (int py = y + 1; py < y + h; py = py + step) { c.DrawLine(x, py, x + w, py, fg, 1); }
+                for (int px = x + 1; px < x + w; px = px + step) { c.DrawLine(px, y, px, y + h, fg, 1); }
+            } else if (pt == "darkDown" || pt == "lightDown" || pt == "darkTrellis" || pt == "lightTrellis") {
+                int step = (pt == "darkDown" || pt == "darkTrellis") ? 5 : 7;
+                for (int off = 0 - h; off < w + h; off = off + step) {
+                    c.DrawLine(x + off, y, x + off + h, y + h, fg, 1);
+                }
+                if (pt == "darkTrellis" || pt == "lightTrellis") {
+                    for (int off = 0 - h; off < w + h; off = off + step) {
+                        c.DrawLine(x + off + h, y, x + off, y + h, fg, 1);
+                    }
+                }
+            } else if (pt == "darkUp" || pt == "lightUp") {
+                int step = pt == "darkUp" ? 5 : 7;
+                for (int off = 0 - h; off < w + h; off = off + step) {
+                    c.DrawLine(x + off + h, y, x + off, y + h, fg, 1);
+                }
+            } else {
+                int step = (pt == "darkGray" || pt == "mediumGray") ? 3 : 4;
+                int dotA = UiTheme.WithAlpha(fg, pt == "gray0625" ? 55 : (pt == "gray125" ? 95 : 140));
+                for (int py = y + 1; py < y + h; py = py + step) {
+                    int rowShift = ((py - y) / step) % 2 == 0 ? 0 : (step / 2);
+                    for (int px = x + 1 + rowShift; px < x + w; px = px + step) {
+                        c.FillRect(px, py, 1, 1, dotA);
+                    }
+                }
+            }
+            c.PopClip();
+        }
+    }
+
+    void PaintMergedOverlays(App app, Canvas c, Sheet sheet, RangeRef sel,
+        int gx, int gy, int gw, int gh) {
+        if (sheet == null || this.visMerges.Count == 0) { return; }
+        Workbook wb = model.doc.wb;
+        for (int i = 0; i < this.visMerges.Count; i = i + 1) {
+            RangeRef m = this.visMerges[i];
+            int mx = this.visMergeXs[i];
+            int my = this.visMergeYs[i];
+            int mw = this.visMergeWs[i];
+            int mh = this.visMergeHs[i];
+            // 擦除内部网格线：先涂背景底色（含显式填充色/图案/渐变/条件格式与选区半透明叠加），保留外缘 1px 网格线。
+            int fillW = mw > 1 ? mw - 1 : 1;
+            int fillH = mh > 1 ? mh - 1 : 1;
+            c.FillRect(mx + 1, my + 1, fillW, fillH, colWhite);
+            Cell tl = sheet.GetCell(m.minRow, m.minCol);
+            if (tl != null && tl.styleId > 0) {
+                CellStyle st = GridMetrics.StyleOf(wb, tl.styleId);
+                this.PaintCellStyleBg(c, st, mx + 1, my + 1, fillW, fillH);
+            }
+            if (sheet.condFormats != null && sheet.condFormats.Count > 0) {
+                int cfFill; int cfFont; double barRatio; int barColor;
+                if (sheet.EvaluateCondFormat(m.minRow, m.minCol, out cfFill, out cfFont, out barRatio, out barColor)) {
+                    if (cfFill != 0) { c.FillRect(mx + 1, my + 1, fillW, fillH, cfFill); }
+                    if (cfFont != 0) { this.visCF[StructuralOps.PackRC(m.minRow, m.minCol)] = cfFont; }
+                }
+            }
+            if (m.Intersects(sel)) {
+                c.FillRect(mx + 1, my + 1, fillW, fillH, colSelFill);
+            }
+        }
+    }
+
+    // 选区与视口的交集矩形（相对网格体，O(vis) 有界裁剪：Ctrl+A 百万行不卡顿，且滚到冻结区背后不溢出覆盖）。
+    void SelRect(Sheet sheet, RangeRef sel, int gx, int gy, int gw, int gh,
+        out int rx, out int ry, out int rw, out int rh) {
+        rx = gx; ry = gy; rw = 0; rh = 0;
+        if (sheet == null || gw <= 0 || gh <= 0) { return; }
+        int fc = model.freezeCols;
+        int fr = model.freezeRows;
+        int maxVisCol = this.visMaxCol;
+        int maxVisRow = this.visMaxRow;
+
+        // 水平快速裁剪
+        if (sel.minCol >= fc && sel.maxCol < model.firstCol) { return; }
+        if (sel.minCol >= fc && sel.minCol > maxVisCol) { return; }
+        int x0 = 0;
+        if (sel.minCol < fc) {
+            x0 = ColLeftX(sheet, sel.minCol);
+        } else if (sel.minCol < model.firstCol) {
+            x0 = this.visFrozenW;
+        } else {
+            x0 = ColLeftX(sheet, sel.minCol);
+            if (x0 < this.visFrozenW) { x0 = this.visFrozenW; }
+        }
+        int x1 = 0;
+        if (sel.maxCol > maxVisCol && sel.maxCol >= fc) {
+            x1 = gw + 4;
+        } else if (sel.maxCol < fc) {
+            x1 = ColLeftX(sheet, sel.maxCol) + model.ColWAt(sheet, sel.maxCol);
+        } else {
+            x1 = ColLeftX(sheet, sel.maxCol) + model.ColWAt(sheet, sel.maxCol);
+            if (x1 < this.visFrozenW) { return; }
+        }
+
+        // 垂直快速裁剪
+        if (sel.minRow >= fr && sel.maxRow < model.firstRow) { return; }
+        if (sel.minRow >= fr && sel.minRow > maxVisRow) { return; }
+        int y0 = 0;
+        if (sel.minRow < fr) {
+            y0 = RowTopY(sheet, sel.minRow);
+        } else if (sel.minRow < model.firstRow) {
+            y0 = this.visFrozenH;
+        } else {
+            y0 = RowTopY(sheet, sel.minRow);
+            if (y0 < this.visFrozenH) { y0 = this.visFrozenH; }
+        }
+        int y1 = 0;
+        if (sel.maxRow > maxVisRow && sel.maxRow >= fr) {
+            y1 = gh + 4;
+        } else if (sel.maxRow < fr) {
+            y1 = RowTopY(sheet, sel.maxRow) + model.RowHAt(sheet, sel.maxRow);
+        } else {
+            y1 = RowTopY(sheet, sel.maxRow) + model.RowHAt(sheet, sel.maxRow);
+            if (y1 < this.visFrozenH) { return; }
+        }
+
+        rx = gx + x0;
+        ry = gy + y0;
+        rw = x1 - x0;
+        rh = y1 - y0;
+    }
+
+    void PaintSelectionFill(App app, Canvas c, Sheet sheet, RangeRef sel,
+        int gx, int gy, int gw, int gh) {
+        int rx;
+        int ry;
+        int rw;
+        int rh;
+        this.SelRect(sheet, sel, gx, gy, gw, gh, out rx, out ry, out rw, out rh);
+        if (rw <= 0 || rh <= 0) { return; }
+        int x0 = rx > gx ? rx : gx;
+        int y0 = ry > gy ? ry : gy;
+        int x1 = rx + rw < gx + gw ? rx + rw : gx + gw;
+        int y1 = ry + rh < gy + gh ? ry + rh : gy + gh;
+        if (x1 <= x0 || y1 <= y0) { return; }
+        c.FillRect(x0, y0, x1 - x0, y1 - y0, colSelFill);
+    }
+
+    // 公式编辑期引用区域彩色高亮（解析公式内 A1 / A1:B5 令牌，按 6 色循环描边+轻底）。
+    void PaintFormulaRefs(App app, Canvas c, Sheet sheet, int gx, int gy, int gw, int gh) {
+        string txt = this.activeFormulaText;
+        if (txt == null || txt.Length < 2 || !txt.StartsWith("=")) { return; }
+        List<RangeRef> refs = GridControl.ExtractFormulaRefs(txt);
+        if (refs.Count == 0) { return; }
+        int[] refCols = new int[6];
+        refCols[0] = 0xFF2563EB;
+        refCols[1] = 0xFFD97706;
+        refCols[2] = 0xFF7C3AED;
+        refCols[3] = 0xFFDC2626;
+        refCols[4] = 0xFF0891B2;
+        refCols[5] = 0xFF059669;
+        for (int i = 0; i < refs.Count; i = i + 1) {
+            RangeRef rr = refs[i];
+            int rx; int ry; int rw; int rh;
+            this.SelRect(sheet, rr, gx, gy, gw, gh, out rx, out ry, out rw, out rh);
+            if (rw <= 0 || rh <= 0) { continue; }
+            if (rx + rw <= gx || ry + rh <= gy || rx >= gx + gw || ry >= gy + gh) { continue; }
+            int col = refCols[i % 6];
+            c.FillRect(rx, ry, rw, rh, UiTheme.WithAlpha(col, 28));
+            c.DrawRect(rx, ry, rw, rh, col, 2);
+        }
+    }
+
+    static void DrawDashedH(Canvas c, int x0, int x1, int y, int dash, int gap, int col, int thick) {
+        int x = x0;
+        int step = dash + gap;
+        if (step <= 0) { step = 8; }
+        while (x < x1) {
+            int xe = x + dash;
+            if (xe > x1) { xe = x1; }
+            c.DrawLine(x, y, xe, y, col, thick);
+            x = x + step;
+        }
+    }
+
+    static void DrawDashedV(Canvas c, int x, int y0, int y1, int dash, int gap, int col, int thick) {
+        int y = y0;
+        int step = dash + gap;
+        if (step <= 0) { step = 8; }
+        while (y < y1) {
+            int ye = y + dash;
+            if (ye > y1) { ye = y1; }
+            c.DrawLine(x, y, x, ye, col, thick);
+            y = y + step;
+        }
+    }
+
+    void PaintPrintAreaOverlay(App app, Canvas c, Sheet sheet, int gx, int gy, int gw, int gh) {
+        if (sheet == null || model == null || model.doc == null || model.doc.wb == null) { return; }
+        SheetPrintSpec spec = model.doc.wb.ResolvePrintSpec(sheet);
+        int dash = this.DpiPx(6);
+        int gap = this.DpiPx(4);
+        int thick = this.DpiPx(2);
+        if (thick < 1) { thick = 1; }
+        int areaCol = 0xFF2563EB;
+        for (int i = 0; i < spec.areas.Count; i = i + 1) {
+            RangeRef ar = spec.areas[i];
+            int rx; int ry; int rw; int rh;
+            this.SelRect(sheet, ar, gx, gy, gw, gh, out rx, out ry, out rw, out rh);
+            if (rw <= 0 || rh <= 0) { continue; }
+            if (rx + rw <= gx || ry + rh <= gy || rx >= gx + gw || ry >= gy + gh) { continue; }
+            int x0 = rx > gx ? rx : gx;
+            int x1 = rx + rw < gx + gw ? (rx + rw) : (gx + gw);
+            int y0 = ry > gy ? ry : gy;
+            int y1 = ry + rh < gy + gh ? (ry + rh) : (gy + gh);
+            if (ry >= gy && ry < gy + gh) {
+                GridControl.DrawDashedH(c, x0, x1, ry, dash, gap, areaCol, thick);
+            }
+            if (ry + rh > gy && ry + rh <= gy + gh) {
+                GridControl.DrawDashedH(c, x0, x1, ry + rh - 1, dash, gap, areaCol, thick);
+            }
+            if (rx >= gx && rx < gx + gw) {
+                GridControl.DrawDashedV(c, rx, y0, y1, dash, gap, areaCol, thick);
+            }
+            if (rx + rw > gx && rx + rw <= gx + gw) {
+                GridControl.DrawDashedV(c, rx + rw - 1, y0, y1, dash, gap, areaCol, thick);
+            }
+        }
+        int titleCol = 0xFF0891B2;
+        if (spec.hasRepeatRows && spec.repeatRowEnd >= 0) {
+            int ryTop = gy + this.RowTopY(sheet, spec.repeatRowEnd);
+            int ryBot = ryTop + model.RowHAt(sheet, spec.repeatRowEnd);
+            if (ryBot > gy && ryBot < gy + gh) {
+                GridControl.DrawDashedH(c, gx, gx + gw, ryBot, dash, gap, titleCol, 1);
+            }
+        }
+        if (spec.hasRepeatCols && spec.repeatColEnd >= 0) {
+            int cxLeft = gx + this.ColLeftX(sheet, spec.repeatColEnd);
+            int cxRight = cxLeft + model.ColWAt(sheet, spec.repeatColEnd);
+            if (cxRight > gx && cxRight < gx + gw) {
+                GridControl.DrawDashedV(c, cxRight, gy, gy + gh, dash, gap, titleCol, 1);
+            }
+        }
+    }
+
+    void PaintPivotTableOverlay(App app, Canvas c, Sheet sheet, int gx, int gy, int gw, int gh) {
+        if (sheet == null || sheet.pivotTables == null || sheet.pivotTables.Count == 0) { return; }
+        int activeR = model.activeRow;
+        int activeC = model.activeCol;
+        for (int i = 0; i < sheet.pivotTables.Count; i = i + 1) {
+            PivotTableDef pt = sheet.pivotTables[i];
+            if (pt == null) { continue; }
+            RangeRef lr = pt.locationRef.Normalized();
+            int rx = 0; int ry = 0; int rw = 0; int rh = 0;
+            this.SelRect(sheet, lr, gx, gy, gw, gh, out rx, out ry, out rw, out rh);
+            if (rw <= 0 || rh <= 0) { continue; }
+            if (rx + rw <= gx || ry + rh <= gy || rx >= gx + gw || ry >= gy + gh) { continue; }
+            bool activeInside = activeR >= lr.minRow && activeR <= lr.maxRow
+                && activeC >= lr.minCol && activeC <= lr.maxCol;
+            int borderCol = activeInside ? 0xFF4F46E5 : 0xFF93C5FD;
+            int thick = activeInside ? this.DpiPx(2) : 1;
+            if (thick < 1) { thick = 1; }
+            c.DrawRect(rx, ry, rw, rh, borderCol, thick);
+            if (activeInside) {
+                int tagW = this.DpiPx(54);
+                int tagH = this.DpiPx(16);
+                int tx = rx + rw - tagW;
+                int ty = ry - tagH;
+                if (ty < gy) { ty = ry; }
+                if (tx < gx) { tx = gx; }
+                c.FillRoundRect(tx, ty, tagW, tagH, this.DpiPx(3), 0xFF4F46E5);
+                int tagF = this.DpiPx(10);
+                if (tagF < 8) { tagF = 8; }
+                c.DrawTextCentered(tx, ty, tagW, tagH, "透视表", 0xFFFFFFFF, tagF);
+            }
+        }
+    }
+
+    // Wave 11A：动态数组溢出蓝框指示（仅当活动格位于溢出区内部时高亮整个溢出边界）。
+    void PaintSpillOverlay(App app, Canvas c, Sheet sheet, int gx, int gy, int gw, int gh) {
+        if (sheet == null || sheet.spillRanges == null || sheet.spillRanges.Count == 0) { return; }
+        int activeR = model.activeRow;
+        int activeC = model.activeCol;
+        RangeRef sr;
+        if (!sheet.TryGetSpillRange(activeR, activeC, out sr)) { return; }
+        if (sr.Area() <= 1) { return; }
+        int rx = 0; int ry = 0; int rw = 0; int rh = 0;
+        this.SelRect(sheet, sr, gx, gy, gw, gh, out rx, out ry, out rw, out rh);
+        if (rw <= 0 || rh <= 0) { return; }
+        if (rx + rw <= gx || ry + rh <= gy || rx >= gx + gw || ry >= gy + gh) { return; }
+        int borderCol = 0xFF3B82F6;
+        int thick = this.DpiPx(1);
+        if (thick < 1) { thick = 1; }
+        c.DrawRect(rx, ry, rw, rh, borderCol, thick);
+    }
+
+    // Wave 11B：结构化表格外框、表头分割线与汇总行分隔线。
+    void PaintTableOverlay(App app, Canvas c, Sheet sheet, int gx, int gy, int gw, int gh) {
+        if (sheet == null || sheet.tables == null || sheet.tables.Count == 0) { return; }
+        int thick = this.DpiPx(1);
+        if (thick < 1) { thick = 1; }
+        for (int i = 0; i < sheet.tables.Count; i = i + 1) {
+            TableDef tb = sheet.tables[i];
+            if (tb == null) { continue; }
+            RangeRef lr = tb.range.Normalized();
+            int rx = 0; int ry = 0; int rw = 0; int rh = 0;
+            this.SelRect(sheet, lr, gx, gy, gw, gh, out rx, out ry, out rw, out rh);
+            if (rw <= 0 || rh <= 0) { continue; }
+            if (rx + rw <= gx || ry + rh <= gy || rx >= gx + gw || ry >= gy + gh) { continue; }
+            TableStylePalette pal = TableStylePalette.Resolve(tb.styleInfo != null ? tb.styleInfo.name : "");
+            c.DrawRect(rx, ry, rw, rh, pal.borderArgb, thick);
+            if (tb.headerRowCount > 0) {
+                int hy = ry + model.RowHAt(sheet, lr.minRow);
+                if (hy > gy && hy < gy + gh) {
+                    c.DrawLine(rx, hy, rx + rw, hy, pal.borderArgb, thick);
+                }
+            }
+            if (tb.totalsRowCount > 0) {
+                int ty = ry + rh - model.RowHAt(sheet, lr.maxRow);
+                if (ty > gy && ty < gy + gh) {
+                    c.DrawLine(rx, ty, rx + rw, ty, pal.borderArgb, thick);
+                }
+            }
+        }
+    }
+
+    static int ResolveTableCellBg(Sheet sheet, int row, int col, bool gridDark) {
+        if (sheet == null || sheet.tables == null || sheet.tables.Count == 0) { return 0; }
+        TableDef tb = sheet.FindTableAt(row, col);
+        if (tb == null) { return 0; }
+        TableStylePalette pal = TableStylePalette.Resolve(tb.styleInfo != null ? tb.styleInfo.name : "");
+        if (row == tb.HeaderRow()) { return pal.headerBg; }
+        if (row == tb.TotalsRow()) {
+            return gridDark ? UiTheme.WithAlpha(pal.headerBg, 72) : pal.totalsBg;
+        }
+        if (tb.styleInfo == null || tb.styleInfo.showRowStripes) {
+            int dataIdx = row - (tb.range.minRow + tb.headerRowCount);
+            if (dataIdx >= 0 && (dataIdx % 2) == 0) {
+                return gridDark ? UiTheme.WithAlpha(pal.headerBg, 42) : pal.stripeOddBg;
+            }
+        }
+        return 0;
+    }
+
+    static List<RangeRef> ExtractFormulaRefs(string formula) {
+        List<RangeRef> outRefs = new List<RangeRef>();
+        if (formula == null || formula.Length < 2) { return outRefs; }
+        int len = formula.Length;
+        bool inStr = false;
+        int i = 1;
+        while (i < len && outRefs.Count < 12) {
+            int ch = (int)formula[i];
+            if (ch == 34) { inStr = !inStr; i = i + 1; continue; }
+            if (inStr) { i = i + 1; continue; }
+            bool isStart = (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || ch == 36;
+            if (!isStart) { i = i + 1; continue; }
+            // 前导字母数字则不是独立引用起点。
+            if (i > 1) {
+                int prev = (int)formula[i - 1];
+                bool prevAlnum = (prev >= 65 && prev <= 90) || (prev >= 97 && prev <= 122)
+                    || (prev >= 48 && prev <= 57) || prev == 95;
+                if (prevAlnum) { i = i + 1; continue; }
+            }
+            int j = i;
+            while (j < len) {
+                int c2 = (int)formula[j];
+                bool ok = (c2 >= 65 && c2 <= 90) || (c2 >= 97 && c2 <= 122)
+                    || (c2 >= 48 && c2 <= 57) || c2 == 36 || c2 == 58;
+                if (!ok) { break; }
+                j = j + 1;
+            }
+            if (j < len && formula[j] == '(') {
+                i = j + 1;
+                continue;
+            }
+            string tok = formula.Substring(i, j - i).Replace("$", "");
+            RangeRef parsed = RangeRef.Cell(0, 0);
+            if (DataValidationRule.TryParseA1Range(tok, out parsed)) {
+                outRefs.Add(parsed.Normalized());
+            }
+            i = j;
+        }
+        return outRefs;
+    }
+
+    void PaintGridLines(App app, Canvas c, Sheet sheet, int gx, int gy, int gw, int gh) {
+        for (int ci = 0; ci < this.visCols.Count; ci = ci + 1) {
+            int xr = this.visColXs[ci] + this.visColWs[ci];
+            if (xr >= gx && xr <= gx + gw) {
+                c.DrawLine(xr, gy, xr, gy + gh, colGridLine, 1);
+            }
+        }
+        for (int ri = 0; ri < this.visRows.Count; ri = ri + 1) {
+            int yb = this.visRowYs[ri] + this.visRowHs[ri];
+            if (yb >= gy && yb <= gy + gh) {
+                c.DrawLine(gx, yb, gx + gw, yb, colGridLine, 1);
+            }
+        }
+        // 冻结分割线（2px 强调线，清晰区分冻结区与滚动区）。
+        if (model.freezeCols > 0) {
+            int fx = gx;
+            for (int i = 0; i < model.freezeCols; i = i + 1) { fx = fx + model.ColWAt(sheet, i); }
+            if (fx > gx && fx < gx + gw) {
+                c.DrawLine(fx, gy, fx, gy + gh, UiTheme.FreezeLine, 2);
+            }
+        }
+        if (model.freezeRows > 0) {
+            int fy = gy;
+            for (int i = 0; i < model.freezeRows; i = i + 1) { fy = fy + model.RowHAt(sheet, i); }
+            if (fy > gy && fy < gy + gh) {
+                c.DrawLine(gx, fy, gx + gw, fy, UiTheme.FreezeLine, 2);
+            }
+        }
+    }
+
+    CellStyle StyleCached(Workbook wb, int styleId) {
+        if (wb == null || styleId <= 0) { return null; }
+        CellStyle st = null;
+        if (this.visStyles.TryGetValue(styleId, out st)) { return st; }
+        st = wb.styles.Get(styleId);
+        this.visStyles[styleId] = st;
+        return st;
+    }
+
+    // 单遍填充单元格背景 + 条件格式（底色 / 数据条 / 字体色预计算，稀疏空行 O(1) 跳过）。
+    void PaintCellFillsAndCondFormats(App app, Canvas c, Sheet sheet, int gx, int gy, int gw, int gh) {
+        if (sheet == null) { return; }
+        Workbook wb = model.doc.wb;
+        bool hasCF = sheet.condFormats != null && sheet.condFormats.Count > 0;
+        bool hasTables = sheet.tables != null && sheet.tables.Count > 0;
+        bool hasMerges = this.visMerges.Count > 0;
+        bool gridDark = UiTheme.IsDark(this.colWhite);
+        int padBar = app != null ? app.Scale(2) : 2;
+        int minVisRow = this.visRows.Count > 0 ? this.visRows[0] : 0;
+        int maxVisRow = this.visRows.Count > 0 ? this.visRows[this.visRows.Count - 1] : -1;
+        List<CondFormatRule> visCfRules = null;
+        if (hasCF && this.visRows.Count > 0) {
+            for (int fi = 0; fi < sheet.condFormats.Count; fi = fi + 1) {
+                CondFormatRule rule = sheet.condFormats[fi];
+                if (rule.range.maxRow >= minVisRow && rule.range.minRow <= maxVisRow) {
+                    if (visCfRules == null) { visCfRules = new List<CondFormatRule>(); }
+                    visCfRules.Add(rule);
+                }
+            }
+            hasCF = visCfRules != null && visCfRules.Count > 0;
+        }
+        List<TableDef> visTbls = null;
+        if (hasTables && this.visRows.Count > 0) {
+            for (int ti = 0; ti < sheet.tables.Count; ti = ti + 1) {
+                TableDef tb = sheet.tables[ti];
+                if (tb != null && tb.range.maxRow >= minVisRow && tb.range.minRow <= maxVisRow) {
+                    if (visTbls == null) { visTbls = new List<TableDef>(); }
+                    visTbls.Add(tb);
+                }
+            }
+            hasTables = visTbls != null && visTbls.Count > 0;
+        }
+        for (int ri = 0; ri < this.visRows.Count; ri = ri + 1) {
+            int row = this.visRows[ri];
+            int y = this.visRowYs[ri];
+            int h = this.visRowHs[ri];
+            Row rowObj = sheet.GetRow(row);
+            bool rowHasCF = false;
+            if (hasCF) {
+                for (int fi = 0; fi < visCfRules.Count; fi = fi + 1) {
+                    CondFormatRule rule = visCfRules[fi];
+                    if (row >= rule.range.minRow && row <= rule.range.maxRow) { rowHasCF = true; break; }
+                }
+            }
+            bool rowInTable = false;
+            if (hasTables) {
+                for (int ti = 0; ti < visTbls.Count; ti = ti + 1) {
+                    TableDef tb = visTbls[ti];
+                    if (row >= tb.range.minRow && row <= tb.range.maxRow) { rowInTable = true; break; }
+                }
+            }
+            if (rowObj == null && !rowHasCF && !rowInTable) { continue; }
+            for (int ci = 0; ci < this.visCols.Count; ci = ci + 1) {
+                int col = this.visCols[ci];
+                int x = this.visColXs[ci];
+                int w = this.visColWs[ci];
+                if (hasMerges) {
+                    RangeRef mr;
+                    if (this.FindVisMerge(row, col, out mr)) { continue; }
+                }
+                Cell cell = rowObj != null ? rowObj.GetCell(col) : null;
+                CellStyle style = (cell != null && cell.styleId > 0) ? this.StyleCached(wb, cell.styleId) : null;
+                int cfFillOverride = 0;
+                double barRatio = 0.0;
+                int barColor = 0;
+                int cfIcon = 0;
+                if (rowHasCF) {
+                    int cfFill; int cfFont;
+                    if (sheet.EvaluateCondFormatEx(row, col, out cfFill, out cfFont, out barRatio, out barColor, out cfIcon)) {
+                        if (cfFill != 0) { cfFillOverride = cfFill; }
+                        if (cfFont != 0) { this.visCF[StructuralOps.PackRC(row, col)] = cfFont; }
+                    }
+                }
+                if (cfFillOverride != 0) {
+                    c.FillRect(x, y, w, h, cfFillOverride);
+                } else if (style != null && !style.fillColor.IsNone()) {
+                    this.PaintCellStyleBg(c, style, x, y, w, h);
+                } else if (rowInTable) {
+                    int tblBg = GridControl.ResolveTableCellBg(sheet, row, col, gridDark);
+                    if (tblBg != 0) {
+                        c.FillRect(x, y, w, h, tblBg);
+                    } else if (style != null) {
+                        this.PaintCellStyleBg(c, style, x, y, w, h);
+                    }
+                } else if (style != null) {
+                    this.PaintCellStyleBg(c, style, x, y, w, h);
+                }
+                if (barRatio > 0.0 && w > padBar * 2 && h > padBar * 2) {
+                    int bw2 = (int)((double)(w - padBar * 2) * barRatio);
+                    if (bw2 < 2) { bw2 = 2; }
+                    if (bw2 > w - padBar * 2) { bw2 = w - padBar * 2; }
+                    int bc = barColor != 0 ? barColor : 0xFF3B82F6;
+                    c.FillRoundRect(x + padBar, y + padBar, bw2, h - padBar * 2, 2,
+                        UiTheme.WithAlpha(bc, 175));
+                    c.DrawLine(x + padBar + bw2, y + padBar, x + padBar + bw2, y + h - padBar, bc, 1);
+                }
+                if (cfIcon > 0 && w > 14 && h > 10) {
+                    int icCol = cfIcon == 3 ? 0xFF16A34A : (cfIcon == 2 ? 0xFFEAB308 : 0xFFDC2626);
+                    int ir = this.DpiPx(4);
+                    if (ir < 3) { ir = 3; }
+                    c.FillCircle(x + padBar + ir + 2, y + h / 2, ir, icCol);
+                }
+            }
+        }
+    }
+
+    // 单遍单元格文本 + 四边边框（合并主格 + 筛选按钮同程收口）。
+    void PaintCellsAndBorders(App app, Canvas c, Sheet sheet, int gx, int gy, int gw, int gh) {
+        if (sheet == null) { return; }
+        Workbook wb = model.doc.wb;
+        bool hasMerges = this.visMerges.Count > 0;
+        bool hasCF = this.visCF.Count > 0;
+        int fc = sheet.freezeCols > 0 ? sheet.freezeCols : 0;
+        int fr = sheet.freezeRows > 0 ? sheet.freezeRows : 0;
+        int fClipX = gx + this.visFrozenW;
+        int fClipY = gy + this.visFrozenH;
+        for (int ri = 0; ri < this.visRows.Count; ri = ri + 1) {
+            int row = this.visRows[ri];
+            Row rowObj = sheet.GetRow(row);
+            if (rowObj == null) { continue; }
+            int y = this.visRowYs[ri];
+            int h = this.visRowHs[ri];
+            bool clipRow = this.visFrozenH > 0 && row >= fr && y < fClipY;
+            for (int ci = 0; ci < this.visCols.Count; ci = ci + 1) {
+                int col = this.visCols[ci];
+                if (hasMerges) {
+                    RangeRef mr;
+                    if (this.FindVisMerge(row, col, out mr)) { continue; }
+                }
+                Cell cell = rowObj.GetCell(col);
+                if (cell == null) { continue; }
+                int x = this.visColXs[ci];
+                int w = this.visColWs[ci];
+                bool clipCol = this.visFrozenW > 0 && col >= fc && x < fClipX;
+                bool needClip = clipRow || clipCol;
+                if (needClip) {
+                    int cx0 = clipCol ? fClipX : gx;
+                    int cy0 = clipRow ? fClipY : gy;
+                    int cw0 = gx + gw - cx0;
+                    int ch0 = gy + gh - cy0;
+                    if (cw0 <= 0 || ch0 <= 0) { continue; }
+                    c.PushClip(cx0, cy0, cw0, ch0);
+                }
+                int cfFont = 0;
+                if (hasCF) {
+                    long key = StructuralOps.PackRC(row, col);
+                    if (this.visCF.ContainsKey(key)) { cfFont = this.visCF[key]; }
+                }
+                this.PaintOneCellWithData(app, c, wb, sheet, row, col, cell, cfFont, x, y, w, h);
+                if (cell.styleId > 0) {
+                    this.PaintOneBorderWithCell(c, wb, cell, x, y, w, h);
+                }
+                if (needClip) { c.PopClip(); }
+            }
+        }
+        // 合并单元格文本 + 边框。
+        for (int i = 0; i < this.visMerges.Count; i = i + 1) {
+            RangeRef m = this.visMerges[i];
+            int mx = this.visMergeXs[i];
+            int my = this.visMergeYs[i];
+            int mw = this.visMergeWs[i];
+            int mh = this.visMergeHs[i];
+            Cell tl = sheet.GetCell(m.minRow, m.minCol);
+            if (tl != null) {
+                int cfFont = 0;
+                if (hasCF) {
+                    long key = StructuralOps.PackRC(m.minRow, m.minCol);
+                    if (this.visCF.ContainsKey(key)) { cfFont = this.visCF[key]; }
+                }
+                this.PaintOneCellWithData(app, c, wb, sheet, m.minRow, m.minCol, tl, cfFont, mx, my, mw, mh);
+            }
+            this.PaintMergedBorder(c, wb, sheet, m, mx, my, mw, mh);
+        }
+        // W12e 自动筛选表头按钮。
+        this.PaintFilterButtons(app, c, sheet, gx, gy, gw, gh);
+    }
+
+    static int FindSortedVisIndex(List<int> sorted, int target) {
+        int lo = 0;
+        int hi = sorted.Count - 1;
+        while (lo <= hi) {
+            int mid = lo + (hi - lo) / 2;
+            int v = sorted[mid];
+            if (v == target) { return mid; }
+            if (v < target) { lo = mid + 1; } else { hi = mid - 1; }
+        }
+        return 0 - 1;
+    }
+
+    void PaintSparklines(App app, Canvas c, Sheet sheet, int gx, int gy, int gw, int gh) {
+        if (sheet == null || sheet.sparklines == null || sheet.sparklines.Count == 0) { return; }
+        if (this.visRows.Count == 0 || this.visCols.Count == 0) { return; }
+        Workbook wb = model.doc.wb;
+        int pad = this.DpiPx(3);
+        if (pad < 2) { pad = 2; }
+        int lineW = this.DpiPx(1);
+        if (lineW < 1) { lineW = 1; }
+        int dotR = this.DpiPx(2);
+        if (dotR < 2) { dotR = 2; }
+        int minVisR = this.visRows[0];
+        int maxVisR = this.visRows[this.visRows.Count - 1];
+        int minVisC = this.visCols[0];
+        int maxVisC = this.visCols[this.visCols.Count - 1];
+        for (int gi = 0; gi < sheet.sparklines.Count; gi = gi + 1) {
+            SparklineGroup grp = sheet.sparklines[gi];
+            if (grp == null || grp.items == null) { continue; }
+            for (int ii = 0; ii < grp.items.Count; ii = ii + 1) {
+                SparklineItem it = grp.items[ii];
+                if (it == null) { continue; }
+                if (it.row < minVisR || it.row > maxVisR || it.col < minVisC || it.col > maxVisC) {
+                    continue;
+                }
+                int ri = GridControl.FindSortedVisIndex(this.visRows, it.row);
+                if (ri < 0) { continue; }
+                int ch = this.visRowHs[ri];
+                if (ch <= pad * 2 + 2) { continue; }
+                int ci = GridControl.FindSortedVisIndex(this.visCols, it.col);
+                if (ci < 0) { continue; }
+                int cy = this.visRowYs[ri];
+                int cx = this.visColXs[ci];
+                int cw = this.visColWs[ci];
+                if (cw <= pad * 2 + 2) { continue; }
+                List<double> vals = null;
+                List<bool> valid = null;
+                SparklineGroup.ExtractValues(wb, sheet, it, out vals, out valid);
+                if (vals == null || vals.Count == 0) { continue; }
+                int n = vals.Count;
+                int validCount = 0;
+                double minV = 0.0;
+                double maxV = 0.0;
+                int hiIdx = 0 - 1;
+                int loIdx = 0 - 1;
+                for (int i = 0; i < n; i = i + 1) {
+                    if (!valid[i]) { continue; }
+                    double v = vals[i];
+                    if (validCount == 0) {
+                        minV = v;
+                        maxV = v;
+                        hiIdx = i;
+                        loIdx = i;
+                    } else {
+                        if (v > maxV) { maxV = v; hiIdx = i; }
+                        if (v < minV) { minV = v; loIdx = i; }
+                    }
+                    validCount = validCount + 1;
+                }
+                if (validCount == 0) { continue; }
+
+                int px = cx + pad;
+                int py = cy + pad;
+                int pw = cw - pad * 2;
+                int ph = ch - pad * 2;
+                c.PushClip(cx + 1, cy + 1, cw - 2, ch - 2);
+                if (grp.kind == SparklineKind.WinLoss) {
+                    int midY = py + ph / 2;
+                    if (grp.showAxis) {
+                        c.DrawLine(px, midY, px + pw, midY, 0xFF94A3B8, 1);
+                    }
+                    double slotW = (double)pw / (double)n;
+                    int halfH = (ph * 44) / 100;
+                    if (halfH < 2) { halfH = 2; }
+                    for (int i = 0; i < n; i = i + 1) {
+                        if (!valid[i] || vals[i] == 0.0) { continue; }
+                        int bx0 = px + (int)((double)i * slotW + slotW * 0.14);
+                        int bw0 = (int)(slotW * 0.72);
+                        if (bw0 < 2) { bw0 = 2; }
+                        if (vals[i] > 0.0) {
+                            c.FillRect(bx0, midY - halfH, bw0, halfH, grp.seriesColor);
+                        } else {
+                            int bc = grp.showNegative ? grp.negativeColor : grp.seriesColor;
+                            c.FillRect(bx0, midY, bw0, halfH, bc);
+                        }
+                    }
+                    c.PopClip();
+                    continue;
+                }
+
+                double loB = minV;
+                double hiB = maxV;
+                if (grp.kind == SparklineKind.Column) {
+                    if (loB > 0.0) { loB = 0.0; }
+                    if (hiB < 0.0) { hiB = 0.0; }
+                }
+                double span = hiB - loB;
+                if (span <= 0.0000001) { span = 1.0; }
+                int zeroY = py + ph - (int)(((0.0 - loB) / span) * (double)ph);
+                if (zeroY < py) { zeroY = py; }
+                if (zeroY > py + ph) { zeroY = py + ph; }
+                if (grp.showAxis && loB <= 0.0 && hiB >= 0.0) {
+                    c.DrawLine(px, zeroY, px + pw, zeroY, 0xFF94A3B8, 1);
+                }
+
+                if (grp.kind == SparklineKind.Column) {
+                    double slotW = (double)pw / (double)n;
+                    for (int i = 0; i < n; i = i + 1) {
+                        if (!valid[i]) { continue; }
+                        double v = vals[i];
+                        int yV = py + ph - (int)(((v - loB) / span) * (double)ph);
+                        int bx0 = px + (int)((double)i * slotW + slotW * 0.14);
+                        int bw0 = (int)(slotW * 0.72);
+                        if (bw0 < 2) { bw0 = 2; }
+                        int topY = yV < zeroY ? yV : zeroY;
+                        int bh0 = yV < zeroY ? (zeroY - yV) : (yV - zeroY);
+                        if (bh0 < 1) { bh0 = 1; }
+                        int bc = grp.seriesColor;
+                        if (grp.showHigh && i == hiIdx) { bc = grp.highColor; }
+                        else if (grp.showLow && i == loIdx) { bc = grp.lowColor; }
+                        else if (grp.showNegative && v < 0.0) { bc = grp.negativeColor; }
+                        c.FillRect(bx0, topY, bw0, bh0, bc);
+                    }
+                    c.PopClip();
+                    continue;
+                }
+
+                // Line sparkline
+                int prevX = 0;
+                int prevY = 0;
+                bool hasPrev = false;
+                for (int i = 0; i < n; i = i + 1) {
+                    if (!valid[i]) { hasPrev = false; continue; }
+                    int ptX = n == 1 ? (px + pw / 2) : (px + (int)(((double)i / (double)(n - 1)) * (double)pw));
+                    int ptY = (maxV == minV) ? (py + ph / 2) : (py + ph - (int)(((vals[i] - loB) / span) * (double)ph));
+                    if (hasPrev) {
+                        c.DrawLine(prevX, prevY, ptX, ptY, grp.seriesColor, lineW);
+                    }
+                    prevX = ptX;
+                    prevY = ptY;
+                    hasPrev = true;
+                }
+                for (int i = 0; i < n; i = i + 1) {
+                    if (!valid[i]) { continue; }
+                    bool isHi = grp.showHigh && i == hiIdx;
+                    bool isLo = grp.showLow && i == loIdx;
+                    bool isNeg = grp.showNegative && vals[i] < 0.0;
+                    if (!grp.showMarkers && !isHi && !isLo && !isNeg) { continue; }
+                    int ptX = n == 1 ? (px + pw / 2) : (px + (int)(((double)i / (double)(n - 1)) * (double)pw));
+                    int ptY = (maxV == minV) ? (py + ph / 2) : (py + ph - (int)(((vals[i] - loB) / span) * (double)ph));
+                    int mc = grp.seriesColor;
+                    if (isHi) { mc = grp.highColor; }
+                    else if (isLo) { mc = grp.lowColor; }
+                    else if (isNeg) { mc = grp.negativeColor; }
+                    c.FillCircle(ptX, ptY, dotR, mc);
+                }
+                c.PopClip();
+            }
+        }
+    }
+
+    void PaintCommentIndicators(App app, Canvas c, Sheet sheet, int gx, int gy, int gw, int gh) {
+        if (sheet == null || sheet.comments == null || sheet.comments.Count == 0) { return; }
+        if (this.visRows.Count == 0 || this.visCols.Count == 0) { return; }
+        int fr = model.freezeRows;
+        int fc = model.freezeCols;
+        int minVisR = this.visRows[0];
+        int maxVisR = this.visRows[this.visRows.Count - 1];
+        for (int ri = 0; ri < this.visRows.Count; ri = ri + 1) {
+            int vr = this.visRows[ri];
+            if (vr < minVisR) { minVisR = vr; }
+            if (vr > maxVisR) { maxVisR = vr; }
+        }
+        int minVisC = this.visCols[0];
+        int maxVisC = this.visCols[this.visCols.Count - 1];
+        for (int ci = 0; ci < this.visCols.Count; ci = ci + 1) {
+            int vc = this.visCols[ci];
+            if (vc < minVisC) { minVisC = vc; }
+            if (vc > maxVisC) { maxVisC = vc; }
+        }
+        int tri = this.DpiPx(7);
+        if (tri < 5) { tri = 5; }
+        for (int i = 0; i < sheet.comments.Count; i = i + 1) {
+            CellComment cm = sheet.comments[i];
+            if (cm == null) { continue; }
+            int r0 = cm.row;
+            int c0 = cm.col;
+            int r1 = r0;
+            int c1 = c0;
+            RangeRef mr;
+            if (model.TryGetMerge(r0, c0, out mr)) {
+                r0 = mr.minRow;
+                c0 = mr.minCol;
+                r1 = mr.maxRow;
+                c1 = mr.maxCol;
+            }
+            if (r1 < minVisR || r0 > maxVisR || c1 < minVisC || c0 > maxVisC) { continue; }
+            if (r0 >= fr && r1 < model.firstRow) { continue; }
+            if (c0 >= fc && c1 < model.firstCol) { continue; }
+            int x = gx + this.ColLeftX(sheet, c0);
+            int y = gy + this.RowTopY(sheet, r0);
+            int w = this.SpanW(sheet, c0, c1);
+            int h = this.SpanH(sheet, r0, r1);
+            if (w <= 4 || h <= 4) { continue; }
+            if (x + w <= gx || y + h <= gy || x >= gx + gw || y >= gy + gh) { continue; }
+            int sz = tri;
+            if (sz > w - 2) { sz = w - 2; }
+            if (sz > h - 2) { sz = h - 2; }
+            for (int k = 0; k < sz; k = k + 1) {
+                c.FillRect(x + w - sz + k, y + 1 + k, sz - k, 1, 0xFFDC2626);
+            }
+        }
+    }
+
+    void PaintCommentTooltip(App app, Canvas c, Sheet sheet, int gx, int gy, int gw, int gh) {
+        if (sheet == null) { return; }
+        CellComment cm = sheet.FindComment(this.hoverCommentRow, this.hoverCommentCol);
+        if (cm == null) { return; }
+        int r0 = cm.row;
+        int c0 = cm.col;
+        int r1 = r0;
+        int c1 = c0;
+        RangeRef mr;
+        if (model.TryGetMerge(r0, c0, out mr)) {
+            r0 = mr.minRow; c0 = mr.minCol; r1 = mr.maxRow; c1 = mr.maxCol;
+        }
+        int cx = gx + this.ColLeftX(sheet, c0);
+        int cy = gy + this.RowTopY(sheet, r0);
+        int cw = this.SpanW(sheet, c0, c1);
+        int ch = this.SpanH(sheet, r0, r1);
+        if (cx + cw <= gx || cy + ch <= gy || cx >= gx + gw || cy >= gy + gh) { return; }
+
+        int fs = this.DpiPx(12);
+        if (fs < 10) { fs = 10; }
+        int pad = this.DpiPx(8);
+        int maxTextW = this.DpiPx(220);
+        string author = (cm.author != null && cm.author != "") ? (cm.author + ":") : "批注:";
+        string body = cm.text == null ? "" : cm.text;
+        List<string> lines = this.WrapCellText(body, maxTextW, fs);
+
+        int contentW = Canvas.MeasureText(author, fs);
+        for (int i = 0; i < lines.Count; i = i + 1) {
+            int lw = Canvas.MeasureText(lines[i], fs);
+            if (lw > contentW) { contentW = lw; }
+        }
+        int minW = this.DpiPx(120);
+        int pw = contentW + pad * 2;
+        if (pw < minW) { pw = minW; }
+        int maxBoxW = gw - this.DpiPx(12);
+        if (maxBoxW > 0 && pw > maxBoxW) { pw = maxBoxW; }
+
+        int lineH = Canvas.FontHeight(fs) + this.DpiPx(3);
+        int ph = pad * 2 + (1 + lines.Count) * lineH;
+        int gap = this.DpiPx(6);
+        int px = cx + cw + gap;
+        int py = cy;
+        if (px + pw > gx + gw - gap) {
+            px = cx - pw - gap;
+        }
+        if (px < gx + gap) { px = gx + gap; }
+        if (py + ph > gy + gh - gap) {
+            py = gy + gh - ph - gap;
+        }
+        if (py < gy + gap) { py = gy + gap; }
+
+        int rad = this.DpiPx(5);
+        c.ShadowRoundRect(px + 1, py + this.DpiPx(2), pw, ph, rad, this.DpiPx(8), 0x2A000000);
+        c.SurfaceRoundRect(px, py, pw, ph, rad, 0xFFFFFBEB, 0xFFD97706, 1);
+        int tx = px + pad;
+        int ty = py + pad;
+        c.DrawTextBold(tx, ty, author, 0xFF92400E, fs);
+        for (int i = 0; i < lines.Count; i = i + 1) {
+            c.DrawText(tx, ty + (i + 1) * lineH, lines[i], 0xFF1F2937, fs);
+        }
+    }
+
+    bool TryGetHyperlinkInfo(Workbook wb, Sheet sheet, int row, int col,
+        out string target, out string location, out string tooltip) {
+        target = "";
+        location = "";
+        tooltip = "";
+        if (sheet == null) { return false; }
+        SheetHyperlink hl = sheet.FindHyperlink(row, col);
+        if (hl != null) {
+            target = hl.target != null ? hl.target : "";
+            location = hl.location != null ? hl.location : "";
+            tooltip = hl.tooltip != null ? hl.tooltip : "";
+            return target != "" || location != "";
+        }
+        Cell cell = sheet.GetCell(row, col);
+        if (wb != null && cell != null && cell.HasFormula && cell.formula != null
+            && GridControl.FormulaHasHyperlink(cell.formula)) {
+            string dest = FormulaEngine.EvalHyperlinkTarget(wb, sheet.id, row, col, cell.formula);
+            if (dest != null && dest != "") {
+                string low = dest.ToLower();
+                if (low.StartsWith("http://") || low.StartsWith("https://")
+                    || low.StartsWith("mailto:") || low.StartsWith("ftp://")
+                    || low.StartsWith("file://")) {
+                    target = dest;
+                } else if (dest.StartsWith("#")) {
+                    location = dest.Substring(1);
+                } else {
+                    location = dest;
+                }
+                return target != "" || location != "";
+            }
+        }
+        return false;
+    }
+
+    void PaintHyperlinkTooltip(App app, Canvas c, Workbook wb, Sheet sheet, int gx, int gy, int gw, int gh) {
+        string tgt;
+        string loc;
+        string tip;
+        if (!this.TryGetHyperlinkInfo(wb, sheet, this.hoverLinkRow, this.hoverLinkCol, out tgt, out loc, out tip)) {
+            return;
+        }
+        int r0 = this.hoverLinkRow;
+        int c0 = this.hoverLinkCol;
+        int r1 = r0;
+        int c1 = c0;
+        RangeRef mr;
+        if (model.TryGetMerge(r0, c0, out mr)) {
+            r0 = mr.minRow; c0 = mr.minCol; r1 = mr.maxRow; c1 = mr.maxCol;
+        }
+        int cx = gx + this.ColLeftX(sheet, c0);
+        int cy = gy + this.RowTopY(sheet, r0);
+        int ch = this.SpanH(sheet, r0, r1);
+        string dest = tgt != "" ? tgt : loc;
+        string line1 = (tip != "" ? tip : dest);
+        string line2 = "按住 Ctrl 并单击可打开链接";
+        int fs = this.DpiPx(12);
+        if (fs < 10) { fs = 10; }
+        int sm = this.DpiPx(11);
+        if (sm < 9) { sm = 9; }
+        int pad = this.DpiPx(8);
+        int w1 = Canvas.MeasureText(line1, fs);
+        int w2 = Canvas.MeasureText(line2, sm);
+        int maxW = w1 > w2 ? w1 : w2;
+        if (maxW > this.DpiPx(280)) { maxW = this.DpiPx(280); }
+        int pw = maxW + pad * 2;
+        int lineH = Canvas.FontHeight(fs) + this.DpiPx(2);
+        int ph = pad * 2 + lineH + Canvas.FontHeight(sm);
+        int px = cx;
+        int py = cy + ch + this.DpiPx(4);
+        if (px + pw > gx + gw - this.DpiPx(6)) { px = gx + gw - pw - this.DpiPx(6); }
+        if (px < gx + this.DpiPx(6)) { px = gx + this.DpiPx(6); }
+        if (py + ph > gy + gh - this.DpiPx(6)) { py = cy - ph - this.DpiPx(4); }
+        if (py < gy + this.DpiPx(6)) { py = gy + this.DpiPx(6); }
+        int rad = this.DpiPx(5);
+        c.ShadowRoundRect(px + 1, py + this.DpiPx(2), pw, ph, rad, this.DpiPx(8), 0x24000000);
+        c.SurfaceRoundRect(px, py, pw, ph, rad, 0xFFF8FAFC, 0xFF93C5FD, 1);
+        c.PushClip(px + 2, py + 2, pw - 4, ph - 4);
+        c.DrawText(px + pad, py + pad, line1, 0xFF0563C1, fs);
+        c.DrawText(px + pad, py + pad + lineH, line2, 0xFF475569, sm);
+        c.PopClip();
+    }
+
+    // W12e 自动筛选表头右侧小按钮（"v"，已激活条件为蓝色）。
+    void PaintFilterButtons(App app, Canvas c, Sheet sheet, int gx, int gy, int gw, int gh) {
+        if (model.filter == null || !model.filter.active) { return; }
+        int hr = model.filter.range.minRow;
+        int ch = model.RowHAt(sheet, hr);
+        int bs = app != null ? app.Scale(15) : 15;
+        int gap = app != null ? app.Scale(4) : 4;
+        int pad = app != null ? app.Scale(2) : 2;
+        int fnt = app != null ? app.Scale(11) : 11;
+        if (fnt < 8) { fnt = 8; }
+        if (ch < bs) { return; }
+        int cellTop = gy + this.RowTopY(sheet, hr);
+        if (cellTop + ch <= gy || cellTop >= gy + gh) { return; }
+        int by2 = cellTop + (ch - bs) / 2;
+        for (int col = model.filter.range.minCol; col <= model.filter.range.maxCol; col = col + 1) {
+            int cw = model.ColWAt(sheet, col);
+            if (cw < bs + gap) { continue; }
+            int cellLeft = gx + this.ColLeftX(sheet, col);
+            int bx2 = cellLeft + cw - bs - pad;
+            if (bx2 + bs <= gx || bx2 >= gx + gw) { continue; }
+            bool filtered = model.filter.HasColFilter(col);
+            int bg = filtered ? colSelBorder : colHeaderBg;
+            int fg = filtered ? 0xFFFFFFFF : colHeaderText;
+            c.FillRect(bx2, by2, bs, bs, bg);
+            c.DrawRect(bx2, by2, bs, bs, colHeaderLine, 1);
+            c.DrawGlyphIn("chevron-down", bx2, by2, bs, bs, this.DpiPx(10), fg);
+        }
+    }
+
+    // W12e 命中筛选表头小按钮：命中返回列号，否则 -1。
+    public int FilterButtonAt(int lx, int ly) {
+        if (model.filter == null || !model.filter.active) { return 0 - 1; }
+        Sheet sheet = model.Sheet();
+        int hr = model.filter.range.minRow;
+        int ch = model.RowHAt(sheet, hr);
+        int bs = this.DpiPx(15);
+        int gap = this.DpiPx(4);
+        int pad = this.DpiPx(2);
+        if (ch < bs) { return 0 - 1; }
+        int cellTop = headerH + this.RowTopY(sheet, hr);
+        int by2 = cellTop + (ch - bs) / 2;
+        if (ly < by2 || ly >= by2 + bs) { return 0 - 1; }
+        for (int col = model.filter.range.minCol; col <= model.filter.range.maxCol; col = col + 1) {
+            int cw = model.ColWAt(sheet, col);
+            if (cw < bs + gap) { continue; }
+            int cellLeft = headerW + this.ColLeftX(sheet, col);
+            int bx2 = cellLeft + cw - bs - pad;
+            if (lx >= bx2 && lx < bx2 + bs) { return col; }
+        }
+        return 0 - 1;
+    }
+
+    void ResolveBorderStyleColor(Canvas c, CellStyle style, int x, int y, int w, int h) {
+        if (style == null) { return; }
+        bool cellDark = !style.fillColor.IsNone()
+            ? UiTheme.IsDark(style.fillColor.value) : UiTheme.IsDark(this.colWhite);
+        if (style.borderTop != BorderStyle.None) {
+            this.PaintBorderSegment(c, style.borderTop,
+                this.ResolveBorderColor(style.borderTopColor, cellDark), x, y, x + w, y, true);
+        }
+        if (style.borderBottom != BorderStyle.None) {
+            this.PaintBorderSegment(c, style.borderBottom,
+                this.ResolveBorderColor(style.borderBottomColor, cellDark), x, y + h, x + w, y + h, true);
+        }
+        if (style.borderLeft != BorderStyle.None) {
+            this.PaintBorderSegment(c, style.borderLeft,
+                this.ResolveBorderColor(style.borderLeftColor, cellDark), x, y, x, y + h, false);
+        }
+        if (style.borderRight != BorderStyle.None) {
+            this.PaintBorderSegment(c, style.borderRight,
+                this.ResolveBorderColor(style.borderRightColor, cellDark), x + w, y, x + w, y + h, false);
+        }
+    }
+
+    void PaintOneBorderWithCell(Canvas c, Workbook wb, Cell cell, int x, int y, int w, int h) {
+        if (cell == null || cell.styleId <= 0) { return; }
+        CellStyle style = this.StyleCached(wb, cell.styleId);
+        if (style == null) { return; }
+        this.ResolveBorderStyleColor(c, style, x, y, w, h);
+    }
+
+    void PaintMergedBorder(Canvas c, Workbook wb, Sheet sheet, RangeRef m,
+        int x, int y, int w, int h) {
+        Cell tl = sheet.GetCell(m.minRow, m.minCol);
+        Cell br = sheet.GetCell(m.maxRow, m.maxCol);
+        CellStyle stl = (tl != null && tl.styleId > 0) ? GridMetrics.StyleOf(wb, tl.styleId) : null;
+        CellStyle sbr = (br != null && br.styleId > 0) ? GridMetrics.StyleOf(wb, br.styleId) : null;
+        bool cellDark = (stl != null && !stl.fillColor.IsNone())
+            ? UiTheme.IsDark(stl.fillColor.value) : UiTheme.IsDark(this.colWhite);
+        if (stl != null && stl.borderTop != BorderStyle.None) {
+            this.PaintBorderSegment(c, stl.borderTop,
+                this.ResolveBorderColor(stl.borderTopColor, cellDark), x, y, x + w, y, true);
+        }
+        if (stl != null && stl.borderLeft != BorderStyle.None) {
+            this.PaintBorderSegment(c, stl.borderLeft,
+                this.ResolveBorderColor(stl.borderLeftColor, cellDark), x, y, x, y + h, false);
+        }
+        BorderStyle btmStyle = (sbr != null && sbr.borderBottom != BorderStyle.None)
+            ? sbr.borderBottom : (stl != null ? stl.borderBottom : BorderStyle.None);
+        Argb btmCol = (sbr != null && sbr.borderBottom != BorderStyle.None)
+            ? sbr.borderBottomColor : (stl != null ? stl.borderBottomColor : Argb.None());
+        if (btmStyle != BorderStyle.None) {
+            this.PaintBorderSegment(c, btmStyle,
+                this.ResolveBorderColor(btmCol, cellDark), x, y + h, x + w, y + h, true);
+        }
+        BorderStyle rgtStyle = (sbr != null && sbr.borderRight != BorderStyle.None)
+            ? sbr.borderRight : (stl != null ? stl.borderRight : BorderStyle.None);
+        Argb rgtCol = (sbr != null && sbr.borderRight != BorderStyle.None)
+            ? sbr.borderRightColor : (stl != null ? stl.borderRightColor : Argb.None());
+        if (rgtStyle != BorderStyle.None) {
+            this.PaintBorderSegment(c, rgtStyle,
+                this.ResolveBorderColor(rgtCol, cellDark), x + w, y, x + w, y + h, false);
+        }
+    }
+
+    int ResolveBorderColor(Argb bc, bool cellDark) {
+        if (bc.IsNone()) { return cellDark ? 0xFFA6ACB6 : 0xFF1F1F1F; }
+        int v = bc.value;
+        if (cellDark) {
+            int r = (v >> 16) & 255;
+            int g = (v >> 8) & 255;
+            int b = v & 255;
+            if (r < 48 && g < 48 && b < 48) { return 0xFFA6ACB6; }
+        }
+        return v;
+    }
+
+    void PaintBorderSegment(Canvas c, BorderStyle bs, int col, int x0, int y0, int x1, int y1, bool horiz) {
+        if (bs == BorderStyle.None) { return; }
+        if (bs == BorderStyle.Double) {
+            if (horiz) {
+                c.DrawLine(x0, y0 - 1, x1, y1 - 1, col, 1);
+                c.DrawLine(x0, y0 + 1, x1, y1 + 1, col, 1);
+            } else {
+                c.DrawLine(x0 - 1, y0, x1 - 1, y1, col, 1);
+                c.DrawLine(x0 + 1, y0, x1 + 1, y1, col, 1);
+            }
+            return;
+        }
+        int thick = 1;
+        if (bs == BorderStyle.Thick) { thick = 3; }
+        else if (bs == BorderStyle.Medium || bs == BorderStyle.MediumDashed
+            || bs == BorderStyle.MediumDashDot || bs == BorderStyle.MediumDashDotDot) { thick = 2; }
+        bool dashed = bs == BorderStyle.Dashed || bs == BorderStyle.Dotted
+            || bs == BorderStyle.MediumDashed || bs == BorderStyle.DashDot
+            || bs == BorderStyle.MediumDashDot || bs == BorderStyle.DashDotDot
+            || bs == BorderStyle.MediumDashDotDot || bs == BorderStyle.SlantDashDot;
+        if (!dashed) {
+            c.DrawLine(x0, y0, x1, y1, col, thick);
+            return;
+        }
+        int dash = (bs == BorderStyle.Dotted) ? 2 : 5;
+        int gap = (bs == BorderStyle.Dotted) ? 2 : 3;
+        if (horiz) {
+            int cx = x0;
+            while (cx < x1) {
+                int ex = cx + dash;
+                if (ex > x1) { ex = x1; }
+                c.DrawLine(cx, y0, ex, y0, col, thick);
+                cx = cx + dash + gap;
+            }
+        } else {
+            int cy = y0;
+            while (cy < y1) {
+                int ey = cy + dash;
+                if (ey > y1) { ey = y1; }
+                c.DrawLine(x0, cy, x0, ey, col, thick);
+                cy = cy + dash + gap;
+            }
+        }
+    }
+
+    // 画单个单元格文本（按样式着色/字号/加粗/下划线/删除线/对齐/自动换行 + 条件格式字体色）。
+    void PaintOneCellWithData(App app, Canvas c, Workbook wb, Sheet sheet, int row, int col,
+        Cell cell, int cfFont, int x, int y, int w, int h) {
+        if (cell == null) { return; }
+        if (!cell.HasFormula && cell.kind == CellValueKind.Blank) { return; }
+        CellStyle style = this.StyleCached(wb, cell.styleId);
+        string text = GridMetrics.CellDisplayCached(wb, sheet, cell, style, this.fmtCache);
+        if (text == "") { return; }
+        int pad = app != null ? app.Scale(4) : 4;
+        int vpad = app != null ? app.Scale(2) : 2;
+        int basePt = cellFont;
+        if (style != null && style.fontSize > 0.5) {
+            basePt = (int)Math.Round(style.fontSize * 1.15);
+            if (basePt < 8) { basePt = 8; }
+            if (basePt > 48) { basePt = 48; }
+        }
+        int fs = model.FontPx(basePt);
+        bool cellDark = (style != null && !style.fillColor.IsNone())
+            ? UiTheme.IsDark(style.fillColor.value) : UiTheme.IsDark(this.colWhite);
+        int fg = cellDark ? 0xFFE8EAEE : 0xFF1F1F1F;
+        int align = 0;   // 0 General 1 左 2 中 3 右
+        int valign = 1;  // 0 上 1 中 2 下（表格视觉默认居中，显式 Top/Bottom 尊重样式）
+        bool bold = false;
+        bool italic = false;
+        bool underline = false;
+        bool strikeout = false;
+        bool wrap = false;
+        int indentPx = 0;
+        int rot = 0;
+        bool hasExplicitColor = false;
+        if (style != null) {
+            if (!style.fontColor.IsNone()) {
+                hasExplicitColor = true;
+                int fcVal = style.fontColor.value;
+                int cr = (fcVal >> 16) & 255;
+                int cg = (fcVal >> 8) & 255;
+                int cb = fcVal & 255;
+                if (cellDark && cr < 48 && cg < 48 && cb < 48) {
+                    fg = 0xFFE8EAEE;
+                } else {
+                    fg = fcVal;
+                }
+            }
+            bold = style.bold;
+            italic = style.italic;
+            underline = style.underline != UnderlineStyle.None;
+            strikeout = style.strikeout;
+            wrap = style.wrapText;
+            if (style.indent > 0) {
+                indentPx = style.indent * (app != null ? app.Scale(8) : 8);
+            }
+            rot = style.textRotation;
+            if (style.horizontal == HAlign.Left) { align = 1; }
+            else if (style.horizontal == HAlign.Center) { align = 2; }
+            else if (style.horizontal == HAlign.Right) { align = 3; }
+            if (style.vertical == VAlign.Top) { valign = 0; }
+            else if (style.vertical == VAlign.Center) { valign = 1; }
+            else if (style.vertical == VAlign.Bottom) { valign = 2; }
+        }
+        if (cfFont != 0) { fg = cfFont; }
+        else if (!hasExplicitColor && italic) {
+            fg = cellDark ? 0xFF93C5FD : 0xFF334E68;
+        }
+        TableDef tblCell = (sheet.tables != null && sheet.tables.Count > 0) ? sheet.FindTableAt(row, col) : null;
+        if (tblCell != null) {
+            if (row == tblCell.HeaderRow()) {
+                if (!hasExplicitColor && cfFont == 0) { fg = 0xFFFFFFFF; }
+                if (!bold) { bold = true; }
+            } else if (row == tblCell.TotalsRow()) {
+                if (!bold) { bold = true; }
+            }
+        }
+        bool isLinkCell = ((sheet.hyperlinks != null && sheet.hyperlinks.Count > 0) && sheet.FindHyperlink(row, col) != null)
+            || (cell.HasFormula && GridControl.FormulaHasHyperlink(cell.formula));
+        if (isLinkCell) {
+            if (!hasExplicitColor && cfFont == 0) {
+                fg = cellDark ? 0xFF60A5FA : 0xFF0563C1;
+            }
+            if (!underline) { underline = true; }
+        }
+        if (align == 0) {
+            // General：数字右、文本左、布尔/错误居中。
+            if (cell.kind == CellValueKind.Number) { align = 3; }
+            else if (cell.kind == CellValueKind.Text) { align = 1; }
+            else { align = 2; }
+        }
+        int fh = Canvas.FontHeight(fs);
+        if (wrap && w > pad * 2 + fs) {
+            int wrapW = w - pad * 2 - indentPx;
+            if (wrapW < fs) { wrapW = w - pad * 2; }
+            List<string> lines = this.WrapCellText(text, wrapW, fs);
+            int lineStep = fh + vpad;
+            int totalH = lines.Count * lineStep - vpad;
+            int startY = y + (h - totalH) / 2;
+            if (valign == 0) { startY = y + vpad; }
+            else if (valign == 2) { startY = y + h - vpad - totalH; }
+            if (startY < y + 1) { startY = y + 1; }
+            c.PushClip(x + 1, y, w - 2, h);
+            for (int li = 0; li < lines.Count; li = li + 1) {
+                int ly2 = startY + li * lineStep;
+                if (ly2 >= y + h) { break; }
+                string ln = lines[li];
+                int ltw = (align == 2 || align == 3 || underline || strikeout) ? Canvas.MeasureText(ln, fs) : 0;
+                int ltx = x + pad + indentPx;
+                if (align == 2) { ltx = x + (w - ltw) / 2; }
+                else if (align == 3) { ltx = x + w - pad - indentPx - ltw; }
+                if (bold) { c.DrawTextBold(ltx, ly2, ln, fg, fs); }
+                else { c.DrawText(ltx, ly2, ln, fg, fs); }
+                if (underline) {
+                    int uy = ly2 + Canvas.FontAscent(fs) + 1;
+                    c.DrawLine(ltx, uy, ltx + ltw, uy, fg, 1);
+                }
+                if (strikeout) {
+                    int sy2 = ly2 + fh / 2;
+                    c.DrawLine(ltx, sy2, ltx + ltw, sy2, fg, 1);
+                }
+            }
+            c.PopClip();
+            return;
+        }
+        List<CellRichRun> richRuns = sheet.GetCellRichRuns(row, col);
+        if (richRuns != null && richRuns.Count > 0 && rot == 0) {
+            int totalTw = 0;
+            List<int> runFsList = new List<int>();
+            List<int> runWList = new List<int>();
+            for (int ri = 0; ri < richRuns.Count; ri = ri + 1) {
+                CellRichRun rr = richRuns[ri];
+                if (rr == null || rr.text == null || rr.text == "") {
+                    runFsList.Add(fs);
+                    runWList.Add(0);
+                    continue;
+                }
+                int rFs = rr.fontSizePt > 0.0 ? model.FontPx((int)Math.Round(rr.fontSizePt * 1.15)) : fs;
+                if (rFs < 7) { rFs = 7; }
+                int rw = Canvas.MeasureText(rr.text, rFs);
+                runFsList.Add(rFs);
+                runWList.Add(rw);
+                totalTw = totalTw + rw;
+            }
+            int rTx = x + pad + indentPx;
+            if (align == 2) { rTx = x + (w - totalTw) / 2; }
+            else if (align == 3) { rTx = x + w - pad - indentPx - totalTw; }
+            int rTy = Canvas.CenterTextY(y, h, fs);
+            if (valign == 0) { rTy = y + vpad; }
+            else if (valign == 2) { rTy = y + h - fh - vpad; }
+            c.PushClip(x + 1, y, w - 2, h);
+            int curRx = rTx;
+            for (int ri = 0; ri < richRuns.Count; ri = ri + 1) {
+                CellRichRun rr = richRuns[ri];
+                if (rr == null || rr.text == null || rr.text == "") { continue; }
+                int rFs = runFsList[ri];
+                int rw = runWList[ri];
+                int rCol = rr.colorArgb != 0 ? rr.colorArgb : fg;
+                if (rr.bold || bold) { c.DrawTextBold(curRx, rTy, rr.text, rCol, rFs); }
+                else { c.DrawText(curRx, rTy, rr.text, rCol, rFs); }
+                if (rr.underline || underline) {
+                    int ruy = rTy + Canvas.FontAscent(rFs) + 1;
+                    c.DrawLine(curRx, ruy, curRx + rw, ruy, rCol, 1);
+                }
+                if (rr.strike || strikeout) {
+                    int rsy = rTy + Canvas.FontHeight(rFs) / 2;
+                    c.DrawLine(curRx, rsy, curRx + rw, rsy, rCol, 1);
+                }
+                curRx = curRx + rw;
+            }
+            c.PopClip();
+            return;
+        }
+        int ty = Canvas.CenterTextY(y, h, fs);
+        if (valign == 0) { ty = y + vpad; }
+        else if (valign == 2) { ty = y + h - fh - vpad; }
+        int tx = x + pad + indentPx;
+        bool needTw = align == 2 || align == 3 || underline || strikeout || (rot != 0 && rot != 255);
+        int availLeftW = (x + w - 1) - tx;
+        if (!needTw && (text.Length * fs) > availLeftW) { needTw = true; }
+        int tw = needTw ? Canvas.MeasureText(text, fs) : 0;
+        if (align == 2) { tx = x + (w - tw) / 2; }
+        else if (align == 3) { tx = x + w - pad - indentPx - tw; }
+        if (rot != 0 && rot != 255) {
+            int ang = rot;
+            if (ang > 90 && ang <= 180) { ang = ang - 90; }
+            else { ang = 0 - ang; }
+            if (ang < -90) { ang = -90; }
+            if (ang > 90) { ang = 90; }
+            c.PushClip(x + 1, y, w - 2, h);
+            c.DrawTextRot(tx, ty, text, fg, fs, ang);
+            c.PopClip();
+            return;
+        }
+        bool clipped = tx < x + 1 || (needTw && tx + tw > x + w - 1) || ty < y || ty + fh > y + h;
+        if (clipped) { c.PushClip(x + 1, y, w - 2, h); }
+        if (bold) { c.DrawTextBold(tx, ty, text, fg, fs); }
+        else { c.DrawText(tx, ty, text, fg, fs); }
+        if (underline) {
+            int uy = ty + Canvas.FontAscent(fs) + 1;
+            c.DrawLine(tx, uy, tx + tw, uy, fg, 1);
+        }
+        if (strikeout) {
+            int sy2 = ty + fh / 2;
+            c.DrawLine(tx, sy2, tx + tw, sy2, fg, 1);
+        }
+        if (clipped) { c.PopClip(); }
+    }
+
+    static bool FormulaHasHyperlink(string f) {
+        if (f == null || f.Length < 10) { return false; }
+        string pat = "HYPERLINK(";
+        int n = f.Length;
+        for (int i = 0; i <= n - 10; i = i + 1) {
+            bool ok = true;
+            for (int j = 0; j < 10; j = j + 1) {
+                int ch = f[i + j] & 255;
+                if (ch >= 97 && ch <= 122) { ch = ch - 32; }
+                if (ch != (pat[j] & 255)) { ok = false; break; }
+            }
+            if (ok) { return true; }
+        }
+        return false;
+    }
+
+    List<string> WrapCellText(string text, int maxW, int fs) {
+        List<string> outLines = new List<string>();
+        if (text == null || text == "") { return outLines; }
+        string cacheKey = fs.ToString() + ":" + maxW.ToString() + ":" + text;
+        List<string> cached = null;
+        if (this.wrapCache != null && this.wrapCache.TryGetValue(cacheKey, out cached) && cached != null) {
+            return cached;
+        }
+        int len = text.Length;
+        int segStart = 0;
+        while (segStart <= len) {
+            int nl = text.IndexOf("\n", segStart);
+            int segEnd = nl >= 0 ? nl : len;
+            int segLen = segEnd - segStart;
+            if (segLen <= 0) {
+                if (nl >= 0) { outLines.Add(""); }
+            } else {
+                string seg = text.Substring(segStart, segLen);
+                if (maxW <= 0 || Canvas.MeasureText(seg, fs) <= maxW) {
+                    outLines.Add(seg);
+                } else {
+                    List<int> cuts = new List<int>();
+                    int p = segStart;
+                    cuts.Add(p);
+                    while (p < segEnd) {
+                        int nxt = Text.NextCharEnd(text, p);
+                        if (nxt <= p) { nxt = p + 1; }
+                        if (nxt > segEnd) { nxt = segEnd; }
+                        cuts.Add(nxt);
+                        p = nxt;
+                    }
+                    int loIdx = 0;
+                    int lastIdx = cuts.Count - 1;
+                    while (loIdx < lastIdx) {
+                        int startByte = cuts[loIdx];
+                        int left = loIdx + 1;
+                        int right = lastIdx;
+                        int best = loIdx + 1;
+                        while (left <= right) {
+                            int mid = left + (right - left) / 2;
+                            string cand = text.Substring(startByte, cuts[mid] - startByte);
+                            if (Canvas.MeasureText(cand, fs) <= maxW) {
+                                best = mid;
+                                left = mid + 1;
+                            } else {
+                                right = mid - 1;
+                            }
+                        }
+                        outLines.Add(text.Substring(startByte, cuts[best] - startByte));
+                        loIdx = best;
+                    }
+                }
+            }
+            if (nl < 0) { break; }
+            segStart = nl + 1;
+        }
+        if (outLines.Count == 0) { outLines.Add(""); }
+        if (this.wrapCache != null) {
+            if (this.wrapCache.Count >= 2048) { this.wrapCache.Clear(); }
+            this.wrapCache[cacheKey] = outLines;
+        }
+        return outLines;
+    }
+
+}

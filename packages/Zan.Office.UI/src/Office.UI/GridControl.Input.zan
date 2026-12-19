@@ -1,0 +1,1385 @@
+using System;
+using System.Diagnostics;
+using Zan.Office.Core;
+using Zan.Office.Core.Commands;
+using Zan.Office.Format;
+using Zan.Xlsx.Formula;
+using Zan.Gui;
+using Zan.Gui.Backend;
+
+namespace Office.UI;
+
+public partial class GridControl {
+    // ---- 指针 ----
+
+    public override void OnPointerDown(RoutedEventArgs e) {
+        App app = this.App;
+        if (app == null || e.handled) { return; }
+        e.Handle();
+        int lx = e.x - bx;
+        int ly = e.y - by;
+        // 右键：单元格上下文菜单（W7）。点在选区外先把活动格移过去（Office
+        // 口径：右键即选中），再在指针处开菜单。菜单命中/关闭由外壳菜单条接手。
+        if (app.window.EventButton() == 1) {
+            EditorShell shR = this.shell;
+            if (shR != null) {
+                Sheet sheetRCh = model.Sheet();
+                if (sheetRCh != null && sheetRCh.charts != null && sheetRCh.charts.Count > 0
+                    && lx >= headerW && ly >= headerH && lx < headerW + ViewW() && ly < headerH + ViewH()) {
+                    int gxRCh = bx + BodyX();
+                    int gyRCh = by + BodyY();
+                    for (int ciR = sheetRCh.charts.Count - 1; ciR >= 0; ciR = ciR - 1) {
+                        SheetChart chR = sheetRCh.charts[ciR];
+                        int cxR; int cyR; int cwR; int chR_h;
+                        this.ChartRectPx(chR, gxRCh, gyRCh, out cxR, out cyR, out cwR, out chR_h);
+                        if (e.x >= cxR && e.x < cxR + cwR && e.y >= cyR && e.y < cyR + chR_h) {
+                            this.selectedChartIdx = ciR;
+                            shR.menuBar.OpenContextMenu(app, ShellMenus.BuildChartContext(), e.x, e.y);
+                            app.RequestRedraw();
+                            return;
+                        }
+                    }
+                }
+                int cR = this.ColAt(lx);
+                int rR = this.RowAt(ly);
+                if (cR >= 0 && rR >= 0) {
+                    RangeRef cur = model.Selection();
+                    bool inside = rR >= cur.minRow && rR <= cur.maxRow
+                        && cR >= cur.minCol && cR <= cur.maxCol;
+                    if (!inside) {
+                        if (model.editing) {
+                            if (!this.CommitEditing(0, 0)) { model.CancelEdit(); }
+                        }
+                        model.SelectCellOrMerge(rR, cR, false);
+                        this.SyncShell();
+                    }
+                    Sheet ctxSh = model.Sheet();
+                    bool onPivot = ctxSh != null && ctxSh.FindPivotAt(rR, cR) != null;
+                    shR.menuBar.OpenContextMenu(app,
+                        onPivot ? ShellMenus.BuildPivotContext() : ShellMenus.BuildCellContext(),
+                        e.x, e.y);
+                }
+            }
+            app.RequestRedraw();
+            return;
+        }
+        // 左键点网格：先收起打开中的菜单/Ribbon 弹层，再走选中。
+        EditorShell shL = this.shell;
+        if (shL != null) {
+            if (shL.menuBar.model.IsOpen()) { shL.menuBar.model.CloseAll(); }
+            shL.ribbon.ClosePopup();
+        }
+        this.Focus(app);
+        app.RequestRedraw();
+        if (model.editing) {
+            // 编辑中点到别的格：提交（Enter 语义不移动）后按新格处理。
+            if (!this.CommitEditing(0, 0)) { model.CancelEdit(); }
+        }
+        // 数据验证下拉浮层点击优先。
+        if (this.dvDropOpen && this.dvDropOptions != null && this.dvDropOptions.Count > 0) {
+            if (e.x >= this.dvPopX && e.x < this.dvPopX + this.dvPopW
+                && e.y >= this.dvPopY && e.y < this.dvPopY + this.dvPopH) {
+                int pad = this.DpiPx(4);
+                int idx = (e.y - this.dvPopY - pad) / this.dvPopItemH;
+                int maxVis = this.dvDropOptions.Count < 8 ? this.dvDropOptions.Count : 8;
+                if (idx >= 0 && idx < maxVis) {
+                    string chosen = this.dvDropOptions[idx];
+                    this.dvDropOpen = false;
+                    if (this.CheckCollabEditCell(this.dvDropRow, this.dvDropCol)) {
+                        if (model.SubmitText(this.dvDropRow, this.dvDropCol, chosen)) {
+                            if (shL != null) {
+                                shL.statusText = "已选择：" + chosen;
+                                Sheet sDv = model.Sheet();
+                                shL.RecordXlsxCellCollabOp(sDv != null ? sDv.id.ToString() : "", this.dvDropRow, this.dvDropCol);
+                            }
+                        }
+                    }
+                    this.SyncShell();
+                }
+                return;
+            }
+            this.dvDropOpen = false;
+        }
+        // 数据验证下拉触发按钮点击。
+        if (this.dvBtnW > 0 && e.x >= this.dvBtnX && e.x < this.dvBtnX + this.dvBtnW
+            && e.y >= this.dvBtnY && e.y < this.dvBtnY + this.dvBtnH) {
+            Sheet sheetDv = model.Sheet();
+            DataValidationRule dv = sheetDv != null ? sheetDv.FindValidation(model.activeRow, model.activeCol) : null;
+            if (dv != null && dv.kind == ValidationKind.List) {
+                this.dvDropRow = model.activeRow;
+                this.dvDropCol = model.activeCol;
+                this.dvDropOptions = dv.ResolveOptions(sheetDv);
+                this.dvDropOpen = this.dvDropOptions.Count > 0;
+                this.dvDropHover = -1;
+                app.RequestRedraw();
+                return;
+            }
+        }
+        // W6b 填充柄：活动格右下角小方块，按下进入拖拽填充（预览=源选区）。
+        if (this.FillHandleHit(lx, ly)) {
+            this.fillDragging = true;
+            this.fillActive = true;
+            this.fillPreview = model.Selection();
+            app.CapturePointer(this);
+            return;
+        }
+        // W6b 滚动条：右缘/下缘轨道与 thumb（先于表头/网格体命中）。
+        if (this.ScrollHit(lx, ly)) { return; }
+        if (lx < headerW && ly < headerH) {
+            Sheet sheetAll = model.Sheet();
+            RangeRef used = sheetAll != null ? sheetAll.GetUsedRange() : RangeRef.Cell(0, 0);
+            int maxR = used.maxRow > 0 ? used.maxRow : 0;
+            int maxC = used.maxCol > 0 ? used.maxCol : 0;
+            model.anchorRow = 0; model.anchorCol = 0;
+            model.activeRow = maxR; model.activeCol = maxC;
+            this.SyncShell();
+            return;
+        }
+        // 内置图表命中测试（逆序优先最上层图表；先查删除/缩放手柄）。
+        Sheet sheetCh = model.Sheet();
+        if (sheetCh != null && sheetCh.charts != null && sheetCh.charts.Count > 0
+            && lx >= headerW && ly >= headerH && lx < headerW + ViewW() && ly < headerH + ViewH()) {
+            int gxCh = bx + BodyX();
+            int gyCh = by + BodyY();
+            if (this.selectedChartIdx >= 0 && this.selectedChartIdx < sheetCh.charts.Count) {
+                if (this.chartEditW > 0 && e.x >= this.chartEditX && e.x < this.chartEditX + this.chartEditW
+                    && e.y >= this.chartEditY && e.y < this.chartEditY + this.chartEditH) {
+                    if (shL != null) { shL.ShowEditChartDialog(this.selectedChartIdx); }
+                    return;
+                }
+                if (this.chartDelSz > 0 && e.x >= this.chartDelX && e.x < this.chartDelX + this.chartDelSz
+                    && e.y >= this.chartDelY && e.y < this.chartDelY + this.chartDelSz) {
+                    if (shL != null) {
+                        shL.RunCommand(ShellCmd.ChartDelete);
+                    } else {
+                        model.doc.DeleteChart(model.sheetId, this.selectedChartIdx);
+                        this.selectedChartIdx = -1;
+                    }
+                    this.SyncShell();
+                    return;
+                }
+                int resPad = this.DpiPx(4);
+                if (this.chartResSz > 0 && e.x >= this.chartResX - resPad && e.x <= this.chartResX + this.chartResSz + resPad
+                    && e.y >= this.chartResY - resPad && e.y <= this.chartResY + this.chartResSz + resPad) {
+                    SheetChart chR = sheetCh.charts[this.selectedChartIdx];
+                    this.chartDragMode = 2;
+                    this.chartDragStartX = e.x;
+                    this.chartDragStartY = e.y;
+                    this.chartOrigW = chR.wPx;
+                    this.chartOrigH = chR.hPx;
+                    app.CapturePointer(this);
+                    return;
+                }
+            }
+            for (int ci = sheetCh.charts.Count - 1; ci >= 0; ci = ci - 1) {
+                SheetChart ch = sheetCh.charts[ci];
+                int cx; int cy; int cw; int chh;
+                this.ChartRectPx(ch, gxCh, gyCh, out cx, out cy, out cw, out chh);
+                if (e.x >= cx && e.x < cx + cw && e.y >= cy && e.y < cy + chh) {
+                    this.selectedChartIdx = ci;
+                    if (e.isDoubleClick && shL != null) {
+                        this.chartDragMode = 0;
+                        shL.ShowEditChartDialog(ci);
+                        return;
+                    }
+                    this.chartDragMode = 1;
+                    this.chartDragStartX = e.x;
+                    this.chartDragStartY = e.y;
+                    this.chartOrigX = ch.xPx;
+                    this.chartOrigY = ch.yPx;
+                    app.CapturePointer(this);
+                    app.RequestRedraw();
+                    return;
+                }
+            }
+        }
+        this.selectedChartIdx = -1;
+        if (ly < headerH && lx >= headerW) {
+            // W8：右缘热区 → 列宽拖拽；双击热区 = 自适应（保持既有口径，
+            // 且修正为"热区左列"——Office 双击列界自适应左列）。
+            int edgeCol = this.ColEdgeAt(lx);
+            if (e.isDoubleClick) {
+                this.AutoFitCol(edgeCol >= 0 ? edgeCol : this.ColAt(lx));
+                return;
+            }
+            if (edgeCol >= 0) {
+                Sheet sheetD = model.Sheet();
+                this.sizeDrag = 1;
+                this.sizeDragIdx = edgeCol;
+                this.sizeDragBase = headerW + this.ColLeftX(sheetD, edgeCol);
+                this.sizeDragPx = model.ColWAt(sheetD, edgeCol);
+                app.CapturePointer(this);
+                app.RequestRedraw();
+                return;
+            }
+            int col = this.ColAt(lx);
+            if (col < 0) { return; }
+            dragCols = true;
+            dragRows = false;
+            dragging = true;
+            model.anchorRow = 0;
+            model.anchorCol = col;
+            model.activeRow = Sheet.MaxRows - 1;
+            model.activeCol = col;
+            app.CapturePointer(this);
+            this.SyncShell();
+            return;
+        }
+        if (lx < headerW && ly >= headerH) {
+            // W8：下缘热区 → 行高拖拽；双击热区自适应行高（考虑自动换行）。
+            int edgeRow = this.RowEdgeAt(ly);
+            if (e.isDoubleClick) {
+                this.AutoFitRow(edgeRow >= 0 ? edgeRow : this.RowAt(ly));
+                return;
+            }
+            if (edgeRow >= 0) {
+                Sheet sheetD = model.Sheet();
+                this.sizeDrag = 2;
+                this.sizeDragIdx = edgeRow;
+                this.sizeDragBase = headerH + this.RowTopY(sheetD, edgeRow);
+                this.sizeDragPx = model.RowHAt(sheetD, edgeRow);
+                app.CapturePointer(this);
+                app.RequestRedraw();
+                return;
+            }
+            int row = this.RowAt(ly);
+            if (row < 0) { return; }
+            dragRows = true;
+            dragCols = false;
+            dragging = true;
+            model.anchorRow = row;
+            model.anchorCol = 0;
+            model.activeRow = row;
+            model.activeCol = Sheet.MaxCols - 1;
+            app.CapturePointer(this);
+            this.SyncShell();
+            return;
+        }
+        // W12e 自动筛选表头按钮点击：直接弹该列筛选浮层。
+        int filterCol = this.FilterButtonAt(lx, ly);
+        if (filterCol >= 0 && shL != null) {
+            shL.ShowFilterDialog(filterCol);
+            return;
+        }
+        int c2 = this.ColAt(lx);
+        int r2 = this.RowAt(ly);
+        if (c2 < 0 || r2 < 0) { return; }
+        if (Modifiers.HasCtrl(e.modifiers) && !Modifiers.HasShift(e.modifiers)) {
+            int lr = r2;
+            int lc = c2;
+            RangeRef mrL;
+            if (model.TryGetMerge(lr, lc, out mrL)) {
+                lr = mrL.minRow;
+                lc = mrL.minCol;
+            }
+            string linkTgt;
+            string linkLoc;
+            string linkTip;
+            if (this.TryGetHyperlinkInfo(model.doc.wb, model.Sheet(), lr, lc, out linkTgt, out linkLoc, out linkTip)) {
+                model.SelectCellOrMerge(r2, c2, false);
+                this.SyncShell();
+                if (linkTgt != "") {
+                    if (linkTgt.StartsWith("#") && shL != null) {
+                        shL.NavigateNameBox(linkTgt.Substring(1));
+                    } else {
+                        bool opened = Process.OpenUrl(linkTgt);
+                        if (shL != null) {
+                            shL.statusText = opened ? ("已打开链接: " + linkTgt) : ("无法打开链接: " + linkTgt);
+                        }
+                    }
+                } else if (linkLoc != "" && shL != null) {
+                    if (!shL.NavigateNameBox(linkLoc)) {
+                        shL.statusText = "无效工作簿位置: " + linkLoc;
+                    }
+                }
+                return;
+            }
+        }
+        dragCols = false;
+        dragRows = false;
+        dragging = true;
+        model.SelectCellOrMerge(r2, c2, Modifiers.HasShift(e.modifiers));
+        app.CapturePointer(this);
+        this.SyncShell();
+    }
+
+    // Zan.Gui 仅在 OnClick 置 e.isDoubleClick，统一在此分发图表编辑 / 列宽行高自适应 / 双击单元格进入编辑态。
+    public override void OnClick(RoutedEventArgs e) {
+        if (!e.isDoubleClick) { return; }
+        App app = this.App;
+        if (app == null) { return; }
+        if (this.model.editing) { return; }
+        int lx = e.x - bx;
+        int ly = e.y - by;
+        EditorShell shL = this.shell;
+        Sheet sheetCh = model.Sheet();
+        if (sheetCh != null && sheetCh.charts != null && sheetCh.charts.Count > 0 && shL != null) {
+            int gxCh = bx + headerW;
+            int gyCh = by + headerH;
+            for (int ci = sheetCh.charts.Count - 1; ci >= 0; ci = ci - 1) {
+                SheetChart ch = sheetCh.charts[ci];
+                int cx; int cy; int cw; int chh;
+                this.ChartRectPx(ch, gxCh, gyCh, out cx, out cy, out cw, out chh);
+                if (e.x >= cx && e.x < cx + cw && e.y >= cy && e.y < cy + chh) {
+                    this.selectedChartIdx = ci;
+                    this.chartDragMode = 0;
+                    shL.ShowEditChartDialog(ci);
+                    e.Handle();
+                    return;
+                }
+            }
+        }
+        if (ly < headerH && lx >= headerW) {
+            int edgeCol = this.ColEdgeAt(lx);
+            int targetCol = edgeCol >= 0 ? edgeCol : this.ColAt(lx);
+            if (targetCol >= 0) {
+                this.AutoFitCol(targetCol);
+                e.Handle();
+            }
+            return;
+        }
+        if (lx < headerW && ly >= headerH) {
+            int edgeRow = this.RowEdgeAt(ly);
+            int targetRow = edgeRow >= 0 ? edgeRow : this.RowAt(ly);
+            if (targetRow >= 0) {
+                this.AutoFitRow(targetRow);
+                e.Handle();
+            }
+            return;
+        }
+        if (lx >= headerW && ly >= headerH && lx < headerW + ViewW() && ly < headerH + ViewH()) {
+            if (this.FilterButtonAt(lx, ly) >= 0) { return; }
+            int c2 = this.ColAt(lx);
+            int r2 = this.RowAt(ly);
+            if (c2 >= 0 && r2 >= 0) {
+                model.SelectCellOrMerge(r2, c2, false);
+                model.BeginEdit(true, "");
+                this.Focus(app);
+                this.SyncShell();
+                app.RequestRedraw();
+                e.Handle();
+            }
+        }
+    }
+
+    public override void OnPointerMove(RoutedEventArgs e) {
+        App app = this.App;
+        if (app == null) { return; }
+        int lx = e.x - bx;
+        int ly = e.y - by;
+        // 图表移动/缩放拖拽。
+        if (this.chartDragMode != 0 && this.selectedChartIdx >= 0) {
+            Sheet sheetCh = model.Sheet();
+            if (sheetCh != null && sheetCh.charts != null && this.selectedChartIdx < sheetCh.charts.Count) {
+                SheetChart ch = sheetCh.charts[this.selectedChartIdx];
+                int dx = model.ScreenPxToModel(e.x - this.chartDragStartX);
+                int dy = model.ScreenPxToModel(e.y - this.chartDragStartY);
+                if (this.chartDragMode == 1) {
+                    double nx = this.chartOrigX + (double)dx;
+                    double ny = this.chartOrigY + (double)dy;
+                    if (nx < 0.0) { nx = 0.0; }
+                    if (ny < 0.0) { ny = 0.0; }
+                    ch.xPx = nx;
+                    ch.yPx = ny;
+                } else if (this.chartDragMode == 2) {
+                    double nw = this.chartOrigW + (double)dx;
+                    double nh = this.chartOrigH + (double)dy;
+                    if (nw < 160.0) { nw = 160.0; }
+                    if (nh < 110.0) { nh = 110.0; }
+                    ch.wPx = nw;
+                    ch.hPx = nh;
+                }
+                sheetCh.chartsModified = true;
+                app.RequestRedraw();
+            }
+            return;
+        }
+        // 数据验证下拉悬停高亮。
+        if (this.dvDropOpen && this.dvDropOptions != null) {
+            int nextHover = -1;
+            if (e.x >= this.dvPopX && e.x < this.dvPopX + this.dvPopW
+                && e.y >= this.dvPopY && e.y < this.dvPopY + this.dvPopH) {
+                int pad = this.DpiPx(4);
+                int idx = (e.y - this.dvPopY - pad) / this.dvPopItemH;
+                int maxVis = this.dvDropOptions.Count < 8 ? this.dvDropOptions.Count : 8;
+                if (idx >= 0 && idx < maxVis) { nextHover = idx; }
+            }
+            if (nextHover != this.dvDropHover) {
+                this.dvDropHover = nextHover;
+                app.RequestRedraw();
+            }
+        }
+        // W8 列宽/行高拖拽：预览尺寸随指针（钳到上下限，实时预览线）。
+        if (this.sizeDrag == 1) {
+            int minPx = this.DpiPx(MinColPx);
+            int maxPx = this.DpiPx(MaxColPx);
+            this.sizeDragPx = lx - this.sizeDragBase;
+            if (this.sizeDragPx < minPx) { this.sizeDragPx = minPx; }
+            if (this.sizeDragPx > maxPx) { this.sizeDragPx = maxPx; }
+            app.RequestRedraw();
+            return;
+        }
+        if (this.sizeDrag == 2) {
+            int minPx = this.DpiPx(MinRowPx);
+            int maxPx = this.DpiPx(MaxRowPx);
+            this.sizeDragPx = ly - this.sizeDragBase;
+            if (this.sizeDragPx < minPx) { this.sizeDragPx = minPx; }
+            if (this.sizeDragPx > maxPx) { this.sizeDragPx = maxPx; }
+            app.RequestRedraw();
+            return;
+        }
+        // W6b 滚动条 thumb 拖拽：按 thumb 位移线性映射到滚动位置。
+        if (this.scrollDrag != 0) {
+            this.DragThumb(lx, ly);
+            return;
+        }
+        // W6b 拖拽填充：指针钳到可视区算目标格（拖出边缘自动滚屏）。
+        if (this.fillDragging) {
+            int viewW = ViewW();
+            int viewH = ViewH();
+            int stepPx = this.DpiPx(40);
+            if (ly > headerH + viewH) { model.ScrollByPx(stepPx, 0); }
+            else if (ly < headerH) { model.ScrollByPx(0 - stepPx, 0); }
+            if (lx > headerW + viewW) { model.ScrollByPx(0, stepPx); }
+            else if (lx < headerW) { model.ScrollByPx(0, 0 - stepPx); }
+            int px = lx;
+            int py = ly;
+            if (px > headerW + viewW - 1) { px = headerW + viewW - 1; }
+            if (px < headerW) { px = headerW; }
+            if (py > headerH + viewH - 1) { py = headerH + viewH - 1; }
+            if (py < headerH) { py = headerH; }
+            int fc = this.ColAt(px);
+            int fr = this.RowAt(py);
+            if (fc >= 0 && fr >= 0) {
+                this.UpdateFillPreview(fr, fc);
+                app.RequestRedraw();
+            }
+            return;
+        }
+        if (!dragging) {
+            int nextScrollHover = 0;
+            int vw = ViewW();
+            int vh = ViewH();
+            if (lx >= headerW + vw && lx < bw && ly >= headerH && ly < headerH + vh) {
+                nextScrollHover = 1;
+            } else if (ly >= headerH + vh && ly < bh && lx >= headerW && lx < headerW + vw) {
+                nextScrollHover = 2;
+            }
+            bool needRedraw = false;
+            if (nextScrollHover != this.hoverScroll) {
+                this.hoverScroll = nextScrollHover;
+                needRedraw = true;
+            }
+            int nextCRow = 0 - 1;
+            int nextCCol = 0 - 1;
+            int nextLRow = 0 - 1;
+            int nextLCol = 0 - 1;
+            if (!model.editing && !this.dvDropOpen
+                && lx >= headerW && lx < headerW + vw
+                && ly >= headerH && ly < headerH + vh) {
+                int hc = this.ColAt(lx);
+                int hr = this.RowAt(ly);
+                Sheet shHov = model.Sheet();
+                if (shHov != null && hr >= 0 && hc >= 0) {
+                    RangeRef mr;
+                    if (model.TryGetMerge(hr, hc, out mr)) {
+                        hr = mr.minRow;
+                        hc = mr.minCol;
+                    }
+                    if (shHov.FindComment(hr, hc) != null) {
+                        nextCRow = hr;
+                        nextCCol = hc;
+                    } else {
+                        string lt;
+                        string ll;
+                        string ltp;
+                        if (this.TryGetHyperlinkInfo(model.doc.wb, shHov, hr, hc, out lt, out ll, out ltp)) {
+                            nextLRow = hr;
+                            nextLCol = hc;
+                        }
+                    }
+                }
+            }
+            if (nextCRow != this.hoverCommentRow || nextCCol != this.hoverCommentCol) {
+                this.hoverCommentRow = nextCRow;
+                this.hoverCommentCol = nextCCol;
+                needRedraw = true;
+            }
+            if (nextLRow != this.hoverLinkRow || nextLCol != this.hoverLinkCol) {
+                this.hoverLinkRow = nextLRow;
+                this.hoverLinkCol = nextLCol;
+                needRedraw = true;
+            }
+            int nextCur = 0 - 1;
+            if (!model.editing && !this.dvDropOpen) {
+                if (ly >= 0 && ly < headerH && lx >= headerW && this.ColEdgeAt(lx) >= 0) {
+                    nextCur = 4;
+                } else if (lx >= 0 && lx < headerW && ly >= headerH && this.RowEdgeAt(ly) >= 0) {
+                    nextCur = 5;
+                } else if (this.FillHandleHit(lx, ly)) {
+                    nextCur = 2;
+                }
+            }
+            this.hoverCursorKind = nextCur;
+            if (needRedraw) { app.RequestRedraw(); }
+            return;
+        }
+        if (dragCols) {
+            int col = this.ColAt(lx);
+            if (col >= 0) {
+                model.activeCol = col;
+                model.activeRow = Sheet.MaxRows - 1;
+                app.RequestRedraw();
+            }
+            return;
+        }
+        if (dragRows) {
+            int row = this.RowAt(ly);
+            if (row >= 0) {
+                model.activeRow = row;
+                model.activeCol = Sheet.MaxCols - 1;
+                app.RequestRedraw();
+            }
+            return;
+        }
+        int c2 = this.ColAt(lx);
+        int r2 = this.RowAt(ly);
+        if (c2 >= 0 && r2 >= 0) {
+            model.activeRow = r2;
+            model.activeCol = c2;
+            app.RequestRedraw();
+        }
+    }
+
+    public override void OnPointerLeave(RoutedEventArgs e) {
+        bool needRedraw = false;
+        if (this.hoverScroll != 0) {
+            this.hoverScroll = 0;
+            needRedraw = true;
+        }
+        if (this.hoverCommentRow >= 0 || this.hoverCommentCol >= 0) {
+            this.hoverCommentRow = 0 - 1;
+            this.hoverCommentCol = 0 - 1;
+            needRedraw = true;
+        }
+        if (this.hoverLinkRow >= 0 || this.hoverLinkCol >= 0) {
+            this.hoverLinkRow = 0 - 1;
+            this.hoverLinkCol = 0 - 1;
+            needRedraw = true;
+        }
+        if (needRedraw) {
+            App app = this.App;
+            if (app != null) { app.RequestRedraw(); }
+        }
+    }
+
+    public override void OnPointerUp(RoutedEventArgs e) {
+        App app = this.App;
+        if (this.chartDragMode != 0) {
+            this.chartDragMode = 0;
+            if (app != null) {
+                app.ReleasePointerCapture();
+                app.RequestRedraw();
+            }
+            return;
+        }
+        // W8 列宽/行高拖拽结束：预览尺寸一次提交（命令进撤销域）。
+        if (this.sizeDrag != 0) {
+            int kind = this.sizeDrag;
+            int idx = this.sizeDragIdx;
+            int px = this.sizeDragPx;
+            this.sizeDrag = 0;
+            if (app != null) { app.ReleasePointerCapture(); }
+            if (kind == 1) { this.CommitColWidth(idx, px); }
+            else { this.CommitRowHeight(idx, px); }
+            return;
+        }
+        // W6b 滚动条拖拽结束。
+        if (this.scrollDrag != 0) {
+            this.scrollDrag = 0;
+            if (app != null) {
+                app.ReleasePointerCapture();
+                app.RequestRedraw();
+            }
+            return;
+        }
+        // W6b 填充柄释放：提交填充（目标=预览区；与源相同=无事可做）。
+        if (this.fillDragging) {
+            this.fillDragging = false;
+            this.fillActive = false;
+            if (app != null) { app.ReleasePointerCapture(); }
+            RangeRef src = model.Selection();
+            RangeRef target = this.fillPreview;
+            EditorShell sh = this.shell;
+            if (!target.SameAs(src)) {
+                if (!this.CheckCollabEditRange(target)) {
+                    this.SyncShell();
+                    return;
+                }
+                if (model.FillTo(target)) {
+                    model.InvalidateExtent();
+                    if (sh != null) {
+                        sh.statusText = "已填充 " + A1.RangeName(target);
+                        Sheet sF = model.Sheet();
+                        string sidF = sF != null ? sF.id.ToString() : "";
+                        RangeRef nSrc = src.Normalized();
+                        RangeRef nTgt = target.Normalized();
+                        for (int fr = nTgt.minRow; fr <= nTgt.maxRow; fr = fr + 1) {
+                            for (int fc = nTgt.minCol; fc <= nTgt.maxCol; fc = fc + 1) {
+                                if (fr >= nSrc.minRow && fr <= nSrc.maxRow && fc >= nSrc.minCol && fc <= nSrc.maxCol) {
+                                    continue;
+                                }
+                                sh.RecordXlsxCellCollabOp(sidF, fr, fc);
+                            }
+                        }
+                    }
+                } else if (sh != null) {
+                    sh.statusText = "填充失败：" + model.doc.lastError;
+                }
+            }
+            this.SyncShell();
+            return;
+        }
+        if (!dragging) { return; }
+        dragging = false;
+        dragCols = false;
+        dragRows = false;
+        if (app != null) { app.ReleasePointerCapture(); }
+        if (model.formatPainterActive) {
+            if (!this.CheckCollabEditRange(model.Selection())) {
+                model.formatPainterActive = false;
+                this.SyncShell();
+                return;
+            }
+            EditorShell shFp = this.shell;
+            if (shFp != null) {
+                CmdResult fpRes = shFp.commands.ApplyFormatPainter(model.Selection());
+                if (fpRes.status != null && fpRes.status != "") { shFp.statusText = fpRes.status; }
+            } else {
+                model.formatPainterActive = false;
+                model.doc.ApplyStyleIdRangeSheets(model.GroupedSheetIdsForEdit(), model.Selection(), model.formatPainterStyleId);
+            }
+        }
+        this.SyncShell();
+    }
+
+    public override void OnWheel(RoutedEventArgs e) {
+        App app = this.App;
+        if (app == null || e.handled) { return; }
+        e.Handle();
+        // W12c：Ctrl+滚轮 = 缩放（Excel 口径）；普通滚轮 = 滚动。
+        if (Modifiers.HasCtrl(e.modifiers)) {
+            if (e.delta > 0) { model.ZoomIn(); }
+            else if (e.delta < 0) { model.ZoomOut(); }
+            this.SyncShell();
+            return;
+        }
+        // 正 delta = 上滚（ScrollState 惯例：scrollY - step）。
+        model.ScrollByPx(0 - e.delta, 0);
+        app.RequestRedraw();
+    }
+
+    // ---- W6b：填充柄与滚动条命中/驱动 ----
+
+    // 选区右下角填充柄命中（多格选区取选区右下角，单格取活动格/合并跨度右下角；O(1) 视口边界裁剪）。
+    bool FillHandleHit(int lx, int ly) {
+        if (model.editing) { return false; }
+        Sheet sheet = model.Sheet();
+        RangeRef selRef = model.Selection();
+        RangeRef span = (selRef.minRow == selRef.maxRow && selRef.minCol == selRef.maxCol)
+            ? model.ActiveCellSpan()
+            : selRef;
+        int fc = model.freezeCols;
+        int fr = model.freezeRows;
+        if (span.maxCol >= fc && (span.maxCol < model.firstCol || span.maxCol > this.visMaxCol)) { return false; }
+        if (span.maxRow >= fr && (span.maxRow < model.firstRow || span.maxRow > this.visMaxRow)) { return false; }
+        int brX = headerW + ColLeftX(sheet, span.maxCol) + model.ColWAt(sheet, span.maxCol);
+        int brY = headerH + RowTopY(sheet, span.maxRow) + model.RowHAt(sheet, span.maxRow);
+        int minX = (span.maxCol >= fc && this.visFrozenW > 0) ? (headerW + this.visFrozenW) : headerW;
+        int minY = (span.maxRow >= fr && this.visFrozenH > 0) ? (headerH + this.visFrozenH) : headerH;
+        if (brX <= minX || brY <= minY) { return false; }
+        if (brX > headerW + ViewW() + 4 || brY > headerH + ViewH() + 4) { return false; }
+        int tol = this.DpiPx(6);
+        int tolOut = this.DpiPx(3);
+        return lx >= brX - tol && lx <= brX + tolOut
+            && ly >= brY - tol && ly <= brY + tolOut;
+    }
+
+    // 拖拽填充目标预览：以当前选区为源，按指针格单轴扩展（位移大者定轴，
+    // 平局纵向优先——Office 拖拽手感）。
+    void UpdateFillPreview(int r2, int c2) {
+        RangeRef src = model.Selection();
+        int dDown = r2 - src.maxRow;
+        int dUp = src.minRow - r2;
+        int dRight = c2 - src.maxCol;
+        int dLeft = src.minCol - c2;
+        RangeRef preview = src;
+        if (dDown > 0 || dUp > 0 || dRight > 0 || dLeft > 0) {
+            int v = dDown > dUp ? dDown : dUp;
+            int h = dRight > dLeft ? dRight : dLeft;
+            if (v >= h) {
+                if (dDown >= dUp) {
+                    preview = RangeRef.Rect(src.minRow, src.minCol,
+                        src.maxRow + dDown, src.maxCol);
+                } else {
+                    preview = RangeRef.Rect(src.minRow - dUp, src.minCol,
+                        src.maxRow, src.maxCol);
+                }
+            } else {
+                if (dRight >= dLeft) {
+                    preview = RangeRef.Rect(src.minRow, src.minCol,
+                        src.maxRow, src.maxCol + dRight);
+                } else {
+                    preview = RangeRef.Rect(src.minRow, src.minCol - dLeft,
+                        src.maxRow, src.maxCol);
+                }
+            }
+        }
+        this.fillPreview = preview;
+    }
+
+    // 滚动条命中：右缘/下缘轨道 + thumb + 角块。返回是否消费。
+    bool ScrollHit(int lx, int ly) {
+        App app = this.App;
+        if (app == null) { return false; }
+        int viewW = ViewW();
+        int viewH = ViewH();
+        int vx = headerW + viewW;
+        int vy = headerH;
+        int hx = headerW;
+        int hy = headerH + viewH;
+        // 角块：吞掉点击。
+        if (lx >= vx && ly >= hy && lx < bw && ly < bh) { return true; }
+        // 垂直条。
+        if (lx >= vx && ly >= vy && ly < hy && lx < bw) {
+            int max = model.VScrollMaxPx(viewH);
+            if (max <= 0) { return true; }   // 内容不足一屏：无可滚，吞掉
+            int ty;
+            int th;
+            this.VThumbGeom(vy, viewH, out ty, out th);
+            if (ly >= ty && ly < ty + th) {
+                // thumb 抓取：记录抓取偏移（捕获指针），拖拽换算在 DragThumb。
+                this.scrollDrag = 1;
+                this.scrollGrab = ly - ty;
+                app.CapturePointer(this);
+            } else if (ly < ty) {
+                model.ScrollVPx(model.VScrollPosPx() - viewH, viewH);   // 翻页上
+            } else {
+                model.ScrollVPx(model.VScrollPosPx() + viewH, viewH);   // 翻页下
+            }
+            this.SyncShell();
+            return true;
+        }
+        // 水平条。
+        if (ly >= hy && lx >= hx && lx < vx && ly < bh) {
+            int max = model.HScrollMaxPx(viewW);
+            if (max <= 0) { return true; }
+            int tx;
+            int tw;
+            this.HThumbGeom(hx, viewW, out tx, out tw);
+            if (lx >= tx && lx < tx + tw) {
+                this.scrollDrag = 2;
+                this.scrollGrab = lx - tx;
+                app.CapturePointer(this);
+            } else if (lx < tx) {
+                model.ScrollWPx(model.HScrollPosPx() - viewW, viewW);   // 翻页左
+            } else {
+                model.ScrollWPx(model.HScrollPosPx() + viewW, viewW);   // 翻页右
+            }
+            this.SyncShell();
+            return true;
+        }
+        return false;
+    }
+
+    // thumb 拖拽换算：thumb 位置 → 滚动位置（ScrollVPx/ScrollWPx 内钳制）。
+    void DragThumb(int lx, int ly) {
+        App app = this.App;
+        if (app == null) { return; }
+        if (this.scrollDrag == 1) {
+            int viewH = ViewH();
+            int max = model.VScrollMaxPx(viewH);
+            if (max > 0) {
+                int ty;
+                int th;
+                this.VThumbGeom(headerH, viewH, out ty, out th);
+                int span = viewH - th;
+                if (span > 0) {
+                    int y = (ly - this.scrollGrab) - headerH;
+                    model.ScrollVPx((int)((long)y * max / span), viewH);
+                    app.RequestRedraw();
+                }
+            }
+            return;
+        }
+        if (this.scrollDrag == 2) {
+            int viewW = ViewW();
+            int max = model.HScrollMaxPx(viewW);
+            if (max > 0) {
+                int tx;
+                int tw;
+                this.HThumbGeom(headerW, viewW, out tx, out tw);
+                int span = viewW - tw;
+                if (span > 0) {
+                    int x = (lx - this.scrollGrab) - headerW;
+                    model.ScrollWPx((int)((long)x * max / span), viewW);
+                    app.RequestRedraw();
+                }
+            }
+        }
+    }
+
+    // ---- 键盘 ----
+
+    public override void OnKeyDown(RoutedEventArgs e) {
+        App app = this.App;
+        if (app == null || e.handled) { return; }
+        int kc = e.keyCode;
+        bool ctrl = Modifiers.HasCtrl(e.modifiers);
+        bool shift = Modifiers.HasShift(e.modifiers);
+        bool alt = Modifiers.HasAlt(e.modifiers);
+        EditorShell sh = this.shell;
+        if (sh != null && sh.embeddedHost && ctrl && !alt && (kc == 9 || kc == 87)) {
+            sh.pendingTabCmd = kc == 87 ? 3 : (shift ? 2 : 1);
+            e.Handle();
+            return;
+        }
+        // W7 菜单键盘路由优先（下拉/右键菜单打开时方向/Esc/Enter 归菜单；
+        // Alt(+字母) 激活菜单条）。菜单消费的键不走网格键位。
+        if (!model.editing && sh != null && sh.MenuWantsKeys(kc, alt)) {
+            if (sh.HandleMenuKeys(app, kc, alt)) { e.Handle(); return; }
+        }
+        bool used = false;
+        if (model.editing) {
+            used = this.OnKeyDownEditing(app, kc, ctrl, shift, alt);
+        } else {
+            used = this.OnKeyDownBrowsing(app, kc, ctrl, shift);
+        }
+        if (used) {
+            e.Handle();
+            // W6b：键盘导航后把活动格滚入视口（与滚轮/滚动条同源同一滚动状态）。
+            model.EnsureVisibleIn(model.activeRow, model.activeCol, ViewW(), ViewH());
+            app.RequestRedraw();
+            this.SyncShell();
+        }
+    }
+
+    // 编辑态键位。返回是否消费。
+    bool OnKeyDownEditing(App app, int kc, bool ctrl, bool shift, bool alt) {
+        if (kc == 13) {
+            // Alt+Enter：单元格内换行；Enter：提交后下移（Shift 上移）。
+            if (alt) { return model.EditInsertText("\n"); }
+            this.CommitEditing(shift ? 0 - 1 : 1, 0);
+            return true;
+        }
+        if (kc == 115) {
+            // F4：公式编辑中切换绝对/相对引用（$A$1）。
+            return model.EditCycleRefF4();
+        }
+        if (kc == 9) {
+            // Tab：提交后右移（Shift 左移）。
+            this.CommitEditing(0, shift ? 0 - 1 : 1);
+            return true;
+        }
+        if (kc == 27) { model.CancelEdit(); return true; }
+        if (kc == 37) {
+            if (ctrl) { return false; }
+            return model.EditMoveCaret(0 - 1);
+        }
+        if (kc == 39) {
+            if (ctrl) { return false; }
+            return model.EditMoveCaret(1);
+        }
+        if (kc == 38) { this.CommitEditing(0 - 1, 0); return true; }
+        if (kc == 40) { this.CommitEditing(1, 0); return true; }
+        if (kc == 36) { return model.EditHome(); }
+        if (kc == 35) { return model.EditEnd(); }
+        if (kc == 8) { return model.EditBackspace(); }
+        if (kc == 46) { return model.EditDeleteChar(); }
+        if (kc == 113) { return true; }   // F2 编辑中忽略
+        return false;
+    }
+
+    // 浏览态键位。返回是否消费。
+    bool OnKeyDownBrowsing(App app, int kc, bool ctrl, bool shift) {
+        if (kc == 37) { return model.MoveActive(0, 0 - 1, shift, ctrl); }
+        if (kc == 39) { return model.MoveActive(0, 1, shift, ctrl); }
+        if (kc == 38) { return model.MoveActive(0 - 1, 0, shift, ctrl); }
+        if (kc == 40) { return model.MoveActive(1, 0, shift, ctrl); }
+        if (kc == 13) { model.MoveWithin(1, 0); return true; }
+        if (kc == 9) {
+            model.MoveWithin(0, shift ? 0 - 1 : 1);
+            return true;
+        }
+        if (kc == 113) {
+            if (this.CheckCollabEditCell(model.activeRow, model.activeCol)) {
+                model.BeginEdit(true, "");
+            }
+            return true;
+        }   // F2
+        if (kc == 27) {
+            if (model.formatPainterActive) {
+                model.formatPainterActive = false;
+                EditorShell shFpEsc = this.shell;
+                if (shFpEsc != null) { shFpEsc.statusText = "已取消格式刷"; }
+                return true;
+            }
+            if (this.dvDropOpen) { this.dvDropOpen = false; return true; }
+            if (this.selectedChartIdx >= 0) { this.selectedChartIdx = -1; return true; }
+            // W6b：拖拽填充中 Esc 取消预览（不提交）。
+            if (this.fillDragging) {
+                this.fillDragging = false;
+                this.fillActive = false;
+                return true;
+            }
+            // 浮层打开时 Esc 先关浮层（查找/格式对话框），否则透传。
+            EditorShell sh0 = this.shell;
+            if (sh0 != null && sh0.CloseOverlays()) { return true; }
+            return false;
+        }
+        if (kc == 36) { model.MoveHome(ctrl); return true; }
+        if (kc == 35) { model.MoveEnd(ctrl); return true; }
+        if (kc == 33) { model.MovePage(20, 0 - 1); return true; }    // PageUp
+        if (kc == 34) { model.MovePage(20, 1); return true; }        // PageDown
+        if (kc == 46) {
+            if (this.selectedChartIdx >= 0) {
+                EditorShell shC = this.shell;
+                if (shC != null) {
+                    shC.RunCommand(ShellCmd.ChartDelete);
+                    return true;
+                }
+                if (model.doc.DeleteChart(model.sheetId, this.selectedChartIdx)) {
+                    this.selectedChartIdx = -1;
+                    return true;
+                }
+            }
+            if (!this.CheckCollabEditRange(model.Selection())) { return true; }
+            if (model.DeleteSelection()) {
+                model.InvalidateExtent();
+                return true;
+            }
+            return false;
+        }
+        if (ctrl && kc == 90) {
+            // Ctrl+Z：撤销 + 缓存同步。
+            EditorShell shU = this.shell;
+            if (shU != null) { shU.Undo(); return true; }
+            if (model.doc.history.Undo(model.doc.wb)) {
+                model.doc.SyncAfterHistory();
+                Sheet sU = model.Sheet();
+                if (sU != null) {
+                    model.freezeRows = sU.freezeRows;
+                    model.freezeCols = sU.freezeCols;
+                    model.ClampScroll();
+                }
+                return true;
+            }
+            return false;
+        }
+        if (ctrl && kc == 89) {
+            EditorShell shY = this.shell;
+            if (shY != null) { shY.Redo(); return true; }
+            if (model.doc.history.Redo(model.doc.wb)) {
+                model.doc.SyncAfterHistory();
+                Sheet sY = model.Sheet();
+                if (sY != null) {
+                    model.freezeRows = sY.freezeRows;
+                    model.freezeCols = sY.freezeCols;
+                    model.ClampScroll();
+                }
+                return true;
+            }
+            return false;
+        }
+        if (ctrl && kc == 83) {
+            // Ctrl+S 保存 / Ctrl+Shift+S 另存为。
+            EditorShell sh1 = this.shell;
+            if (sh1 != null) {
+                if (shift) { sh1.RunCommand(ShellCmd.FileSaveAs); }
+                else { sh1.SaveDocument(); }
+            }
+            return true;
+        }
+        if (ctrl && kc == 80) {
+            // Ctrl+P：交给外壳打印。
+            EditorShell shP = this.shell;
+            if (shP != null) { shP.RunCommand(ShellCmd.FilePrint); }
+            return true;
+        }
+        if (ctrl && kc == 67) {
+            EditorShell shCopy = this.shell;
+            if (shCopy != null) { shCopy.RunCommand(ShellCmd.EditCopy); return true; }
+            return this.CopySelection();
+        }
+        if (ctrl && kc == 88) {
+            EditorShell shCut = this.shell;
+            if (shCut != null) { shCut.RunCommand(ShellCmd.EditCut); return true; }
+            return this.CutSelection();
+        }
+        if (ctrl && kc == 86) {
+            EditorShell shPaste = this.shell;
+            if (shPaste != null) { shPaste.RunCommand(ShellCmd.EditPaste); return true; }
+            return this.PasteClipboard();
+        }
+        if (ctrl && kc == 70) {
+            EditorShell sh2 = this.shell;
+            if (sh2 != null) { sh2.ShowFind(false); }                // Ctrl+F
+            return true;
+        }
+        if (ctrl && kc == 72) {
+            EditorShell sh3 = this.shell;
+            if (sh3 != null) { sh3.ShowFind(true); }                 // Ctrl+H
+            return true;
+        }
+        if (ctrl && kc == 49) {
+            EditorShell sh4 = this.shell;
+            if (sh4 != null) { sh4.ToggleFormatDialog(); }           // Ctrl+1
+            return true;
+        }
+        if (ctrl && kc == 66) {
+            // Ctrl+B：加粗切换（W7 命令中心，PLAN §6 快捷键口径）。
+            EditorShell sh5 = this.shell;
+            if (sh5 != null) { sh5.RunCommand(ShellCmd.FormatBold); }
+            return true;
+        }
+        if (ctrl && kc == 73) {
+            // Ctrl+I：斜体切换（W7）。
+            EditorShell sh6 = this.shell;
+            if (sh6 != null) { sh6.RunCommand(ShellCmd.FormatItalic); }
+            return true;
+        }
+        if (ctrl && kc == 85) {
+            // Ctrl+U：下划线切换。
+            EditorShell sh7 = this.shell;
+            if (sh7 != null) { sh7.RunCommand(ShellCmd.FormatUnderline); }
+            return true;
+        }
+        if (ctrl && kc == 75) {
+            EditorShell shK = this.shell;
+            if (shK != null) { shK.RunCommand(ShellCmd.InsertHyperlink); } // Ctrl+K
+            return true;
+        }
+        if (ctrl && kc == 84) {
+            EditorShell shT = this.shell;
+            if (shT != null) { shT.RunCommand(ShellCmd.InsertTable); }     // Ctrl+T
+            return true;
+        }
+        if (ctrl && kc == 114) {
+            EditorShell shN = this.shell;
+            if (shN != null) { shN.RunCommand(ShellCmd.NameManager); }     // Ctrl+F3
+            return true;
+        }
+        if (ctrl && kc == 65) {
+            // Ctrl+A：智能全选（数据区 → 全表）。
+            model.SelectAllSmart();
+            return true;
+        }
+        if (ctrl && kc == 68) {
+            // Ctrl+D：向下填充。
+            if (!this.CheckCollabEditRange(model.Selection())) { return true; }
+            return model.FillDownSelection();
+        }
+        if (ctrl && kc == 82) {
+            // Ctrl+R：向右填充。
+            if (!this.CheckCollabEditRange(model.Selection())) { return true; }
+            return model.FillRightSelection();
+        }
+        // W12c 缩放快捷键：Ctrl+= / Ctrl+- / Ctrl+0（Excel 口径）。
+        if (ctrl && (kc == 61 || kc == 187)) { model.ZoomIn(); return true; }
+        if (ctrl && (kc == 45 || kc == 189)) { model.ZoomOut(); return true; }
+        if (ctrl && kc == 48) { model.SetZoom(100); return true; }
+        return false;
+    }
+
+    // Ctrl+C：选区 → 剪贴板（纯文本 TSV，公式格给缓存值）。null = 超上限。
+    bool CopySelection() {
+        string tsv = model.CopySelectionText();
+        EditorShell sh = this.shell;
+        if (tsv == null) {
+            if (sh != null) {
+                sh.statusText = "选区过大，复制取消（上限 65536 格）";
+            }
+            return true;
+        }
+        Clipboard.SetText(tsv);
+        if (sh != null) {
+            RangeRef sel = model.Selection();
+            sh.statusText = "已复制 " + sel.RowCount().ToString() + "×"
+                + sel.ColCount().ToString();
+        }
+        return true;
+    }
+
+    // Ctrl+X：复制 + 清除（v1 边界：非 Office 引用移动语义，先成功清除再写入剪贴板以防保护表误覆盖剪贴板）。
+    bool CutSelection() {
+        if (!this.CheckCollabEditRange(model.Selection())) { return true; }
+        string tsv = model.CopySelectionText();
+        EditorShell sh = this.shell;
+        if (tsv == null) {
+            if (sh != null) {
+                sh.statusText = "选区过大，剪切取消（上限 65536 格）";
+            }
+            return true;
+        }
+        if (!model.DeleteSelection()) {
+            if (sh != null) {
+                sh.statusText = model.doc.lastError != "" ? model.doc.lastError : "选区受保护，剪切取消";
+            }
+            return true;
+        }
+        model.InvalidateExtent();
+        Clipboard.SetText(tsv);
+        if (sh != null) { sh.statusText = "已剪切（复制+清除，非引用移动）"; }
+        return true;
+    }
+
+    // Ctrl+V：剪贴板 TSV → 矩阵粘贴到活动格（多格一个撤销单元）。
+    bool PasteClipboard() {
+        string tsv = Clipboard.GetText();
+        if (tsv == null || tsv == "") { return false; }
+        int pRows = 1;
+        int pCols = 1;
+        List<List<string>> tm = ClipboardOps.ParseMatrix(tsv);
+        if (tm != null && tm.Count > 0) {
+            pRows = tm.Count;
+            for (int ti = 0; ti < tm.Count; ti = ti + 1) {
+                if (tm[ti] != null && tm[ti].Count > pCols) { pCols = tm[ti].Count; }
+            }
+        }
+        int r0 = model.activeRow;
+        int c0 = model.activeCol;
+        int endR = r0 + pRows - 1;
+        int endC = c0 + pCols - 1;
+        if (endR >= Sheet.MaxRows) { endR = Sheet.MaxRows - 1; }
+        if (endC >= Sheet.MaxCols) { endC = Sheet.MaxCols - 1; }
+        if (!this.CheckCollabEditRange(RangeRef.Rect(r0, c0, endR, endC))) { return true; }
+        if (!model.PasteText(tsv)) { return false; }
+        model.InvalidateExtent();
+        EditorShell sh = this.shell;
+        if (sh != null) { sh.statusText = "已粘贴"; }
+        return true;
+    }
+
+    // 字符/IME 直通：编辑中插入；未编辑时以该字符起编辑（替换模式，
+    // Office 惯例）。Enter/Tab 在 KeyDown 已消费。
+    public override void OnTextInput(RoutedEventArgs e) {
+        App app = this.App;
+        if (app == null || e.handled) { return; }
+        int code = e.keyCode;
+        if (code == 13 || code == 9 || code == 27 || code == 8) { return; }
+        string ch = Text.CharStr(code);
+        if (ch == "") { return; }
+        if (model.editing) {
+            if (model.EditInsertText(ch)) {
+                e.Handle();
+                app.RequestRedraw();
+            }
+            return;
+        }
+        // 可打印字符起编辑；控制字符忽略。
+        if (code < 32) { return; }
+        if (!this.CheckCollabEditCell(model.activeRow, model.activeCol)) {
+            e.Handle();
+            app.RequestRedraw();
+            return;
+        }
+        model.BeginEdit(false, ch);
+        e.Handle();
+        app.RequestRedraw();
+        this.SyncShell();
+    }
+
+    bool CheckCollabEditCell(int r, int c) {
+        return this.CheckCollabEditRange(RangeRef.Cell(r, c));
+    }
+
+    bool CheckCollabEditRange(RangeRef rng) {
+        Sheet sProt = model.Sheet();
+        EditorShell sh = this.shell;
+        if (sProt != null && sProt.IsRangeHasLockedCell(model.doc.wb, rng)) {
+            if (sh != null) {
+                sh.statusText = "工作表受保护，单元格已锁定，无法修改";
+            }
+            return false;
+        }
+        if (sh == null || sh.collab == null || !sh.collab.enabled) { return true; }
+        string sid = sProt != null ? sProt.id.ToString() : "";
+        string reason = "";
+        if (!sh.collab.CanEditXlsxRange(sid, rng, out reason)) {
+            sh.statusText = reason;
+            sh.collab.NotifyBlocked(reason);
+            return false;
+        }
+        return true;
+    }
+
+    // 提交当前编辑（dRow/dCol 为提交后的移动量）。若该格开启自动换行则按需增高行高。
+    bool CommitEditing(int dRow, int dCol) {
+        if (!model.editing) { return false; }
+        int er = model.editRow;
+        int ec = model.editCol;
+        if (!this.CheckCollabEditCell(er, ec)) {
+            model.CancelEdit();
+            this.SyncShell();
+            return false;
+        }
+        bool ok = model.CommitEdit(dRow, dCol);
+        EditorShell sh = this.shell;
+        if (!ok) {
+            if (sh != null && model.doc.lastError != null && model.doc.lastError != "") {
+                sh.statusText = model.doc.lastError;
+            }
+            this.SyncShell();
+            return false;
+        }
+        model.InvalidateExtent();
+        Sheet sheet = model.Sheet();
+        if (sh != null && sh.collab != null && sh.collab.enabled) {
+            sh.RecordXlsxCellCollabOp(sheet != null ? sheet.id.ToString() : "", er, ec);
+        }
+        Cell c = sheet != null ? sheet.GetCell(er, ec) : null;
+        if (c != null && c.styleId > 0) {
+            CellStyle st = GridMetrics.StyleOf(model.doc.wb, c.styleId);
+            if (st != null && st.wrapText) {
+                this.AutoFitWrappedRows(RangeRef.Cell(er, ec), true);
+            }
+        }
+        this.SyncShell();
+        return true;
+    }
+
+    int CellFontPx(CellStyle style) {
+        int basePt = cellFont;
+        if (style != null && style.fontSize > 0.5) {
+            basePt = (int)Math.Round(style.fontSize * 1.15);
+            if (basePt < 8) { basePt = 8; }
+            if (basePt > 48) { basePt = 48; }
+        }
+        return model.FontPx(basePt);
+    }
+
+    int MeasureRowRequiredPx(Sheet sheet, int row, int maxCol, bool onlyWrapped) {
+        int pad = this.DpiPx(4);
+        int vpad = this.DpiPx(2);
+        int minH = this.DpiPx(GridMetrics.DEFAULT_ROW_PX);
+        int maxNeed = 0;
+        for (int col = 0; col <= maxCol; col = col + 1) {
+            RangeRef mr;
+            bool inMerge = model.TryGetMerge(row, col, out mr);
+            if (inMerge && (mr.minRow != row || mr.minCol != col || mr.RowCount() > 1)) {
+                continue;
+            }
+            Cell cell = sheet.GetCell(row, col);
+            if (cell == null) { continue; }
+            CellStyle style = cell.styleId > 0 ? GridMetrics.StyleOf(model.doc.wb, cell.styleId) : null;
+            bool wrap = style != null && style.wrapText;
+            if (onlyWrapped && !wrap) { continue; }
+            string text = GridMetrics.CellDisplay(model.doc.wb, sheet, row, col);
+            if (text == "" && !onlyWrapped) { continue; }
+            int fs = this.CellFontPx(style);
+            int fh = Canvas.FontHeight(fs);
+            int needH = fh + this.DpiPx(8);
+            if (wrap && text != "") {
+                int cw = inMerge ? this.SpanW(sheet, mr.minCol, mr.maxCol) : model.ColWAt(sheet, col);
+                if (cw > pad * 2 + fs) {
+                    List<string> lines = this.WrapCellText(text, cw - pad * 2, fs);
+                    int lineStep = fh + vpad;
+                    needH = lines.Count * lineStep + vpad * 2 + this.DpiPx(4);
+                }
+            }
+            if (needH > maxNeed) { maxNeed = needH; }
+        }
+        if (maxNeed <= 0) { return onlyWrapped ? 0 : minH; }
+        int maxCap = this.DpiPx(MaxRowPx);
+        if (maxNeed > maxCap) { maxNeed = maxCap; }
+        return maxNeed;
+    }
+
+    // 双击行界自适应行高：兼顾字体放大与自动换行多行高度（扫已用列，帽 256 列）。
+    public void AutoFitRow(int row) {
+        if (row < 0 || row >= Sheet.MaxRows) { return; }
+        Sheet sheet = model.Sheet();
+        if (sheet == null) { return; }
+        RangeRef used = sheet.GetUsedRange();
+        int maxCol = used.maxCol >= 0 ? (used.maxCol < 256 ? used.maxCol : 256) : 0;
+        int minH = this.DpiPx(GridMetrics.DEFAULT_ROW_PX);
+        int reqPx = this.MeasureRowRequiredPx(sheet, row, maxCol, false);
+        if (reqPx < minH) { reqPx = minH; }
+        double points = GridMetrics.RowPoints(model.ScreenPxToModel(reqPx));
+        SetRowHeightCommand cmd = new SetRowHeightCommand(model.sheetId, row, 1, points);
+        if (model.doc.history.Execute(model.doc.wb, cmd)) {
+            model.InvalidateExtent();
+            App app = this.App;
+            if (app != null) { app.RequestRedraw(); }
+        }
+    }
+
+    // 自动换行/改字号后按需增高行高（onlyGrow=true 时只增不缩，保留用户手调高行）。
+    public void AutoFitWrappedRows(RangeRef sel, bool onlyGrow) {
+        Sheet sheet = model.Sheet();
+        if (sheet == null) { return; }
+        RangeRef r = sel.Normalized();
+        if (r.RowCount() > 512) { return; }
+        RangeRef used = sheet.GetUsedRange();
+        int maxCol = used.maxCol >= 0 ? (used.maxCol < 256 ? used.maxCol : 256) : r.maxCol;
+        if (r.maxCol > maxCol && r.maxCol <= 256) { maxCol = r.maxCol; }
+        CompositeCommand batch = new CompositeCommand("自适应换行行高");
+        int count = 0;
+        for (int row = r.minRow; row <= r.maxRow; row = row + 1) {
+            int reqPx = this.MeasureRowRequiredPx(sheet, row, maxCol, true);
+            if (reqPx <= 0) { continue; }
+            int curPx = model.RowHAt(sheet, row);
+            if (onlyGrow && reqPx <= curPx) { continue; }
+            if (!onlyGrow && reqPx == curPx) { continue; }
+            double points = GridMetrics.RowPoints(model.ScreenPxToModel(reqPx));
+            batch.Add(new SetRowHeightCommand(model.sheetId, row, 1, points));
+            count = count + 1;
+        }
+        if (count > 0 && model.doc.history.Execute(model.doc.wb, batch)) {
+            model.InvalidateExtent();
+            App app = this.App;
+            if (app != null) { app.RequestRedraw(); }
+        }
+    }
+
+    // 双击列界自适应宽：以展示文本最大宽为准（扫已用区，帽 256 行）。
+    void AutoFitCol(int col) {
+        if (col < 0 || col >= Sheet.MaxCols) { return; }
+        App app = this.App;
+        if (app == null) { return; }
+        Sheet sheet = model.Sheet();
+        if (sheet == null) { return; }
+        RangeRef used = sheet.GetUsedRange();
+        if (used.maxRow < 0) { return; }
+        int maxRow = used.maxRow < 256 ? used.maxRow : 256;
+        int padW = this.DpiPx(12);
+        int minW = this.DpiPx(36);
+        int maxCap = this.DpiPx(420);
+        int maxW = 0;
+        for (int r = 0; r <= maxRow; r = r + 1) {
+            Cell cell = sheet.GetCell(r, col);
+            if (cell == null) { continue; }
+            CellStyle st = cell.styleId != 0 ? model.doc.wb.styles.Get(cell.styleId) : null;
+            string text = GridMetrics.CellDisplayCached(model.doc.wb, sheet, cell, st, this.fmtCache);
+            if (text == "") { continue; }
+            int tw = Canvas.MeasureText(text, model.FontPx(cellFont)) + padW;
+            if (tw > maxW) { maxW = tw; }
+        }
+        if (maxW < minW) { maxW = minW; }
+        if (maxW > maxCap) { maxW = maxCap; }
+        double chars = GridMetrics.ColChars(model.ScreenPxToModel(maxW));
+        SetColumnWidthCommand cmd = new SetColumnWidthCommand(model.sheetId, col, 1, chars);
+        if (model.doc.history.Execute(model.doc.wb, cmd)) {
+            model.InvalidateExtent();
+            app.RequestRedraw();
+        }
+    }
+
+    // 选区/编辑状态变化后通知外壳（公式栏/名称框同步；不再在每次移动选区时全量失效 extent 缓存）。
+    void SyncShell() {
+        EditorShell sh = this.shell;
+        if (sh != null) { sh.OnGridChanged(); }
+        App app = this.App;
+        if (app != null) { app.RequestRedraw(); }
+    }
+}
