@@ -89,6 +89,7 @@ public class DocDocState {
     public VersionHistoryStore versionHistory = new VersionHistoryStore();
     public bool salvagedOpen;
     public string salvageSummary;
+    public OfficeDocSignature? lastSignature;
 
     public bool PrepareWriter(DocxWriter writer, DocEditModel model) {
         writer.package = this.package;
@@ -111,6 +112,7 @@ public class DocDocState {
         this.passwordRequired = false;
         this.salvagedOpen = false;
         this.salvageSummary = "";
+        this.lastSignature = null;
     }
 }
 
@@ -153,8 +155,12 @@ public class DocCommander {
         if (id == DocCmd.ReviewWordCount) { return this.WordCount(state); }
         if (id == DocCmd.SecurityAudit) { return this.RunSecurityAudit(state); }
         if (id == DocCmd.SecuritySanitize) { return this.RunSecuritySanitize(state); }
+        if (id == DocCmd.SecuritySign) { return this.SignDocument(state); }
+        if (id == DocCmd.SecurityVerify) { return this.VerifyDocumentSignature(state); }
+        if (id == DocCmd.ComplianceWatermark) { return this.ApplyComplianceWatermark(state); }
         if (id == DocCmd.VersionCommit) { return this.CommitVersionSnapshot(state); }
         if (id == DocCmd.VersionRollback) { return this.RollbackPreviousVersion(state); }
+        if (id == DocCmd.VersionDiff) { return this.DiffLatestVersions(state); }
         // W12：编辑族命令（落 DocEditModel——headless 可断言）。
         if (id == ShellCmd.EditUndo) { return this.Undo(); }
         if (id == ShellCmd.EditRedo) { return this.Redo(); }
@@ -321,6 +327,7 @@ public class DocCommander {
         state.versionHistory = new VersionHistoryStore();
         state.salvagedOpen = false;
         state.salvageSummary = "";
+        state.lastSignature = null;
         CmdResult r = CmdResult.Of(true, "已新建（未命名文档）");
         r.rebindNew = true;
         r.changed = true;
@@ -505,10 +512,61 @@ public class DocCommander {
         DocDocument? restored = state.versionHistory.RollbackDoc(prevSnap.versionId, out err);
         if (restored == null) { return CmdResult.Of(false, "回滚版本失败：" + err); }
         state.doc = restored;
+        state.lastSignature = null;
         CmdResult r = CmdResult.Of(true, "已回滚至版本 v" + prevSnap.versionId.ToString());
         r.rebindNew = true;
         r.changed = true;
         return r;
+    }
+
+    public CmdResult SignDocument(DocDocState state) {
+        if (state == null || state.doc == null) { return CmdResult.Of(false, "没有可签署的文档"); }
+        OfficeDocSignature sig = OfficeDocSigner.SignDocx(state.doc, "当前用户", "zan-office-local-sign-key", Environment.TickCount64.ToString());
+        state.lastSignature = sig;
+        return CmdResult.Of(true, "已签署文档数字签名（签署人：" + sig.signerName + "）");
+    }
+
+    public CmdResult VerifyDocumentSignature(DocDocState state) {
+        if (state == null || state.doc == null) { return CmdResult.Of(false, "没有可校验的文档"); }
+        OfficeDocSignature? sig = state.lastSignature;
+        if (sig == null) { return CmdResult.Of(false, "文档尚未签署数字签名"); }
+        SignatureVerifyResult res = OfficeDocSigner.VerifyDocx(state.doc, sig, "zan-office-local-sign-key");
+        if (res.valid) {
+            return CmdResult.Of(true, "数字签名校验通过（签署人：" + sig.signerName + "）");
+        }
+        if (res.reason == "document_content_tampered") {
+            return CmdResult.Of(false, "数字签名校验失败：文档内容已被篡改");
+        }
+        return CmdResult.Of(false, "数字签名校验失败：" + res.reason);
+    }
+
+    public CmdResult ApplyComplianceWatermark(DocDocState state) {
+        if (state == null || state.doc == null) { return CmdResult.Of(false, "没有可应用水印的文档"); }
+        OfficeDlpScanner.ApplyComplianceWatermark(state.doc, "机密", "内部受控");
+        CmdResult r = CmdResult.Of(true, "已应用合规水印：" + state.doc.watermarkText);
+        r.changed = true;
+        return r;
+    }
+
+    public CmdResult DiffLatestVersions(DocDocState state) {
+        if (state == null || state.versionHistory == null || state.versionHistory.snapshots.Count < 2) {
+            return CmdResult.Of(false, "至少需要 2 个版本快照才可比较差异");
+        }
+        int count = state.versionHistory.snapshots.Count;
+        int prevId = state.versionHistory.snapshots[count - 2].versionId;
+        int curId = state.versionHistory.snapshots[count - 1].versionId;
+        List<VersionDiffLine> diffs = state.versionHistory.DiffVersions(prevId, curId);
+        int added = 0;
+        int modified = 0;
+        int deleted = 0;
+        for (int i = 0; i < diffs.Count; i = i + 1) {
+            string k = diffs[i].kind;
+            if (k == "added") { added = added + 1; }
+            else if (k == "modified") { modified = modified + 1; }
+            else if (k == "deleted") { deleted = deleted + 1; }
+        }
+        return CmdResult.Of(true, "版本差异 v" + prevId.ToString() + " -> v" + curId.ToString()
+            + "：新增 " + added.ToString() + "、修改 " + modified.ToString() + "、删除 " + deleted.ToString());
     }
 
     // 字数统计（已接）：非空白码点数（含表格文本）+ 段数 + 页数。
