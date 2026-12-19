@@ -1,6 +1,7 @@
-"""Build or cross-compile and package Zan Office for macOS (.app bundle + .tar.gz)."""
+"""Build or cross-compile, sign, notarize, and package Zan Office for macOS (.app / .tar.gz / .dmg)."""
 
 import argparse
+import hashlib
 import io
 import platform
 import runpy
@@ -80,7 +81,7 @@ def build_icns(png_path: Path, icns_path: Path):
     icns_path.write_bytes(header + bytes(chunks))
 
 
-def write_info_plist(plist_path: Path):
+def write_info_plist(plist_path: Path, version: str = APP_VERSION):
     plist = f"""<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -100,9 +101,9 @@ def write_info_plist(plist_path: Path):
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>{APP_VERSION}</string>
+    <string>{version}</string>
     <key>CFBundleVersion</key>
-    <string>{APP_VERSION}</string>
+    <string>{version}</string>
     <key>CFBundleIconFile</key>
     <string>{EXEC_NAME}.icns</string>
     <key>LSMinimumSystemVersion</key>
@@ -134,7 +135,58 @@ def write_info_plist(plist_path: Path):
     plist_path.write_text(plist, encoding="utf-8")
 
 
-def package_app(binary: Path, app_dir: Path, icon_png: Path, tar_out: Path):
+def write_sha256_sidecar(artifact: Path) -> Path:
+    digest = hashlib.sha256(artifact.read_bytes()).hexdigest()
+    sidecar = artifact.with_name(artifact.name + ".sha256")
+    sidecar.write_text(f"{digest}  {artifact.name}\n", encoding="utf-8")
+    return sidecar
+
+
+def sign_and_verify_bundle(app_dir: Path, identity: str, entitlements: Path | None = None):
+    cmd = ["codesign", "--force", "--deep", "--options", "runtime", "--timestamp", "--sign", identity]
+    if entitlements is not None:
+        if not entitlements.is_file():
+            raise SystemExit(f"Missing entitlements file: {entitlements}")
+        cmd.extend(["--entitlements", str(entitlements)])
+    cmd.append(str(app_dir))
+    subprocess.run(cmd, check=True)
+    subprocess.run(["codesign", "--verify", "--deep", "--strict", str(app_dir)], check=True)
+
+
+def notarize_artifact(artifact: Path, keychain_profile: str, staple_target: Path | None = None):
+    subprocess.run([
+        "xcrun", "notarytool", "submit", str(artifact),
+        "--keychain-profile", keychain_profile, "--wait",
+    ], check=True)
+    target = staple_target if staple_target is not None else artifact
+    subprocess.run(["xcrun", "stapler", "staple", str(target)], check=True)
+
+
+def create_dmg(app_dir: Path, dmg_out: Path):
+    if dmg_out.exists():
+        dmg_out.unlink()
+    with tempfile.TemporaryDirectory(prefix="zan-office-dmg-") as td:
+        stage = Path(td) / f"{APP_NAME}.app"
+        shutil.copytree(app_dir, stage, symlinks=True)
+        subprocess.run([
+            "hdiutil", "create", "-volname", APP_NAME,
+            "-srcfolder", td, "-ov", "-format", "UDZO", str(dmg_out),
+        ], check=True)
+
+
+def package_app(
+    binary: Path,
+    app_dir: Path,
+    icon_png: Path,
+    tar_out: Path,
+    version: str = APP_VERSION,
+    manifest_path: Path | None = None,
+    trusted_signer_path: Path | None = None,
+    sign_identity: str | None = None,
+    entitlements: Path | None = None,
+    dmg_out: Path | None = None,
+    notarize_profile: str | None = None,
+):
     if app_dir.exists():
         shutil.rmtree(app_dir)
     macos_dir = app_dir / "Contents/MacOS"
@@ -145,9 +197,23 @@ def package_app(binary: Path, app_dir: Path, icon_png: Path, tar_out: Path):
     dst_bin = macos_dir / EXEC_NAME
     shutil.copyfile(binary, dst_bin)
     dst_bin.chmod(0o755)
-    write_info_plist(app_dir / "Contents/Info.plist")
+    if manifest_path is not None and manifest_path.is_file():
+        shutil.copyfile(manifest_path, macos_dir / "manifest.json")
+    if trusted_signer_path is not None and trusted_signer_path.is_file():
+        shutil.copyfile(trusted_signer_path, macos_dir / "trusted_signer.pub")
+    write_info_plist(app_dir / "Contents/Info.plist", version=version)
     if icon_png.is_file():
         build_icns(icon_png, res_dir / f"{EXEC_NAME}.icns")
+
+    if sign_identity:
+        sign_and_verify_bundle(app_dir, sign_identity, entitlements=entitlements)
+
+    if dmg_out is not None:
+        dmg_out.parent.mkdir(parents=True, exist_ok=True)
+        create_dmg(app_dir, dmg_out)
+        if notarize_profile:
+            notarize_artifact(dmg_out, notarize_profile, staple_target=dmg_out)
+        write_sha256_sidecar(dmg_out)
 
     if tar_out is not None:
         tar_out.parent.mkdir(parents=True, exist_ok=True)
@@ -166,6 +232,9 @@ def package_app(binary: Path, app_dir: Path, icon_png: Path, tar_out: Path):
                     ti.mode = 0o755 if item == dst_bin else 0o644
                     with item.open("rb") as f:
                         tf.addfile(ti, f)
+        if notarize_profile and dmg_out is None:
+            notarize_artifact(tar_out, notarize_profile, staple_target=app_dir)
+        write_sha256_sidecar(tar_out)
 
 
 def main():
@@ -174,12 +243,21 @@ def main():
     parser.add_argument("--sdk", type=Path, default=ROOT.parent / "zan-lang")
     parser.add_argument("--compiler", type=Path, help="explicit path to zanc / zanc2")
     parser.add_argument("--output-dir", type=Path, default=ROOT / "build")
+    parser.add_argument("--version", default=APP_VERSION, help="bundle CFBundleShortVersionString / CFBundleVersion")
+    parser.add_argument("--sign-identity", help="macOS codesign Developer ID Application identity")
+    parser.add_argument("--entitlements", type=Path, default=ROOT / "tools/installer/entitlements_macos.plist", help="hardened runtime entitlements plist")
+    parser.add_argument("--notarize-profile", help="notarytool keychain profile name for Apple notarization")
+    parser.add_argument("--dmg", action="store_true", help="also package a compressed .dmg disk image")
+    parser.add_argument("--manifest", type=Path, help="optional signed manifest.json to bundle in Contents/MacOS")
+    parser.add_argument("--trusted-signer", type=Path, help="optional trusted_signer.pub to bundle in Contents/MacOS")
     parser.add_argument("--dev", action="store_true", help="fast unoptimized -O0 build for local iteration")
     parser.add_argument("--oz", action="store_true", help="use -Oz aggressive size optimization")
     parser.add_argument("--check-only", action="store_true", help="type-check all sources without codegen/link")
     parser.add_argument("--skip-compile", action="store_true", help="only repackage an existing Mach-O binary")
     parser.add_argument("--timings", action="store_true")
     args = parser.parse_args()
+    if args.notarize_profile and not args.sign_identity:
+        parser.error("--notarize-profile requires --sign-identity")
 
     sdk = args.sdk.resolve()
     compiler = resolve_compiler(sdk, args.compiler)
@@ -246,9 +324,25 @@ def main():
         raise SystemExit(f"Missing Mach-O binary: {raw_bin}")
 
     icon_png = ROOT / "packages/Zan.Office.UI/assets/ui/icons/icon_app.png"
-    package_app(raw_bin, app_dir, icon_png, tar_out)
+    dmg_out = (out_dir / f"{EXEC_NAME}-macos-{args.arch}.dmg") if args.dmg else None
+    entitlements = args.entitlements if (args.sign_identity and args.entitlements and args.entitlements.is_file()) else None
+    package_app(
+        raw_bin,
+        app_dir,
+        icon_png,
+        tar_out,
+        version=args.version,
+        manifest_path=args.manifest,
+        trusted_signer_path=args.trusted_signer,
+        sign_identity=args.sign_identity,
+        entitlements=entitlements,
+        dmg_out=dmg_out,
+        notarize_profile=args.notarize_profile,
+    )
     print(f"Packaged app bundle : {app_dir}")
     print(f"Packaged tarball    : {tar_out} ({tar_out.stat().st_size / 1024 / 1024:.2f} MiB)")
+    if dmg_out is not None and dmg_out.is_file():
+        print(f"Packaged disk image : {dmg_out} ({dmg_out.stat().st_size / 1024 / 1024:.2f} MiB)")
     return 0
 
 

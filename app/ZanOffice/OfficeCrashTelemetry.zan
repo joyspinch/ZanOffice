@@ -1,0 +1,403 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Text;
+using Zan.Json;
+
+namespace Office.App;
+
+// ---- 商业级崩溃遥测、PII 脱敏与启动安全模式/更新回滚哨兵（headless，零 Gui 依赖）----
+
+public class BootStartupStatus {
+    public int consecutiveCrashes;
+    public bool enterSafeMode;
+    public bool needsUpdateRollback;
+    public string lastVersion;
+
+    public BootStartupStatus() {
+        this.consecutiveCrashes = 0;
+        this.enterSafeMode = false;
+        this.needsUpdateRollback = false;
+        this.lastVersion = "";
+    }
+}
+
+public static class OfficeBootSentinel {
+    public const int SafeModeCrashThreshold = 2;
+
+    static string StatePath(string dataDir) {
+        string root = (dataDir != null && dataDir != "") ? dataDir : OfficeSettings.UserDataDir();
+        return Path.Combine(Path.Combine(root, "crashes"), "boot_state.ini").Replace("\\", "/");
+    }
+
+    static int ParseNonNegInt(string s, int fallback) {
+        if (s == null || s == "") { return fallback; }
+        int v = 0;
+        for (int i = 0; i < s.Length; i = i + 1) {
+            int c = s[i] & 255;
+            if (c < 48 || c > 57) { return fallback; }
+            v = v * 10 + (c - 48);
+        }
+        return v;
+    }
+
+    static void WriteState(string path, bool inFlight, int consecutiveCrashes, string lastVersion, bool pendingVerify) {
+        try {
+            string dir = Path.GetDirectoryName(path);
+            if (dir != null && dir != "" && !Directory.Exists(dir)) {
+                Directory.CreateDirectoryRecursive(dir);
+            }
+            StringBuilder sb = new StringBuilder();
+            sb.Append("in_flight=").Append(inFlight ? "1" : "0").Append("\n");
+            sb.Append("consecutive_crashes=").Append(consecutiveCrashes.ToString()).Append("\n");
+            sb.Append("last_version=").Append(lastVersion == null ? "" : lastVersion.Replace("\r", "").Replace("\n", "")).Append("\n");
+            sb.Append("pending_update_verify=").Append(pendingVerify ? "1" : "0").Append("\n");
+            string tmp = path + ".tmp";
+            File.WriteAllText(tmp, sb.ToString());
+            File.Move(tmp, path, true);
+        } catch (Exception) { }
+    }
+
+    static void ReadState(string path, out bool inFlight, out int consecutiveCrashes, out string lastVersion, out bool pendingVerify) {
+        inFlight = false;
+        consecutiveCrashes = 0;
+        lastVersion = "";
+        pendingVerify = false;
+        if (!File.Exists(path)) { return; }
+        try {
+            string raw = File.ReadAllText(path);
+            if (raw == null || raw == "") { return; }
+            List<string> lines = raw.Split("\n");
+            for (int i = 0; i < lines.Count; i = i + 1) {
+                string line = lines[i].Trim();
+                int eq = line.IndexOf("=");
+                if (eq <= 0) { continue; }
+                string k = line.Substring(0, eq).Trim();
+                string v = line.Substring(eq + 1).Trim();
+                if (k == "in_flight") { inFlight = (v == "1" || v == "true"); }
+                else if (k == "consecutive_crashes") { consecutiveCrashes = OfficeBootSentinel.ParseNonNegInt(v, 0); }
+                else if (k == "last_version") { lastVersion = v; }
+                else if (k == "pending_update_verify") { pendingVerify = (v == "1" || v == "true"); }
+            }
+        } catch (Exception) { }
+    }
+
+    // 启动初期调用：若上次启动未正常稳定（in_flight==1），累计连续崩溃次数并在达到阈值时触发安全模式/更新回滚信号。
+    public static BootStartupStatus BeginStartup(string dataDir, string currentVersion) {
+        BootStartupStatus st = new BootStartupStatus();
+        string p = OfficeBootSentinel.StatePath(dataDir);
+        bool prevInFlight = false;
+        int prevCrashes = 0;
+        string prevVer = "";
+        bool prevPendingVerify = false;
+        OfficeBootSentinel.ReadState(p, out prevInFlight, out prevCrashes, out prevVer, out prevPendingVerify);
+
+        int nextCrashes = prevInFlight ? (prevCrashes + 1) : 0;
+        st.consecutiveCrashes = nextCrashes;
+        st.lastVersion = prevVer;
+        st.enterSafeMode = nextCrashes >= OfficeBootSentinel.SafeModeCrashThreshold;
+        st.needsUpdateRollback = prevPendingVerify && nextCrashes >= OfficeBootSentinel.SafeModeCrashThreshold;
+
+        string ver = (currentVersion != null && currentVersion != "") ? currentVersion : OfficeBuildInfo.AppVersion;
+        OfficeBootSentinel.WriteState(p, true, nextCrashes, ver, prevPendingVerify);
+        return st;
+    }
+
+    // 主循环首帧稳定后调用：清零连续崩溃计数与更新验证标记。
+    public static void MarkBootHealthy(string dataDir, string currentVersion) {
+        string p = OfficeBootSentinel.StatePath(dataDir);
+        string ver = (currentVersion != null && currentVersion != "") ? currentVersion : OfficeBuildInfo.AppVersion;
+        OfficeBootSentinel.WriteState(p, false, 0, ver, false);
+    }
+
+    // 应用新版本更新后调用：标记下一次启动处于更新验证窗口。
+    public static void MarkUpdatePendingVerify(string dataDir, string targetVersion) {
+        string p = OfficeBootSentinel.StatePath(dataDir);
+        bool inFlight = false;
+        int crashes = 0;
+        string prevVer = "";
+        bool pendingVerify = false;
+        OfficeBootSentinel.ReadState(p, out inFlight, out crashes, out prevVer, out pendingVerify);
+        string ver = (targetVersion != null && targetVersion != "") ? targetVersion : prevVer;
+        OfficeBootSentinel.WriteState(p, inFlight, 0, ver, true);
+    }
+}
+
+public static class OfficeCrashTelemetry {
+    public const int MaxRetainedReports = 20;
+    static int reportSeq = 0;
+
+    static bool IsTokenChar(int c) {
+        if (c >= 48 && c <= 57) { return true; }
+        if (c >= 65 && c <= 90) { return true; }
+        if (c >= 97 && c <= 122) { return true; }
+        return c == 95 || c == 45 || c == 46 || c == 43 || c == 47 || c == 61;
+    }
+
+    static bool IsPathSegChar(int c) {
+        if (c <= 32 || c == 47 || c == 92 || c == 34 || c == 39 || c == 44 || c == 59 || c == 41 || c == 93 || c == 125) {
+            return false;
+        }
+        return true;
+    }
+
+    static bool IsEmailChar(int c) {
+        if (c >= 48 && c <= 57) { return true; }
+        if (c >= 65 && c <= 90) { return true; }
+        if (c >= 97 && c <= 122) { return true; }
+        return c == 46 || c == 95 || c == 45 || c == 43;
+    }
+
+    static string RedactPrefixSegment(string text, string prefix, string replacement) {
+        if (text == null || text == "") { return ""; }
+        string lo = text.ToLower();
+        string pLo = prefix.ToLower();
+        int idx = lo.IndexOf(pLo);
+        if (idx < 0) { return text; }
+        StringBuilder sb = new StringBuilder();
+        int pos = 0;
+        while (idx >= 0) {
+            if (idx > pos) { sb.Append(text.Substring(pos, idx - pos)); }
+            sb.Append(replacement);
+            int cur = idx + prefix.Length;
+            while (cur < text.Length && OfficeCrashTelemetry.IsPathSegChar(text[cur] & 255)) {
+                cur = cur + 1;
+            }
+            pos = cur;
+            if (pos >= text.Length) { break; }
+            int nextRel = lo.Substring(pos).IndexOf(pLo);
+            idx = nextRel >= 0 ? (pos + nextRel) : (0 - 1);
+        }
+        if (pos < text.Length) { sb.Append(text.Substring(pos)); }
+        return sb.ToString();
+    }
+
+    static string RedactSecretValue(string text, string marker, string replacement) {
+        if (text == null || text == "") { return ""; }
+        string lo = text.ToLower();
+        string mLo = marker.ToLower();
+        int idx = lo.IndexOf(mLo);
+        if (idx < 0) { return text; }
+        StringBuilder sb = new StringBuilder();
+        int pos = 0;
+        while (idx >= 0) {
+            if (idx > pos) { sb.Append(text.Substring(pos, idx - pos)); }
+            sb.Append(replacement);
+            int cur = idx + marker.Length;
+            while (cur < text.Length && (text[cur] & 255) == 32) { cur = cur + 1; }
+            while (cur < text.Length && OfficeCrashTelemetry.IsTokenChar(text[cur] & 255)) {
+                cur = cur + 1;
+            }
+            pos = cur;
+            if (pos >= text.Length) { break; }
+            int nextRel = lo.Substring(pos).IndexOf(mLo);
+            idx = nextRel >= 0 ? (pos + nextRel) : (0 - 1);
+        }
+        if (pos < text.Length) { sb.Append(text.Substring(pos)); }
+        return sb.ToString();
+    }
+
+    static string RedactEmails(string text) {
+        if (text == null || text.IndexOf("@") < 0) { return text == null ? "" : text; }
+        StringBuilder sb = new StringBuilder();
+        int i = 0;
+        int n = text.Length;
+        while (i < n) {
+            if ((text[i] & 255) == 64) {
+                int left = sb.Length;
+                while (left > 0 && OfficeCrashTelemetry.IsEmailChar(sb.ToString()[left - 1] & 255)) {
+                    left = left - 1;
+                }
+                int right = i + 1;
+                bool hasDot = false;
+                while (right < n && OfficeCrashTelemetry.IsEmailChar(text[right] & 255)) {
+                    if ((text[right] & 255) == 46) { hasDot = true; }
+                    right = right + 1;
+                }
+                if (left < sb.Length && right > i + 2 && hasDot) {
+                    string keep = sb.ToString().Substring(0, left);
+                    sb = new StringBuilder();
+                    sb.Append(keep);
+                    sb.Append("<redacted-email>");
+                    i = right;
+                    continue;
+                }
+            }
+            sb.Append(text.Substring(i, 1));
+            i = i + 1;
+        }
+        return sb.ToString();
+    }
+
+    // 严格 PII 脱敏：隐藏本机用户名路径、邮箱地址与凭据/令牌，确保崩溃报告与诊断包可安全分享或上报。
+    public static string RedactPii(string text) {
+        if (text == null || text == "") { return ""; }
+        string s = text;
+        s = OfficeCrashTelemetry.RedactPrefixSegment(s, "/Users/", "/Users/<redacted>");
+        s = OfficeCrashTelemetry.RedactPrefixSegment(s, "/home/", "/home/<redacted>");
+        s = OfficeCrashTelemetry.RedactPrefixSegment(s, "C:\\Users\\", "C:\\Users\\<redacted>");
+        s = OfficeCrashTelemetry.RedactPrefixSegment(s, "C:/Users/", "C:/Users/<redacted>");
+        s = OfficeCrashTelemetry.RedactSecretValue(s, "Bearer ", "Bearer <redacted>");
+        s = OfficeCrashTelemetry.RedactSecretValue(s, "token=", "token=<redacted>");
+        s = OfficeCrashTelemetry.RedactSecretValue(s, "api_key=", "api_key=<redacted>");
+        s = OfficeCrashTelemetry.RedactSecretValue(s, "apikey=", "apikey=<redacted>");
+        s = OfficeCrashTelemetry.RedactSecretValue(s, "password=", "password=<redacted>");
+        s = OfficeCrashTelemetry.RedactSecretValue(s, "secret=", "secret=<redacted>");
+        s = OfficeCrashTelemetry.RedactSecretValue(s, "ticket=", "ticket=<redacted>");
+        s = OfficeCrashTelemetry.RedactSecretValue(s, "sk-", "sk-<redacted>");
+        s = OfficeCrashTelemetry.RedactEmails(s);
+        return s;
+    }
+
+    static string CrashDir(string dataDir) {
+        string root = (dataDir != null && dataDir != "") ? dataDir : OfficeSettings.UserDataDir();
+        return Path.Combine(root, "crashes").Replace("\\", "/");
+    }
+
+    static string PendingDir(string dataDir) {
+        return Path.Combine(OfficeCrashTelemetry.CrashDir(dataDir), "pending").Replace("\\", "/");
+    }
+
+    static void PruneOldReports(string dir) {
+        if (!Directory.Exists(dir)) { return; }
+        try {
+            List<string> files = Directory.GetFileNames(dir);
+            List<string> reports = new List<string>();
+            for (int i = 0; i < files.Count; i = i + 1) {
+                string name = files[i];
+                if (name.StartsWith("crash_") && name.EndsWith(".json")) {
+                    reports.Add(name);
+                }
+            }
+            if (reports.Count <= OfficeCrashTelemetry.MaxRetainedReports) { return; }
+            reports.Sort();
+            int dropCount = reports.Count - OfficeCrashTelemetry.MaxRetainedReports;
+            for (int i = 0; i < dropCount; i = i + 1) {
+                string p = Path.Combine(dir, reports[i]);
+                if (File.Exists(p)) {
+                    try { File.Delete(p); } catch (Exception) { }
+                }
+            }
+        } catch (Exception) { }
+    }
+
+    public static bool WriteCrashReport(string dataDir, string category, string message, string activeContext,
+        OfficeSettings settings, out string reportPath) {
+        reportPath = "";
+        try {
+            string cDir = OfficeCrashTelemetry.CrashDir(dataDir);
+            if (!Directory.Exists(cDir)) {
+                Directory.CreateDirectoryRecursive(cDir);
+            }
+            OfficeCrashTelemetry.reportSeq = OfficeCrashTelemetry.reportSeq + 1;
+            long ts = DateTime.GetCurrentUnixMilliseconds() / 1000L;
+            string fileName = "crash_" + ts.ToString() + "_" + OfficeCrashTelemetry.reportSeq.ToString() + ".json";
+            string outPath = Path.Combine(cDir, fileName).Replace("\\", "/");
+
+            bool optIn = settings != null && settings.telemetryOptIn;
+            string channel = (settings != null && settings.updateChannel != null && settings.updateChannel != "")
+                ? OfficeBuildInfo.NormalizeChannel(settings.updateChannel) : OfficeBuildInfo.ReleaseChannel;
+            string redactedMsg = OfficeCrashTelemetry.RedactPii(message == null ? "" : message);
+            string redactedCtx = OfficeCrashTelemetry.RedactPii(activeContext == null ? "" : activeContext);
+            string logTail = OfficeCrashTelemetry.RedactPii(OfficeLogger.ReadRecentTail(1200));
+
+            JsonValue obj = JsonValue.NewObject();
+            obj.PutInt("schemaVersion", 1L);
+            obj.PutInt("timestampUnix", ts);
+            obj.PutStr("appName", OfficeBuildInfo.AppName);
+            obj.PutStr("appVersion", OfficeBuildInfo.AppVersion);
+            obj.PutStr("channel", channel);
+            obj.PutStr("os", OfficeBuildInfo.OsName());
+            obj.PutStr("category", category == null || category == "" ? "crash" : category);
+            obj.PutStr("message", redactedMsg);
+            obj.PutStr("activeContext", redactedCtx);
+            obj.PutBool("telemetryOptIn", optIn);
+            obj.PutStr("recentLogTail", logTail);
+
+            string payload = obj.ToJson() + "\n";
+            string tmp = outPath + ".tmp";
+            File.WriteAllText(tmp, payload);
+            File.Move(tmp, outPath, true);
+            reportPath = outPath;
+            OfficeCrashTelemetry.PruneOldReports(cDir);
+
+            // 隐私优先：仅当用户明确开启 telemetryOptIn 时，才将脱敏后的崩溃报告入队待上报目录。
+            if (optIn) {
+                string pDir = OfficeCrashTelemetry.PendingDir(dataDir);
+                if (!Directory.Exists(pDir)) {
+                    Directory.CreateDirectoryRecursive(pDir);
+                }
+                string pendPath = Path.Combine(pDir, fileName).Replace("\\", "/");
+                File.WriteAllText(pendPath, payload);
+                OfficeCrashTelemetry.PruneOldReports(pDir);
+            }
+            return true;
+        } catch (Exception) {
+            return false;
+        }
+    }
+
+    public static int PendingCrashCount(string dataDir) {
+        string pDir = OfficeCrashTelemetry.PendingDir(dataDir);
+        if (!Directory.Exists(pDir)) { return 0; }
+        int cnt = 0;
+        try {
+            List<string> files = Directory.GetFileNames(pDir);
+            for (int i = 0; i < files.Count; i = i + 1) {
+                if (files[i].StartsWith("crash_") && files[i].EndsWith(".json")) {
+                    cnt = cnt + 1;
+                }
+            }
+        } catch (Exception) { }
+        return cnt;
+    }
+
+    public static int ClearPendingTelemetry(string dataDir) {
+        string pDir = OfficeCrashTelemetry.PendingDir(dataDir);
+        if (!Directory.Exists(pDir)) { return 0; }
+        int removed = 0;
+        try {
+            List<string> files = Directory.GetFileNames(pDir);
+            for (int i = 0; i < files.Count; i = i + 1) {
+                if (files[i].StartsWith("crash_") && files[i].EndsWith(".json")) {
+                    string fp = Path.Combine(pDir, files[i]);
+                    if (File.Exists(fp)) {
+                        try { File.Delete(fp); removed = removed + 1; } catch (Exception) { }
+                    }
+                }
+            }
+        } catch (Exception) { }
+        return removed;
+    }
+
+    public static bool ExportRedactedDiagnosticBundle(string outPath, OfficeSettings settings, string dataDir, out string err) {
+        err = "";
+        try {
+            OfficeDiagnosticsSummary diag = OfficeDiagnosticsSummary.Collect(settings, "", "");
+            StringBuilder sb = new StringBuilder();
+            sb.Append(diag.ToText());
+            sb.Append("\n--- Telemetry State ---\n");
+            sb.Append("TelemetryOptIn: ").Append((settings != null && settings.telemetryOptIn) ? "true" : "false").Append("\n");
+            sb.Append("UpdateChannel: ").Append(settings != null ? OfficeBuildInfo.NormalizeChannel(settings.updateChannel) : OfficeBuildInfo.ReleaseChannel).Append("\n");
+            sb.Append("PendingCrashReports: ").Append(OfficeCrashTelemetry.PendingCrashCount(dataDir).ToString()).Append("\n");
+            string logTail = OfficeLogger.ReadRecentTail(2400);
+            if (logTail != "") {
+                sb.Append("\n--- Runtime Log Tail (Redacted) ---\n");
+                sb.Append(logTail);
+                sb.Append("\n");
+            }
+            string redacted = OfficeCrashTelemetry.RedactPii(sb.ToString());
+            string dir = Path.GetDirectoryName(outPath);
+            if (dir != null && dir != "" && !Directory.Exists(dir)) {
+                Directory.CreateDirectoryRecursive(dir);
+            }
+            string tmp = outPath + ".tmp";
+            File.WriteAllText(tmp, redacted);
+            File.Move(tmp, outPath, true);
+            return true;
+        } catch (Exception ex) {
+            err = "导出脱敏诊断包失败: " + ex.Message;
+            return false;
+        }
+    }
+}

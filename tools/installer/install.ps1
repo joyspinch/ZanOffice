@@ -5,6 +5,7 @@ param(
     [switch]$SkipAssoc,
     [switch]$ForceDefault,
     [switch]$VerifySignature,
+    [switch]$VerifyManifest,
     [switch]$Portable,
     [switch]$Quiet
 )
@@ -18,6 +19,7 @@ function S-XlsxDesc { return ("Zan Office " + (-join ([char[]]@(0x5DE5,0x4F5C,0x
 function S-DocxDesc { return ("Zan Office " + (-join ([char[]]@(0x6587,0x6863))) + " (.docx)") }
 function S-PptxDesc { return ("Zan Office " + (-join ([char[]]@(0x6F14,0x793A,0x6587,0x7A3F))) + " (.pptx)") }
 function S-ZbitDesc { return ("Zan Office " + (-join ([char[]]@(0x591A,0x7EF4,0x8868,0x683C))) + " (.zbit)") }
+function S-FlowDesc { return ("Zan Office " + (-join ([char[]]@(0x5DE5,0x4F5C,0x6D41))) + " (.zanflow)") }
 
 $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $repoRoot = Resolve-Path (Join-Path $scriptDir "..\..")
@@ -41,6 +43,18 @@ if ($VerifySignature) {
     $sig = Get-AuthenticodeSignature -FilePath $exeSrc
     if ($sig.Status -ne "Valid") {
         throw "Authenticode signature verification failed for ZanOffice.exe: $($sig.Status) ($($sig.StatusMessage))"
+    }
+}
+$manifestSrc = Join-Path $SourceDir "manifest.json"
+if (($VerifyManifest -or $VerifySignature) -and (Test-Path $manifestSrc)) {
+    $m = Get-Content -Path $manifestSrc -Raw -Encoding UTF8 | ConvertFrom-Json
+    foreach ($entry in $m.files) {
+        if ($entry.path -eq "ZanOffice.exe" -and -not [string]::IsNullOrWhiteSpace($entry.sha256)) {
+            $actualHash = (Get-FileHash -Path $exeSrc -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($actualHash -ne $entry.sha256.ToLowerInvariant()) {
+                throw "SHA-256 manifest verification failed for ZanOffice.exe: expected $($entry.sha256), got $actualHash"
+            }
+        }
     }
 }
 
@@ -96,7 +110,8 @@ if (-not $Portable) {
             @{ Ext = ".xlsx"; ProgId = "ZanOffice.Xlsx.1"; Desc = (S-XlsxDesc) },
             @{ Ext = ".docx"; ProgId = "ZanOffice.Docx.1"; Desc = (S-DocxDesc) },
             @{ Ext = ".pptx"; ProgId = "ZanOffice.Pptx.1"; Desc = (S-PptxDesc) },
-            @{ Ext = ".zbit"; ProgId = "ZanOffice.Bitable.1"; Desc = (S-ZbitDesc) }
+            @{ Ext = ".zbit"; ProgId = "ZanOffice.Bitable.1"; Desc = (S-ZbitDesc) },
+            @{ Ext = ".zanflow"; ProgId = "ZanOffice.Workflow.1"; Desc = (S-FlowDesc) }
         )
         # Register Windows 10/11 RegisteredApplications + Capabilities (compliant with Default Apps UI)
         $capKey = "Registry::HKEY_CURRENT_USER\Software\ZanOffice\Capabilities"

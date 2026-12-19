@@ -6,15 +6,35 @@ using Zan.Net.Http.Client;
 using System.Text;
 using System.Threading;
 using Zan.AppUpdate;
+using Zan.Json;
 
 namespace Office.App;
 
-// ---- Wave 10H：应用版本信息 / Zan.AppUpdate 检查更新与热替换 / 运行时诊断 ----
+// ---- Wave 10H：应用版本信息 / Zan.AppUpdate 检查更新与热替换 / 渠道过滤 / 回滚快照 / 运行时诊断 ----
 
 public static class OfficeBuildInfo {
     public const string AppName = "Zan Office";
     public const string AppVersion = "1.0.0";
     public const string ReleaseChannel = "stable";
+
+    public static string NormalizeChannel(string channel) {
+        if (channel == null) { return "stable"; }
+        string lo = channel.Trim().ToLower();
+        if (lo == "beta" || lo == "canary" || lo == "stable") { return lo; }
+        return "stable";
+    }
+
+    // 按发布渠道过滤版本号：stable 拒绝预发布标签；beta 允许 -beta/-rc 拒绝 -alpha/-canary；canary 全放行。
+    public static bool ChannelAllowsVersion(string channel, string remoteVersion) {
+        if (remoteVersion == null || remoteVersion.Trim() == "") { return false; }
+        string ch = OfficeBuildInfo.NormalizeChannel(channel);
+        string lo = remoteVersion.Trim().ToLower();
+        if (ch == "canary") { return true; }
+        bool isAlphaOrCanary = lo.IndexOf("-alpha") >= 0 || lo.IndexOf("-canary") >= 0 || lo.IndexOf("-dev") >= 0;
+        bool isBetaOrRc = lo.IndexOf("-beta") >= 0 || lo.IndexOf("-rc") >= 0;
+        if (ch == "beta") { return !isAlphaOrCanary; }
+        return !isAlphaOrCanary && !isBetaOrRc;
+    }
 
     public static string OsName() {
         #if WINDOWS
@@ -47,6 +67,8 @@ public class UpdateCheckResult {
     public bool ok;
     public bool hasUpdate;
     public bool signatureVerified;
+    public bool filteredByChannel;
+    public string channel;
     public string currentVersion;
     public string remoteVersion;
     public string releaseDate;
@@ -61,6 +83,8 @@ public class UpdateCheckResult {
         this.ok = false;
         this.hasUpdate = false;
         this.signatureVerified = false;
+        this.filteredByChannel = false;
+        this.channel = OfficeBuildInfo.ReleaseChannel;
         this.currentVersion = OfficeBuildInfo.AppVersion;
         this.remoteVersion = "";
         this.releaseDate = "";
@@ -398,8 +422,13 @@ public static class OfficeUpdateService {
     }
 
     public static UpdateCheckResult CheckForUpdates(string feedOrManifest, string currentVersion, bool requireSigned) {
+        return OfficeUpdateService.CheckForUpdatesForChannel(feedOrManifest, currentVersion, OfficeBuildInfo.ReleaseChannel, requireSigned);
+    }
+
+    public static UpdateCheckResult CheckForUpdatesForChannel(string feedOrManifest, string currentVersion, string channel, bool requireSigned) {
         UpdateCheckResult res = new UpdateCheckResult();
         res.currentVersion = (currentVersion != null && currentVersion != "") ? currentVersion : OfficeBuildInfo.AppVersion;
+        res.channel = OfficeBuildInfo.NormalizeChannel(channel);
         if (!OfficeUpdateService.HasTrustedSigner()) {
             OfficeUpdateService.ConfigureTrustedSignerFromEnvOrLocal(OfficeBuildInfo.ExeDir());
         }
@@ -436,6 +465,11 @@ public static class OfficeUpdateService {
             return res;
         }
         res.ok = true;
+        if (!OfficeBuildInfo.ChannelAllowsVersion(res.channel, m.version)) {
+            res.filteredByChannel = true;
+            res.hasUpdate = false;
+            return res;
+        }
         res.hasUpdate = AppUpdater.HasNewVersion(res.currentVersion, m.version);
         return res;
     }
@@ -594,11 +628,16 @@ public static class OfficeUpdateService {
         }
         #endif
 
+        string backupRoot = Path.Combine(dataRoot, "update_backup").Replace("\\", "/");
+        string bakErr = "";
+        OfficeUpdateService.CreateRollbackBackup(tgt, backupRoot, manifest, out bakErr);
+
         if (isSelfLockedWindows) {
             if (!UpdateBootstrap.Begin(tgt, pend, wrk, manifest, relaunchArgs)) {
                 message = "启动 Windows 热替换引导器失败（请确认更新包包含完整 EXE 与 DLL）";
                 return false;
             }
+            OfficeBootSentinel.MarkUpdatePendingVerify(dataRoot, manifest.version);
             needsRestart = true;
             message = "已就绪，正在重启并应用更新至 v" + manifest.version;
             return true;
@@ -609,8 +648,127 @@ public static class OfficeUpdateService {
             message = "应用更新包失败";
             return false;
         }
+        OfficeBootSentinel.MarkUpdatePendingVerify(dataRoot, manifest.version);
         message = "已将目标目录更新至 v" + manifest.version;
         return true;
+    }
+
+    public static string DefaultRollbackBackupDir(string dataDir) {
+        string root = (dataDir != null && dataDir != "") ? dataDir : OfficeSettings.UserDataDir();
+        return Path.Combine(root, "update_backup").Replace("\\", "/");
+    }
+
+    static bool IsSafeRelPath(string rel) {
+        if (rel == null || rel == "") { return false; }
+        string norm = rel.Replace("\\", "/");
+        if (norm.StartsWith("/") || norm.IndexOf("..") >= 0 || norm.IndexOf(":") >= 0) { return false; }
+        return true;
+    }
+
+    // 在应用更新前将待覆盖文件与本地 manifest.json 原子备份到 backupRoot，支持崩溃循环自动回滚。
+    public static bool CreateRollbackBackup(string targetRoot, string backupRoot, UpdateManifest manifest, out string err) {
+        err = "";
+        if (targetRoot == null || targetRoot == "" || backupRoot == null || backupRoot == "" || manifest == null) {
+            err = "回滚备份参数无效";
+            return false;
+        }
+        try {
+            string filesRoot = Path.Combine(backupRoot, "files").Replace("\\", "/");
+            Directory.CreateDirectoryRecursive(filesRoot);
+            JsonValue backed = JsonValue.NewArray();
+            List<string> candidates = new List<string>();
+            if (manifest.files != null) {
+                for (int i = 0; i < manifest.files.Count; i = i + 1) {
+                    UpdateFileEntry fe = manifest.files[i];
+                    if (fe != null && OfficeUpdateService.IsSafeRelPath(fe.path)) {
+                        candidates.Add(fe.path.Replace("\\", "/"));
+                    }
+                }
+            }
+            candidates.Add("manifest.json");
+            for (int i = 0; i < candidates.Count; i = i + 1) {
+                string rel = candidates[i];
+                string src = Path.Combine(targetRoot, rel).Replace("\\", "/");
+                if (!File.Exists(src)) { continue; }
+                string dst = Path.Combine(filesRoot, rel).Replace("\\", "/");
+                string dstDir = Path.GetDirectoryName(dst);
+                if (dstDir != null && dstDir != "" && !Directory.Exists(dstDir)) {
+                    Directory.CreateDirectoryRecursive(dstDir);
+                }
+                File.Copy(src, dst);
+                backed.AppendStr(rel);
+            }
+            JsonValue meta = JsonValue.NewObject();
+            meta.PutInt("schemaVersion", 1L);
+            meta.PutStr("previousVersion", OfficeBuildInfo.AppVersion);
+            meta.PutStr("targetVersion", manifest.version == null ? "" : manifest.version);
+            meta.PutInt("createdUnix", DateTime.GetCurrentUnixMilliseconds() / 1000L);
+            meta.Put("files", backed);
+            string metaPath = Path.Combine(backupRoot, "rollback_meta.json").Replace("\\", "/");
+            string tmpMeta = metaPath + ".tmp";
+            File.WriteAllText(tmpMeta, meta.ToJson() + "\n");
+            File.Move(tmpMeta, metaPath, true);
+            return true;
+        } catch (Exception ex) {
+            err = "创建更新回滚备份失败: " + ex.Message;
+            return false;
+        }
+    }
+
+    // 将最近一次更新前备份的文件原子恢复至 targetRoot。
+    public static bool RollbackLastUpdate(string targetRoot, string backupRoot, out string message) {
+        message = "";
+        if (targetRoot == null || targetRoot == "" || backupRoot == null || backupRoot == "") {
+            message = "回滚参数无效";
+            return false;
+        }
+        string metaPath = Path.Combine(backupRoot, "rollback_meta.json").Replace("\\", "/");
+        if (!File.Exists(metaPath)) {
+            message = "未找到可用的更新回滚快照";
+            return false;
+        }
+        try {
+            JsonValue meta = JsonValue.Parse(File.ReadAllText(metaPath));
+            if (meta == null || !meta.IsObject()) {
+                message = "回滚元数据损坏";
+                return false;
+            }
+            JsonValue filesArr = meta.Get("files");
+            if (filesArr == null || !filesArr.IsArray() || filesArr.Count() == 0) {
+                message = "回滚快照不包含可恢复文件";
+                return false;
+            }
+            string filesRoot = Path.Combine(backupRoot, "files").Replace("\\", "/");
+            int restored = 0;
+            int cnt = filesArr.Count();
+            for (int i = 0; i < cnt; i = i + 1) {
+                JsonValue item = filesArr.At(i);
+                if (item == null || !item.IsString()) { continue; }
+                string rel = item.strVal;
+                if (!OfficeUpdateService.IsSafeRelPath(rel)) { continue; }
+                string src = Path.Combine(filesRoot, rel).Replace("\\", "/");
+                if (!File.Exists(src)) { continue; }
+                string dst = Path.Combine(targetRoot, rel).Replace("\\", "/");
+                string dstDir = Path.GetDirectoryName(dst);
+                if (dstDir != null && dstDir != "" && !Directory.Exists(dstDir)) {
+                    Directory.CreateDirectoryRecursive(dstDir);
+                }
+                string tmp = dst + ".rollback.tmp";
+                File.Copy(src, tmp);
+                File.Move(tmp, dst, true);
+                restored = restored + 1;
+            }
+            if (restored == 0) {
+                message = "回滚快照文件缺失，未恢复任何文件";
+                return false;
+            }
+            string prevVer = meta.Str("previousVersion", "");
+            message = "已回滚 " + restored.ToString() + " 个文件至 v" + prevVer;
+            return true;
+        } catch (Exception ex) {
+            message = "执行更新回滚失败: " + ex.Message;
+            return false;
+        }
     }
 
     // UpdateBootstrap.Handle 回调：在独立工作目录副本中校验并原子覆盖安装目录。

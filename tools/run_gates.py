@@ -197,6 +197,7 @@ def main():
             "commercial",
             engine_all + [pkg_src("Zan.TextLayout"),
                           pkg_src("Zan.Office.Pdf"),
+                          ROOT / "app/ZanOffice/OfficeCrashTelemetry.zan",
                           ROOT / "app/ZanOffice/OfficeI18n.zan",
                           ROOT / "app/ZanOffice/OfficeLogger.zan",
                           ROOT / "app/ZanOffice/OfficeRecovery.zan",

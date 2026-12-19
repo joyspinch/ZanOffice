@@ -9,6 +9,7 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 SOURCE_DIR=""
 APP_DIR="$HOME/Applications/Zan Office.app"
 SKIP_ASSOC=0
+VERIFY_SIGNATURE=0
 UNINSTALL=0
 REMOVE_USER_DATA=0
 
@@ -17,6 +18,7 @@ while [ $# -gt 0 ]; do
         --source-dir) SOURCE_DIR="$2"; shift 2 ;;
         --app-dir) APP_DIR="$2"; shift 2 ;;
         --skip-assoc) SKIP_ASSOC=1; shift ;;
+        --verify-signature) VERIFY_SIGNATURE=1; shift ;;
         --uninstall) UNINSTALL=1; shift ;;
         --remove-user-data) REMOVE_USER_DATA=1; shift ;;
         *) echo "Unknown option: $1" >&2; exit 1 ;;
@@ -54,6 +56,25 @@ if [ ! -x "$EXE_SRC" ]; then
     exit 1
 fi
 
+if [ "$VERIFY_SIGNATURE" -eq 1 ]; then
+    codesign --verify --strict "$EXE_SRC" || { echo "Code signature verification failed: $EXE_SRC" >&2; exit 1; }
+fi
+
+if [ -f "$SOURCE_DIR/manifest.json" ] && command -v python3 >/dev/null 2>&1; then
+    python3 - "$SOURCE_DIR/manifest.json" "$EXE_SRC" <<'PYEOF'
+import hashlib, json, sys
+manifest_path, exe_path = sys.argv[1], sys.argv[2]
+m = json.load(open(manifest_path, encoding="utf-8"))
+for entry in m.get("files", []):
+    if entry.get("path") in ("ZanOffice", "Contents/MacOS/ZanOffice"):
+        expected = entry.get("sha256", "").lower()
+        actual = hashlib.sha256(open(exe_path, "rb").read()).hexdigest().lower()
+        if expected and actual != expected:
+            sys.stderr.write(f"SHA-256 mismatch for ZanOffice: expected {expected}, got {actual}\n")
+            sys.exit(1)
+PYEOF
+fi
+
 CONTENTS_DIR="$APP_DIR/Contents"
 MACOS_DIR="$CONTENTS_DIR/MacOS"
 FRAMEWORKS_DIR="$CONTENTS_DIR/Frameworks"
@@ -80,7 +101,7 @@ cat > "$CONTENTS_DIR/Info.plist" <<'EOF'
     <key>CFBundleDisplayName</key>
     <string>Zan Office</string>
     <key>CFBundleIdentifier</key>
-    <string>org.zan.office</string>
+    <string>com.zan.office</string>
     <key>CFBundleVersion</key>
     <string>1.0.0</string>
     <key>CFBundleShortVersionString</key>
@@ -122,6 +143,14 @@ cat > "$CONTENTS_DIR/Info.plist" <<'EOF'
             <string>Zan Office Bitable</string>
             <key>CFBundleTypeExtensions</key>
             <array><string>zbit</string></array>
+            <key>CFBundleTypeRole</key>
+            <string>Editor</string>
+        </dict>
+        <dict>
+            <key>CFBundleTypeName</key>
+            <string>Zan Office Workflow</string>
+            <key>CFBundleTypeExtensions</key>
+            <array><string>zanflow</string></array>
             <key>CFBundleTypeRole</key>
             <string>Editor</string>
         </dict>

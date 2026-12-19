@@ -320,5 +320,72 @@ class WindowsSdkTests(unittest.TestCase):
             self.verify()
 
 
+class ReleasePackagingAndInstallerTests(unittest.TestCase):
+    def test_macos_bundle_id_and_document_types_consistent(self):
+        root = Path(__file__).resolve().parents[1]
+        mac_build = runpy.run_path(str(root / "tools/build_macos.py"))
+        install_sh = (root / "tools/installer/install_macos.sh").read_text(encoding="utf-8")
+        install_ps1 = (root / "tools/installer/install.ps1").read_text(encoding="utf-8")
+        entitlements = root / "tools/installer/entitlements_macos.plist"
+
+        self.assertEqual(mac_build["BUNDLE_ID"], "com.zan.office")
+        self.assertIn("<string>com.zan.office</string>", install_sh)
+        self.assertNotIn("org.zan.office", install_sh)
+        self.assertIn("zanflow", install_sh)
+        self.assertIn("--verify-signature", install_sh)
+        self.assertIn(".zanflow", install_ps1)
+        self.assertIn("VerifyManifest", install_ps1)
+        self.assertTrue(entitlements.is_file())
+        import plistlib
+        ent_data = plistlib.loads(entitlements.read_bytes())
+        self.assertTrue(ent_data.get("com.apple.security.network.client"))
+        self.assertFalse(ent_data.get("com.apple.security.cs.disable-library-validation"))
+
+    def test_macos_package_app_bundles_manifest_sha256_and_signs(self):
+        root = Path(__file__).resolve().parents[1]
+        mac_build = runpy.run_path(str(root / "tools/build_macos.py"))
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            fake_bin = base / "ZanOffice-macos-arm64"
+            fake_bin.write_bytes(b"\xcf\xfa\xed\xfe" + b"payload")
+            manifest = base / "manifest.json"
+            manifest.write_text('{"version":"1.2.0","files":[]}', encoding="utf-8")
+            signer = base / "trusted_signer.pub"
+            signer.write_text("deadbeef:010001\n", encoding="utf-8")
+            app_dir = base / "ZanOffice.app"
+            tar_out = base / "ZanOffice.tar.gz"
+            ent = root / "tools/installer/entitlements_macos.plist"
+
+            with patch("subprocess.run") as run_mock:
+                run_mock.return_value.returncode = 0
+                mac_build["package_app"](
+                    fake_bin,
+                    app_dir,
+                    base / "missing_icon.png",
+                    tar_out,
+                    version="1.2.0",
+                    manifest_path=manifest,
+                    trusted_signer_path=signer,
+                    sign_identity="Developer ID Application: Test",
+                    entitlements=ent,
+                )
+                self.assertEqual(run_mock.call_count, 2)
+                sign_cmd = run_mock.call_args_list[0].args[0]
+                verify_cmd = run_mock.call_args_list[1].args[0]
+                self.assertIn("--options", sign_cmd)
+                self.assertIn("runtime", sign_cmd)
+                self.assertIn("--entitlements", sign_cmd)
+                self.assertEqual(verify_cmd[:4], ["codesign", "--verify", "--deep", "--strict"])
+
+            self.assertTrue((app_dir / "Contents/MacOS/manifest.json").is_file())
+            self.assertTrue((app_dir / "Contents/MacOS/trusted_signer.pub").is_file())
+            plist_txt = (app_dir / "Contents/Info.plist").read_text(encoding="utf-8")
+            self.assertIn("<string>1.2.0</string>", plist_txt)
+            self.assertIn("<string>com.zan.office</string>", plist_txt)
+            sha_file = base / "ZanOffice.tar.gz.sha256"
+            self.assertTrue(sha_file.is_file())
+            self.assertIn("ZanOffice.tar.gz", sha_file.read_text(encoding="utf-8"))
+
+
 if __name__ == "__main__":
     unittest.main()

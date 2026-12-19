@@ -13,6 +13,8 @@ using Zan.Pptx;
 using Zan.Office.Pdf;
 using Zan.TextLayout;
 using Zan.Xlsx;
+using Zan.AppUpdate;
+using Zan.Json;
 
 // 商用能力端到端回归门禁（无 GUI 窗口依赖，随 tools/run_gates.py 复跑）：
 //   1. 文件原子替换、真实时间戳、跨进程编辑占锁 OfficeEditLock、mtime/SHA-256 外部变更检测；
@@ -453,9 +455,103 @@ class CommercialGate {
         CommercialGate.TestExcelArrayFunctionsAndCfPdf(root);
         CommercialGate.TestXmlParserSecurity();
         CommercialGate.TestI18nSettingsAndLogging(root);
+        CommercialGate.TestCrashTelemetryAndUpdateRollback(root);
 
         Console.WriteLine("commercial_gate: " + CommercialGate.passed.ToString() + " passed, "
             + CommercialGate.failed.ToString() + " failed");
         return CommercialGate.failed == 0 ? 0 : 1;
+    }
+
+    static void TestCrashTelemetryAndUpdateRollback(string root) {
+        // 1. PII redaction
+        string raw = "open /Users/alice/Documents/secret.docx and C:\\Users\\bob\\plan.xlsx user=alice@example.com auth=Bearer eyJhbGciOi token=xyz123 api_key=sk-abc999";
+        string red = OfficeCrashTelemetry.RedactPii(raw);
+        CommercialGate.Check(red.IndexOf("alice") < 0 && red.IndexOf("bob") < 0 && red.IndexOf("eyJhbGciOi") < 0
+            && red.IndexOf("xyz123") < 0 && red.IndexOf("abc999") < 0 && red.IndexOf("<redacted-email>") >= 0,
+            "OfficeCrashTelemetry.RedactPii masks paths, emails, bearer tokens, and api keys");
+
+        // 2. Boot sentinel crash-loop + post-update rollback trigger
+        string telData = Path.Combine(root, "telemetry_data");
+        Directory.CreateDirectoryRecursive(telData);
+        OfficeBootSentinel.MarkBootHealthy(telData, "1.0.0");
+        OfficeBootSentinel.MarkUpdatePendingVerify(telData, "1.1.0");
+        BootStartupStatus b1 = OfficeBootSentinel.BeginStartup(telData, "1.1.0");
+        CommercialGate.Check(!b1.enterSafeMode && !b1.needsUpdateRollback && b1.consecutiveCrashes == 0,
+            "OfficeBootSentinel clean first boot after update has 0 crashes");
+        BootStartupStatus b2 = OfficeBootSentinel.BeginStartup(telData, "1.1.0");
+        CommercialGate.Check(b2.consecutiveCrashes == 1 && !b2.enterSafeMode,
+            "OfficeBootSentinel counts first unclosed boot");
+        BootStartupStatus b3 = OfficeBootSentinel.BeginStartup(telData, "1.1.0");
+        CommercialGate.Check(b3.consecutiveCrashes == 2 && b3.enterSafeMode && b3.needsUpdateRollback,
+            "OfficeBootSentinel triggers safe mode and update rollback on 2 consecutive post-update crashes");
+        OfficeBootSentinel.MarkBootHealthy(telData, "1.0.0");
+        BootStartupStatus b4 = OfficeBootSentinel.BeginStartup(telData, "1.0.0");
+        CommercialGate.Check(b4.consecutiveCrashes == 0 && !b4.enterSafeMode && !b4.needsUpdateRollback,
+            "OfficeBootSentinel.MarkBootHealthy clears crash counter and update verify flag");
+
+        // 3. Structured crash report + privacy-by-default opt-in queue
+        OfficeSettings sOptOut = new OfficeSettings();
+        CommercialGate.Check(!sOptOut.telemetryOptIn && sOptOut.updateChannel == "stable",
+            "OfficeSettings defaults telemetryOptIn=false and updateChannel=stable");
+        string r1 = "";
+        CommercialGate.Check(OfficeCrashTelemetry.WriteCrashReport(telData, "unhandled", "crash at /Users/alice/doc.docx", "doc", sOptOut, out r1)
+            && r1 != "" && File.Exists(r1), "OfficeCrashTelemetry writes local crash JSON when opt-out");
+        CommercialGate.Check(OfficeCrashTelemetry.PendingCrashCount(telData) == 0,
+            "OfficeCrashTelemetry does not queue pending telemetry when telemetryOptIn=false");
+        JsonValue parsedCrash = JsonValue.Parse(File.ReadAllText(r1));
+        CommercialGate.Check(parsedCrash != null && parsedCrash.IsObject()
+            && parsedCrash.Str("message", "").IndexOf("alice") < 0
+            && parsedCrash.Str("message", "").IndexOf("<redacted>") >= 0,
+            "Crash JSON report is valid and PII-redacted");
+
+        OfficeSettings sOptIn = new OfficeSettings();
+        sOptIn.telemetryOptIn = true;
+        sOptIn.updateChannel = "beta";
+        string cfgPath = Path.Combine(telData, "settings_tel.ini");
+        CommercialGate.Check(sOptIn.Save(cfgPath), "OfficeSettings saves telemetryOptIn and updateChannel");
+        OfficeSettings sLoaded = new OfficeSettings();
+        CommercialGate.Check(sLoaded.Load(cfgPath) && sLoaded.telemetryOptIn && sLoaded.updateChannel == "beta",
+            "OfficeSettings reloads telemetryOptIn and updateChannel");
+        string r2 = "";
+        CommercialGate.Check(OfficeCrashTelemetry.WriteCrashReport(telData, "unhandled", "fail token=secret99", "sheet", sLoaded, out r2)
+            && OfficeCrashTelemetry.PendingCrashCount(telData) == 1,
+            "OfficeCrashTelemetry queues redacted report when telemetryOptIn=true");
+        CommercialGate.Check(OfficeCrashTelemetry.ClearPendingTelemetry(telData) == 1
+            && OfficeCrashTelemetry.PendingCrashCount(telData) == 0,
+            "OfficeCrashTelemetry.ClearPendingTelemetry clears queued reports");
+
+        // 4. Release channel version filtering
+        CommercialGate.Check(OfficeBuildInfo.ChannelAllowsVersion("stable", "1.2.0")
+            && !OfficeBuildInfo.ChannelAllowsVersion("stable", "1.2.0-beta.1")
+            && !OfficeBuildInfo.ChannelAllowsVersion("stable", "1.2.0-canary.3"),
+            "stable channel accepts stable semver and rejects beta/canary");
+        CommercialGate.Check(OfficeBuildInfo.ChannelAllowsVersion("beta", "1.2.0-beta.1")
+            && !OfficeBuildInfo.ChannelAllowsVersion("beta", "1.2.0-canary.3")
+            && OfficeBuildInfo.ChannelAllowsVersion("canary", "1.2.0-canary.3"),
+            "beta and canary channels filter prerelease tags accurately");
+
+        // 5. Atomic update rollback snapshot & restore
+        string instDir = Path.Combine(root, "upd_target");
+        string bakDir = Path.Combine(root, "upd_backup");
+        Directory.CreateDirectoryRecursive(instDir);
+        string binPath = Path.Combine(instDir, "ZanOffice");
+        string manPath = Path.Combine(instDir, "manifest.json");
+        File.WriteAllText(binPath, "binary-v1.0.0");
+        File.WriteAllText(manPath, "{\"version\":\"1.0.0\"}");
+        UpdateManifest um = new UpdateManifest();
+        um.version = "1.1.0";
+        UpdateFileEntry ufe = new UpdateFileEntry();
+        ufe.path = "ZanOffice";
+        um.files.Add(ufe);
+        string bakErr = "";
+        CommercialGate.Check(OfficeUpdateService.CreateRollbackBackup(instDir, bakDir, um, out bakErr),
+            "OfficeUpdateService.CreateRollbackBackup snapshots existing binary and manifest");
+        File.WriteAllText(binPath, "broken-binary-v1.1.0");
+        File.WriteAllText(manPath, "{\"version\":\"1.1.0\"}");
+        string rbMsg = "";
+        CommercialGate.Check(OfficeUpdateService.RollbackLastUpdate(instDir, bakDir, out rbMsg)
+            && File.ReadAllText(binPath) == "binary-v1.0.0"
+            && File.ReadAllText(manPath) == "{\"version\":\"1.0.0\"}",
+            "OfficeUpdateService.RollbackLastUpdate restores previous binary and manifest atomically");
     }
 }
