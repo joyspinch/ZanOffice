@@ -213,41 +213,53 @@ public class DocInlineWrap {
         return width <= this.area + 0.001;
     }
 
-    static double PairAdjustment(PdfTtfFontData left, PdfTtfFontData right, int first, int second, double pt) {
+    static double PairAdjustment(string family, bool bold, bool italic, PdfTtfFontData left, PdfTtfFontData right,
+        int leftCp, int rightCp, int first, int second, double pt) {
         if (left == null || left != right || left.unitsPerEm <= 0) { return 0.0; }
+        double canonKern = 0.0;
+        if (PdfCanonicalMetrics.TryKernEm(family, left, leftCp, rightCp, bold, italic, out canonKern)) {
+            return canonKern * pt;
+        }
         int kern = DocLineMetrics.Windows(left).Kern(left.filePath, first, second);
         if (kern == 0 || Math.Abs(kern) >= left.unitsPerEm) { return 0.0; }
         return kern * pt / left.unitsPerEm;
     }
 
-    static double MeasureWord(string text, int begin, int end, double pt, PdfFontMetrics fm, PdfTtfRunResolver resolver,
+    static double MeasureWord(string text, int begin, int end, double pt, string family, bool bold, bool italic,
+        PdfFontMetrics fm, PdfTtfRunResolver resolver,
         int[] cp, List<double> xs, List<int> cuts, List<int> cutCp, double limit, out int stop) {
         stop = end;
         xs.Clear(); cuts.Clear(); cutCp.Clear();
         PdfTtfFontData previous = null;
         int last = 0;
+        int lastCp = 0;
         double width = 0.0;
         for (int pos = begin; pos < end;) {
             int used = Encoding.DecodeCodePoint(text, pos, cp);
             if (used <= 0 || cp[0] < 32) { return -1.0; }
+            int curCp = cp[0];
             int gid = 0; int slot = -1; bool synth = false;
-            PdfTtfFontData face = resolver.Resolve(cp[0], out gid, out synth, out slot);
-            double adjust = PairAdjustment(previous, face, last, gid, pt);
-            double advance = face == null ? fm.AdvanceOf(cp[0]) : face.AdvanceEm(gid) * pt;
+            PdfTtfFontData face = resolver.Resolve(curCp, out gid, out synth, out slot);
+            double adjust = PairAdjustment(family, bold, italic, previous, face, lastCp, curCp, last, gid, pt);
+            double canonAdv = 0.0;
+            double advance = PdfCanonicalMetrics.TryAsciiAdvanceEm(family, face, curCp, bold, out canonAdv)
+                ? canonAdv * pt
+                : (face == null ? fm.AdvanceOf(curCp) : face.AdvanceEm(gid) * pt);
             // Word 按整词整形后的下一个字形起点选断点。例如斜体 Te 的 T 可留在行尾。
             // 只在临界处前看一个码点，下一行仍从新原点开始，不重复扣字距。
             bool edge = limit > 0.0 && width + adjust + advance > limit + 0.001;
             if (edge) {
                 if (pos + used >= end || Encoding.DecodeCodePoint(text, pos + used, cp) <= 0) { stop = pos; break; }
+                int nextCp = cp[0];
                 int nextGid = 0;
-                PdfTtfFontData nextFace = resolver.Resolve(cp[0], out nextGid, out synth, out slot);
-                advance += PairAdjustment(face, nextFace, gid, nextGid, pt);
+                PdfTtfFontData nextFace = resolver.Resolve(nextCp, out nextGid, out synth, out slot);
+                advance += PairAdjustment(family, bold, italic, face, nextFace, curCp, nextCp, gid, nextGid, pt);
                 if (advance <= 0.0 || width + adjust + advance > limit + 0.001) { stop = pos; break; }
             }
             if (adjust != 0.0) { width += adjust; cuts.Add(pos); cutCp.Add(xs.Count); }
             xs.Add(width);
             width += advance;
-            previous = face; last = gid; pos += used;
+            previous = face; last = gid; lastCp = curCp; pos += used;
             if (edge) { stop = pos; break; }
         }
         return width;
@@ -276,7 +288,8 @@ public class DocInlineWrap {
             PdfTtfRunResolver resolver = PdfTtfRegistry.CreateResolver(fmt.fontName, fmt.eastAsia,
                 fmt.bold == DocTriState.On, fmt.italic == DocTriState.On);
             int stop = 0;
-            double first = MeasureWord(text, 0, tokens[0].byteEnd, pt, fm, resolver, new int[1],
+            double first = MeasureWord(text, 0, tokens[0].byteEnd, pt, fmt.fontName,
+                fmt.bold == DocTriState.On, fmt.italic == DocTriState.On, fm, resolver, new int[1],
                 new List<double>(), new List<int>(), new List<int>(), 0.0, out stop);
             next = tokens.Count == 1 ? first + next : first;
         }
@@ -340,7 +353,8 @@ public class DocInlineWrap {
             bool word = token.kind == 0 && finish == t;
             bool continuation = word && this.continuesWord;
             double limit = word ? Math.Max(0.0001, this.area - this.row.width) : 0.0;
-            double width = MeasureWord(text, begin, last, pt, fm, resolver, cp, xs, cuts, cutCp, limit, out end);
+            double width = MeasureWord(text, begin, last, pt, fmt.fontName,
+                fmt.bold == DocTriState.On, fmt.italic == DocTriState.On, fm, resolver, cp, xs, cuts, cutCp, limit, out end);
             if (width < 0.0) { return false; }
             bool split = end < last;
             double required = width + (word && end == text.Length ? tail : 0.0);

@@ -1958,7 +1958,93 @@ class DocLayoutGate {
         InputRenderCompat.ClearTestComposing();
     }
 
+    static bool IsPdfBytes(byte[] data) {
+        return data != null && data.Length > 100
+            && data[0] == 37 && data[1] == 80 && data[2] == 68 && data[3] == 70 && data[4] == 45;
+    }
+
+    static void CrossPlatformLayoutAndPrintParity() {
+        // 1. 权威跨平台标准字体度量契约（Calibri / 微软雅黑 / 宋体 / 等线）
+        double asc = 0.0; double desc = 0.0;
+        Check(PdfCanonicalMetrics.TryVerticalMetrics("微软雅黑", null, true, out asc, out desc)
+            && asc + desc > 1.31 && asc + desc < 1.33, "canonical msyh vertical metrics");
+        Check(PdfCanonicalMetrics.TryVerticalMetrics("宋体", null, true, out asc, out desc)
+            && asc + desc > 0.99 && asc + desc < 1.01, "canonical simsun vertical metrics");
+        Check(PdfCanonicalMetrics.TryVerticalMetrics("Calibri", null, false, out asc, out desc)
+            && asc + desc > 1.21 && asc + desc < 1.23, "canonical calibri vertical metrics");
+        double advT = 0.0; double advE = 0.0; double kernTe = 0.0;
+        Check(PdfCanonicalMetrics.TryAsciiAdvanceEm("Calibri", null, 84, false, out advT)
+            && PdfCanonicalMetrics.TryAsciiAdvanceEm("Calibri", null, 101, false, out advE)
+            && advT > 0.48 && advT < 0.49 && advE > 0.49 && advE < 0.50,
+            "canonical calibri ascii advance widths");
+        Check(PdfCanonicalMetrics.TryKernEm("Calibri", null, 84, 101, false, true, out kernTe)
+            && kernTe < -0.08 && kernTe > -0.10,
+            "canonical calibri italic Te kerning");
+
+        // 2. Word 四路排版与矢量打印/PDF 页数一致（编辑器多缩放 == 矢量打印 == DocInlinePdf == DocxPdfExporter）
+        string[] sampleDocs = new string[] {
+            "examples/Office-speaker.docx",
+            "examples/Office-review.docx",
+            "examples/AI-briefing.docx"
+        };
+        int[] expectedPages = new int[] { 2, 1, 1 };
+        for (int i = 0; i < sampleDocs.Length; i++) {
+            DocShell s = new DocShell(sampleDocs[i]);
+            if (!s.state.loadOk) { Check(false, "load sample " + sampleDocs[i]); continue; }
+            s.layoutRenderScale = 1.0;
+            s.RecomputeLayout(16);
+            int editorPages = s.pages.Count;
+            int printCount = s.GetPrintPageCount(24);
+            DocPrintPageSource dps = new DocPrintPageSource(s);
+            int vecPages = 0; string vecErr = "";
+            byte[] vecPdf = dps.BuildVectorPdf(out vecPages, out vecErr);
+            PdfExportResult inlineRes;
+            byte[] inlinePdf = DocInlinePdf.Bytes(s.state.doc, s.state.bands, out inlineRes);
+            PdfExportResult sdkRes;
+            byte[] sdkPdf = DocxPdfExporter.ExportToBytes(s.state.doc, out sdkRes);
+            Check(editorPages == expectedPages[i] && printCount == expectedPages[i]
+                && vecPages == expectedPages[i] && IsPdfBytes(vecPdf)
+                && inlineRes.ok && inlineRes.pageCount == expectedPages[i] && IsPdfBytes(inlinePdf)
+                && sdkRes.ok && sdkRes.pageCount == expectedPages[i] && IsPdfBytes(sdkPdf),
+                "word 4-way layout/print/pdf parity for " + sampleDocs[i]);
+        }
+
+        // 3. Excel 矢量打印与 PDF 导出页数一致
+        Workbook wb = new Workbook();
+        Sheet ws = wb.SheetAt(0);
+        if (ws != null) {
+            for (int r = 0; r < 12; r++) {
+                ws.SetCellText(r, 0, "项目 " + (r + 1).ToString());
+                ws.SetCellValue(r, 1, CellValue.Number((r + 1) * 125.5));
+            }
+            XlsxPrintPageSource xps = new XlsxPrintPageSource(wb, 0);
+            int xVecPages = 0; string xErr = "";
+            byte[] xVecPdf = xps.BuildVectorPdf(out xVecPages, out xErr);
+            PdfExportResult xSdkRes;
+            byte[] xSdkPdf = XlsxPdfExporter.ExportToBytes(wb, out xSdkRes);
+            Check(xVecPages == 1 && IsPdfBytes(xVecPdf) && xSdkRes.ok
+                && xSdkRes.pageCount == xVecPages && IsPdfBytes(xSdkPdf),
+                "excel vector print and pdf export parity");
+        } else {
+            Check(false, "excel parity workbook missing sheet");
+        }
+
+        // 4. PowerPoint 矢量打印与 PDF 导出页数一致
+        PresShell ps = new PresShell("");
+        ps.edit.AddTextBox(120000, 120000, 3600000, 600000, "跨平台所见即所打验收");
+        ps.edit.AddSlide();
+        PresPrintPageSource pps = new PresPrintPageSource(ps);
+        int pVecPages = 0; string pErr = "";
+        byte[] pVecPdf = pps.BuildVectorPdf(out pVecPages, out pErr);
+        PdfExportResult pSdkRes;
+        byte[] pSdkPdf = PptxPdfExporter.ExportToBytes(ps.state.pres, out pSdkRes);
+        Check(pVecPages == 2 && IsPdfBytes(pVecPdf) && pSdkRes.ok
+            && pSdkRes.pageCount == pVecPages && IsPdfBytes(pSdkPdf),
+            "ppt vector print and pdf export parity");
+    }
+
     static int Main() {
+        CrossPlatformLayoutAndPrintParity();
         ImePreeditAndCompositionGuards();
         EditorMixedFormatCellLineEdgeAndSelectionBar();
         TableOuterWidthAutoFitAndRangeDistribute();
