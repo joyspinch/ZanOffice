@@ -40,6 +40,9 @@ public class ShellRibbon : Control {
     int hoverBtn;
     int hoverTab;     // -2=file, -3=collapse, -10..-12=qat, >=0=tab
     int pressedBtn;
+    // 键盘无障碍焦点区：0=无, 1=选项卡栏(-2=文件, 0..n-1=选项卡, -3=收起), 2=功能区按钮, 3=弹层项。
+    public int kbFocusZone;
+    public int kbFocusIdx;
     RibbonScrollLane tabLane = new RibbonScrollLane();
     RibbonScrollLane bodyLane = new RibbonScrollLane();
     bool qatInLane;
@@ -104,9 +107,14 @@ public class ShellRibbon : Control {
         this.hoverBtn = 0 - 1;
         this.hoverTab = 0 - 1;
         this.pressedBtn = 0 - 1;
+        this.kbFocusZone = 0;
+        this.kbFocusIdx = 0 - 1;
         this.popupRows.first = 0;
         this.openPopupBtn = 0 - 1;
         this.popupHover = 0 - 1;
+        this.a11yRole = "toolbar";
+        this.a11yLabel = UiI18n.L("功能区");
+        this.SyncA11y();
     }
 
     public override string Kind() { return "ShellRibbon"; }
@@ -832,6 +840,351 @@ public class ShellRibbon : Control {
         }
     }
 
+    // ---- 键盘无障碍导航（F6/Tab/方向键/Home/End/Enter/Space/Esc）----
+
+    public void SyncA11y() {
+        this.a11yRole = "toolbar";
+        this.a11yLabel = UiI18n.L("功能区");
+        string tabTitle = (this.activeTab >= 0 && this.activeTab < this.tabs.Count)
+            ? UiI18n.L(this.tabs[this.activeTab].title) : "";
+        if (this.kbFocusZone == 1) {
+            if (this.kbFocusIdx == 0 - 2) { this.a11yValue = UiI18n.L("文件"); return; }
+            if (this.kbFocusIdx == 0 - 3) { this.a11yValue = UiI18n.L(this.collapsed ? "展开功能区" : "收起功能区"); return; }
+            if (this.kbFocusIdx >= 0 && this.kbFocusIdx < this.tabs.Count) {
+                this.a11yValue = UiI18n.L(this.tabs[this.kbFocusIdx].title);
+                return;
+            }
+        } else if (this.kbFocusZone == 2 && this.kbFocusIdx >= 0 && this.kbFocusIdx < this.btnBoxes.Count) {
+            RibbonBtnSpec sp = this.btnBoxes[this.kbFocusIdx].spec;
+            string lbl = sp != null ? UiI18n.L(sp.label) : "";
+            this.a11yValue = tabTitle != "" && lbl != "" ? (tabTitle + " · " + lbl) : lbl;
+            return;
+        } else if (this.kbFocusZone == 3 && this.HasOpenPopup()) {
+            RibbonBtnSpec sp = this.btnBoxes[this.openPopupBtn].spec;
+            if (sp != null && sp.popupKind == 1 && sp.options != null
+                && this.kbFocusIdx >= 0 && this.kbFocusIdx < sp.options.Count) {
+                this.a11yValue = UiI18n.L(sp.label) + " · " + UiI18n.L(sp.options[this.kbFocusIdx].label);
+                return;
+            }
+            if (sp != null && sp.popupKind == 2) {
+                string pickLbl = this.kbFocusIdx == 0 - 2 ? UiI18n.L("自动颜色") : ("#" + (this.kbFocusIdx + 1).ToString());
+                this.a11yValue = UiI18n.L(sp.label) + " · " + pickLbl;
+                return;
+            }
+        }
+        this.a11yValue = tabTitle;
+    }
+
+    public void EnterKeyboardFocus(App app) {
+        this.kbFocusZone = 1;
+        this.kbFocusIdx = (this.activeTab >= 0 && this.activeTab < this.tabs.Count) ? this.activeTab : (0 - 2);
+        if (app != null) { this.Focus(app); app.RequestRedraw(); }
+        this.SyncA11y();
+    }
+
+    public void ExitKeyboardFocus(App app) {
+        this.ClosePopup();
+        this.kbFocusZone = 0;
+        this.kbFocusIdx = 0 - 1;
+        Control editor = this.editorFocus;
+        if (editor != null && app != null) { editor.Focus(app); }
+        this.SyncA11y();
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+    int FirstEnabledBtn() {
+        for (int i = 0; i < this.btnBoxes.Count; i = i + 1) {
+            if (this.btnBoxes[i].spec != null && this.btnBoxes[i].spec.enabled) { return i; }
+        }
+        return 0 - 1;
+    }
+
+    int LastEnabledBtn() {
+        for (int i = this.btnBoxes.Count - 1; i >= 0; i = i - 1) {
+            if (this.btnBoxes[i].spec != null && this.btnBoxes[i].spec.enabled) { return i; }
+        }
+        return 0 - 1;
+    }
+
+    int StepEnabledBtn(int from, int delta) {
+        int n = this.btnBoxes.Count;
+        if (n <= 0) { return 0 - 1; }
+        int cur = from;
+        for (int tries = 0; tries < n; tries = tries + 1) {
+            cur = (cur + delta + n) % n;
+            if (this.btnBoxes[cur].spec != null && this.btnBoxes[cur].spec.enabled) { return cur; }
+        }
+        return from;
+    }
+
+    void EnsureBtnVisible(int idx) {
+        if (idx < 0 || idx >= this.btnBoxes.Count || this.bodyLane.limit <= 0) { return; }
+        RibbonHitBox box = this.btnBoxes[idx];
+        int start = box.x - this.bx;
+        int finish = start + box.w;
+        int visW = this.bodyLane.right - this.bodyLane.left;
+        if (start < this.bodyLane.offset) { this.bodyLane.ScrollTo(start); }
+        else if (finish > this.bodyLane.offset + visW) { this.bodyLane.ScrollTo(Math.Min(start, finish - visW)); }
+    }
+
+    public override void OnKeyDown(RoutedEventArgs e) {
+        App app = this.App;
+        if (app == null || e == null || e.handled) { return; }
+        if (this.HandleRibbonKey(app, e.keyCode, Modifiers.HasShift(e.modifiers))) {
+            e.Handle();
+        }
+    }
+
+    public bool HandleRibbonKey(App app, int kc, bool shift) {
+        if (app != null) { this.ComputeLayout(app); }
+        if (this.kbFocusZone == 0) {
+            if (kc == 117) { this.EnterKeyboardFocus(app); return true; }
+            return false;
+        }
+        if (kc == 27) {
+            if (this.kbFocusZone == 3 && this.HasOpenPopup()) {
+                int retBtn = this.openPopupBtn;
+                this.ClosePopup();
+                this.kbFocusZone = 2;
+                this.kbFocusIdx = retBtn;
+                this.SyncA11y();
+                if (app != null) { app.RequestRedraw(); }
+                return true;
+            }
+            this.ExitKeyboardFocus(app);
+            return true;
+        }
+        if (this.kbFocusZone == 3 && this.HasOpenPopup()) {
+            RibbonBtnSpec sp = this.btnBoxes[this.openPopupBtn].spec;
+            if (sp != null && sp.popupKind == 1 && sp.options != null && sp.options.Count > 0) {
+                int cnt = sp.options.Count;
+                if (kc == 40 || (kc == 9 && !shift)) {
+                    this.kbFocusIdx = (this.kbFocusIdx + 1) % cnt;
+                } else if (kc == 38 || (kc == 9 && shift)) {
+                    this.kbFocusIdx = (this.kbFocusIdx - 1 + cnt) % cnt;
+                } else if (kc == 36) {
+                    this.kbFocusIdx = 0;
+                } else if (kc == 35) {
+                    this.kbFocusIdx = cnt - 1;
+                } else if (kc == 13 || kc == 32) {
+                    int pick = (this.kbFocusIdx >= 0 && this.kbFocusIdx < cnt) ? this.kbFocusIdx : 0;
+                    string cmd = sp.id + ":" + sp.options[pick].arg;
+                    int retBtn = this.openPopupBtn;
+                    this.ClosePopup();
+                    this.kbFocusZone = 2;
+                    this.kbFocusIdx = retBtn;
+                    if (this.sink != null) { this.sink.Run(cmd); }
+                    this.SyncA11y();
+                    if (app != null) { app.RequestRedraw(); }
+                    return true;
+                } else {
+                    return false;
+                }
+                this.popupHover = this.kbFocusIdx;
+                if (this.kbFocusIdx < this.popupRows.first) { this.popupRows.first = this.kbFocusIdx; }
+                else if (this.popupRows.visible > 0 && this.kbFocusIdx >= this.popupRows.first + this.popupRows.visible) {
+                    this.popupRows.first = this.kbFocusIdx - this.popupRows.visible + 1;
+                }
+                this.SyncA11y();
+                if (app != null) { app.RequestRedraw(); }
+                return true;
+            }
+            if (sp != null && sp.popupKind == 2) {
+                if (kc == 39) {
+                    this.kbFocusIdx = this.kbFocusIdx == (0 - 2) ? 0 : ((this.kbFocusIdx + 1) % 40);
+                } else if (kc == 37) {
+                    this.kbFocusIdx = this.kbFocusIdx == (0 - 2) ? 39 : ((this.kbFocusIdx - 1 + 40) % 40);
+                } else if (kc == 40) {
+                    this.kbFocusIdx = this.kbFocusIdx == (0 - 2) ? 0 : ((this.kbFocusIdx + 8 < 40) ? (this.kbFocusIdx + 8) : (0 - 2));
+                } else if (kc == 38) {
+                    this.kbFocusIdx = this.kbFocusIdx == (0 - 2) ? 32 : ((this.kbFocusIdx - 8 >= 0) ? (this.kbFocusIdx - 8) : (0 - 2));
+                } else if (kc == 36) {
+                    this.kbFocusIdx = 0 - 2;
+                } else if (kc == 35) {
+                    this.kbFocusIdx = 39;
+                } else if (kc == 13 || kc == 32) {
+                    int retBtn = this.openPopupBtn;
+                    if (this.kbFocusIdx == 0 - 2) {
+                        sp.indicatorHasColor = false;
+                        this.ClosePopup();
+                        if (this.sink != null) { this.sink.Run(sp.id + ":none"); }
+                    } else {
+                        int idx = (this.kbFocusIdx >= 0 && this.kbFocusIdx < 40) ? this.kbFocusIdx : 0;
+                        int[] cols = ShellRibbon.PaletteColors();
+                        int col = cols[idx];
+                        sp.indicatorColor = col;
+                        sp.indicatorHasColor = true;
+                        this.ClosePopup();
+                        if (this.sink != null) { this.sink.Run(sp.id + ":" + new Argb(col).ToString()); }
+                    }
+                    this.kbFocusZone = 2;
+                    this.kbFocusIdx = retBtn;
+                    this.SyncA11y();
+                    if (app != null) { app.RequestRedraw(); }
+                    return true;
+                } else {
+                    return false;
+                }
+                this.popupHover = this.kbFocusIdx;
+                this.SyncA11y();
+                if (app != null) { app.RequestRedraw(); }
+                return true;
+            }
+        }
+        if (this.kbFocusZone == 1) {
+            int n = this.tabs.Count;
+            if (kc == 39) {
+                if (this.kbFocusIdx == 0 - 2) { this.kbFocusIdx = n > 0 ? 0 : (0 - 3); }
+                else if (this.kbFocusIdx == 0 - 3) { this.kbFocusIdx = 0 - 2; }
+                else if (this.kbFocusIdx + 1 < n) { this.kbFocusIdx = this.kbFocusIdx + 1; }
+                else { this.kbFocusIdx = 0 - 3; }
+                if (this.kbFocusIdx >= 0 && this.kbFocusIdx < n) {
+                    this.activeTab = this.kbFocusIdx;
+                    this.layoutValid = false;
+                    if (app != null) { this.ComputeLayout(app); }
+                }
+                this.SyncA11y();
+                if (app != null) { app.RequestRedraw(); }
+                return true;
+            }
+            if (kc == 37) {
+                if (this.kbFocusIdx == 0 - 2) { this.kbFocusIdx = 0 - 3; }
+                else if (this.kbFocusIdx == 0 - 3) { this.kbFocusIdx = n > 0 ? (n - 1) : (0 - 2); }
+                else if (this.kbFocusIdx > 0) { this.kbFocusIdx = this.kbFocusIdx - 1; }
+                else { this.kbFocusIdx = 0 - 2; }
+                if (this.kbFocusIdx >= 0 && this.kbFocusIdx < n) {
+                    this.activeTab = this.kbFocusIdx;
+                    this.layoutValid = false;
+                    if (app != null) { this.ComputeLayout(app); }
+                }
+                this.SyncA11y();
+                if (app != null) { app.RequestRedraw(); }
+                return true;
+            }
+            if (kc == 36 && n > 0) {
+                this.kbFocusIdx = 0;
+                this.activeTab = 0;
+                this.layoutValid = false;
+                if (app != null) { this.ComputeLayout(app); }
+                this.SyncA11y();
+                if (app != null) { app.RequestRedraw(); }
+                return true;
+            }
+            if (kc == 35 && n > 0) {
+                this.kbFocusIdx = n - 1;
+                this.activeTab = n - 1;
+                this.layoutValid = false;
+                if (app != null) { this.ComputeLayout(app); }
+                this.SyncA11y();
+                if (app != null) { app.RequestRedraw(); }
+                return true;
+            }
+            if (kc == 40 || (kc == 9 && !shift) || kc == 117) {
+                if (this.collapsed) {
+                    this.collapsed = false;
+                    this.layoutValid = false;
+                    if (app != null) { this.ComputeLayout(app); }
+                }
+                int first = this.FirstEnabledBtn();
+                if (first >= 0) {
+                    this.kbFocusZone = 2;
+                    this.kbFocusIdx = first;
+                    this.EnsureBtnVisible(first);
+                    this.SyncA11y();
+                    if (app != null) { app.RequestRedraw(); }
+                    return true;
+                }
+                return false;
+            }
+            if (kc == 9 && shift) {
+                this.ExitKeyboardFocus(app);
+                return true;
+            }
+            if (kc == 13 || kc == 32) {
+                if (this.kbFocusIdx == 0 - 2) {
+                    ShellMenuBar mb = this.menuBar;
+                    if (mb != null) {
+                        if (mb.model.openIndex == 0) { mb.model.CloseAll(); }
+                        else { mb.model.OpenMenu(0); }
+                    }
+                } else if (this.kbFocusIdx == 0 - 3) {
+                    this.collapsed = !this.collapsed;
+                    this.layoutValid = false;
+                } else if (this.kbFocusIdx >= 0 && this.kbFocusIdx < n) {
+                    this.activeTab = this.kbFocusIdx;
+                    this.collapsed = false;
+                    this.layoutValid = false;
+                    if (app != null) { this.ComputeLayout(app); }
+                    int first = this.FirstEnabledBtn();
+                    if (first >= 0) { this.kbFocusZone = 2; this.kbFocusIdx = first; }
+                }
+                this.SyncA11y();
+                if (app != null) { app.RequestRedraw(); }
+                return true;
+            }
+            return false;
+        }
+        if (this.kbFocusZone == 2) {
+            if (kc == 39 || (kc == 9 && !shift)) {
+                this.kbFocusIdx = this.StepEnabledBtn(this.kbFocusIdx, 1);
+                this.EnsureBtnVisible(this.kbFocusIdx);
+                this.SyncA11y();
+                if (app != null) { app.RequestRedraw(); }
+                return true;
+            }
+            if (kc == 37 || (kc == 9 && shift)) {
+                this.kbFocusIdx = this.StepEnabledBtn(this.kbFocusIdx, 0 - 1);
+                this.EnsureBtnVisible(this.kbFocusIdx);
+                this.SyncA11y();
+                if (app != null) { app.RequestRedraw(); }
+                return true;
+            }
+            if (kc == 36) {
+                int first = this.FirstEnabledBtn();
+                if (first >= 0) { this.kbFocusIdx = first; this.EnsureBtnVisible(first); }
+                this.SyncA11y();
+                if (app != null) { app.RequestRedraw(); }
+                return true;
+            }
+            if (kc == 35) {
+                int last = this.LastEnabledBtn();
+                if (last >= 0) { this.kbFocusIdx = last; this.EnsureBtnVisible(last); }
+                this.SyncA11y();
+                if (app != null) { app.RequestRedraw(); }
+                return true;
+            }
+            if (kc == 38 || kc == 117) {
+                this.kbFocusZone = 1;
+                this.kbFocusIdx = (this.activeTab >= 0 && this.activeTab < this.tabs.Count) ? this.activeTab : (0 - 2);
+                this.SyncA11y();
+                if (app != null) { app.RequestRedraw(); }
+                return true;
+            }
+            if ((kc == 13 || kc == 32 || kc == 40) && this.kbFocusIdx >= 0 && this.kbFocusIdx < this.btnBoxes.Count) {
+                RibbonHitBox box = this.btnBoxes[this.kbFocusIdx];
+                RibbonBtnSpec sp = box.spec;
+                if (sp == null || !sp.enabled) { return true; }
+                if (sp.popupKind != 0) {
+                    this.openPopupBtn = this.kbFocusIdx;
+                    this.kbFocusZone = 3;
+                    this.kbFocusIdx = sp.popupKind == 2 ? (0 - 2) : 0;
+                    this.popupHover = this.kbFocusIdx;
+                    if (app != null) { this.ComputePopupGeom(app); }
+                    this.SyncA11y();
+                    if (app != null) { app.RequestRedraw(); }
+                    return true;
+                }
+                if (kc != 40 && this.sink != null) {
+                    this.sink.Run(box.id);
+                    this.SyncA11y();
+                    if (app != null) { app.RequestRedraw(); }
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
     public override void OnPaint(App app) {
         Canvas c = app.canvas;
         Theme t = app.theme;
@@ -843,8 +1196,10 @@ public class ShellRibbon : Control {
         int lblFont = app.Scale(12);
         if (lblFont < 9) { lblFont = 9; }
 
+        this.SyncA11y();
         int stripBg = UiTheme.SurfaceBg(t.bgSecondary, t.glass, 210);
         int ribbonBg = UiTheme.SurfaceBg(t.bgPrimary, t.glass, 232);
+        int focusRing = UiTheme.FocusRingColor(accentTab, ribbonBg, false);
 
         // 1. 选项卡栏底。
         c.FillRect(this.bx, this.by, this.bw, this.tabStripH, stripBg);
@@ -858,6 +1213,9 @@ public class ShellRibbon : Control {
             : accent;
         int fileFg = UiTheme.ContrastOn(fileBg, t.textInverse);
         c.FillRoundRect(this.fileX, fy, this.fileW, fh, app.Scale(5), fileBg);
+        if (this.kbFocusZone == 1 && this.kbFocusIdx == 0 - 2) {
+            c.DrawRoundRect(this.fileX - 1, fy - 1, this.fileW + 2, fh + 2, app.Scale(6), focusRing, 2);
+        }
         c.DrawTextCentered(this.fileX, fy, this.fileW, fh, UiI18n.L("文件"), fileFg, tabFont);
 
         // 各选项卡标签。
@@ -878,6 +1236,9 @@ public class ShellRibbon : Control {
                     tw - app.Scale(20), app.Scale(3), app.Scale(1), accentTab);
             } else if (isHov) {
                 c.FillRoundRect(tx, tabTop + 1, tw, tabH - app.Scale(3), app.Scale(5), t.bgHover);
+            }
+            if (this.kbFocusZone == 1 && this.kbFocusIdx == i) {
+                c.DrawRoundRect(tx + 1, tabTop + 1, tw - 2, tabH - app.Scale(3), app.Scale(5), focusRing, 2);
             }
             c.DrawTextCentered(tx, tabTop, tw, tabH, UiI18n.L(this.tabs[i].title),
                 isAct || (this.contextStart >= 0 && i >= this.contextStart) ? accentTab : t.textPrimary, tabFont);
@@ -907,6 +1268,9 @@ public class ShellRibbon : Control {
             c.FillRoundRect(this.collapseX, qy, this.collapseW, qh, app.Scale(4), t.bgHover);
             Tooltip.Request(app, this.collapseX + this.collapseW / 2, qy + qh + app.Scale(4),
                 UiI18n.L(this.collapsed ? "展开功能区" : "收起功能区"), Tooltip.Bottom(), app.Scale(160));
+        }
+        if (this.kbFocusZone == 1 && this.kbFocusIdx == 0 - 3) {
+            c.DrawRoundRect(this.collapseX, qy, this.collapseW, qh, app.Scale(4), focusRing, 2);
         }
         c.DrawGlyphIn(this.collapsed ? "chevron-down" : "chevron-up",
             this.collapseX, qy, this.collapseW, qh, app.Scale(13), t.textSecondary);
@@ -943,6 +1307,9 @@ public class ShellRibbon : Control {
                 c.SurfaceRoundRect(x, box.y, box.w, box.h, app.Scale(4), actFill, accentTab, 1);
             } else if (isHov) {
                 c.SurfaceRoundRect(x, box.y, box.w, box.h, app.Scale(4), t.bgHover, t.borderSecondary, 1);
+            }
+            if (sp.enabled && this.kbFocusZone == 2 && this.kbFocusIdx == i) {
+                c.DrawRoundRect(x, box.y, box.w, box.h, app.Scale(4), focusRing, 2);
             }
             string spLabel = UiI18n.L(sp.label);
             if (isHov && !this.HasOpenPopup() && spLabel != null && spLabel != "") {
