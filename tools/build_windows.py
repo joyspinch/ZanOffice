@@ -8,6 +8,7 @@ import re
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 import time
 import zipfile
@@ -22,6 +23,32 @@ SDK_PACKAGES = (
     "Office.Collab Office.Collab.Net Office.Core Office.Format Office.Pdf Office.Workflow "
     "Pdf Pptx Security Text TextLayout Workflow Xml Xlsx"
 ).split()
+
+
+def resolve_sdk_package(sdk: Path, pkg_name: str) -> Path:
+    """Resolve Zan.<Name> from sdk/packages first, then sibling zan-packages-split/<kebab>."""
+    full_name = pkg_name if pkg_name.startswith("Zan.") else f"Zan.{pkg_name}"
+    direct = sdk / "packages" / full_name
+    if direct.is_dir():
+        return direct
+    kebab = full_name.lower().replace(".", "-")
+    split = sdk.parent / "zan-packages-split" / kebab
+    if split.is_dir():
+        return split
+    return direct
+
+
+def sdk_package_src(sdk: Path, pkg_name: str) -> Path:
+    return resolve_sdk_package(sdk, pkg_name) / "src"
+
+
+def sdk_search_roots(sdk: Path) -> list[Path]:
+    roots = []
+    for name in SDK_PACKAGES:
+        src = sdk_package_src(sdk, name)
+        if src.is_dir():
+            roots.append(src)
+    return roots
 
 
 def sources(root):
@@ -54,6 +81,35 @@ def compiler_environment(sdk, strict=True):
             raise SystemExit(f"Missing SDK runtime input: {required}")
     env = dict(os.environ, ZAN_STDLIB_DIR=str(sdk / "stdlib"), ZAN_RUNTIME_SRC=str(runtime),
                ZAN_ACCEL_SRC=str(accel))
+    if sys.platform == "darwin":
+        llvm_candidates = [
+            Path.home() / ".homebrew/opt/llvm/lib",
+            Path("/opt/homebrew/opt/llvm/lib"),
+            Path("/usr/local/opt/llvm/lib"),
+        ]
+        cache = sdk / "build/CMakeCache.txt"
+        if cache.is_file():
+            for line in cache.read_text(encoding="utf-8", errors="ignore").splitlines():
+                if line.startswith("LLVM_DIR:") and "=" in line:
+                    llvm_dir = Path(line.split("=", 1)[1].strip())
+                    # .../opt/llvm/lib/cmake/llvm -> .../opt/llvm/lib
+                    if len(llvm_dir.parents) >= 2:
+                        llvm_candidates.insert(0, llvm_dir.parents[1])
+                    break
+        existing = [p for p in env.get("DYLD_LIBRARY_PATH", "").split(":") if p]
+        path_parts = [p for p in env.get("PATH", "").split(":") if p]
+        for cand in llvm_candidates:
+            if (cand / "libLLVM.dylib").is_file():
+                if str(cand) not in existing:
+                    existing.insert(0, str(cand))
+                bin_dir = cand.parent / "bin"
+                if bin_dir.is_dir() and str(bin_dir) not in path_parts:
+                    path_parts.insert(0, str(bin_dir))
+                break
+        if existing:
+            env["DYLD_LIBRARY_PATH"] = ":".join(existing)
+        if path_parts:
+            env["PATH"] = ":".join(path_parts)
     if strict:
         # These linker overrides can replace or extend the runtime outside the verified SDK.
         env.pop("ZAN_RUNTIME_OBJ", None)

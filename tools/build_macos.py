@@ -1,20 +1,47 @@
-"""Cross-compile and package Zan Office for macOS (.app bundle + .tar.gz)."""
+"""Build or cross-compile and package Zan Office for macOS (.app bundle + .tar.gz)."""
 
 import argparse
 import io
+import platform
+import runpy
 import shutil
 import struct
 import subprocess
+import sys
 import tarfile
 import tempfile
 from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1]
+_bw = runpy.run_path(str(ROOT / "tools/build_windows.py"))
+compiler_environment = _bw["compiler_environment"]
+resolve_sdk_package = _bw["resolve_sdk_package"]
+sdk_search_roots = _bw["sdk_search_roots"]
 APP_NAME = "Zan Office"
 EXEC_NAME = "ZanOffice"
 BUNDLE_ID = "com.zan.office"
 APP_VERSION = "1.0.0"
+
+
+def default_arch():
+    if sys.platform == "darwin" and platform.machine().lower() in ("arm64", "aarch64"):
+        return "arm64"
+    return "x64"
+
+
+def resolve_compiler(sdk: Path, explicit: Path | None) -> Path:
+    if explicit is not None:
+        compiler = explicit.resolve()
+        if not compiler.is_file():
+            raise SystemExit(f"Missing SDK compiler: {compiler}")
+        return compiler
+    candidates = ["zanc.exe", "zanc2.exe"] if sys.platform == "win32" else ["zanc", "zanc2", "zanc.exe", "zanc2.exe"]
+    for name in candidates:
+        candidate = sdk / "build" / name
+        if candidate.is_file():
+            return candidate
+    raise SystemExit(f"Missing SDK compiler under: {sdk / 'build'}")
 
 
 def sources(root):
@@ -117,6 +144,7 @@ def package_app(binary: Path, app_dir: Path, icon_png: Path, tar_out: Path):
 
     dst_bin = macos_dir / EXEC_NAME
     shutil.copyfile(binary, dst_bin)
+    dst_bin.chmod(0o755)
     write_info_plist(app_dir / "Contents/Info.plist")
     if icon_png.is_file():
         build_icns(icon_png, res_dir / f"{EXEC_NAME}.icns")
@@ -142,26 +170,30 @@ def package_app(binary: Path, app_dir: Path, icon_png: Path, tar_out: Path):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--arch", choices=["x64", "arm64"], default="x64")
+    parser.add_argument("--arch", choices=["x64", "arm64"], default=default_arch())
     parser.add_argument("--sdk", type=Path, default=ROOT.parent / "zan-lang")
+    parser.add_argument("--compiler", type=Path, help="explicit path to zanc / zanc2")
     parser.add_argument("--output-dir", type=Path, default=ROOT / "build")
+    parser.add_argument("--dev", action="store_true", help="fast unoptimized -O0 build for local iteration")
     parser.add_argument("--oz", action="store_true", help="use -Oz aggressive size optimization")
+    parser.add_argument("--check-only", action="store_true", help="type-check all sources without codegen/link")
     parser.add_argument("--skip-compile", action="store_true", help="only repackage an existing Mach-O binary")
     parser.add_argument("--timings", action="store_true")
     args = parser.parse_args()
 
     sdk = args.sdk.resolve()
-    compiler = sdk / "build/zanc.exe"
-    if not compiler.is_file():
-        fallback = sdk / "build/zanc2.exe"
-        if fallback.is_file():
-            compiler = fallback
-        else:
-            raise SystemExit(f"Missing SDK compiler: {compiler}")
+    compiler = resolve_compiler(sdk, args.compiler)
 
-    packages = sdk / "packages"
-    skins = packages / "Zan.Gui/skins"
-    icons = packages / "Zan.Gui/src/Zan/Gui/icons"
+    gui_pkg = resolve_sdk_package(sdk, "Zan.Gui")
+    charts_pkg = resolve_sdk_package(sdk, "Zan.Gui.Charts")
+    skins = gui_pkg / "skins"
+    icons = gui_pkg / "src/Zan/Gui/icons"
+    chart_themes = charts_pkg / "src/Zan/Gui/Charts/themes"
+    earthrise = ROOT / "app/ZanOffice/earthrise"
+    for required in (skins / "base.css", icons / "tabler.json", earthrise / "cover.jpg"):
+        if not required.is_file():
+            raise SystemExit(f"Missing required embed resource: {required}")
+
     out_dir = args.output_dir.resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
     raw_bin = out_dir / f"{EXEC_NAME}-macos-{args.arch}"
@@ -173,23 +205,42 @@ def main():
             files = sources(ROOT / "packages") + sources(ROOT / "app/ZanOffice")
             rsp = Path(td) / "office.rsp"
             rsp.write_text("\n".join(f'"{p.as_posix()}"' for p in sorted(files)), encoding="utf-8")
-            build_flags = ["--publish", "-Oz"] if args.oz else ["--publish"]
+            if args.dev and not args.oz:
+                build_flags = ["-O0"]
+            elif args.oz:
+                build_flags = ["--publish", "-Oz"]
+            else:
+                build_flags = ["--publish"]
+            native_host = sys.platform == "darwin" and args.arch == default_arch()
             cmd = [
                 str(compiler),
                 "@" + str(rsp),
-                "--target", f"macos-{args.arch}",
                 "--auto-stdlib",
-                "--pkg-dir", str(packages),
-                "--embed", str(skins) + "=skins",
-                "--embed", str(icons) + "=icons",
-                *build_flags,
+                "--no-packages",
             ]
-            if args.timings:
-                cmd.append("--timings")
-            cmd.extend(["-o", str(raw_bin)])
-            res = subprocess.run(cmd, cwd=ROOT)
+            for root in sdk_search_roots(sdk):
+                cmd.extend(["--search-root", str(root)])
+            if not native_host:
+                cmd.extend(["--target", f"macos-{args.arch}"])
+            if args.check_only:
+                cmd.append("--check-only")
+            else:
+                cmd.extend([
+                    "--embed", str(skins) + "=skins",
+                    "--embed", str(icons) + "=icons",
+                    "--embed", str(chart_themes) + "=chartthemes",
+                    "--embed", str(earthrise) + "=earthrise",
+                    *build_flags,
+                ])
+                if args.timings:
+                    cmd.append("--timings")
+                cmd.extend(["-o", str(raw_bin)])
+            env = compiler_environment(sdk, strict=False)
+            res = subprocess.run(cmd, cwd=ROOT, env=env)
             if res.returncode != 0:
                 return res.returncode
+            if args.check_only:
+                return 0
 
     if not raw_bin.is_file():
         raise SystemExit(f"Missing Mach-O binary: {raw_bin}")
