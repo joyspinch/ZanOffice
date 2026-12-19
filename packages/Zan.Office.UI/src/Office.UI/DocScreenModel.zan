@@ -1,0 +1,366 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Text;
+using Zan.Xml;
+using Zan.Office.Core;
+using Zan.Office.Core.Commands;
+using Zan.Docx;
+using Zan.Office.Format;
+using Zan.Office.Pdf;
+using Zan.TextLayout;
+using Zan.Xlsx;
+using Zan.Gui;
+using Zan.Gui.Widget;
+using Zan.Gui.Backend;
+
+namespace Office.UI;
+
+// ---- P1：屏幕富文本 run 与表格渲染模型 ----
+
+public class DocScreenSpan {
+    public int byteStart;
+    public int byteEnd;
+    public DocRunFormat fmt;
+    public bool isHyperlink;
+    public string hyperlinkUrl;
+    public string hyperlinkAnchor;
+    public bool isMath;
+
+    public DocScreenSpan(int s, int e, DocRunFormat f) {
+        this.byteStart = s;
+        this.byteEnd = e;
+        this.fmt = f;
+        this.isHyperlink = false;
+        this.hyperlinkUrl = "";
+        this.hyperlinkAnchor = "";
+        this.isMath = false;
+    }
+}
+
+public class DocScreenImage {
+    public int pageIndex;
+    public int x;
+    public int y;
+    public int w;
+    public int h;
+    public string memKey;
+    public bool behindText;
+
+    public int cropTop;
+
+    public void Draw(Canvas c, int left, int top) {
+        int x = left + this.x;
+        int y = top + this.y;
+        if (this.cropTop >= this.h) { return; }
+        if (this.cropTop > 0) { c.PushClip(x, y + this.cropTop, this.w, this.h - this.cropTop); }
+        if (Canvas.ImageWidth(this.memKey) > 0) {
+            c.BlitImage(this.memKey, x, y, this.w, this.h, 0, 0, 0, 0);
+        } else {
+            c.FillRect(x, y, this.w, this.h, 0xFFE5E7EB);
+            c.DrawRect(x, y, this.w, this.h, 0xFF9CA3AF, 1);
+        }
+        if (this.cropTop > 0) { c.PopClip(); }
+    }
+
+    public DocScreenImage(int pageIdx, int x, int y, int w, int h, string key) {
+        this.pageIndex = pageIdx;
+        this.x = x;
+        this.y = y;
+        this.w = w;
+        this.h = h;
+        this.memKey = key;
+        this.behindText = false;
+    }
+}
+
+public class DocScreenParaBox {
+    public int pageIndex;
+    public int x;
+    public int y;
+    public int w;
+    public int h;
+    public Argb shading;
+    public DocBorderSet borders;
+
+    public DocScreenParaBox(int pageIdx, int x, int y, int w, int h, Argb shading, DocBorderSet borders) {
+        this.pageIndex = pageIdx;
+        this.x = x;
+        this.y = y;
+        this.w = w;
+        this.h = h;
+        this.shading = shading;
+        this.borders = borders;
+    }
+}
+
+public class DocScreenShape {
+    public int pageIndex;
+    public int x;
+    public int y;
+    public int w;
+    public int h;
+    public string kind;
+    public string text;
+    public Argb fill;
+    public Argb stroke;
+
+    public DocScreenShape(int pageIdx, int x, int y, int w, int h,
+                          string kind, string text, Argb fill, Argb stroke) {
+        this.pageIndex = pageIdx;
+        this.x = x;
+        this.y = y;
+        this.w = w;
+        this.h = h;
+        this.kind = kind;
+        this.text = text;
+        this.fill = fill;
+        this.stroke = stroke;
+    }
+}
+
+public class DocScreenParaInfo {
+    public int paraIdx;
+    public string layoutText;
+    public int fontPx;
+    public string latinFamily;
+    public string eastAsiaFamily;
+    public bool domBold;
+    public bool domItalic;
+    public ParagraphStyle style;
+    public DocParaFormat pf;
+    public List<DocScreenSpan> spans;
+    public List<int> pageBreakBytes;
+    public bool pageBreakBefore;
+    public List<int> colBreakBytes;
+    public bool colBreakBefore;
+    public string listMarker;
+    public double listExtraLeft;
+    public double lineAdvOverride;
+    public double naturalLinePx;
+    public double baselinePx;
+    public double lineBoxPx;
+    public DocInlineWrap mixed;
+
+    public DocInlineLine MixedLine(LayoutLine line) {
+        return this.mixed == null ? null : this.mixed.rows[line.lineIndex];
+    }
+    public int cellAscent;
+
+    public double LineAdvance(DocCanvasMetrics fm) {
+        if (this.pf.lineRule == "exact" && this.lineAdvOverride > 0.0) { return this.lineAdvOverride; }
+        double adv = this.naturalLinePx > 0.0 ? this.naturalLinePx * this.style.lineSpacing
+            : TextLayoutEngine.LineAdvance(fm, this.style);
+        return this.lineAdvOverride > adv ? this.lineAdvOverride : adv;
+    }
+
+    public int tocRole;
+    public bool hasRevIns;
+    public bool hasRevDel;
+    public List<string> revDelTexts;
+    public bool hasComment;
+    public int firstFootnoteId;
+    public int firstEndnoteId;
+
+    public DocScreenParaInfo(int idx, string txt, int fp) {
+        this.paraIdx = idx;
+        this.layoutText = txt;
+        this.fontPx = fp;
+        this.latinFamily = "";
+        this.eastAsiaFamily = "";
+        this.domBold = false;
+        this.domItalic = false;
+        this.style = new ParagraphStyle();
+        this.pf = new DocParaFormat();
+        this.spans = new List<DocScreenSpan>();
+        this.pageBreakBytes = new List<int>();
+        this.pageBreakBefore = false;
+        this.colBreakBytes = new List<int>();
+        this.colBreakBefore = false;
+        this.listMarker = "";
+        this.listExtraLeft = 0.0;
+        this.lineAdvOverride = 0.0;
+        this.tocRole = 0;
+        this.hasRevIns = false;
+        this.hasRevDel = false;
+        this.revDelTexts = null;
+        this.hasComment = false;
+        this.firstFootnoteId = 0;
+        this.firstEndnoteId = 0;
+    }
+}
+
+// 每个断点结束一个段落、可拆段落中的一行或一组不能拆开的子表行。坐标相对父格内容区，
+// rowEnd 为子表行的开区间终点，0 表示普通块。子表后的空白由实际段落决定。
+public class DocCellBreak {
+    public int blockIdx;
+    public int rowEnd;
+    public int nestedId;
+    public int paragraph = -1;
+    public int lineEnd;
+    public double bottom;
+    public DocCellBreak(int index, int end, double y) {
+        this.blockIdx = index; this.rowEnd = end; this.bottom = y;
+    }
+}
+
+public class DocScreenTableCell {
+    public int colIdx;
+    public double x;
+    public double w;
+    public string text;
+    public List<List<LayoutLine>> paraLines;
+    public List<DocScreenParaInfo> paraInfos;
+    public List<double> paraLineAdvs;
+    public List<double> paraOffsets;
+    public List<DocScreenImage> cellImages;
+    // 子表行存放在本次布局的独立列表中，避免单元格和行互相持有。
+    public List<int> nestedIds;
+    public List<DocCellBreak> breaks;
+    public int flowStart;
+    public int flowEnd;
+    public double flowOffset;
+    public double flowHeight;
+    public bool fragment;
+
+    // 绘制和 PDF 均按源块合并断点，避免翻到末页还要绘制前面所有子表行。
+    public int FirstChildRow(int index) {
+        if (index > 0 && this.breaks[index - 1].blockIdx == this.breaks[index].blockIdx) {
+            return this.breaks[index - 1].rowEnd;
+        }
+        return 0;
+    }
+
+    public int LastBreakInBlock(int index) {
+        int block = this.breaks[index].blockIdx;
+        while (index + 1 < this.flowEnd && this.breaks[index + 1].blockIdx == block) { index++; }
+        return index;
+    }
+
+    // 绘制、光标命中、链接和导出共用源段落行号。续页不重新从段首扫描或计算字节位置。
+    public int FirstLine(int pi) {
+        if (!this.fragment || this.flowStart == 0 || this.flowStart >= this.flowEnd) { return 0; }
+        DocCellBreak prev = this.breaks[this.flowStart - 1];
+        if (prev.paragraph != pi || this.breaks[this.flowStart].paragraph != pi) { return 0; }
+        return prev.lineEnd;
+    }
+
+    public int LineLimit(int pi) {
+        if (this.fragment && this.flowStart < this.flowEnd) {
+            DocCellBreak last = this.breaks[this.flowEnd - 1];
+            if (last.paragraph == pi) { return last.lineEnd; }
+        }
+        return this.paraLines[pi].Count;
+    }
+
+    public bool VisibleParagraph(int pi) {
+        if (!this.fragment) { return true; }
+        if (this.flowStart >= this.flowEnd) { return false; }
+        double y = this.paraOffsets[pi] + this.FirstLine(pi) * this.paraLineAdvs[pi];
+        return y >= this.flowOffset - 0.001 && y < this.flowOffset + this.flowHeight - 0.001;
+    }
+
+    public double padX;
+    public double padY;
+    public double padBottom;
+    public bool guideEdges;
+    public Argb shading;
+    public string vAlign;
+    public double contentH;
+    public double spanH;
+    public bool suppressMerged;
+    public bool mergeBelow;
+    public bool mergeCanFlow;
+    public int gridEnd;
+    public bool hasTopB; public int topCol; public int topPx;
+    public bool hasBotB; public int botCol; public int botPx;
+    public bool hasLeftB; public int leftCol; public int leftPx;
+    public bool hasRightB; public int rightCol; public int rightPx;
+
+    public DocScreenTableCell(int col, double x, double w, double px, double py) {
+        this.colIdx = col;
+        this.x = x;
+        this.w = w;
+        this.text = "";
+        this.padX = px;
+        this.padY = py;
+        this.padBottom = py;
+        this.paraLines = new List<List<LayoutLine>>();
+        this.paraInfos = new List<DocScreenParaInfo>();
+        this.paraLineAdvs = new List<double>();
+        this.paraOffsets = new List<double>();
+        this.cellImages = new List<DocScreenImage>();
+        this.shading = Argb.None();
+        this.vAlign = "";
+        this.contentH = 0.0;
+        this.spanH = 0.0;
+        this.suppressMerged = false;
+        this.hasTopB = true; this.topCol = 0xFF888888; this.topPx = 1;
+        this.hasBotB = true; this.botCol = 0xFF888888; this.botPx = 1;
+        this.hasLeftB = true; this.leftCol = 0xFF888888; this.leftPx = 1;
+        this.hasRightB = true; this.rightCol = 0xFF888888; this.rightPx = 1;
+    }
+
+    public double ContentTop(double height) {
+        if (this.fragment) { return this.padY - this.flowOffset; }
+        double extra = height - this.contentH - this.padY - this.padBottom;
+        if (extra > 0.5 && this.vAlign == "center") { return this.padY + extra * 0.5; }
+        if (extra > 0.5 && this.vAlign == "bottom") { return this.padY + extra; }
+        return this.padY;
+    }
+
+    public DocScreenTableCell CloneAt(double xShift) {
+        DocScreenTableCell c = new DocScreenTableCell(this.colIdx, this.x + xShift, this.w, this.padX, this.padY);
+        c.text = this.text;
+        c.paraLines = this.paraLines;
+        c.paraInfos = this.paraInfos;
+        c.paraLineAdvs = this.paraLineAdvs;
+        c.paraOffsets = this.paraOffsets;
+        c.cellImages = this.cellImages;
+        c.nestedIds = this.nestedIds;
+        c.breaks = this.breaks;
+        c.flowStart = this.flowStart;
+        c.flowEnd = this.flowEnd;
+        c.flowOffset = this.flowOffset;
+        c.flowHeight = this.flowHeight;
+        c.fragment = this.fragment;
+        c.shading = this.shading;
+        c.vAlign = this.vAlign;
+        c.contentH = this.contentH;
+        c.padBottom = this.padBottom;
+        c.guideEdges = this.guideEdges;
+        c.spanH = this.spanH;
+        c.suppressMerged = this.suppressMerged;
+        c.gridEnd = this.gridEnd;
+        c.mergeBelow = this.mergeBelow;
+        c.mergeCanFlow = this.mergeCanFlow;
+        c.hasTopB = this.hasTopB; c.topCol = this.topCol; c.topPx = this.topPx;
+        c.hasBotB = this.hasBotB; c.botCol = this.botCol; c.botPx = this.botPx;
+        c.hasLeftB = this.hasLeftB; c.leftCol = this.leftCol; c.leftPx = this.leftPx;
+        c.hasRightB = this.hasRightB; c.rightCol = this.rightCol; c.rightPx = this.rightPx;
+        return c;
+    }
+}
+
+public class DocScreenTableRow {
+    public int blockIdx;
+    public int rowIdx;
+    public int pageIndex;
+    public double y;
+    public double rowH;
+    public double minH;
+    public double contentH;
+    public double gridScale;
+    public List<DocScreenTableCell> cells;
+
+    public bool fragment;
+    public DocScreenTableRow(int bIdx, int rIdx, int pg, double y, double h) {
+        this.blockIdx = bIdx;
+        this.rowIdx = rIdx;
+        this.pageIndex = pg;
+        this.y = y;
+        this.rowH = h;
+        this.cells = new List<DocScreenTableCell>();
+    }
+}

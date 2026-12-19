@@ -1,0 +1,1734 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Text;
+using Zan.Xml;
+using Zan.Office.Core;
+using Zan.Office.Core.Commands;
+using Zan.Docx;
+using Zan.Office.Format;
+using Zan.Office.Pdf;
+using Zan.TextLayout;
+using Zan.Xlsx;
+using Zan.Gui;
+using Zan.Gui.Widget;
+using Zan.Gui.Backend;
+
+namespace Office.UI;
+
+// ---- W12f：文字查找替换浮层（overlay=1/2）----
+
+public class DocFindInput : OfficeInput {
+    public weak DocFindPanel panel;
+
+    public DocFindInput(DocFindPanel p) : base("") {
+        this.panel = p;
+    }
+
+    public override void OnKeyDown(RoutedEventArgs e) {
+        if (!e.handled) {
+            DocFindPanel p = this.panel;
+            if (p != null) {
+                if (e.keyCode == 27) { e.Handle(); p.Close(); return; }
+                if (e.keyCode == 13) { e.Handle(); p.OnConfirm(); return; }
+            }
+        }
+        base.OnKeyDown(e);
+    }
+}
+
+public class DocFindPanel : ShellDialog {
+    public weak DocShell host;
+    public DocFindInput searchInput;
+    public DocFindInput replaceInput;
+    public bool matchCase;
+
+    int searchY;
+    int replaceY;
+    int rowH;
+    int cbY;
+    int cbBox;
+    int repBtnX;
+    int repBtnW;
+    int repBtnH;
+
+    public DocFindPanel(DocShell h) : base("查找和替换", 356, 176) {
+        this.host = h;
+        this.basePad = 12;
+        this.matchCase = false;
+        this.searchInput = new DocFindInput(this);
+        this.searchInput.SetHint("查找内容（Enter 下一个）");
+        this.replaceInput = new DocFindInput(this);
+        this.replaceInput.SetHint("替换为");
+        this.extraLabel = "全部替换";
+        this.confirmLabel = "查找下一个";
+        this.cancelLabel = "关闭";
+        this.SyncScale();
+    }
+
+    public override void SyncScale() {
+        base.SyncScale();
+        this.rowH = this.DpiPx(28);
+        this.searchY = this.DpiPx(34);
+        this.replaceY = this.DpiPx(68);
+        this.cbY = this.DpiPx(104);
+        this.cbBox = this.DpiPx(15);
+        this.repBtnW = this.DpiPx(60);
+        this.repBtnH = this.DpiPx(24);
+        this.repBtnX = this.pw - this.pad - this.repBtnW;
+    }
+
+    public override string Kind() { return "DocFindPanel"; }
+
+    public void Open(bool focusReplace) {
+        this.visible = true;
+        if (focusReplace) {
+            this.replaceInput.Focus();
+            this.replaceInput.SelectAll();
+        } else {
+            this.searchInput.Focus();
+            this.searchInput.SelectAll();
+        }
+    }
+
+    public override void Close() {
+        this.visible = false;
+        DocShell h = this.host;
+        if (h != null) { h.OnOverlayClosed(); }
+    }
+
+    public override void OnConfirm() {
+        DocShell h = this.host;
+        if (h != null) { h.FindNextAction(); return; }
+        this.Close();
+    }
+
+    public override void OnExtra() {
+        DocShell h = this.host;
+        if (h != null) { h.ReplaceAllAction(); }
+    }
+
+    public void Render(App app, int x, int y) {
+        base.Render(app, x, y);
+        int inW = this.pw - this.pad * 2;
+        this.searchInput.Render(app, x + this.pad, y + this.searchY, inW, this.rowH);
+        this.replaceInput.Render(app, x + this.pad, y + this.replaceY, inW, this.rowH);
+    }
+
+    public override void PaintContent(App app) {
+        Canvas c = app.canvas;
+        Theme t = app.theme;
+        int x0 = this.bx;
+        int y0 = this.by;
+        int cx = x0 + this.pad;
+        int cy = y0 + this.cbY;
+        int font = this.DpiFont(13);
+        c.SurfaceRoundRect(cx, cy, this.cbBox, this.cbBox, this.DpiPx(3), t.bgPrimary,
+            this.matchCase ? t.primary : t.borderSecondary, 1);
+        if (this.matchCase) {
+            int inset = this.DpiPx(3);
+            c.FillRoundRect(cx + inset, cy + inset, this.cbBox - inset * 2,
+                this.cbBox - inset * 2, this.DpiPx(2), t.primary);
+        }
+        c.DrawText(cx + this.cbBox + this.DpiPx(6),
+            Canvas.CenterTextY(cy, this.cbBox, font), "区分大小写", t.textSecondary, font);
+
+        // 单处替换按钮。
+        int rx = x0 + this.repBtnX;
+        int ry = cy - this.DpiPx(4);
+        c.SurfaceRoundRect(rx, ry, this.repBtnW, this.repBtnH, this.DpiPx(4),
+            t.bgTertiary, t.borderSecondary, 1);
+        c.DrawTextCentered(rx, ry, this.repBtnW, this.repBtnH, "替换",
+            t.textPrimary, font);
+    }
+
+    public override void OnContentDown(int lx, int ly) {
+        int hitPad = this.DpiPx(4);
+        if (ly >= this.cbY - hitPad && ly < this.cbY + this.repBtnH) {
+            if (lx >= this.repBtnX && lx < this.repBtnX + this.repBtnW) {
+                DocShell h = this.host;
+                if (h != null) { h.ReplaceOneAction(); }
+                return;
+            }
+            if (lx >= this.pad && lx <= this.pad + this.cbBox + this.DpiPx(6)
+                + Canvas.MeasureText("区分大小写", this.DpiFont(13))) {
+                this.matchCase = !this.matchCase;
+                return;
+            }
+        }
+    }
+}
+
+// ---- W12f：页面设置浮层（overlay=7）----
+
+public class DocPageSetupInput : OfficeInput {
+    public weak DocPageSetupPanel panel;
+
+    public DocPageSetupInput(DocPageSetupPanel p) : base("") {
+        this.panel = p;
+    }
+
+    public override void OnKeyDown(RoutedEventArgs e) {
+        if (!e.handled) {
+            DocPageSetupPanel p = this.panel;
+            if (p != null) {
+                if (e.keyCode == 27) { e.Handle(); p.Close(); return; }
+                if (e.keyCode == 13) { e.Handle(); p.OnConfirm(); return; }
+            }
+        }
+        base.OnKeyDown(e);
+    }
+}
+
+public class DocPageSetupPanel : ShellDialog {
+    public weak DocShell host;
+    public int paperKind;          // 0=A4 1=A3 2=Letter 3=自定义
+    public bool landscape;
+    public int customW;
+    public int customH;
+    public DocPageSetupInput topInput;
+    public DocPageSetupInput bottomInput;
+    public DocPageSetupInput leftInput;
+    public DocPageSetupInput rightInput;
+    public string errorText;
+
+    int paperY;
+    int orientY;
+    int presetY;
+    int row1Y;
+    int row2Y;
+    int chipH;
+    int col2X;
+    int inOff;
+    int inW;
+    int inH;
+    int errY;
+
+    public DocPageSetupPanel(DocShell h) : base("页面设置", 380, 308) {
+        this.host = h;
+        this.basePad = 12;
+        this.paperKind = 0;
+        this.landscape = false;
+        this.customW = 11906;
+        this.customH = 16838;
+        this.topInput = new DocPageSetupInput(this);
+        this.bottomInput = new DocPageSetupInput(this);
+        this.leftInput = new DocPageSetupInput(this);
+        this.rightInput = new DocPageSetupInput(this);
+        this.errorText = "";
+        this.confirmLabel = "确定";
+        this.cancelLabel = "取消";
+        this.SyncScale();
+    }
+
+    public override void SyncScale() {
+        base.SyncScale();
+        this.paperY = this.DpiPx(36);
+        this.orientY = this.DpiPx(70);
+        this.presetY = this.DpiPx(104);
+        this.row1Y = this.DpiPx(144);
+        this.row2Y = this.DpiPx(180);
+        this.chipH = this.DpiPx(26);
+        this.col2X = this.DpiPx(198);
+        this.inOff = this.DpiPx(60);
+        this.inW = this.DpiPx(96);
+        this.inH = this.DpiPx(26);
+        this.errY = this.DpiPx(218);
+    }
+
+    public override string Kind() { return "DocPageSetupPanel"; }
+
+    public static int TwipsFromMm(double mm) {
+        return Units.RoundHalfUp(mm * 1440.0 / 25.4);
+    }
+
+    public static string MmStr(int twips) {
+        double mm = Math.Round(twips * 25.4 / 144.0) / 10.0;
+        return FormatCode.General(mm);
+    }
+
+    public void OpenFrom(DocPageSetup pg) {
+        if (pg != null) {
+            int shortEdge = pg.pageW <= pg.pageH ? pg.pageW : pg.pageH;
+            int longEdge = pg.pageW >= pg.pageH ? pg.pageW : pg.pageH;
+            this.landscape = (pg.orient == "landscape" || pg.pageW > pg.pageH);
+            if (shortEdge == 11906 && longEdge == 16838) { this.paperKind = 0; }
+            else if (shortEdge == 16838 && longEdge == 23811) { this.paperKind = 1; }
+            else if (shortEdge == 12240 && longEdge == 15840) { this.paperKind = 2; }
+            else {
+                this.paperKind = 3;
+                this.customW = shortEdge;
+                this.customH = longEdge;
+            }
+            this.topInput.SetText(DocPageSetupPanel.MmStr(pg.marginTop));
+            this.bottomInput.SetText(DocPageSetupPanel.MmStr(pg.marginBottom));
+            this.leftInput.SetText(DocPageSetupPanel.MmStr(pg.marginLeft));
+            this.rightInput.SetText(DocPageSetupPanel.MmStr(pg.marginRight));
+        }
+        this.errorText = "";
+        this.visible = true;
+    }
+
+    public void ApplyMarginPreset(int kind) {
+        int tb = 1440;
+        int lr = 1800;
+        if (kind == 1) { tb = 720; lr = 720; }         // 窄
+        else if (kind == 2) { tb = 1440; lr = 1080; } // 适中
+        else if (kind == 3) { tb = 1440; lr = 2880; } // 宽
+        this.topInput.SetText(DocPageSetupPanel.MmStr(tb));
+        this.bottomInput.SetText(DocPageSetupPanel.MmStr(tb));
+        this.leftInput.SetText(DocPageSetupPanel.MmStr(lr));
+        this.rightInput.SetText(DocPageSetupPanel.MmStr(lr));
+        this.errorText = "";
+    }
+
+    public void SelectedPageSize(out int outW, out int outH) {
+        int sw = 11906;
+        int sh = 16838;
+        if (this.paperKind == 1) { sw = 16838; sh = 23811; }
+        else if (this.paperKind == 2) { sw = 12240; sh = 15840; }
+        else if (this.paperKind == 3) { sw = this.customW; sh = this.customH; }
+        if (this.landscape) {
+            outW = sh;
+            outH = sw;
+        } else {
+            outW = sw;
+            outH = sh;
+        }
+    }
+
+    public override void Close() {
+        this.visible = false;
+        DocShell h = this.host;
+        if (h != null) { h.OnOverlayClosed(); }
+    }
+
+    public override void OnConfirm() {
+        double topMm = 0.0;
+        double botMm = 0.0;
+        double leftMm = 0.0;
+        double rightMm = 0.0;
+        if (!NumText.TryParse(this.topInput.GetText(), out topMm)
+            || !NumText.TryParse(this.bottomInput.GetText(), out botMm)
+            || !NumText.TryParse(this.leftInput.GetText(), out leftMm)
+            || !NumText.TryParse(this.rightInput.GetText(), out rightMm)) {
+            this.errorText = "请输入有效边距数值（毫米）";
+            return;
+        }
+        int pw;
+        int ph;
+        this.SelectedPageSize(out pw, out ph);
+        int mt = DocPageSetupPanel.TwipsFromMm(topMm);
+        int mb = DocPageSetupPanel.TwipsFromMm(botMm);
+        int ml = DocPageSetupPanel.TwipsFromMm(leftMm);
+        int mr = DocPageSetupPanel.TwipsFromMm(rightMm);
+        string ori = this.landscape ? "landscape" : "portrait";
+        DocShell h = this.host;
+        if (h != null) {
+            if (!h.ApplyPageSetup(pw, ph, ori, mt, mb, ml, mr)) {
+                this.errorText = "边距过大或数值越界（至少保留 12.7mm 正文区）";
+                return;
+            }
+        }
+        this.errorText = "";
+        this.Close();
+    }
+
+    public void Render(App app, int x, int y) {
+        base.Render(app, x, y);
+        int x0 = x + this.pad + this.inOff;
+        int x1 = x + this.col2X + this.inOff;
+        this.topInput.Render(app, x0, y + this.row1Y, this.inW, this.inH);
+        this.bottomInput.Render(app, x1, y + this.row1Y, this.inW, this.inH);
+        this.leftInput.Render(app, x0, y + this.row2Y, this.inW, this.inH);
+        this.rightInput.Render(app, x1, y + this.row2Y, this.inW, this.inH);
+    }
+
+    void PaintChip(Canvas c, Theme t, int x, int y, int w, string label, bool active) {
+        c.SurfaceRoundRect(x, y, w, this.chipH, this.DpiPx(4),
+            active ? t.primary : t.bgPrimary,
+            active ? t.primary : t.borderSecondary, 1);
+        c.DrawTextCentered(x, y, w, this.chipH, label,
+            active ? UiTheme.ContrastOn(t.primary, t.textInverse) : t.textPrimary, this.DpiFont(12));
+    }
+
+    public override void PaintContent(App app) {
+        Canvas c = app.canvas;
+        Theme t = app.theme;
+        int x0 = this.bx;
+        int y0 = this.by;
+        int lx = x0 + this.pad;
+        int bx0 = lx + this.DpiPx(50);
+        int font = this.DpiFont(13);
+        int subFont = this.DpiFont(12);
+
+        int pw0 = this.DpiPx(58);
+        int pw1 = this.DpiPx(58);
+        int pw2 = this.DpiPx(68);
+        int gap = this.DpiPx(6);
+        c.DrawText(lx, Canvas.CenterTextY(y0 + this.paperY, this.chipH, font), "纸张：", t.textSecondary, font);
+        this.PaintChip(c, t, bx0, y0 + this.paperY, pw0, "A4", this.paperKind == 0);
+        this.PaintChip(c, t, bx0 + pw0 + gap, y0 + this.paperY, pw1, "A3", this.paperKind == 1);
+        this.PaintChip(c, t, bx0 + pw0 + pw1 + gap * 2, y0 + this.paperY, pw2, "Letter", this.paperKind == 2);
+
+        int ow = this.DpiPx(72);
+        c.DrawText(lx, Canvas.CenterTextY(y0 + this.orientY, this.chipH, font), "方向：", t.textSecondary, font);
+        this.PaintChip(c, t, bx0, y0 + this.orientY, ow, "纵向", !this.landscape);
+        this.PaintChip(c, t, bx0 + ow + gap, y0 + this.orientY, ow, "横向", this.landscape);
+
+        int mw0 = this.DpiPx(56);
+        int mw1 = this.DpiPx(48);
+        int mw2 = this.DpiPx(56);
+        int mw3 = this.DpiPx(48);
+        c.DrawText(lx, Canvas.CenterTextY(y0 + this.presetY, this.chipH, font), "边距：", t.textSecondary, font);
+        this.PaintChip(c, t, bx0, y0 + this.presetY, mw0, "常规", false);
+        this.PaintChip(c, t, bx0 + mw0 + gap, y0 + this.presetY, mw1, "窄", false);
+        this.PaintChip(c, t, bx0 + mw0 + mw1 + gap * 2, y0 + this.presetY, mw2, "适中", false);
+        this.PaintChip(c, t, bx0 + mw0 + mw1 + mw2 + gap * 3, y0 + this.presetY, mw3, "宽", false);
+
+        c.DrawText(lx, Canvas.CenterTextY(y0 + this.row1Y, this.inH, subFont), "上(mm):", t.textSecondary, subFont);
+        c.DrawText(x0 + this.col2X, Canvas.CenterTextY(y0 + this.row1Y, this.inH, subFont), "下(mm):", t.textSecondary, subFont);
+        c.DrawText(lx, Canvas.CenterTextY(y0 + this.row2Y, this.inH, subFont), "左(mm):", t.textSecondary, subFont);
+        c.DrawText(x0 + this.col2X, Canvas.CenterTextY(y0 + this.row2Y, this.inH, subFont), "右(mm):", t.textSecondary, subFont);
+
+        if (this.errorText != null && this.errorText != "") {
+            c.DrawText(lx, y0 + this.errY, this.errorText, t.error != 0 ? t.error : 0xFFD13438, subFont);
+        } else {
+            int pw;
+            int ph;
+            this.SelectedPageSize(out pw, out ph);
+            c.DrawText(lx, y0 + this.errY,
+                "尺寸：" + DocPageSetupPanel.MmStr(pw) + " × "
+                + DocPageSetupPanel.MmStr(ph) + " mm", t.textDisabled, subFont);
+        }
+    }
+
+    public override void OnContentDown(int lx, int ly) {
+        int bx0 = this.pad + this.DpiPx(50);
+        int gap = this.DpiPx(6);
+        if (ly >= this.paperY && ly < this.paperY + this.chipH) {
+            int pw0 = this.DpiPx(58);
+            int pw1 = this.DpiPx(58);
+            int pw2 = this.DpiPx(68);
+            int x1 = bx0 + pw0 + gap;
+            int x2 = x1 + pw1 + gap;
+            if (lx >= bx0 && lx < bx0 + pw0) { this.paperKind = 0; }
+            else if (lx >= x1 && lx < x1 + pw1) { this.paperKind = 1; }
+            else if (lx >= x2 && lx < x2 + pw2) { this.paperKind = 2; }
+            return;
+        }
+        if (ly >= this.orientY && ly < this.orientY + this.chipH) {
+            int ow = this.DpiPx(72);
+            int x1 = bx0 + ow + gap;
+            if (lx >= bx0 && lx < bx0 + ow) { this.landscape = false; }
+            else if (lx >= x1 && lx < x1 + ow) { this.landscape = true; }
+            return;
+        }
+        if (ly >= this.presetY && ly < this.presetY + this.chipH) {
+            int mw0 = this.DpiPx(56);
+            int mw1 = this.DpiPx(48);
+            int mw2 = this.DpiPx(56);
+            int mw3 = this.DpiPx(48);
+            int x1 = bx0 + mw0 + gap;
+            int x2 = x1 + mw1 + gap;
+            int x3 = x2 + mw2 + gap;
+            if (lx >= bx0 && lx < bx0 + mw0) { this.ApplyMarginPreset(0); }
+            else if (lx >= x1 && lx < x1 + mw1) { this.ApplyMarginPreset(1); }
+            else if (lx >= x2 && lx < x2 + mw2) { this.ApplyMarginPreset(2); }
+            else if (lx >= x3 && lx < x3 + mw3) { this.ApplyMarginPreset(3); }
+            return;
+        }
+    }
+}
+// ---- P1：插入表格浮层（overlay=8）----
+
+public class DocTableInput : OfficeInput {
+    public weak DocTablePanel panel;
+
+    public DocTableInput(DocTablePanel p) : base("") {
+        this.panel = p;
+    }
+
+    public override void OnKeyDown(RoutedEventArgs e) {
+        if (!e.handled) {
+            DocTablePanel p = this.panel;
+            if (p != null) {
+                if (e.keyCode == 27) { e.Handle(); p.Close(); return; }
+                if (e.keyCode == 13) { e.Handle(); p.OnConfirm(); return; }
+            }
+        }
+        base.OnKeyDown(e);
+    }
+}
+
+public class DocTablePanel : ShellDialog {
+    public weak DocShell host;
+    public DocTableInput rowsInput;
+    public DocTableInput colsInput;
+    public string errorText;
+
+    int row1Y;
+    int row2Y;
+    int inH;
+    int lblOff;
+    int errY;
+
+    public DocTablePanel(DocShell h) : base("插入表格", 300, 168) {
+        this.host = h;
+        this.basePad = 12;
+        this.rowsInput = new DocTableInput(this);
+        this.colsInput = new DocTableInput(this);
+        this.errorText = "";
+        this.confirmLabel = "插入";
+        this.cancelLabel = "取消";
+        this.SyncScale();
+    }
+
+    public override void SyncScale() {
+        base.SyncScale();
+        this.row1Y = this.DpiPx(38);
+        this.row2Y = this.DpiPx(74);
+        this.inH = this.DpiPx(26);
+        this.lblOff = this.DpiPx(84);
+        this.errY = this.DpiPx(108);
+    }
+
+    public override string Kind() { return "DocTablePanel"; }
+
+    public void OpenDefault() {
+        this.rowsInput.SetText("3");
+        this.colsInput.SetText("3");
+        this.errorText = "";
+        this.visible = true;
+        this.rowsInput.Focus();
+        this.rowsInput.SelectAll();
+    }
+
+    public override void Close() {
+        this.visible = false;
+        DocShell h = this.host;
+        if (h != null) { h.OnOverlayClosed(); }
+    }
+
+    public override void OnConfirm() {
+        double rVal = 0.0;
+        double cVal = 0.0;
+        if (!NumText.TryParse(this.rowsInput.GetText(), out rVal)
+            || !NumText.TryParse(this.colsInput.GetText(), out cVal)) {
+            this.errorText = "请输入有效整数（行 1..20，列 1..12）";
+            return;
+        }
+        int rows = Units.RoundHalfUp(rVal);
+        int cols = Units.RoundHalfUp(cVal);
+        if (rows < 1 || rows > 20 || cols < 1 || cols > 12) {
+            this.errorText = "范围越界：行 1..20，列 1..12";
+            return;
+        }
+        DocShell h = this.host;
+        if (h != null) { h.InsertTableAction(rows, cols); }
+        this.errorText = "";
+        this.Close();
+    }
+
+    public void Render(App app, int x, int y) {
+        base.Render(app, x, y);
+        int inX = x + this.pad + this.lblOff;
+        int inW = this.pw - this.pad * 2 - this.lblOff;
+        if (inW < this.DpiPx(60)) { inW = this.DpiPx(60); }
+        this.rowsInput.Render(app, inX, y + this.row1Y, inW, this.inH);
+        this.colsInput.Render(app, inX, y + this.row2Y, inW, this.inH);
+    }
+
+    public override void PaintContent(App app) {
+        Canvas c = app.canvas;
+        Theme t = app.theme;
+        int lx = this.bx + this.pad;
+        int font = this.DpiFont(13);
+        c.DrawText(lx, Canvas.CenterTextY(this.by + this.row1Y, this.inH, font),
+            "行数(1-20):", t.textSecondary, font);
+        c.DrawText(lx, Canvas.CenterTextY(this.by + this.row2Y, this.inH, font),
+            "列数(1-12):", t.textSecondary, font);
+        if (this.errorText != null && this.errorText != "") {
+            c.DrawText(lx, this.by + this.errY, this.errorText, t.error != 0 ? t.error : 0xFFD13438, this.DpiFont(12));
+        }
+    }
+}
+
+// ---- Wave 2：段落行距与缩进浮层（overlay=15）----
+public class DocParaInput : OfficeInput {
+    public weak DocParaPanel panel;
+    public DocParaInput(DocParaPanel p) : base("") { this.panel = p; }
+    public override void OnKeyDown(RoutedEventArgs e) {
+        if (!e.handled) {
+            DocParaPanel p = this.panel;
+            if (p != null) {
+                if (e.keyCode == 27) { e.Handle(); p.Close(); return; }
+                if (e.keyCode == 13) { e.Handle(); p.OnConfirm(); return; }
+            }
+        }
+        base.OnKeyDown(e);
+    }
+}
+
+public class DocParaPanel : ShellDialog {
+    public weak DocShell host;
+    public DocParaInput beforeInput;
+    public DocParaInput afterInput;
+    public DocParaInput lineInput;
+    public DocParaInput indLeftInput;
+    public DocParaInput firstLineInput;
+    public string errorText;
+    int r1Y; int r2Y; int r3Y; int r4Y; int r5Y; int inH; int lblOff; int errY;
+
+    public DocParaPanel(DocShell h) : base("段落格式设置", 340, 268) {
+        this.host = h;
+        this.basePad = 12;
+        this.beforeInput = new DocParaInput(this);
+        this.afterInput = new DocParaInput(this);
+        this.lineInput = new DocParaInput(this);
+        this.indLeftInput = new DocParaInput(this);
+        this.firstLineInput = new DocParaInput(this);
+        this.errorText = "";
+        this.confirmLabel = "应用";
+        this.cancelLabel = "取消";
+        this.SyncScale();
+    }
+
+    public override void SyncScale() {
+        base.SyncScale();
+        this.r1Y = this.DpiPx(36);
+        this.r2Y = this.DpiPx(68);
+        this.r3Y = this.DpiPx(100);
+        this.r4Y = this.DpiPx(132);
+        this.r5Y = this.DpiPx(164);
+        this.inH = this.DpiPx(24);
+        this.lblOff = this.DpiPx(106);
+        this.errY = this.DpiPx(194);
+    }
+
+    public override string Kind() { return "DocParaPanel"; }
+
+    public void OpenFrom(DocParaFormat pf) {
+        double bPt = pf != null && pf.before > 0 ? pf.before / 20.0 : 0.0;
+        double aPt = pf != null && pf.after > 0 ? pf.after / 20.0 : 0.0;
+        double lMul = pf != null && pf.line > 0 && (pf.lineRule == "auto" || pf.lineRule == "") ? (pf.line / 240.0) : 1.15;
+        double lPt = pf != null && pf.indLeft > 0 ? pf.indLeft / 20.0 : 0.0;
+        double fPt = pf != null && pf.firstLine > 0 ? pf.firstLine / 20.0 : 0.0;
+        this.beforeInput.SetText(Units.RoundHalfUp(bPt).ToString());
+        this.afterInput.SetText(Units.RoundHalfUp(aPt).ToString());
+        this.lineInput.SetText(lMul.ToString());
+        this.indLeftInput.SetText(Units.RoundHalfUp(lPt).ToString());
+        this.firstLineInput.SetText(Units.RoundHalfUp(fPt).ToString());
+        this.errorText = "";
+        this.visible = true;
+        this.lineInput.Focus();
+        this.lineInput.SelectAll();
+    }
+
+    public override void Close() {
+        this.visible = false;
+        DocShell h = this.host;
+        if (h != null) { h.OnOverlayClosed(); }
+    }
+
+    public override void OnConfirm() {
+        double bPt = 0.0; double aPt = 0.0; double lMul = 1.15; double lPt = 0.0; double fPt = 0.0;
+        if (!NumText.TryParse(this.beforeInput.GetText(), out bPt)
+            || !NumText.TryParse(this.afterInput.GetText(), out aPt)
+            || !NumText.TryParse(this.lineInput.GetText(), out lMul)
+            || !NumText.TryParse(this.indLeftInput.GetText(), out lPt)
+            || !NumText.TryParse(this.firstLineInput.GetText(), out fPt)) {
+            this.errorText = "请输入有效数值";
+            return;
+        }
+        if (lMul < 0.8 || lMul > 4.0 || bPt < 0.0 || aPt < 0.0 || lPt < 0.0 || fPt < 0.0) {
+            this.errorText = "数值超出合理范围";
+            return;
+        }
+        DocShell h = this.host;
+        if (h != null) {
+            h.ApplyParaSetupAction(
+                Units.RoundHalfUp(bPt * 20.0),
+                Units.RoundHalfUp(aPt * 20.0),
+                Units.RoundHalfUp(lMul * 240.0), "auto",
+                Units.RoundHalfUp(lPt * 20.0), 0,
+                Units.RoundHalfUp(fPt * 20.0), 0);
+        }
+        this.errorText = "";
+        this.Close();
+    }
+
+    public void Render(App app, int x, int y) {
+        base.Render(app, x, y);
+        int inX = x + this.pad + this.lblOff;
+        int inW = this.pw - this.pad * 2 - this.lblOff;
+        if (inW < this.DpiPx(60)) { inW = this.DpiPx(60); }
+        this.beforeInput.Render(app, inX, y + this.r1Y, inW, this.inH);
+        this.afterInput.Render(app, inX, y + this.r2Y, inW, this.inH);
+        this.lineInput.Render(app, inX, y + this.r3Y, inW, this.inH);
+        this.indLeftInput.Render(app, inX, y + this.r4Y, inW, this.inH);
+        this.firstLineInput.Render(app, inX, y + this.r5Y, inW, this.inH);
+    }
+
+    public override void PaintContent(App app) {
+        Canvas c = app.canvas;
+        Theme t = app.theme;
+        int lx = this.bx + this.pad;
+        int font = this.DpiFont(12);
+        c.DrawText(lx, Canvas.CenterTextY(this.by + this.r1Y, this.inH, font), "段前距(pt):", t.textSecondary, font);
+        c.DrawText(lx, Canvas.CenterTextY(this.by + this.r2Y, this.inH, font), "段后距(pt):", t.textSecondary, font);
+        c.DrawText(lx, Canvas.CenterTextY(this.by + this.r3Y, this.inH, font), "行距倍数:", t.textSecondary, font);
+        c.DrawText(lx, Canvas.CenterTextY(this.by + this.r4Y, this.inH, font), "左缩进(pt):", t.textSecondary, font);
+        c.DrawText(lx, Canvas.CenterTextY(this.by + this.r5Y, this.inH, font), "首行缩进(pt):", t.textSecondary, font);
+        if (this.errorText != null && this.errorText != "") {
+            c.DrawText(lx, this.by + this.errY, this.errorText, t.error != 0 ? t.error : 0xFFD13438, font);
+        }
+    }
+}
+
+// ---- Wave 2：页眉页脚编辑浮层（overlay=16）----
+public class DocHfInput : OfficeInput {
+    public weak DocHeaderFooterPanel panel;
+    public DocHfInput(DocHeaderFooterPanel p) : base("") { this.panel = p; }
+    public override void OnKeyDown(RoutedEventArgs e) {
+        if (!e.handled) {
+            DocHeaderFooterPanel p = this.panel;
+            if (p != null) {
+                if (e.keyCode == 27) { e.Handle(); p.Close(); return; }
+                if (e.keyCode == 13) { e.Handle(); p.OnConfirm(); return; }
+            }
+        }
+        base.OnKeyDown(e);
+    }
+}
+
+public class DocHeaderFooterPanel : ShellDialog {
+    public weak DocShell host;
+    public DocHfInput headerInput;
+    public DocHfInput footerInput;
+    public string hdrDef;
+    public string ftrDef;
+    public string hdrFirst;
+    public string ftrFirst;
+    public string hdrEven;
+    public string ftrEven;
+    public bool diffFirst;
+    public bool evenOdd;
+    public int activeTab;
+    int tabY; int tabH; int r1Y; int r2Y; int chkY; int chkH; int inH; int lblOff; int hintY;
+
+    public DocHeaderFooterPanel(DocShell h) : base("页眉和页脚", 390, 248) {
+        this.host = h;
+        this.basePad = 12;
+        this.headerInput = new DocHfInput(this);
+        this.footerInput = new DocHfInput(this);
+        this.headerInput.SetHint("输入页眉（留空不显示）");
+        this.footerInput.SetHint("如：第 {PAGE} / {PAGES} 页");
+        this.hdrDef = "";
+        this.ftrDef = "";
+        this.hdrFirst = "";
+        this.ftrFirst = "";
+        this.hdrEven = "";
+        this.ftrEven = "";
+        this.diffFirst = false;
+        this.evenOdd = false;
+        this.activeTab = 0;
+        this.confirmLabel = "应用";
+        this.cancelLabel = "取消";
+        this.SyncScale();
+    }
+
+    public override void SyncScale() {
+        base.SyncScale();
+        this.tabY = this.DpiPx(34);
+        this.tabH = this.DpiPx(24);
+        this.r1Y = this.DpiPx(68);
+        this.r2Y = this.DpiPx(104);
+        this.chkY = this.DpiPx(140);
+        this.chkH = this.DpiPx(22);
+        this.inH = this.DpiPx(26);
+        this.lblOff = this.DpiPx(56);
+        this.hintY = this.DpiPx(170);
+    }
+
+    public override string Kind() { return "DocHeaderFooterPanel"; }
+
+    public void OpenFrom(string hdr, string ftr) {
+        this.OpenFromEx(hdr, ftr, "", "", "", "", false, false);
+    }
+
+    public void OpenFromEx(string hdr, string ftr, string hdrF, string ftrF,
+        string hdrE, string ftrE, bool dFirst, bool eOdd) {
+        this.hdrDef = hdr == null ? "" : hdr;
+        this.ftrDef = ftr == null ? "" : ftr;
+        this.hdrFirst = hdrF == null ? "" : hdrF;
+        this.ftrFirst = ftrF == null ? "" : ftrF;
+        this.hdrEven = hdrE == null ? "" : hdrE;
+        this.ftrEven = ftrE == null ? "" : ftrE;
+        this.diffFirst = dFirst;
+        this.evenOdd = eOdd;
+        this.activeTab = 0;
+        this.headerInput.SetText(this.hdrDef);
+        this.footerInput.SetText(this.ftrDef);
+        this.visible = true;
+        this.headerInput.Focus();
+        this.headerInput.SelectAll();
+    }
+
+    void FlushCurrentTab() {
+        string ch = this.headerInput.GetText();
+        string cf = this.footerInput.GetText();
+        if (ch == null) { ch = ""; }
+        if (cf == null) { cf = ""; }
+        if (this.activeTab == 1) {
+            this.hdrFirst = ch;
+            this.ftrFirst = cf;
+        } else if (this.activeTab == 2) {
+            this.hdrEven = ch;
+            this.ftrEven = cf;
+        } else {
+            this.hdrDef = ch;
+            this.ftrDef = cf;
+        }
+    }
+
+    void SwitchTab(int nextTab) {
+        if (nextTab < 0 || nextTab > 2 || nextTab == this.activeTab) { return; }
+        this.FlushCurrentTab();
+        this.activeTab = nextTab;
+        if (nextTab == 1) {
+            this.headerInput.SetText(this.hdrFirst);
+            this.footerInput.SetText(this.ftrFirst);
+        } else if (nextTab == 2) {
+            this.headerInput.SetText(this.hdrEven);
+            this.footerInput.SetText(this.ftrEven);
+        } else {
+            this.headerInput.SetText(this.hdrDef);
+            this.footerInput.SetText(this.ftrDef);
+        }
+        this.headerInput.Focus();
+    }
+
+    public override void Close() {
+        this.visible = false;
+        DocShell h = this.host;
+        if (h != null) { h.OnOverlayClosed(); }
+    }
+
+    public override void OnConfirm() {
+        this.FlushCurrentTab();
+        DocShell h = this.host;
+        if (h != null) {
+            h.ApplyHeaderFooterActionEx(this.hdrDef, this.ftrDef,
+                this.hdrFirst, this.ftrFirst,
+                this.hdrEven, this.ftrEven,
+                this.diffFirst, this.evenOdd);
+        }
+        this.Close();
+    }
+
+    public void Render(App app, int x, int y) {
+        base.Render(app, x, y);
+        int inX = x + this.pad + this.lblOff;
+        int inW = this.pw - this.pad * 2 - this.lblOff;
+        if (inW < this.DpiPx(60)) { inW = this.DpiPx(60); }
+        this.headerInput.Render(app, inX, y + this.r1Y, inW, this.inH);
+        this.footerInput.Render(app, inX, y + this.r2Y, inW, this.inH);
+    }
+
+    public override void PaintContent(App app) {
+        Canvas c = app.canvas;
+        Theme t = app.theme;
+        int lx = this.bx + this.pad;
+        int bw = this.pw - this.pad * 2;
+        int gap = this.DpiPx(6);
+        int tw = (bw - gap * 2) / 3;
+        string[] tabLbls = new string[] { "常规/奇数页", "首页", "偶数页" };
+        for (int ti = 0; ti < 3; ti = ti + 1) {
+            int tx = lx + ti * (tw + gap);
+            bool act = this.activeTab == ti;
+            c.SurfaceRoundRect(tx, this.by + this.tabY, tw, this.tabH, this.DpiPx(4),
+                act ? t.primary : t.bgPrimary, act ? t.primary : t.borderSecondary, 1);
+            c.DrawTextCentered(tx, this.by + this.tabY, tw, this.tabH, tabLbls[ti],
+                act ? UiTheme.ContrastOn(t.primary, t.textInverse) : t.textPrimary, this.DpiFont(11));
+        }
+
+        int font = this.DpiFont(13);
+        c.DrawText(lx, Canvas.CenterTextY(this.by + this.r1Y, this.inH, font), "页眉:", t.textSecondary, font);
+        c.DrawText(lx, Canvas.CenterTextY(this.by + this.r2Y, this.inH, font), "页脚:", t.textSecondary, font);
+
+        int halfW = (bw - gap) / 2;
+        c.SurfaceRoundRect(lx, this.by + this.chkY, halfW, this.chkH, this.DpiPx(4),
+            this.diffFirst ? t.primary : t.bgPrimary,
+            this.diffFirst ? t.primary : t.borderSecondary, 1);
+        c.DrawTextCentered(lx, this.by + this.chkY, halfW, this.chkH,
+            this.diffFirst ? "[✓] 首页不同" : "[ ] 首页不同",
+            this.diffFirst ? UiTheme.ContrastOn(t.primary, t.textInverse) : t.textPrimary, this.DpiFont(11));
+
+        c.SurfaceRoundRect(lx + halfW + gap, this.by + this.chkY, halfW, this.chkH, this.DpiPx(4),
+            this.evenOdd ? t.primary : t.bgPrimary,
+            this.evenOdd ? t.primary : t.borderSecondary, 1);
+        c.DrawTextCentered(lx + halfW + gap, this.by + this.chkY, halfW, this.chkH,
+            this.evenOdd ? "[✓] 奇偶页不同" : "[ ] 奇偶页不同",
+            this.evenOdd ? UiTheme.ContrastOn(t.primary, t.textInverse) : t.textPrimary, this.DpiFont(11));
+
+        c.DrawText(lx, this.by + this.hintY, "占位符：{PAGE} 页码，{NUMPAGES} 总页数，{DATE} 日期，{TIME} 时间", t.textTertiary, this.DpiFont(11));
+    }
+
+    public override void OnContentDown(int lx, int ly) {
+        int bw = this.pw - this.pad * 2;
+        int gap = this.DpiPx(6);
+        if (ly >= this.tabY && ly < this.tabY + this.tabH) {
+            int tw = (bw - gap * 2) / 3;
+            for (int ti = 0; ti < 3; ti = ti + 1) {
+                int tx = this.pad + ti * (tw + gap);
+                if (lx >= tx && lx < tx + tw) {
+                    this.SwitchTab(ti);
+                    return;
+                }
+            }
+        }
+        if (ly >= this.chkY && ly < this.chkY + this.chkH) {
+            int halfW = (bw - gap) / 2;
+            if (lx >= this.pad && lx < this.pad + halfW) {
+                this.diffFirst = !this.diffFirst;
+                if (this.diffFirst && this.activeTab == 0) { this.SwitchTab(1); }
+                return;
+            }
+            if (lx >= this.pad + halfW + gap && lx < this.pad + halfW * 2 + gap) {
+                this.evenOdd = !this.evenOdd;
+                if (this.evenOdd && this.activeTab == 0) { this.SwitchTab(2); }
+                return;
+            }
+        }
+    }
+}
+
+// ---- Wave 52：OMML 数学公式编辑器浮层（overlay=24）----
+public class DocEqInput : OfficeInput {
+    public weak DocEquationPanel panel;
+    public DocEqInput(DocEquationPanel p) : base("") { this.panel = p; }
+    public override void OnKeyDown(RoutedEventArgs e) {
+        if (!e.handled) {
+            DocEquationPanel p = this.panel;
+            if (p != null) {
+                if (e.keyCode == 27) { e.Handle(); p.Close(); return; }
+                if (e.keyCode == 13) { e.Handle(); p.OnConfirm(); return; }
+            }
+        }
+        base.OnKeyDown(e);
+    }
+}
+
+public class DocEquationPanel : ShellDialog {
+    public weak DocShell host;
+    public DocEqInput exprInput;
+    int r1Y; int r2Y; int r3Y; int inH; int chipH; int lblOff;
+
+    public DocEquationPanel(DocShell h) : base("插入 OMML 数学公式", 440, 210) {
+        this.host = h;
+        this.basePad = 12;
+        this.exprInput = new DocEqInput(this);
+        this.exprInput.SetHint("如 \\frac{-b \\pm \\sqrt{b^2-4ac}}{2a}");
+        this.confirmLabel = "插入";
+        this.cancelLabel = "取消";
+        this.SyncScale();
+    }
+
+    public override void SyncScale() {
+        base.SyncScale();
+        this.r1Y = this.DpiPx(38);
+        this.r2Y = this.DpiPx(74);
+        this.r3Y = this.DpiPx(112);
+        this.inH = this.DpiPx(28);
+        this.chipH = this.DpiPx(24);
+        this.lblOff = this.DpiPx(56);
+    }
+
+    public override string Kind() { return "DocEquationPanel"; }
+
+    public void OpenEmpty() {
+        this.exprInput.SetText("\\frac{-b \\pm \\sqrt{b^2 - 4ac}}{2a}");
+        this.visible = true;
+        this.exprInput.Focus();
+        this.exprInput.SelectAll();
+    }
+
+    public override void Close() {
+        this.visible = false;
+        DocShell h = this.host;
+        if (h != null) { h.OnOverlayClosed(); }
+    }
+
+    public override void OnConfirm() {
+        DocShell h = this.host;
+        if (h != null) {
+            h.InsertEquationAction(this.exprInput.GetText());
+        }
+        this.Close();
+    }
+
+    public void Render(App app, int x, int y) {
+        base.Render(app, x, y);
+        int inX = x + this.pad + this.lblOff;
+        int inW = this.pw - this.pad * 2 - this.lblOff;
+        if (inW < this.DpiPx(100)) { inW = this.DpiPx(100); }
+        this.exprInput.Render(app, inX, y + this.r1Y, inW, this.inH);
+    }
+
+    public override void PaintContent(App app) {
+        Canvas c = app.canvas;
+        Theme t = app.theme;
+        int lx = this.bx + this.pad;
+        int bx0 = lx + this.lblOff;
+        int font = this.DpiFont(13);
+        int sub = this.DpiFont(11);
+        c.DrawText(lx, Canvas.CenterTextY(this.by + this.r1Y, this.inH, font), "公式:", t.textSecondary, font);
+
+        c.DrawText(lx, Canvas.CenterTextY(this.by + this.r2Y, this.chipH, font), "模板:", t.textSecondary, font);
+        int gap = this.DpiPx(6);
+        int w0 = this.DpiPx(72); int w1 = this.DpiPx(72); int w2 = this.DpiPx(72); int w3 = this.DpiPx(72);
+        string[] labels = new string[] { "求根公式", "求和级数", "定积分", "欧拉公式" };
+        int[] ws = new int[] { w0, w1, w2, w3 };
+        int cx = bx0;
+        for (int i = 0; i < 4; i = i + 1) {
+            c.SurfaceRoundRect(cx, this.by + this.r2Y, ws[i], this.chipH, this.DpiPx(4),
+                t.bgPrimary, t.borderSecondary, 1);
+            c.DrawTextCentered(cx, this.by + this.r2Y, ws[i], this.chipH, labels[i], t.textPrimary, sub);
+            cx = cx + ws[i] + gap;
+        }
+
+        string preview = "";
+        string cur = this.exprInput.GetText();
+        if (cur != null && cur.Trim() != "") {
+            DocRun mr = DocOmml.CreateMathRun(cur);
+            preview = mr.text;
+        }
+        c.DrawText(lx, Canvas.CenterTextY(this.by + this.r3Y, this.inH, font), "预览:", t.textSecondary, font);
+        c.DrawText(bx0, Canvas.CenterTextY(this.by + this.r3Y, this.inH, font), preview, 0xFF1E40AF, font);
+    }
+
+    public override void OnContentDown(int lx, int ly) {
+        if (ly >= this.r2Y && ly < this.r2Y + this.chipH) {
+            int bx0 = this.pad + this.lblOff;
+            int gap = this.DpiPx(6);
+            int w0 = this.DpiPx(72);
+            int idx = (lx - bx0) / (w0 + gap);
+            if (lx >= bx0 && idx >= 0 && idx < 4) {
+                if (idx == 0) { this.exprInput.SetText("\\frac{-b \\pm \\sqrt{b^2 - 4ac}}{2a}"); }
+                else if (idx == 1) { this.exprInput.SetText("\\sum_{i=1}^{n} x_i^2"); }
+                else if (idx == 2) { this.exprInput.SetText("\\int_{0}^{\\infty} e^{-x} dx"); }
+                else { this.exprInput.SetText("e^{i\\pi} + 1 = 0"); }
+                App app = this.App;
+                if (app != null) { app.RequestRedraw(); }
+            }
+        }
+    }
+}
+
+// ---- Wave 8C：页面水印浮层（overlay=20）----
+public class DocWmInput : OfficeInput {
+    public weak DocWatermarkPanel panel;
+    public DocWmInput(DocWatermarkPanel p) : base("") { this.panel = p; }
+    public override void OnKeyDown(RoutedEventArgs e) {
+        if (!e.handled) {
+            DocWatermarkPanel p = this.panel;
+            if (p != null) {
+                if (e.keyCode == 27) { e.Handle(); p.Close(); return; }
+                if (e.keyCode == 13) { e.Handle(); p.OnConfirm(); return; }
+            }
+        }
+        base.OnKeyDown(e);
+    }
+}
+
+public class DocWatermarkPanel : ShellDialog {
+    public weak DocShell host;
+    public DocWmInput textInput;
+    public string colorHex;
+    public bool diagonal;
+    int r1Y; int r2Y; int r3Y; int r4Y; int inH; int chipH; int lblOff;
+
+    public DocWatermarkPanel(DocShell h) : base("页面水印", 380, 246) {
+        this.host = h;
+        this.basePad = 12;
+        this.textInput = new DocWmInput(this);
+        this.textInput.SetHint("输入水印文字（留空清除水印）");
+        this.colorHex = "D1D5DB";
+        this.diagonal = true;
+        this.confirmLabel = "应用";
+        this.cancelLabel = "取消";
+        this.SyncScale();
+    }
+
+    public override void SyncScale() {
+        base.SyncScale();
+        this.r1Y = this.DpiPx(38);
+        this.r2Y = this.DpiPx(74);
+        this.r3Y = this.DpiPx(110);
+        this.r4Y = this.DpiPx(146);
+        this.inH = this.DpiPx(26);
+        this.chipH = this.DpiPx(24);
+        this.lblOff = this.DpiPx(56);
+    }
+
+    public override string Kind() { return "DocWatermarkPanel"; }
+
+    public void OpenFrom(string txt, string col, bool diag) {
+        this.textInput.SetText(txt == null ? "" : txt);
+        this.colorHex = (col != null && col.Length == 6) ? col.ToUpper() : "D1D5DB";
+        this.diagonal = diag;
+        this.visible = true;
+        this.textInput.Focus();
+        this.textInput.SelectAll();
+    }
+
+    public override void Close() {
+        this.visible = false;
+        DocShell h = this.host;
+        if (h != null) { h.OnOverlayClosed(); }
+    }
+
+    public override void OnConfirm() {
+        DocShell h = this.host;
+        if (h != null) {
+            h.ApplyWatermarkAction(this.textInput.GetText(), this.colorHex, this.diagonal);
+        }
+        this.Close();
+    }
+
+    public void Render(App app, int x, int y) {
+        base.Render(app, x, y);
+        int inX = x + this.pad + this.lblOff;
+        int inW = this.pw - this.pad * 2 - this.lblOff;
+        if (inW < this.DpiPx(80)) { inW = this.DpiPx(80); }
+        this.textInput.Render(app, inX, y + this.r1Y, inW, this.inH);
+    }
+
+    void PaintChip(Canvas c, Theme t, int x, int y, int w, string label, bool active) {
+        c.SurfaceRoundRect(x, y, w, this.chipH, this.DpiPx(4),
+            active ? t.primary : t.bgPrimary,
+            active ? t.primary : t.borderSecondary, 1);
+        c.DrawTextCentered(x, y, w, this.chipH, label,
+            active ? UiTheme.ContrastOn(t.primary, t.textInverse) : t.textPrimary, this.DpiFont(11));
+    }
+
+    void PaintSwatch(Canvas c, Theme t, int x, int y, int w, int rgb, bool active) {
+        c.SurfaceRoundRect(x, y, w, this.chipH, this.DpiPx(4),
+            (0xFF << 24) | (rgb & 0xFFFFFF),
+            active ? t.primary : t.borderSecondary, active ? 2 : 1);
+    }
+
+    public override void PaintContent(App app) {
+        Canvas c = app.canvas;
+        Theme t = app.theme;
+        int x0 = this.bx;
+        int y0 = this.by;
+        int lx = x0 + this.pad;
+        int bx0 = lx + this.lblOff;
+        int gap = this.DpiPx(6);
+        int font = this.DpiFont(13);
+
+        c.DrawText(lx, Canvas.CenterTextY(y0 + this.r1Y, this.inH, font), "文字:", t.textSecondary, font);
+
+        c.DrawText(lx, Canvas.CenterTextY(y0 + this.r2Y, this.chipH, font), "预设:", t.textSecondary, font);
+        int p0 = this.DpiPx(44); int p1 = this.DpiPx(44); int p2 = this.DpiPx(64);
+        int p3 = this.DpiPx(88); int p4 = this.DpiPx(42);
+        string cur = this.textInput.GetText();
+        this.PaintChip(c, t, bx0, y0 + this.r2Y, p0, "机密", cur == "机密");
+        this.PaintChip(c, t, bx0 + p0 + gap, y0 + this.r2Y, p1, "草稿", cur == "草稿");
+        this.PaintChip(c, t, bx0 + p0 + p1 + gap * 2, y0 + this.r2Y, p2, "内部资料", cur == "内部资料");
+        this.PaintChip(c, t, bx0 + p0 + p1 + p2 + gap * 3, y0 + this.r2Y, p3, "CONFIDENTIAL", cur == "CONFIDENTIAL");
+        this.PaintChip(c, t, bx0 + p0 + p1 + p2 + p3 + gap * 4, y0 + this.r2Y, p4, "清除", cur == "");
+
+        c.DrawText(lx, Canvas.CenterTextY(y0 + this.r3Y, this.chipH, font), "版式:", t.textSecondary, font);
+        int dw = this.DpiPx(86);
+        this.PaintChip(c, t, bx0, y0 + this.r3Y, dw, "斜向 45°", this.diagonal);
+        this.PaintChip(c, t, bx0 + dw + gap, y0 + this.r3Y, dw, "水平 0°", !this.diagonal);
+
+        c.DrawText(lx, Canvas.CenterTextY(y0 + this.r4Y, this.chipH, font), "颜色:", t.textSecondary, font);
+        int sw = this.DpiPx(44);
+        this.PaintSwatch(c, t, bx0, y0 + this.r4Y, sw, 0xD1D5DB, this.colorHex == "D1D5DB");
+        this.PaintSwatch(c, t, bx0 + sw + gap, y0 + this.r4Y, sw, 0x93C5FD, this.colorHex == "93C5FD");
+        this.PaintSwatch(c, t, bx0 + (sw + gap) * 2, y0 + this.r4Y, sw, 0xFCA5A5, this.colorHex == "FCA5A5");
+        this.PaintSwatch(c, t, bx0 + (sw + gap) * 3, y0 + this.r4Y, sw, 0x9CA3AF, this.colorHex == "9CA3AF");
+    }
+
+    public override void OnContentDown(int lx, int ly) {
+        int bx0 = this.pad + this.lblOff;
+        int gap = this.DpiPx(6);
+        if (ly >= this.r2Y && ly < this.r2Y + this.chipH) {
+            int p0 = this.DpiPx(44); int p1 = this.DpiPx(44); int p2 = this.DpiPx(64);
+            int p3 = this.DpiPx(88); int p4 = this.DpiPx(42);
+            int x1 = bx0 + p0 + gap;
+            int x2 = x1 + p1 + gap;
+            int x3 = x2 + p2 + gap;
+            int x4 = x3 + p3 + gap;
+            if (lx >= bx0 && lx < bx0 + p0) { this.textInput.SetText("机密"); }
+            else if (lx >= x1 && lx < x1 + p1) { this.textInput.SetText("草稿"); }
+            else if (lx >= x2 && lx < x2 + p2) { this.textInput.SetText("内部资料"); }
+            else if (lx >= x3 && lx < x3 + p3) { this.textInput.SetText("CONFIDENTIAL"); }
+            else if (lx >= x4 && lx < x4 + p4) { this.textInput.SetText(""); }
+            this.textInput.Focus();
+            return;
+        }
+        if (ly >= this.r3Y && ly < this.r3Y + this.chipH) {
+            int dw = this.DpiPx(86);
+            if (lx >= bx0 && lx < bx0 + dw) { this.diagonal = true; }
+            else if (lx >= bx0 + dw + gap && lx < bx0 + dw * 2 + gap) { this.diagonal = false; }
+            return;
+        }
+        if (ly >= this.r4Y && ly < this.r4Y + this.chipH) {
+            int sw = this.DpiPx(44);
+            int x1 = bx0 + sw + gap;
+            int x2 = x1 + sw + gap;
+            int x3 = x2 + sw + gap;
+            if (lx >= bx0 && lx < bx0 + sw) { this.colorHex = "D1D5DB"; }
+            else if (lx >= x1 && lx < x1 + sw) { this.colorHex = "93C5FD"; }
+            else if (lx >= x2 && lx < x2 + sw) { this.colorHex = "FCA5A5"; }
+            else if (lx >= x3 && lx < x3 + sw) { this.colorHex = "9CA3AF"; }
+            return;
+        }
+    }
+}
+
+// ---- Wave 9：页面分栏浮层（overlay=21）----
+public class DocColumnsInput : OfficeInput {
+    public weak DocColumnsPanel panel;
+    public DocColumnsInput(DocColumnsPanel p) : base("") { this.panel = p; }
+    public override void OnKeyDown(RoutedEventArgs e) {
+        if (!e.handled) {
+            DocColumnsPanel p = this.panel;
+            if (p != null) {
+                if (e.keyCode == 27) { e.Handle(); p.Close(); return; }
+                if (e.keyCode == 13) { e.Handle(); p.OnConfirm(); return; }
+            }
+        }
+        base.OnKeyDown(e);
+    }
+}
+
+public class DocColumnsPanel : ShellDialog {
+    public weak DocShell host;
+    public int colNum;
+    public bool colSep;
+    public DocColumnsInput spaceInput;
+    public string errorText;
+    int r1Y; int r2Y; int r3Y; int inH; int chipH; int lblOff; int inW; int errY;
+
+    public DocColumnsPanel(DocShell h) : base("页面分栏", 360, 232) {
+        this.host = h;
+        this.basePad = 12;
+        this.colNum = 1;
+        this.colSep = false;
+        this.spaceInput = new DocColumnsInput(this);
+        this.spaceInput.SetText("12.7");
+        this.errorText = "";
+        this.confirmLabel = "应用";
+        this.cancelLabel = "取消";
+        this.SyncScale();
+    }
+
+    public override void SyncScale() {
+        base.SyncScale();
+        this.r1Y = this.DpiPx(38);
+        this.r2Y = this.DpiPx(76);
+        this.r3Y = this.DpiPx(114);
+        this.inH = this.DpiPx(26);
+        this.chipH = this.DpiPx(26);
+        this.lblOff = this.DpiPx(66);
+        this.inW = this.DpiPx(84);
+        this.errY = this.DpiPx(152);
+    }
+
+    public override string Kind() { return "DocColumnsPanel"; }
+
+    public void OpenFrom(DocPageSetup pg) {
+        if (pg != null) {
+            this.colNum = pg.ColumnCount();
+            if (this.colNum > 3) { this.colNum = 3; }
+            this.colSep = pg.colSep;
+            this.spaceInput.SetText(DocPageSetupPanel.MmStr(pg.ColumnGapTwips()));
+        } else {
+            this.colNum = 1;
+            this.colSep = false;
+            this.spaceInput.SetText("12.7");
+        }
+        this.errorText = "";
+        this.visible = true;
+    }
+
+    public override void Close() {
+        this.visible = false;
+        DocShell h = this.host;
+        if (h != null) { h.OnOverlayClosed(); }
+    }
+
+    public override void OnConfirm() {
+        double spaceMm = 0.0;
+        if (!NumText.TryParse(this.spaceInput.GetText(), out spaceMm) || spaceMm < 0.0 || spaceMm > 50.0) {
+            this.errorText = "请输入有效栏间距（0 ~ 50 mm）";
+            return;
+        }
+        int spTwips = DocPageSetupPanel.TwipsFromMm(spaceMm);
+        DocShell h = this.host;
+        if (h != null) {
+            if (!h.ApplyColumnsAction(this.colNum, spTwips, this.colSep)) {
+                this.errorText = "栏间距过大，无法容纳分栏宽度";
+                return;
+            }
+        }
+        this.errorText = "";
+        this.Close();
+    }
+
+    public void Render(App app, int x, int y) {
+        base.Render(app, x, y);
+        int inX = x + this.pad + this.lblOff;
+        this.spaceInput.Render(app, inX, y + this.r2Y, this.inW, this.inH);
+    }
+
+    void PaintChip(Canvas c, Theme t, int x, int y, int w, string label, bool active) {
+        c.SurfaceRoundRect(x, y, w, this.chipH, this.DpiPx(4),
+            active ? t.primary : t.bgPrimary,
+            active ? t.primary : t.borderSecondary, 1);
+        c.DrawTextCentered(x, y, w, this.chipH, label,
+            active ? UiTheme.ContrastOn(t.primary, t.textInverse) : t.textPrimary, this.DpiFont(12));
+    }
+
+    public override void PaintContent(App app) {
+        Canvas c = app.canvas;
+        Theme t = app.theme;
+        int x0 = this.bx;
+        int y0 = this.by;
+        int lx = x0 + this.pad;
+        int bx0 = lx + this.lblOff;
+        int gap = this.DpiPx(6);
+        int font = this.DpiFont(13);
+        int subFont = this.DpiFont(12);
+
+        c.DrawText(lx, Canvas.CenterTextY(y0 + this.r1Y, this.chipH, font), "栏数:", t.textSecondary, font);
+        int cw0 = this.DpiPx(60);
+        this.PaintChip(c, t, bx0, y0 + this.r1Y, cw0, "一栏", this.colNum == 1);
+        this.PaintChip(c, t, bx0 + cw0 + gap, y0 + this.r1Y, cw0, "两栏", this.colNum == 2);
+        this.PaintChip(c, t, bx0 + (cw0 + gap) * 2, y0 + this.r1Y, cw0, "三栏", this.colNum == 3);
+
+        c.DrawText(lx, Canvas.CenterTextY(y0 + this.r2Y, this.inH, font), "间距(mm):", t.textSecondary, subFont);
+
+        c.DrawText(lx, Canvas.CenterTextY(y0 + this.r3Y, this.chipH, font), "分隔线:", t.textSecondary, font);
+        int sw0 = this.DpiPx(88);
+        this.PaintChip(c, t, bx0, y0 + this.r3Y, sw0, this.colSep ? "显示分隔线" : "无分隔线", this.colSep);
+
+        // 右下角实时栏位缩略预览。
+        int pvW = this.DpiPx(54);
+        int pvH = this.DpiPx(68);
+        int pvX = x0 + this.pw - this.pad - pvW;
+        int pvY = y0 + this.r2Y;
+        c.SurfaceRoundRect(pvX, pvY, pvW, pvH, this.DpiPx(3), t.bgPrimary, t.borderSecondary, 1);
+        int innerX = pvX + this.DpiPx(6);
+        int innerY = pvY + this.DpiPx(7);
+        int innerW = pvW - this.DpiPx(12);
+        int innerH = pvH - this.DpiPx(14);
+        int gPx = this.DpiPx(4);
+        int n = this.colNum > 1 ? this.colNum : 1;
+        int colW = (innerW - (n - 1) * gPx) / n;
+        for (int k = 0; k < n; k = k + 1) {
+            int cx = innerX + k * (colW + gPx);
+            for (int ly = innerY; ly + 3 <= innerY + innerH; ly = ly + this.DpiPx(6)) {
+                c.FillRect(cx, ly, colW, this.DpiPx(2), t.textTertiary);
+            }
+            if (this.colSep && k + 1 < n) {
+                int sx = cx + colW + gPx / 2;
+                c.DrawLine(sx, innerY, sx, innerY + innerH, t.primary, 1);
+            }
+        }
+
+        if (this.errorText != null && this.errorText != "") {
+            c.DrawText(lx, y0 + this.errY, this.errorText, t.error != 0 ? t.error : 0xFFD13438, subFont);
+        } else {
+            c.DrawText(lx, y0 + this.errY,
+                "当前：" + this.colNum.ToString() + " 栏" + (this.colNum > 1 && this.colSep ? "（含分隔线）" : ""),
+                t.textDisabled, subFont);
+        }
+    }
+
+    public override void OnContentDown(int lx, int ly) {
+        int bx0 = this.pad + this.lblOff;
+        int gap = this.DpiPx(6);
+        if (ly >= this.r1Y && ly < this.r1Y + this.chipH) {
+            int cw0 = this.DpiPx(60);
+            int x1 = bx0 + cw0 + gap;
+            int x2 = x1 + cw0 + gap;
+            if (lx >= bx0 && lx < bx0 + cw0) { this.colNum = 1; }
+            else if (lx >= x1 && lx < x1 + cw0) { this.colNum = 2; }
+            else if (lx >= x2 && lx < x2 + cw0) { this.colNum = 3; }
+            return;
+        }
+        if (ly >= this.r3Y && ly < this.r3Y + this.chipH) {
+            int sw0 = this.DpiPx(88);
+            if (lx >= bx0 && lx < bx0 + sw0) { this.colSep = !this.colSep; }
+            return;
+        }
+    }
+}
+
+// ---- Wave 2：新建批注浮层（overlay=17）----
+public class DocCommentInput : OfficeInput {
+    public weak DocCommentPanel panel;
+    public DocCommentInput(DocCommentPanel p) : base("") { this.panel = p; }
+    public override void OnKeyDown(RoutedEventArgs e) {
+        if (!e.handled) {
+            DocCommentPanel p = this.panel;
+            if (p != null) {
+                if (e.keyCode == 27) { e.Handle(); p.Close(); return; }
+                if (e.keyCode == 13) { e.Handle(); p.OnConfirm(); return; }
+            }
+        }
+        base.OnKeyDown(e);
+    }
+}
+
+public class DocCommentPanel : ShellDialog {
+    public weak DocShell host;
+    public DocCommentInput textInput;
+    public int replyCommentId;
+    int r1Y; int inH;
+
+    public DocCommentPanel(DocShell h) : base("新建批注", 340, 140) {
+        this.host = h;
+        this.replyCommentId = 0;
+        this.basePad = 12;
+        this.textInput = new DocCommentInput(this);
+        this.textInput.SetHint("输入对当前段落的批注内容...");
+        this.confirmLabel = "添加";
+        this.cancelLabel = "取消";
+        this.SyncScale();
+    }
+
+    public override void SyncScale() {
+        base.SyncScale();
+        this.r1Y = this.DpiPx(40);
+        this.inH = this.DpiPx(28);
+    }
+
+    public override string Kind() { return "DocCommentPanel"; }
+
+    public void OpenEmpty() {
+        this.replyCommentId = 0;
+        this.title = "新建批注";
+        this.confirmLabel = "添加";
+        this.textInput.SetHint("输入对当前段落的批注内容...");
+        this.textInput.SetText("");
+        this.visible = true;
+        this.textInput.Focus();
+    }
+
+    public void OpenReply(int commentId) {
+        this.replyCommentId = commentId;
+        this.title = "回复批注 #" + commentId.ToString();
+        this.confirmLabel = "回复";
+        this.textInput.SetHint("输入批注回复内容...");
+        this.textInput.SetText("");
+        this.visible = true;
+        this.textInput.Focus();
+    }
+
+    public override void Close() {
+        this.visible = false;
+        DocShell h = this.host;
+        if (h != null) { h.OnOverlayClosed(); }
+    }
+
+    public override void OnConfirm() {
+        string txt = this.textInput.GetText();
+        DocShell h = this.host;
+        if (h != null && txt != null && txt != "") {
+            if (this.replyCommentId > 0) {
+                h.ReplyCommentAction(this.replyCommentId, txt);
+            } else {
+                h.AddCommentAction(txt);
+            }
+        }
+        this.Close();
+    }
+
+    public void Render(App app, int x, int y) {
+        base.Render(app, x, y);
+        int inW = this.pw - this.pad * 2;
+        this.textInput.Render(app, x + this.pad, y + this.r1Y, inW, this.inH);
+    }
+
+    public override void PaintContent(App app) {
+    }
+}
+
+// ---- Step 3：插入脚注浮层（overlay=18）----
+public class DocFootnoteInput : OfficeInput {
+    public weak DocFootnotePanel panel;
+    public DocFootnoteInput(DocFootnotePanel p) : base("") { this.panel = p; }
+    public override void OnKeyDown(RoutedEventArgs e) {
+        if (!e.handled) {
+            DocFootnotePanel p = this.panel;
+            if (p != null) {
+                if (e.keyCode == 27) { e.Handle(); p.Close(); return; }
+                if (e.keyCode == 13) { e.Handle(); p.OnConfirm(); return; }
+            }
+        }
+        base.OnKeyDown(e);
+    }
+}
+
+public class DocFootnotePanel : ShellDialog {
+    public weak DocShell host;
+    public DocFootnoteInput textInput;
+    public int mode;
+    int r1Y; int inH;
+
+    public DocFootnotePanel(DocShell h) : base("插入脚注", 360, 142) {
+        this.host = h;
+        this.basePad = 12;
+        this.mode = 0;
+        this.textInput = new DocFootnoteInput(this);
+        this.textInput.SetHint("输入脚注注释内容...");
+        this.confirmLabel = "插入";
+        this.cancelLabel = "取消";
+        this.SyncScale();
+    }
+
+    public override void SyncScale() {
+        base.SyncScale();
+        this.r1Y = this.DpiPx(40);
+        this.inH = this.DpiPx(28);
+    }
+
+    public override string Kind() { return "DocFootnotePanel"; }
+
+    public void OpenEmpty() {
+        this.mode = 0;
+        this.title = "插入脚注";
+        this.textInput.SetHint("输入脚注注释内容...");
+        this.textInput.SetText("");
+        this.visible = true;
+        this.textInput.Focus();
+    }
+
+    public void OpenEndnote() {
+        this.mode = 1;
+        this.title = "插入尾注";
+        this.textInput.SetHint("输入尾注注释内容...");
+        this.textInput.SetText("");
+        this.visible = true;
+        this.textInput.Focus();
+    }
+
+    public override void Close() {
+        this.visible = false;
+        DocShell h = this.host;
+        if (h != null) { h.OnOverlayClosed(); }
+    }
+
+    public override void OnConfirm() {
+        string txt = this.textInput.GetText();
+        DocShell h = this.host;
+        if (h != null && txt != null && txt != "") {
+            if (this.mode == 1) { h.AddEndnoteAction(txt); }
+            else { h.AddFootnoteAction(txt); }
+        }
+        this.Close();
+    }
+
+    public void Render(App app, int x, int y) {
+        base.Render(app, x, y);
+        int inW = this.pw - this.pad * 2;
+        this.textInput.Render(app, x + this.pad, y + this.r1Y, inW, this.inH);
+    }
+
+    public override void PaintContent(App app) {
+    }
+}
+
+// ---- Step 3：拼写检查浮层（overlay=19）----
+public class DocSpellInput : OfficeInput {
+    public weak DocSpellPanel panel;
+    public DocSpellInput(DocSpellPanel p) : base("") { this.panel = p; }
+    public override void OnKeyDown(RoutedEventArgs e) {
+        if (!e.handled) {
+            DocSpellPanel p = this.panel;
+            if (p != null) {
+                if (e.keyCode == 27) { e.Handle(); p.Close(); return; }
+                if (e.keyCode == 13) { e.Handle(); p.OnConfirm(); return; }
+            }
+        }
+        base.OnKeyDown(e);
+    }
+}
+
+public class DocSpellPanel : ShellDialog {
+    public weak DocShell host;
+    public DocSpellInput repInput;
+    public DocSpellIssue curIssue;
+    int infoY;
+    int sugY;
+    int repY;
+    int inH;
+    int lblW;
+    int actY;
+    int actBtnW;
+    int actBtnH;
+    int scanPara;
+    int scanCp;
+
+    public DocSpellPanel(DocShell h) : base("拼写检查", 390, 214) {
+        this.host = h;
+        this.basePad = 12;
+        this.repInput = new DocSpellInput(this);
+        this.repInput.SetHint("输入替换文本...");
+        this.curIssue = null;
+        this.scanPara = 0;
+        this.scanCp = 0;
+        this.confirmLabel = "替换";
+        this.extraLabel = "忽略";
+        this.cancelLabel = "关闭";
+        this.SyncScale();
+    }
+
+    public override void SyncScale() {
+        base.SyncScale();
+        this.infoY = this.DpiPx(38);
+        this.sugY = this.DpiPx(60);
+        this.repY = this.DpiPx(86);
+        this.inH = this.DpiPx(28);
+        this.lblW = this.DpiPx(56);
+        this.actY = this.DpiPx(124);
+        this.actBtnW = this.DpiPx(84);
+        this.actBtnH = this.DpiPx(26);
+    }
+
+    public override string Kind() { return "DocSpellPanel"; }
+
+    public void OpenScan(int startPara, int startCp) {
+        this.scanPara = startPara < 0 ? 0 : startPara;
+        this.scanCp = startCp < 0 ? 0 : startCp;
+        this.RefreshIssue();
+        this.visible = true;
+        this.repInput.Focus();
+    }
+
+    void RefreshIssue() {
+        this.RefreshIssueAfter(null);
+    }
+
+    void RefreshIssueAfter(DocSpellIssue prev) {
+        DocShell h = this.host;
+        if (h == null || h.spellChecker == null || h.state == null || h.state.doc == null) {
+            this.curIssue = null;
+            this.repInput.SetText("");
+            return;
+        }
+        this.curIssue = h.spellChecker.FindNextAfter(h.state.doc, prev, this.scanPara, this.scanCp);
+        if (this.curIssue != null) {
+            this.repInput.SetText(this.curIssue.suggestion);
+            h.SelectSpellIssue(this.curIssue);
+        } else {
+            this.repInput.SetText("");
+        }
+    }
+
+    public override void Close() {
+        this.visible = false;
+        DocShell h = this.host;
+        if (h != null) { h.OnOverlayClosed(); }
+    }
+
+    public override void OnConfirm() {
+        DocShell h = this.host;
+        if (h == null || this.curIssue == null) { this.Close(); return; }
+        DocSpellIssue prev = this.curIssue;
+        string rep = this.repInput.GetText();
+        int nextP = prev.paraIndex;
+        int nextCp = prev.cpStart + (rep == null ? 0 : DocCp.CpLen(rep));
+        if (h.ReplaceSpellAction(prev, rep)) {
+            this.scanPara = nextP;
+            this.scanCp = nextCp;
+            this.RefreshIssueAfter(null);
+            if (this.curIssue == null) {
+                h.statusText = "拼写检查完成，未发现更多问题";
+            }
+        }
+    }
+
+    public override void OnExtra() {
+        if (this.curIssue == null) { this.Close(); return; }
+        DocSpellIssue prev = this.curIssue;
+        this.scanPara = prev.paraIndex;
+        this.scanCp = prev.cpStart + prev.cpLen;
+        this.RefreshIssueAfter(prev);
+    }
+
+    public void IgnoreAllAction() {
+        DocShell h = this.host;
+        if (h != null && h.spellChecker != null && this.curIssue != null) {
+            h.spellChecker.IgnoreAll(this.curIssue.word);
+            h.statusText = "已全部忽略 \"" + this.curIssue.word + "\"";
+            this.RefreshIssue();
+            if (this.curIssue == null) {
+                h.statusText = "拼写检查完成，未发现更多问题";
+            }
+        }
+    }
+
+    public void Render(App app, int x, int y) {
+        base.Render(app, x, y);
+        int inX = x + this.pad + this.lblW;
+        int inW = this.pw - this.pad * 2 - this.lblW;
+        if (inW < this.DpiPx(60)) { inW = this.DpiPx(60); }
+        this.repInput.Render(app, inX, y + this.repY, inW, this.inH);
+    }
+
+    public override void PaintContent(App app) {
+        Canvas c = app.canvas;
+        Theme t = app.theme;
+        int lx = this.bx + this.pad;
+        int font = this.DpiFont(13);
+        int sub = this.DpiFont(12);
+        if (this.curIssue == null) {
+            c.DrawText(lx, this.by + this.infoY, "未发现拼写错误或重复词。", t.textPrimary, font);
+            c.DrawText(lx, this.by + this.sugY, "文档校对已通过。", t.textSecondary, sub);
+            return;
+        }
+        string line1 = "问题: \"" + this.curIssue.word + "\"  (" + this.curIssue.reason
+            + " · P" + (this.curIssue.paraIndex + 1).ToString() + ")";
+        string line2 = "建议: " + this.curIssue.suggestion;
+        c.DrawText(lx, this.by + this.infoY, line1, t.error != 0 ? t.error : 0xFFB91C1C, font);
+        c.DrawText(lx, this.by + this.sugY, line2, t.textSecondary, sub);
+        c.DrawText(lx, Canvas.CenterTextY(this.by + this.repY, this.inH, font),
+            "替换为:", t.textSecondary, font);
+
+        int bx1 = lx;
+        int bx2 = lx + this.actBtnW + this.DpiPx(8);
+        int ay = this.by + this.actY;
+        c.SurfaceRoundRect(bx1, ay, this.actBtnW, this.actBtnH, this.DpiPx(4),
+            t.bgTertiary, t.borderSecondary, 1);
+        c.DrawTextCentered(bx1, ay, this.actBtnW, this.actBtnH, "全部忽略", t.textPrimary, sub);
+        c.SurfaceRoundRect(bx2, ay, this.actBtnW, this.actBtnH, this.DpiPx(4),
+            t.bgTertiary, t.borderSecondary, 1);
+        c.DrawTextCentered(bx2, ay, this.actBtnW, this.actBtnH, "下一处", t.textPrimary, sub);
+    }
+
+    public override void OnContentDown(int lx, int ly) {
+        if (this.curIssue == null) { return; }
+        if (ly >= this.actY && ly < this.actY + this.actBtnH) {
+            int bx1 = this.pad;
+            int bx2 = this.pad + this.actBtnW + this.DpiPx(8);
+            if (lx >= bx1 && lx < bx1 + this.actBtnW) {
+                this.IgnoreAllAction();
+                return;
+            }
+            if (lx >= bx2 && lx < bx2 + this.actBtnW) {
+                this.OnExtra();
+                return;
+            }
+        }
+    }
+}

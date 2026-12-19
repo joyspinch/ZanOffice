@@ -1,0 +1,1181 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Text;
+using Zan.Xml;
+using Zan.Office.Core;
+using Zan.Office.Core.Commands;
+using Zan.Docx;
+using Zan.Office.Format;
+using Zan.Office.Pdf;
+using Zan.TextLayout;
+using Zan.Xlsx;
+using Zan.Gui;
+using Zan.Gui.Widget;
+using Zan.Gui.Backend;
+
+namespace Office.UI;
+
+// ---- W7b 文字窗体骨架（Word 型）----
+//
+// 消费 W7a OfficeShell 壳层：菜单条/工具条用 ShellMenuBar/ShellToolBar
+// （ShellWidgets），菜单树/命令 id 用 ShellMenu（DocMenus/DocCmd，headless），
+// 命令语义在 DocCommander（headless，本文件）——Gui 依赖收敛在本文件
+// （页面画布绘制 + 文字度量适配器）。布局先完成、深度功能全部占位
+// （能力映射表见 docs/API.md）。
+//
+// 渲染管线（只读静态渲染，v1）：
+//   DocxReader.Load → DocDocument → 首段/全段落平文本 → Zan.TextLayout
+//   （DocCanvasMetrics：码点 advance = Canvas.MeasureText 单码点，M0-5 口径）
+//   → LayoutFacts（行/页事实）→ 第一页静态排进页面画布。
+// 多页 v1 只画第一页 + 页数提示；段落游标口径（表格块、图片 run 不排）。
+//
+// ARC 纪律：菜单/工具条事件经 DocShellSink（weak 背向引用宿主）接线，
+// 壳→sink→委托→relay→(weak)壳 无强环；状态全部实例级，无包级 static。
+public class DocShellSink {
+    weak DocShell owner;
+
+    public DocShellSink(DocShell s) {
+        this.owner = s;
+    }
+
+    public void Run(string id) {
+        DocShell sh = this.owner;
+        if (sh != null) { sh.RunCommand(id); }
+    }
+}
+
+// 文件选择器 relay（W8）：面板确认/取消 → weak 宿主转发（三壳共用
+// FilePickerPanel；relay→宿主 weak 不成环）。
+public class DocPickerRelay {
+    weak DocShell owner;
+
+    public DocPickerRelay(DocShell s) {
+        this.owner = s;
+    }
+
+    public void Confirmed(string path) {
+        DocShell sh = this.owner;
+        if (sh != null) { sh.OnFilePicked(path); }
+    }
+
+    public void Cancelled(string path) {
+        DocShell sh = this.owner;
+        if (sh != null) { sh.OnFilePickerClosed(); }
+    }
+}
+
+// 文字窗体文档状态（headless，探针可直构）：DocxReader 产物 + 布局事实
+// 摘要（页数/段数/字数）+ 打开成败。DocCommander 与 DocShell 共用。
+public class DocDocState {
+    public DocDocument doc;        // 失败时 = 空文档（构造默认 A4）
+    public bool loadOk;
+    public string loadError;       // "阶段: 细节"；"" = 成功
+    public string filePath;
+    public OfficeFileVersion fileVersion = new OfficeFileVersion();
+    public string firstPara;       // 首段文本（渲染输入）
+    public int paraCount;          // 布局输入段数（表格块不排，v1）
+    public int charCount;          // 字数（非空白码点，含表格文本）
+    public int pageCount;          // TextLayout 分页数
+    // 透传上下文（W10b）：打开原档时来自 DocxReader.package，保存时交给
+    // DocxWriter.package —— 未建模部件（图片/页眉页脚/批注等）原样保留。
+    // 新建文档为 null（纯模型重建）。
+    public DocxPackage package;
+    public DocPageBands bands = new DocPageBands();
+    public string password;
+    public bool passwordRequired;
+
+    public bool PrepareWriter(DocxWriter writer, DocEditModel model) {
+        writer.package = this.package;
+        if (model == null || model.doc != this.doc || model.chartEdits.Count == 0) { return true; }
+        writer.package = DocChartEdit.Merge(this.package, model.chartEdits);
+        return writer.package != null;
+    }
+
+    public DocDocState() {
+        this.doc = new DocDocument();
+        this.loadOk = false;
+        this.loadError = "";
+        this.filePath = null;
+        this.firstPara = "";
+        this.paraCount = 0;
+        this.charCount = 0;
+        this.pageCount = 1;
+        this.package = null;
+        this.password = "";
+        this.passwordRequired = false;
+    }
+}
+
+// 文字窗体命令中心（headless，零 Gui 依赖——对齐 ShellCommandCenter 口径）。
+// 已接：file.new/file.open（W8 FilePicker 请求）/file.save/file.saveas
+// （W8 FilePicker 请求）/file.exit + doc.review.wordcount；
+// 占位（排版编辑模型后置）：其余全部灰显项 → NotImplemented 反馈。
+public class DocCommander {
+    public MenuBarModel menus;     // 占位反馈取项标签用（可空）
+    // W12 编辑模型（headless）：撤销/重做/剪贴/格式/对齐的命令语义落这里。
+    public DocEditModel edit;
+    // W12f 视图模型（headless）：页码/滚动/缩放档位。
+    public DocViewModel view;
+    // 宿主传入的剪贴板文本与 HTML 片段（粘贴用；headless 探针直传）。
+    public string clipboardIn;
+    public string clipboardHtmlIn;
+
+    public DocCommander() {
+        this.menus = null;
+        this.edit = null;
+        this.view = new DocViewModel();
+        this.clipboardIn = "";
+        this.clipboardHtmlIn = "";
+    }
+
+    public CmdResult Run(DocDocState state, string id) {
+        if (id == null) { return CmdResult.Of(false, ""); }
+        if (id == ShellCmd.FileNew) { return this.NewDocument(state); }
+        if (id == ShellCmd.FileOpen) { return this.OpenDocument(); }
+        if (id == ShellCmd.FileSave) { return this.Save(state); }
+        if (id == ShellCmd.FileSaveAs) { return this.SaveAs(); }
+        if (id == ShellCmd.FilePrint) { return this.PrintDocument(); }
+        if (id == ShellCmd.FileExportPdf) { return this.ExportPdf(); }
+        if (id == ShellCmd.FileExit) {
+            CmdResult ex = CmdResult.Of(true, "");
+            ex.exit = true;
+            return ex;
+        }
+        if (id == DocCmd.ReviewWordCount) { return this.WordCount(state); }
+        // W12：编辑族命令（落 DocEditModel——headless 可断言）。
+        if (id == ShellCmd.EditUndo) { return this.Undo(); }
+        if (id == ShellCmd.EditRedo) { return this.Redo(); }
+        if (id == ShellCmd.EditCut) { return this.Cut(); }
+        if (id == ShellCmd.EditCopy) { return this.Copy(); }
+        if (id == ShellCmd.EditPaste) { return this.Paste(); }
+        if (id == ShellCmd.EditFindReplace) {
+            CmdResult fr = CmdResult.Of(true, "");
+            fr.overlay = 1;
+            return fr;
+        }
+        if (id == DocCmd.FormatBold) { return this.ToggleFormat(0); }
+        if (id == DocCmd.FormatItalic) { return this.ToggleFormat(1); }
+        if (id == DocCmd.FormatUnderline) { return this.ToggleFormat(2); }
+        if (id == DocCmd.FormatStrike) { return this.ToggleFormat(3); }
+        if (id.StartsWith(DocCmd.FormatFontName + ":")) {
+            return this.SetFontNameArg(id.Substring(DocCmd.FormatFontName.Length + 1));
+        }
+        if (id.StartsWith(DocCmd.FormatFontSize + ":")) {
+            return this.SetFontSizeArg(id.Substring(DocCmd.FormatFontSize.Length + 1));
+        }
+        if (id.StartsWith(DocCmd.FormatFontColor + ":")) {
+            return this.SetFontColorArg(id.Substring(DocCmd.FormatFontColor.Length + 1));
+        }
+        if (id.StartsWith(DocCmd.FormatHighlight + ":")) {
+            return this.SetHighlightArg(id.Substring(DocCmd.FormatHighlight.Length + 1));
+        }
+        if (id == DocCmd.FormatClear) { return this.ClearFormatting(); }
+        if (id.StartsWith(DocCmd.ApplyStyle + ":")) {
+            return this.ApplyQuickStyle(id.Substring(DocCmd.ApplyStyle.Length + 1));
+        }
+        if (id == DocCmd.AlignLeft) { return this.Align("left"); }
+        if (id == DocCmd.AlignCenter) { return this.Align("center"); }
+        if (id == DocCmd.AlignRight) { return this.Align("right"); }
+        if (id == DocCmd.AlignJustify) { return this.Align("both"); }
+        if (id == DocCmd.ListBullet) { return this.ToggleList(true); }
+        if (id == DocCmd.ListNumber) { return this.ToggleList(false); }
+        if (id == DocCmd.IndentInc) { return this.AdjustIndent(360); }
+        if (id == DocCmd.IndentDec) { return this.AdjustIndent(0 - 360); }
+        if (id.StartsWith(DocCmd.ParaSpacing + ":")) {
+            return this.SetSpacingArg(id.Substring(DocCmd.ParaSpacing.Length + 1));
+        }
+        if (id == DocCmd.ParaSetup) {
+            CmdResult ps2 = CmdResult.Of(true, "");
+            ps2.overlay = 15;
+            return ps2;
+        }
+        if (id == DocCmd.InsertPicture) {
+            CmdResult pic = CmdResult.Of(true, "");
+            pic.overlay = 14;
+            return pic;
+        }
+        if (id == DocCmd.EditHeaderFooter) {
+            CmdResult hf = CmdResult.Of(true, "");
+            hf.overlay = 16;
+            return hf;
+        }
+        if (id.StartsWith("doc.table.")) { return this.RunTableCommand(id); }
+        if (id == DocCmd.ReviewComment) {
+            CmdResult cm = CmdResult.Of(true, "");
+            cm.overlay = 17;
+            return cm;
+        }
+        if (id == DocCmd.ReviewTrack) { return this.ToggleTrack(); }
+        if (id == DocCmd.ReviewAcceptAll) { return this.AcceptAllRevs(); }
+        if (id == DocCmd.ReviewRejectAll) { return this.RejectAllRevs(); }
+        if (id == DocCmd.RefToc || id == DocCmd.RefUpdateToc) { return this.InsertToc(state); }
+        // W12f：页面设置 / 分页符 / 翻页 / 缩放。
+        if (id == DocCmd.LayoutMargin || id == DocCmd.LayoutPageSetup) {
+            CmdResult ps = CmdResult.Of(true, "");
+            ps.overlay = 7;
+            return ps;
+        }
+        if (id == DocCmd.LayoutWatermark) {
+            CmdResult wm = CmdResult.Of(true, "");
+            wm.overlay = 20;
+            return wm;
+        }
+        if (id == DocCmd.LayoutColumns) {
+            CmdResult cl = CmdResult.Of(true, "");
+            cl.overlay = 21;
+            return cl;
+        }
+        if (id == DocCmd.LayoutOrient) { return this.ToggleOrientation(state); }
+        if (id == DocCmd.LayoutPageBreak) { return this.InsertPageBreak(); }
+        if (id == DocCmd.LayoutColumnBreak) { return this.InsertColumnBreak(); }
+        if (id == DocCmd.LayoutSectionBreak) { return this.InsertSectionBreak(false); }
+        if (id == DocCmd.LayoutSectionBreakLandscape) { return this.InsertSectionBreak(true); }
+        if (id == DocCmd.InsertTextBox) { return this.InsertTextBox(); }
+        if (id == DocCmd.InsertChart || id == DocCmd.EditChart) {
+            CmdResult chart = CmdResult.Of(true, "");
+            chart.overlay = id == DocCmd.InsertChart ? 25 : 26;
+            return chart;
+        }
+        if (id == DocCmd.InsertEquation) {
+            CmdResult eq = CmdResult.Of(true, "");
+            eq.overlay = 24;
+            return eq;
+        }
+        if (id == DocCmd.InsertFieldPage) { return this.InsertField("{PAGE}", "已插入当前页码域"); }
+        if (id == DocCmd.InsertFieldNumPages) { return this.InsertField("{NUMPAGES}", "已插入总页数域"); }
+        if (id == DocCmd.InsertFieldDate) { return this.InsertField("{DATE}", "已插入当前日期域"); }
+        if (id == DocCmd.ViewPrevPage) { return this.PageStep(0 - 1); }
+        if (id == DocCmd.ViewNextPage) { return this.PageStep(1); }
+        if (id == DocCmd.ViewPageView) { return this.ZoomFit(); }
+        if (id == ShellCmd.ViewZoomIn) { return this.Zoom(1); }
+        if (id == ShellCmd.ViewZoomOut) { return this.Zoom(0 - 1); }
+        if (id == ShellCmd.ViewZoom100) { return this.Zoom100(); }
+        if (id == ShellCmd.ViewZoom) { return this.ZoomToggle(); }
+        if (id == ShellCmd.HelpAbout) {
+            return CmdResult.Of(true,
+                "Zan Office 文字 — 跨平台办公套件（Docx/TextLayout 引擎）");
+        }
+        if (id == DocCmd.HomeStyle) {
+            CmdResult st = CmdResult.Of(true, "请在右侧样式面板选择段落样式");
+            st.overlay = 9;
+            return st;
+        }
+        if (id == DocCmd.InsertTable) {
+            CmdResult tb = CmdResult.Of(true, "");
+            tb.overlay = 8;
+            return tb;
+        }
+        if (id == DocCmd.InsertPageNum) {
+            CmdResult pn = CmdResult.Of(true, "");
+            pn.overlay = 10;
+            return pn;
+        }
+        if (id == DocCmd.RefFootnote) {
+            CmdResult fn = CmdResult.Of(true, "");
+            fn.overlay = 18;
+            return fn;
+        }
+        if (id == DocCmd.RefEndnote) {
+            CmdResult en = CmdResult.Of(true, "");
+            en.overlay = 22;
+            return en;
+        }
+        if (id == DocCmd.ReviewSpelling) {
+            CmdResult sp = CmdResult.Of(true, "");
+            sp.overlay = 19;
+            return sp;
+        }
+        CmdResult unknown = CmdResult.Of(false, "未知命令 " + id);
+        unknown.handled = false;
+        return unknown;
+    }
+
+    // 新建：换空文档（构造默认 A4 + 常规边距），壳层按 rebindNew 重算布局。
+    public CmdResult NewDocument(DocDocState state) {
+        state.doc = new DocDocument();
+        state.filePath = null;
+        state.fileVersion = new OfficeFileVersion();
+        state.loadOk = true;
+        state.loadError = "";
+        state.firstPara = "";
+        state.paraCount = 0;
+        state.charCount = 0;
+        state.pageCount = 1;
+        state.bands = new DocPageBands();
+        state.package = null;          // 新建 = 无原包上下文（纯模型重建）
+        state.password = "";
+        state.passwordRequired = false;
+        CmdResult r = CmdResult.Of(true, "已新建（未命名文档）");
+        r.rebindNew = true;
+        r.changed = true;
+        return r;
+    }
+
+    // 保存：当前路径（无路径切另存为，防静默覆写当前工作目录）。
+    public CmdResult Save(DocDocState state) {
+        string path = state.filePath;
+        if (path == null || path == "") { return this.SaveAs(); }
+        return this.SaveToPath(state, path);
+    }
+
+    // W8：FilePicker 确认路径落盘（壳层 OnFilePicked 胶水；成功切 filePath
+    // ——"另存为"即换当前文件，Office 口径）。
+    // W10b：带透传上下文保存 —— 打开的原档保存时未建模部件原样保留。
+    public CmdResult SaveToPath(DocDocState state, string path) {
+        try {
+            string lo = path == null ? "" : path.ToLower();
+            bool isMd = lo.EndsWith(".md") || lo.EndsWith(".markdown");
+            bool isRtf = lo.EndsWith(".rtf");
+            bool isTxt = lo.EndsWith(".txt");
+            if (isMd || isRtf || isTxt) {
+                if (state.password != null && state.password != "") {
+                    return CmdResult.Of(false, "加密文档禁止静默降级保存为明文格式，请先取消密码保护或另存为 .docx");
+                }
+                string fErr = "";
+                string plain;
+                if (isMd) {
+                    plain = MarkdownCodec.Serialize(state.doc);
+                } else if (isRtf) {
+                    plain = RtfCodec.Serialize(state.doc);
+                } else {
+                    StringBuilder sbTxt = new StringBuilder();
+                    if (state.doc != null && state.doc.blocks != null) {
+                        for (int bi = 0; bi < state.doc.blocks.Count; bi = bi + 1) {
+                            DocBlock blk = state.doc.blocks[bi];
+                            if (blk != null && blk.kind == DocBlockKind.Paragraph) {
+                                DocParagraph p = (DocParagraph)blk;
+                                if (sbTxt.Length > 0) { sbTxt.Append("\r\n"); }
+                                for (int ri = 0; ri < p.runs.Count; ri = ri + 1) {
+                                    if (p.runs[ri] != null && p.runs[ri].text != null) {
+                                        sbTxt.Append(p.runs[ri].text);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    plain = sbTxt.ToString();
+                }
+                if (OfficeFileSave.Write(path, Encoding.GetBytes(plain), state.fileVersion, out fErr)) {
+                    state.filePath = path;
+                    if (this.edit != null) { this.edit.dirty = false; }
+                    return CmdResult.Of(true, "已保存 " + path);
+                }
+                return CmdResult.Of(false, "保存失败：" + fErr);
+            }
+            DocxWriter w = new DocxWriter();
+            if (!state.PrepareWriter(w, this.edit)) { return CmdResult.Of(false, "图表数据合并失败，未写入文件"); }
+            byte[] data = (state.password != null && state.password != "")
+                ? w.SaveEncrypted(state.doc, state.password)
+                : w.Save(state.doc);
+            string saveError = w.error;
+            if (data != null && OfficeFileSave.Write(path, data, state.fileVersion, out saveError)) {
+                state.filePath = path;
+                if (this.edit != null) { this.edit.dirty = false; }
+                return CmdResult.Of(true, "已保存 " + path);
+            }
+            return CmdResult.Of(false, "保存失败：" + saveError);
+        } catch (Exception ex) {
+            return CmdResult.Of(false, "保存失败：" + ex.Message);
+        }
+    }
+
+    // 打开：W8 起接 FilePicker 浮层（overlay=4，docx 过滤；确认路径经
+    // DocShell.LoadFile 重载渲染——胶水在 DocShell.OnFilePicked）。
+    public CmdResult OpenDocument() {
+        CmdResult r = CmdResult.Of(true, "");
+        r.overlay = 4;
+        return r;
+    }
+
+    // 另存为：W8 起接 FilePicker 保存模式（overlay=5；W7 的"<原名>-副本"
+    // 派生策略退役）。
+    public CmdResult SaveAs() {
+        CmdResult r = CmdResult.Of(true, "");
+        r.overlay = 5;
+        return r;
+    }
+
+    // 打印：overlay=23，壳层拉起系统打印对话框（Win32 PrintDlgW）。
+    public CmdResult PrintDocument() {
+        CmdResult r = CmdResult.Of(true, "");
+        r.overlay = 23;
+        return r;
+    }
+
+    // 导出 PDF：overlay=13，壳层开"导出"模式选择器（pdf 过滤），确认走 ExportPdfToPath。
+    public CmdResult ExportPdf() {
+        CmdResult r = CmdResult.Of(true, "");
+        r.overlay = 13;
+        return r;
+    }
+
+    public CmdResult ExportPdfToPath(DocDocState state, string path) {
+        try {
+            PdfExportResult res = DocInlinePdf.Export(state.doc, state.bands, path);
+            if (res.ok) {
+                return CmdResult.Of(true, "已导出 PDF：" + path
+                    + "（" + res.pageCount.ToString() + " 页）");
+            }
+            return CmdResult.Of(false, "导出 PDF 失败：" + res.error);
+        } catch (Exception ex) {
+            return CmdResult.Of(false, "导出 PDF 失败：" + ex.Message);
+        }
+    }
+
+    // 字数统计（已接）：非空白码点数（含表格文本）+ 段数 + 页数。
+    public CmdResult WordCount(DocDocState state) {
+        return CmdResult.Of(true, "字数统计：" + state.charCount.ToString()
+            + " 字（" + state.paraCount.ToString() + " 段 / "
+            + state.pageCount.ToString() + " 页）");
+    }
+
+    // ---- W12 编辑族（落 DocEditModel；无编辑模型 → 明确反馈）----
+
+    // 无编辑模型（理论上不会发生——壳层构造即挂载）。
+    CmdResult NoEdit() {
+        return CmdResult.Of(false, "没有可编辑的文档");
+    }
+
+    public CmdResult Undo() {
+        if (this.edit == null) { return this.NoEdit(); }
+        if (!this.edit.Undo()) { return CmdResult.Of(true, "没有可撤销的操作"); }
+        CmdResult r = CmdResult.Of(true, "已撤销");
+        r.changed = true;
+        return r;
+    }
+
+    public CmdResult Redo() {
+        if (this.edit == null) { return this.NoEdit(); }
+        if (!this.edit.Redo()) { return CmdResult.Of(true, "没有可重做的操作"); }
+        CmdResult r = CmdResult.Of(true, "已重做");
+        r.changed = true;
+        return r;
+    }
+
+    // 复制：选区文本经 clipboardOut 交宿主写系统剪贴板。
+    public CmdResult Copy() {
+        if (this.edit == null) { return this.NoEdit(); }
+        string html = this.edit.CopyHtml();
+        string t = this.edit.CopyText();
+        if (t == "") { return CmdResult.Of(false, "没有选中的内容"); }
+        CmdResult r = CmdResult.Of(true, "已复制");
+        r.clipboardOut = t;
+        r.clipboardHtmlOut = html;
+        return r;
+    }
+
+    // 剪切：取文本 + 删选区（一个撤销单元）。
+    public CmdResult Cut() {
+        if (this.edit == null) { return this.NoEdit(); }
+        string html = this.edit.CopyHtml();
+        string t = this.edit.CutText();
+        if (t == "") { return CmdResult.Of(false, "没有选中的内容"); }
+        CmdResult r = CmdResult.Of(true, "已剪切");
+        r.clipboardOut = t;
+        r.clipboardHtmlOut = html;
+        r.changed = true;
+        return r;
+    }
+
+    // 粘贴：宿主把剪贴板文本经 clipboardIn / clipboardHtmlIn 传入。
+    public CmdResult Paste() {
+        if (this.edit == null) { return this.NoEdit(); }
+        bool ok = false;
+        if (this.clipboardHtmlIn != null && this.clipboardHtmlIn != "") {
+            ok = this.edit.PasteHtml(this.clipboardHtmlIn);
+        }
+        if (!ok) {
+            if (this.clipboardIn == null || this.clipboardIn == "") {
+                return CmdResult.Of(false, "剪贴板为空");
+            }
+            if (!this.edit.PasteText(this.clipboardIn)) {
+                return CmdResult.Of(false, "粘贴失败");
+            }
+        }
+        CmdResult r = CmdResult.Of(true, "已粘贴");
+        r.changed = true;
+        return r;
+    }
+
+    // 字符格式切换：kind 0 加粗 / 1 斜体 / 2 下划线 / 3 删除线。
+    public CmdResult ToggleFormat(int kind) {
+        if (this.edit == null) { return this.NoEdit(); }
+        bool ok = false;
+        string name = "加粗";
+        if (kind == 0) { ok = this.edit.ToggleBold(); name = "加粗"; }
+        else if (kind == 1) { ok = this.edit.ToggleItalic(); name = "斜体"; }
+        else if (kind == 2) { ok = this.edit.ToggleUnderline(); name = "下划线"; }
+        else { ok = this.edit.ToggleStrike(); name = "删除线"; }
+        if (!ok) { return CmdResult.Of(false, name + "切换失败"); }
+        // 有选区 = 选区格式变了（文档变）；无选区 = 只是待输入格式（文档未变）。
+        bool sel = this.edit.inTable ? !this.edit.CellSelEmpty() : !this.edit.SelEmpty();
+        CmdResult r = CmdResult.Of(true, sel ? ("已切换" + name)
+            : (name + "已切换（后续输入生效）"));
+        r.changed = sel;
+        return r;
+    }
+
+    // 段落对齐（选区覆盖的所有段；否则光标所在段）。
+    public CmdResult Align(string jc) {
+        if (this.edit == null) { return this.NoEdit(); }
+        if (!this.edit.SetAlign(jc)) { return CmdResult.Of(false, "对齐失败"); }
+        string name = "左对齐";
+        if (jc == "center") { name = "居中"; }
+        else if (jc == "right") { name = "右对齐"; }
+        else if (jc == "both") { name = "两端对齐"; }
+        CmdResult r = CmdResult.Of(true, "已" + name);
+        r.changed = true;
+        return r;
+    }
+
+    public CmdResult ToggleList(bool bullet) {
+        if (this.edit == null) { return this.NoEdit(); }
+        if (!this.edit.ToggleList(bullet)) { return CmdResult.Of(false, "列表切换失败"); }
+        CmdResult r = CmdResult.Of(true, bullet ? "已切换项目符号列表" : "已切换编号列表");
+        r.changed = true;
+        return r;
+    }
+
+    public CmdResult AdjustIndent(int delta) {
+        if (this.edit == null) { return this.NoEdit(); }
+        if (!this.edit.AdjustIndent(delta)) { return CmdResult.Of(false, "缩进调整失败"); }
+        CmdResult r = CmdResult.Of(true, delta > 0 ? "已增加缩进" : "已减少缩进");
+        r.changed = true;
+        return r;
+    }
+
+    public CmdResult SetSpacingArg(string arg) {
+        if (this.edit == null) { return this.NoEdit(); }
+        double mul = 1.15;
+        if (arg == null || !NumText.TryParse(arg, out mul) || mul < 0.8 || mul > 4.0) {
+            return CmdResult.Of(false, "无效行距");
+        }
+        int lineVal = Units.RoundHalfUp(mul * 240.0);
+        if (!this.edit.SetLineSpacing(lineVal, "auto")) { return CmdResult.Of(false, "设置行距失败"); }
+        CmdResult r = CmdResult.Of(true, "行距已设为 " + arg + " 倍");
+        r.changed = true;
+        return r;
+    }
+
+    private CmdResult RunTableCommand(string id) {
+        if (this.edit == null || this.edit.ActiveCell() == null) { return CmdResult.Of(false, "请先点击表格单元格"); }
+        if (this.edit.doc.trackChanges) { return CmdResult.Of(false, "请先关闭修订模式再修改表格结构和样式"); }
+        bool ok = false;
+        string msg = "";
+        string failMsg = "当前表格不支持此操作，请至少保留一行一列";
+        if (id == DocCmd.TableRowAbove || id == DocCmd.TableAddRow) {
+            ok = this.edit.InsertTableRow(id == DocCmd.TableAddRow);
+            msg = id == DocCmd.TableRowAbove ? "已在上方插入行" : "已在下方插入行";
+        } else if (id == DocCmd.TableColLeft || id == DocCmd.TableAddCol) {
+            ok = this.edit.InsertTableCol(id == DocCmd.TableAddCol);
+            msg = id == DocCmd.TableColLeft ? "已在左侧插入列" : "已在右侧插入列";
+        } else if (id == DocCmd.TableHeader) {
+            ok = this.edit.ToggleTableHeader();
+            failMsg = "表头下方需保留正文行，纵向合并不能跨越表头";
+            DocTable table = this.edit.ActiveTable();
+            msg = table != null && table.rows[0].isHeader ? "已设置跨页重复首行" : "已取消跨页重复表头";
+        } else if (id == DocCmd.TableHeaderThrough) {
+            int count = this.edit.tblRow + 1;
+            ok = this.edit.SetHeaderRows(count);
+            msg = "已设置跨页重复前 " + count.ToString() + " 行";
+            failMsg = "表头未变化，请保留正文行并避免纵向合并跨越表头";
+        } else if (id.StartsWith(DocCmd.TableCellVAlign + ":")) {
+            string value = id.Substring(DocCmd.TableCellVAlign.Length + 1);
+            if (value != "top" && value != "center" && value != "bottom") { return CmdResult.Of(false, "无效对齐方式"); }
+            ok = this.edit.SetTableCellVAlign(value);
+            msg = "单元格垂直对齐：" + this.edit.ActiveCellVAlignLabel();
+            if (!ok) { return CmdResult.Of(true, msg); }
+        } else if (id.StartsWith(DocCmd.TableCellShading + ":")) {
+            string arg = id.Substring(DocCmd.TableCellShading.Length + 1);
+            Argb color = Argb.None();
+            if (arg != "none" && !Argb.TryParse(arg, out color)) { return CmdResult.Of(false, "无效底纹颜色"); }
+            ok = this.edit.SetTableCellShading(color);
+            if (!ok) { return CmdResult.Of(true, "单元格底纹未变化"); }
+            msg = color.IsNone() ? "已清除单元格底纹" : "已应用单元格底纹";
+        } else if (id == DocCmd.TableDelRow) { ok = this.edit.DeleteTableRow(); msg = "已删除表格行"; }
+        else if (id == DocCmd.TableDelCol) { ok = this.edit.DeleteTableCol(); msg = "已删除表格列"; }
+        else if (id == DocCmd.TableMergeRight) { ok = this.edit.MergeTableCellRight(); msg = "已向右合并单元格"; failMsg = "右侧无可合并的匹配单元格"; }
+        else if (id == DocCmd.TableMergeDown) { ok = this.edit.MergeTableCellDown(); msg = "已向下合并单元格"; failMsg = "下方无可合并的匹配单元格"; }
+        else if (id == DocCmd.TableSplitCell) { ok = this.edit.UnmergeTableCell(); msg = "已拆分单元格"; failMsg = "当前单元格未合并，无需拆分"; }
+        else if (id == DocCmd.TableCellVAlign) {
+            ok = this.edit.CycleTableCellVAlign();
+            msg = "单元格垂直对齐：" + this.edit.ActiveCellVAlignLabel();
+            failMsg = "设置单元格垂直对齐失败";
+        } else if (id == "doc.table.style.0" || id == "doc.table.style.1" || id == "doc.table.style.2") {
+            int preset = id == "doc.table.style.0" ? 0 : (id == "doc.table.style.1" ? 1 : 2);
+            ok = this.edit.ApplyActiveTableStyle(preset);
+            string[] pNames = new string[] { "商务蓝", "三线表", "现代网格" };
+            msg = "已应用表格样式：" + pNames[preset];
+            failMsg = "应用表格样式失败";
+        } else if (id == DocCmd.TableCellShading) {
+            ok = this.edit.CycleTableCellShading();
+            msg = "单元格底纹：" + this.edit.ActiveCellShadingLabel();
+            failMsg = "设置单元格底纹失败";
+        }
+        if (!ok) { return CmdResult.Of(false, failMsg); }
+        CmdResult r = CmdResult.Of(true, msg);
+        r.changed = true;
+        return r;
+    }
+
+    // 保留原有数字命令入口，所有调用共用权限、校验和撤销路径。
+    public CmdResult TableOp(int op) {
+        string[] ids = new string[] { DocCmd.TableAddRow, DocCmd.TableDelRow, DocCmd.TableAddCol, DocCmd.TableDelCol,
+            DocCmd.TableMergeRight, DocCmd.TableMergeDown, DocCmd.TableSplitCell, DocCmd.TableCellVAlign,
+            DocCmd.TableCellShading, "doc.table.style.0", "doc.table.style.1", "doc.table.style.2" };
+        if (op < 0 || op >= ids.Length) { return CmdResult.Of(false, "无效表格命令"); }
+        return this.RunTableCommand(ids[op]);
+    }
+
+    public CmdResult ToggleTrack() {
+        if (this.edit == null) { return this.NoEdit(); }
+        bool on = this.edit.ToggleTrackChanges();
+        return CmdResult.Of(true, on ? "已开启修订模式" : "已关闭修订模式");
+    }
+
+    public CmdResult AcceptAllRevs() {
+        if (this.edit == null) { return this.NoEdit(); }
+        int n = this.edit.AcceptAllRevisions();
+        CmdResult r = CmdResult.Of(true, n > 0 ? ("已接受 " + n.ToString() + " 条修订") : "当前没有待处理的修订");
+        r.changed = n > 0;
+        return r;
+    }
+
+    public CmdResult RejectAllRevs() {
+        if (this.edit == null) { return this.NoEdit(); }
+        int n = this.edit.RejectAllRevisions();
+        CmdResult r = CmdResult.Of(true, n > 0 ? ("已拒绝 " + n.ToString() + " 条修订") : "当前没有待处理的修订");
+        r.changed = n > 0;
+        return r;
+    }
+
+    public CmdResult InsertToc(DocDocState state) {
+        if (this.edit == null || state == null || state.doc == null) { return this.NoEdit(); }
+        List<DocTocEntry> entries = state.doc.BuildTocEntries();
+        if (entries.Count == 0) {
+            return CmdResult.Of(false, "文档中暂无标题样式段落（Heading 1~3），无法生成目录");
+        }
+        int n = this.edit.InsertTocBlock(entries);
+        CmdResult r = CmdResult.Of(true, "已生成并插入目录（" + n.ToString() + " 项）");
+        r.changed = true;
+        return r;
+    }
+
+    public CmdResult SetFontSizeArg(string arg) {
+        if (this.edit == null) { return this.NoEdit(); }
+        double pt = 0.0;
+        if (arg == null || !NumText.TryParse(arg, out pt) || pt < 6.0 || pt > 72.0) {
+            return CmdResult.Of(false, "无效字号");
+        }
+        int half = (int)Math.Round(pt * 2.0);
+        if (!this.edit.SetFontSize(half)) { return CmdResult.Of(false, "设置字号失败"); }
+        CmdResult r = CmdResult.Of(true, "字号已设为 " + arg + "pt");
+        r.changed = true;
+        return r;
+    }
+
+    public CmdResult SetFontColorArg(string arg) {
+        if (this.edit == null) { return this.NoEdit(); }
+        bool isAuto = arg == null || arg == "" || arg == "none" || arg == "auto";
+        Argb col = Argb.None();
+        if (!isAuto && !Argb.TryParse(arg, out col)) {
+            return CmdResult.Of(false, "无效字体颜色");
+        }
+        if (!this.edit.SetFontColor(isAuto ? Argb.None() : col)) {
+            return CmdResult.Of(false, "设置字体颜色失败");
+        }
+        CmdResult r = CmdResult.Of(true, isAuto ? "已恢复自动字体颜色" : "已应用字体颜色");
+        r.changed = true;
+        return r;
+    }
+
+    public CmdResult SetFontNameArg(string arg) {
+        if (this.edit == null) { return this.NoEdit(); }
+        if (arg == null || arg == "") { return CmdResult.Of(false, "无效字体名称"); }
+        if (!this.edit.SetFontName(arg)) { return CmdResult.Of(false, "设置字体失败"); }
+        CmdResult r = CmdResult.Of(true, "字体已设为 " + arg);
+        r.changed = true;
+        return r;
+    }
+
+    public CmdResult SetHighlightArg(string arg) {
+        if (this.edit == null) { return this.NoEdit(); }
+        if (!this.edit.SetHighlight(arg)) { return CmdResult.Of(false, "设置高亮失败"); }
+        bool cleared = arg == null || arg == "" || arg == "none" || arg == "auto";
+        CmdResult r = CmdResult.Of(true, cleared ? "已清除高亮" : "已应用荧光笔高亮");
+        r.changed = true;
+        return r;
+    }
+
+    public CmdResult ClearFormatting() {
+        if (this.edit == null) { return this.NoEdit(); }
+        if (!this.edit.ClearFormatting()) { return CmdResult.Of(false, "清除格式失败"); }
+        CmdResult r = CmdResult.Of(true, "已清除格式");
+        r.changed = true;
+        return r;
+    }
+
+    public CmdResult ApplyQuickStyle(string styleId) {
+        if (this.edit == null) { return this.NoEdit(); }
+        if (styleId == null || styleId == "") { return CmdResult.Of(false, "无效样式"); }
+        if (!this.edit.ApplyParaStyle(styleId)) { return CmdResult.Of(false, "应用样式失败"); }
+        CmdResult r = CmdResult.Of(true, "已应用样式：" + DocShell.StyleDisplayTitle(styleId, ""));
+        r.changed = true;
+        return r;
+    }
+
+    // ---- W12f：分页符 / 页面设置 / 翻页 / 缩放 ----
+
+    public CmdResult InsertPageBreak() {
+        if (this.edit == null) { return this.NoEdit(); }
+        if (!this.edit.InsertPageBreak()) { return CmdResult.Of(false, "插入分页符失败"); }
+        CmdResult r = CmdResult.Of(true, "已插入分页符");
+        r.changed = true;
+        return r;
+    }
+
+    public CmdResult InsertColumnBreak() {
+        if (this.edit == null) { return this.NoEdit(); }
+        if (!this.edit.InsertColumnBreak()) { return CmdResult.Of(false, "插入分栏符失败"); }
+        CmdResult r = CmdResult.Of(true, "已插入分栏符");
+        r.changed = true;
+        return r;
+    }
+
+    public CmdResult InsertSectionBreak(bool landscapeNext) {
+        if (this.edit == null) { return this.NoEdit(); }
+        if (!this.edit.InsertSectionBreak(landscapeNext)) { return CmdResult.Of(false, "插入分节符失败"); }
+        CmdResult r = CmdResult.Of(true, landscapeNext ? "已插入分节符（下节横向）" : "已插入下一页分节符");
+        r.changed = true;
+        return r;
+    }
+
+    public CmdResult InsertTextBox() {
+        if (this.edit == null) { return this.NoEdit(); }
+        if (!this.edit.InsertShapeOrTextBox("textbox", "文本框内容",
+            Argb.FromRgb(248, 250, 252), Argb.FromRgb(100, 116, 139), 2600000, 900000)) {
+            return CmdResult.Of(false, "插入文本框失败");
+        }
+        CmdResult r = CmdResult.Of(true, "已插入文本框");
+        r.changed = true;
+        return r;
+    }
+
+    public CmdResult InsertField(string tok, string okMsg) {
+        if (this.edit == null) { return this.NoEdit(); }
+        if (!this.edit.InsertFieldToken(tok)) { return CmdResult.Of(false, "插入域失败"); }
+        CmdResult r = CmdResult.Of(true, okMsg);
+        r.changed = true;
+        return r;
+    }
+
+    public CmdResult ToggleOrientation(DocDocState state) {
+        if (this.edit != null) {
+            if (!this.edit.ToggleOrientation()) {
+                return CmdResult.Of(false, "纸张方向切换失败");
+            }
+        } else if (state != null && state.doc != null) {
+            DocPageSetup pg = state.doc.page;
+            int t = pg.pageW;
+            pg.pageW = pg.pageH;
+            pg.pageH = t;
+            pg.orient = pg.pageW > pg.pageH ? "landscape" : "portrait";
+        } else {
+            return this.NoEdit();
+        }
+        string label = (state != null && state.doc != null && state.doc.page.pageW > state.doc.page.pageH)
+            ? "横向" : "纵向";
+        CmdResult r = CmdResult.Of(true, "纸张方向已切换为" + label);
+        r.changed = true;
+        return r;
+    }
+
+    public CmdResult PageStep(int delta) {
+        if (this.view == null) { return CmdResult.Of(false, "视图未就绪"); }
+        bool moved = delta < 0 ? this.view.PrevPage() : this.view.NextPage();
+        CmdResult r = CmdResult.Of(true,
+            "第 " + (this.view.currentPage + 1).ToString() + " / " + this.view.pageCount.ToString() + " 页");
+        r.overlay = moved ? (delta < 0 ? 11 : 12) : 0;
+        return r;
+    }
+
+    public CmdResult ZoomFit() {
+        if (this.view == null) { return CmdResult.Of(false, "视图未就绪"); }
+        this.view.ZoomFit();
+        return CmdResult.Of(true, "缩放：适应页宽");
+    }
+
+    public CmdResult Zoom(int dir) {
+        if (this.view == null) { return CmdResult.Of(false, "视图未就绪"); }
+        if (dir > 0) { this.view.ZoomIn(); }
+        else { this.view.ZoomOut(); }
+        return CmdResult.Of(true, "缩放：" + this.view.ZoomLabel());
+    }
+
+    public CmdResult Zoom100() {
+        if (this.view == null) { return CmdResult.Of(false, "视图未就绪"); }
+        this.view.SetZoom(100);
+        return CmdResult.Of(true, "缩放：100%");
+    }
+
+    public CmdResult ZoomToggle() {
+        if (this.view == null) { return CmdResult.Of(false, "视图未就绪"); }
+        if (this.view.zoomFit) { this.view.SetZoom(100); }
+        else { this.view.ZoomFit(); }
+        return CmdResult.Of(true, "缩放：" + this.view.ZoomLabel());
+    }
+
+    // 占位反馈（与表格 NotImplemented 同文案口径）。
+    public CmdResult NotImplemented(string id) {
+        string label = "";
+        if (this.menus != null) {
+            MenuItem it = this.menus.FindItem(id);
+            if (it != null && it.label != null) { label = it.label; }
+        }
+        string status = label == "" ? "该功能暂未支持"
+            : "暂未支持：" + label;
+        return CmdResult.Of(true, status);
+    }
+}
+
+// 文字渲染管线（headless 纯函数：Docx 文档 → TextLayout 输入）。
+// 段落游标口径：只排 DocParagraph 块（表格块 v1 不排——见 API.md 边界）；
+// 段落有效格式走 DocStyles.EffectivePara（三级合并唯一入口，Docx 对接口径）。
+public static class DocPipeline {
+    // 首段文本（首个 DocParagraph 块；空文档 ""）。
+    public static string FirstParagraph(DocDocument doc) {
+        if (doc == null) { return ""; }
+        int n = doc.BlockCount();
+        for (int i = 0; i < n; i = i + 1) {
+            DocBlock b = doc.BlockAt(i);
+            if (b is DocParagraph) {
+                DocParagraph p = (DocParagraph)b;
+                return DocText.ParaText(p);
+            }
+        }
+        return "";
+    }
+
+    // jc（OOXML 原文）→ HAlign（Docx 对接提示 #2 口径）。
+    public static HAlign AlignOfJc(string jc) {
+        if (jc == "center") { return HAlign.Center; }
+        if (jc == "right" || jc == "end") { return HAlign.Right; }
+        if (jc == "both") { return HAlign.Justify; }
+        return HAlign.Left;    // left/start/distribute/未设 → Left
+    }
+
+    // 全段落 → TextParagraph 输入（pxPerTwip：twip→当前字号像素的换算，
+    // 16px 基准字号时 = 1/15；页高/盒宽由调用方按同字号换算）。
+    public static List<TextParagraph> BuildParaInputs(DocDocument doc,
+        double pxPerTwip) {
+        List<TextParagraph> paras = new List<TextParagraph>();
+        if (doc == null) { return paras; }
+        int n = doc.BlockCount();
+        for (int i = 0; i < n; i = i + 1) {
+            DocBlock b = doc.BlockAt(i);
+            if (!(b is DocParagraph)) { continue; }
+            DocParagraph p = (DocParagraph)b;
+            DocParaFormat pf = DocStyles.EffectivePara(doc.styles,
+                p.paraFormat.styleId, p.paraFormat);
+            ParagraphStyle st = new ParagraphStyle();
+            st.align = DocPipeline.AlignOfJc(pf.jc);
+            st.leftIndent = pf.indLeft * pxPerTwip;
+            st.rightIndent = pf.indRight * pxPerTwip;
+            // hanging 优先于 firstLine（Docx 对接提示 #4）。
+            if (pf.hanging > 0) {
+                st.firstLineIndent = 0 - pf.hanging * pxPerTwip;
+            } else {
+                st.firstLineIndent = pf.firstLine * pxPerTwip;
+            }
+            if (pf.lineRule == "auto" && pf.line > 0) {
+                st.lineSpacing = pf.line / 240.0;
+            }
+            if (pf.pageBreakBefore == DocTriState.On) { st.pageBreakBefore = true; }
+        if (pf.keepLines == DocTriState.On) { st.keepLinesTogether = true; }
+        if (pf.keepNext == DocTriState.On) { st.keepWithNext = true; }
+        if (pf.widowControl == DocTriState.On) { st.widowControl = true; }
+        if (pf.tabStopsTwips != null && pf.tabStopsTwips.Count > 0) {
+            st.tabStops = new List<double>();
+            for (int ti = 0; ti < pf.tabStopsTwips.Count; ti = ti + 1) {
+                st.tabStops.Add(pf.tabStopsTwips[ti] * pxPerTwip);
+            }
+        }
+            paras.Add(new TextParagraph(DocText.ParaText(p), st));
+        }
+        return paras;
+    }
+
+    // 字数：非空白码点数（Word 口径近似；空白 = 空格/tab/换行）。
+    public static int CountChars(string s) {
+        if (s == null) { return 0; }
+        int n = 0;
+        int i = 0;
+        int[] cpBuf = new int[1];
+        while (i < s.Length) {
+            int used = Encoding.DecodeCodePoint(s, i, cpBuf);
+            if (used <= 0) { break; }
+            int cp = cpBuf[0];
+            if (cp != 32 && cp != 9 && cp != 10 && cp != 13) { n = n + 1; }
+            i = i + used;
+        }
+        return n;
+    }
+
+    // 另存为派生路径：扩展名前插"-副本"（无扩展名尾接）；空路径返回 ""
+    // （调用方先落缺省名再派生——扩展名由窗体各定：docx/pptx）。
+    public static string DerivePath(string path) {
+        string p = path;
+        if (p == null || p == "") { return ""; }
+        int dot = p.LastIndexOf(".");
+        if (dot > 0) {
+            return p.Substring(0, dot) + "-副本" + p.Substring(dot);
+        }
+        return p + "-副本";
+    }
+}
+
+// TextLayout 度量适配器（Gui 依赖点）：码点 advance = Canvas.MeasureText
+// 单码点像素（M0-5 实证逐码点可加性成立），纵向度量走 Canvas.FontAscent/
+// FontHeight（descent = FontHeight − FontAscent）。全部像素口径——排版盒
+// 与输出坐标同为像素。
+public class DocCanvasMetrics : IFontMetrics {
+    static Dictionary<int, double[]> asciiAdvCache = null;
+    static Dictionary<long, double> glyphAdvCache = null;
+    static Dictionary<int, int> fontAscentCache = null;
+    static Dictionary<int, int> fontHeightCache = null;
+    static Dictionary<string, double> styledAdvCache = null;
+    static Dictionary<string, int> styledAscCache = null;
+    static Dictionary<string, int> styledHtCache = null;
+    public int pxFont;             // 像素字号
+    public string latinFamily;
+    public string eastAsiaFamily;
+    public bool bold;
+    public bool italic;
+
+    public DocCanvasMetrics(int pxFont) {
+        this.pxFont = pxFont < 1 ? 1 : pxFont;
+        this.latinFamily = "";
+        this.eastAsiaFamily = "";
+        this.bold = false;
+        this.italic = false;
+    }
+
+    public DocCanvasMetrics(int pxFont, string latinFam, string eaFam, bool bold, bool italic) {
+        this.pxFont = pxFont < 1 ? 1 : pxFont;
+        this.latinFamily = latinFam == null ? "" : latinFam;
+        this.eastAsiaFamily = eaFam == null ? "" : eaFam;
+        this.bold = bold;
+        this.italic = italic;
+    }
+
+    public static double CachedAdvance(int fp, int codePoint) {
+        if (codePoint == 9 || codePoint == 10 || codePoint == 13) { return 0.0; }
+        int px = fp < 1 ? 1 : fp;
+        if (codePoint >= 0 && codePoint < 128) {
+            if (DocCanvasMetrics.asciiAdvCache == null) {
+                DocCanvasMetrics.asciiAdvCache = new Dictionary<int, double[]>();
+            }
+            double[] tbl = null;
+            if (!DocCanvasMetrics.asciiAdvCache.TryGetValue(px, out tbl) || tbl == null) {
+                if (DocCanvasMetrics.asciiAdvCache.Count > 128) {
+                    DocCanvasMetrics.asciiAdvCache.Clear();
+                }
+                tbl = new double[128];
+                for (int i = 0; i < 128; i = i + 1) { tbl[i] = -1.0; }
+                DocCanvasMetrics.asciiAdvCache[px] = tbl;
+            }
+            double cached = tbl[codePoint];
+            if (cached >= 0.0) { return cached; }
+            double measured = Canvas.MeasureText(Encoding.Utf8FromCodePoint(codePoint), px);
+            if (measured >= 0.0) { tbl[codePoint] = measured; }
+            return measured;
+        }
+        if (DocCanvasMetrics.glyphAdvCache == null) {
+            DocCanvasMetrics.glyphAdvCache = new Dictionary<long, double>();
+        }
+        long key = (((long)px) << 21) | ((long)codePoint & 0x1FFFFFL);
+        double hit = 0.0;
+        if (DocCanvasMetrics.glyphAdvCache.TryGetValue(key, out hit)) {
+            return hit;
+        }
+        if (DocCanvasMetrics.glyphAdvCache.Count >= 16384) {
+            DocCanvasMetrics.glyphAdvCache.Clear();
+        }
+        string chStr = Encoding.Utf8FromCodePoint(codePoint);
+        string oct = chStr + chStr + chStr + chStr;
+        oct = oct + oct;
+        double val = Canvas.MeasureText(oct, px) / 8.0;
+        if (val <= 0.0) { val = Canvas.MeasureText(chStr, px); }
+        if (val >= 0.0) {
+            DocCanvasMetrics.glyphAdvCache[key] = val;
+        }
+        return val;
+    }
+
+    public static int CachedAscent(int fp) {
+        int px = fp < 1 ? 1 : fp;
+        if (DocCanvasMetrics.fontAscentCache == null) {
+            DocCanvasMetrics.fontAscentCache = new Dictionary<int, int>();
+        }
+        int hit = 0;
+        if (DocCanvasMetrics.fontAscentCache.TryGetValue(px, out hit)) { return hit; }
+        if (DocCanvasMetrics.fontAscentCache.Count > 256) { DocCanvasMetrics.fontAscentCache.Clear(); }
+        int val = Canvas.FontAscent(px);
+        DocCanvasMetrics.fontAscentCache[px] = val;
+        return val;
+    }
+
+    public static int CachedHeight(int fp) {
+        int px = fp < 1 ? 1 : fp;
+        if (DocCanvasMetrics.fontHeightCache == null) {
+            DocCanvasMetrics.fontHeightCache = new Dictionary<int, int>();
+        }
+        int hit = 0;
+        if (DocCanvasMetrics.fontHeightCache.TryGetValue(px, out hit)) { return hit; }
+        if (DocCanvasMetrics.fontHeightCache.Count > 256) { DocCanvasMetrics.fontHeightCache.Clear(); }
+        int val = Canvas.FontHeight(px);
+        DocCanvasMetrics.fontHeightCache[px] = val;
+        return val;
+    }
+
+    public static double CachedAdvanceStyled(int fp, int codePoint, string family, bool bold, bool italic) {
+        if (codePoint == 9 || codePoint == 10 || codePoint == 13) { return 0.0; }
+        string fam = family == null ? "" : family;
+        if (fam == "" && !bold && !italic) {
+            return DocCanvasMetrics.CachedAdvance(fp, codePoint);
+        }
+        int px = fp < 1 ? 1 : fp;
+        if (DocCanvasMetrics.styledAdvCache == null) {
+            DocCanvasMetrics.styledAdvCache = new Dictionary<string, double>();
+        }
+        string k = fam + (bold ? "|B|" : "|R|") + px.ToString() + "|" + codePoint.ToString();
+        double hit = 0.0;
+        if (DocCanvasMetrics.styledAdvCache.TryGetValue(k, out hit)) { return hit; }
+        if (DocCanvasMetrics.styledAdvCache.Count >= 16384) {
+            DocCanvasMetrics.styledAdvCache.Clear();
+        }
+        string chStr = Encoding.Utf8FromCodePoint(codePoint);
+        double val = -1.0;
+        if (codePoint >= 128) {
+            string oct = chStr + chStr + chStr + chStr;
+            oct = oct + oct;
+            val = Canvas.MeasureTextStyled(oct, px, fam, bold, italic) / 8.0;
+        }
+        if (val <= 0.0) {
+            val = Canvas.MeasureTextStyled(chStr, px, fam, bold, italic);
+        }
+        if (val >= 0.0) {
+            DocCanvasMetrics.styledAdvCache[k] = val;
+        }
+        return val;
+    }
+
+    public static int CachedAscentStyled(int fp, string family, bool bold, bool italic) {
+        string fam = family == null ? "" : family;
+        if (fam == "" && !bold && !italic) { return DocCanvasMetrics.CachedAscent(fp); }
+        int px = fp < 1 ? 1 : fp;
+        if (DocCanvasMetrics.styledAscCache == null) {
+            DocCanvasMetrics.styledAscCache = new Dictionary<string, int>();
+        }
+        string k = fam + (bold ? "|B|" : "|R|") + px.ToString();
+        int hit = 0;
+        if (DocCanvasMetrics.styledAscCache.TryGetValue(k, out hit)) { return hit; }
+        if (DocCanvasMetrics.styledAscCache.Count > 512) { DocCanvasMetrics.styledAscCache.Clear(); }
+        int val = Canvas.FontAscentStyled(px, fam, bold, italic);
+        DocCanvasMetrics.styledAscCache[k] = val;
+        return val;
+    }
+
+    public static int CachedHeightStyled(int fp, string family, bool bold, bool italic) {
+        string fam = family == null ? "" : family;
+        if (fam == "" && !bold && !italic) { return DocCanvasMetrics.CachedHeight(fp); }
+        int px = fp < 1 ? 1 : fp;
+        if (DocCanvasMetrics.styledHtCache == null) {
+            DocCanvasMetrics.styledHtCache = new Dictionary<string, int>();
+        }
+        string k = fam + (bold ? "|B|" : "|R|") + px.ToString();
+        int hit = 0;
+        if (DocCanvasMetrics.styledHtCache.TryGetValue(k, out hit)) { return hit; }
+        if (DocCanvasMetrics.styledHtCache.Count > 512) { DocCanvasMetrics.styledHtCache.Clear(); }
+        int val = Canvas.FontHeightStyled(px, fam, bold, italic);
+        DocCanvasMetrics.styledHtCache[k] = val;
+        return val;
+    }
+
+    public static string FamilyForCodePoint(int cp, string latFam, string eaFam) {
+        string lf = latFam == null ? "" : latFam;
+        string ef = eaFam == null ? "" : eaFam;
+        if (cp < 128) { return lf != "" ? lf : ef; }
+        return ef != "" ? ef : lf;
+    }
+
+    public static double MeasureTextSplit(string text, int fontPx, string latFam, string eaFam, bool bold, bool italic) {
+        return OfficeFrameFit.MeasureTextSplit(text, fontPx, latFam, eaFam, bold, italic);
+    }
+
+    public static double DrawTextSplit(Canvas c, int x, int y, string text, int color, int fontPx,
+        string latFam, string eaFam, bool bold, bool italic) {
+        if (text == null || text == "") { return 0.0; }
+        string lf = latFam == null ? "" : latFam;
+        string ef = eaFam == null ? "" : eaFam;
+        if (lf == "" || ef == "" || lf == ef) {
+            string fam = lf != "" ? lf : ef;
+            double pw = (double)Canvas.MeasureTextStyled(text, fontPx, fam, bold, italic);
+            if (c != null) { c.DrawTextStyled(x, y, text, color, fontPx, fam, bold, italic); }
+            return pw;
+        }
+        int refAsc = DocCanvasMetrics.CachedAscentStyled(fontPx, ef, bold, italic);
+        int latAsc = DocCanvasMetrics.CachedAscentStyled(fontPx, lf, bold, italic);
+        int latDy = refAsc - latAsc;
+        double cur = 0.0;
+        int n = text.Length;
+        int segStart = 0;
+        bool curAscii = (text[0] & 255) < 128;
+        int i = 0;
+        while (i < n) {
+            bool isAscii = (text[i] & 255) < 128;
+            if (isAscii != curAscii && i > segStart) {
+                string chunk = text.Substring(segStart, i - segStart);
+                string cf = curAscii ? lf : ef;
+                int dyOff = curAscii ? latDy : 0;
+                if (c != null) { c.DrawTextStyled(x + Units.RoundHalfUp(cur), y + dyOff, chunk, color, fontPx, cf, bold, italic); }
+                double w = (double)Canvas.MeasureTextStyled(chunk, fontPx, cf, bold, italic);
+                if (w > 0.0) { cur = cur + w; }
+                segStart = i;
+                curAscii = isAscii;
+            }
+            i = i + 1;
+        }
+        if (segStart < n) {
+            string chunk = text.Substring(segStart, n - segStart);
+            string cf = curAscii ? lf : ef;
+            int dyOff = curAscii ? latDy : 0;
+            if (c != null) { c.DrawTextStyled(x + Units.RoundHalfUp(cur), y + dyOff, chunk, color, fontPx, cf, bold, italic); }
+            double w = (double)Canvas.MeasureTextStyled(chunk, fontPx, cf, bold, italic);
+            if (w > 0.0) { cur = cur + w; }
+        }
+        return cur;
+    }
+
+    public double AdvanceOf(int codePoint) {
+        string fam = DocCanvasMetrics.FamilyForCodePoint(codePoint, this.latinFamily, this.eastAsiaFamily);
+        return DocCanvasMetrics.CachedAdvanceStyled(this.pxFont, codePoint, fam, this.bold, this.italic);
+    }
+
+    public double Ascent() {
+        string fam = this.eastAsiaFamily != "" ? this.eastAsiaFamily : this.latinFamily;
+        return DocCanvasMetrics.CachedAscentStyled(this.pxFont, fam, this.bold, this.italic);
+    }
+
+    public double Descent() {
+        string fam = this.eastAsiaFamily != "" ? this.eastAsiaFamily : this.latinFamily;
+        return DocCanvasMetrics.CachedHeightStyled(this.pxFont, fam, this.bold, this.italic)
+            - DocCanvasMetrics.CachedAscentStyled(this.pxFont, fam, this.bold, this.italic);
+    }
+
+    public double LineGap() { return 0; }
+
+    public double Size() { return this.pxFont; }
+}

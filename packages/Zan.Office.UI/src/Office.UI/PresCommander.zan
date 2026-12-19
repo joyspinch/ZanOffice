@@ -1,0 +1,973 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using Zan.Json;
+using System.Text;
+using Zan.Xml;
+using Zan.Office.Core;
+using Zan.Office.Core.Commands;
+using Zan.Office.Format;
+using Zan.Office.Pdf;
+using Zan.Pptx;
+using Zan.TextLayout;
+using Zan.Gui;
+using Zan.Gui.Charts;
+using Zan.Gui.Graphics.Vector;
+using Zan.Gui.Widget;
+using Zan.Gui.Backend;
+
+namespace Office.UI;
+
+// 演示、文档图表和工作表预览/打印共用累计边界。OOXML 的零度在十二点方向。
+public static class OfficePie {
+    public static void Slice(Canvas canvas, int cx, int cy, int radius, double start, double end, int color) {
+        double sweep = end - start;
+        if (!(sweep > 0.0) || radius <= 0) { return; }
+        if (sweep >= 360.0) { canvas.FillCircle(cx, cy, radius, color); return; }
+        // 整度 API 会使小分类消失或覆盖相邻扇区。用浮点弧线共用同一条径向边界。
+        Path2D path = new Path2D();
+        path.MoveTo(cx, cy);
+        path.Arc(cx, cy, radius, start - 90.0, sweep);
+        path.Close();
+        canvas.FillPath(path, color, FillRule.EvenOdd);
+    }
+}
+
+// ---- W7b 演示窗体骨架（PPT 型）----
+//
+// 消费 W7a OfficeShell 壳层：菜单条/工具条用 ShellMenuBar/ShellToolBar，
+// 菜单树/命令 id 用 ShellMenu（PresMenus/PresCmd，headless），命令语义在
+// PresCommander（headless，本文件）——Gui 依赖收敛在本文件（三栏布局绘制
+// + 幻灯片画布/缩略图 Canvas 直画）。布局先完成、深度功能全部占位
+// （能力映射表见 docs/API.md）。
+//
+// 渲染管线（只读静态渲染，v1）：
+//   PptxReader.Load → Presentation → 首张（活动）幻灯片形状清单
+//   → PptInherit.EffectiveXfrm/EffectiveTextBody（占位符两级回退唯一入口）
+//   → EMU → 画布 px 等比映射 → 形状描边（矩形/椭圆/线）+ 文本框文字。
+// 左栏缩略图 v1 只画"第 N 页"占位块（点击切换活动页）；右栏属性占位。
+//
+// ARC 纪律：菜单/工具条事件经 PresShellSink（weak 背向引用宿主）接线；
+// 状态全部实例级，无包级 static。
+public class PresShellSink {
+    weak PresShell owner;
+
+    public PresShellSink(PresShell s) {
+        this.owner = s;
+    }
+
+    public void Run(string id) {
+        PresShell sh = this.owner;
+        if (sh != null) { sh.RunCommand(id); }
+    }
+}
+
+// 文件选择器 relay（W8）：面板确认/取消 → weak 宿主转发（三壳共用
+// FilePickerPanel；relay→宿主 weak 不成环）。
+public class PresPickerRelay {
+    weak PresShell owner;
+
+    public PresPickerRelay(PresShell s) {
+        this.owner = s;
+    }
+
+    public void Confirmed(string path) {
+        PresShell sh = this.owner;
+        if (sh != null) { sh.OnFilePicked(path); }
+    }
+
+    public void Cancelled(string path) {
+        PresShell sh = this.owner;
+        if (sh != null) { sh.OnFilePickerClosed(); }
+    }
+}
+
+// 演示窗体文档状态（headless，探针可直构）：PptxReader 产物。
+// 活动页/选中/文本编辑态归 PresEditModel（W12b）——本状态只管文档本身。
+public class PresDocState {
+    public Presentation pres;      // 失败时 = 空 16:9 演示（一页占位）
+    public bool loadOk;
+    public string loadError;       // "阶段: 细节"；"" = 成功
+    public string filePath;
+    public OfficeFileVersion fileVersion = new OfficeFileVersion();
+    // 透传上下文（W10b）：打开原档时来自 PptxReader.package，保存时交给
+    // PptxWriter.package —— 未建模部件（主题/备注/媒体/表格等）原样保留。
+    public PptxPackage package;
+    public string password;
+    public bool passwordRequired;
+
+    public PresDocState() {
+        this.pres = new Presentation();
+        this.pres.AddSlide();
+        this.loadOk = false;
+        this.loadError = "";
+        this.filePath = null;
+        this.package = null;
+        this.password = "";
+        this.passwordRequired = false;
+    }
+}
+
+// 演示窗体命令中心（headless，零 Gui 依赖——对齐 ShellCommandCenter 口径）。
+// 已接：file.new/file.open（W8 FilePicker 请求）/file.save/file.saveas
+// （W8 FilePicker 请求）/file.exit；W12b 编辑族：undo/redo/cut/copy/paste
+// （形状级）+ 新建幻灯片/文本框/形状；占位：设计/切换/放映/图片/表格/图表。
+public class PresCommander {
+    public MenuBarModel menus;     // 占位反馈取项标签用（可空）
+    // W12b 编辑模型（headless）：撤销/剪贴/加页/插形状的命令语义落这里。
+    public PresEditModel edit;
+    // W13b 视图模型（headless）：缩放档位/滚动钳制/放映状态机/放映方式。
+    public PresViewModel view;
+    public string clipboardIn;
+
+    public PresCommander() {
+        this.menus = null;
+        this.edit = null;
+        this.view = new PresViewModel();
+        this.clipboardIn = "";
+    }
+
+    public CmdResult Run(PresDocState state, string id) {
+        if (id == null) { return CmdResult.Of(false, ""); }
+        if (id == ShellCmd.FileNew) { return this.NewDocument(state); }
+        if (id == ShellCmd.FileOpen) { return this.OpenDocument(); }
+        if (id == ShellCmd.FileSave) { return this.Save(state); }
+        if (id == ShellCmd.FileSaveAs) { return this.SaveAs(); }
+        if (id == ShellCmd.FilePrint) { return this.PrintDocument(); }
+        if (id == ShellCmd.FileExportPdf) { return this.ExportPdf(); }
+        if (id == ShellCmd.FileExit) {
+            CmdResult ex = CmdResult.Of(true, "");
+            ex.exit = true;
+            return ex;
+        }
+        if (id == ShellCmd.HelpAbout) {
+            return CmdResult.Of(true,
+                "Zan Office 演示 — 跨平台办公套件（Pptx 引擎）");
+        }
+        // W12b：编辑族命令（落 PresEditModel——headless 可断言）。
+        if (id == ShellCmd.EditUndo) { return this.Undo(); }
+        if (id == ShellCmd.EditRedo) { return this.Redo(); }
+        if (id == ShellCmd.EditCut) { return this.Cut(); }
+        if (id == ShellCmd.EditCopy) { return this.Copy(); }
+        if (id == ShellCmd.EditPaste) { return this.Paste(); }
+        if (id == PresCmd.NewSlide) { return this.NewSlide(state); }
+        if (id == PresCmd.DupSlide) { return this.DuplicateSlide(); }
+        if (id == PresCmd.DelSlide) { return this.DeleteSlide(); }
+        if (id == PresCmd.TextBox) { return this.InsertTextBox(state); }
+        if (id == PresCmd.Shape) { return this.InsertShape(state, "rect"); }
+        if (id.StartsWith(PresCmd.Shape + ":")) {
+            return this.InsertShape(state, id.Substring(PresCmd.Shape.Length + 1));
+        }
+        if (id == PresCmd.DuplicateShape) { return this.DuplicateShape(); }
+        if (id == ShellCmd.EditFindReplace) { return this.FindReplace(false); }
+        if (id == PresCmd.InsertTable) { return this.OpenTableDialog(); }
+        if (id == PresCmd.DesignTheme) { return this.OpenThemeDialog(); }
+        if (id == PresCmd.DesignPageSetup) { return this.OpenPageSetupDialog(); }
+        if (id == PresCmd.TransEffect) { return this.SetTransition("fade"); }
+        if (id.StartsWith(PresCmd.TransEffect + ":")) {
+            return this.SetTransition(id.Substring(PresCmd.TransEffect.Length + 1));
+        }
+        if (id == PresCmd.AnimEffect) { return this.SetAnimationEffect("fade"); }
+        if (id.StartsWith(PresCmd.AnimEffect + ":")) {
+            return this.SetAnimationEffect(id.Substring(PresCmd.AnimEffect.Length + 1));
+        }
+        if (id == PresCmd.AnimTrigger) { return this.SetAnimationTrigger("onClick"); }
+        if (id.StartsWith(PresCmd.AnimTrigger + ":")) {
+            return this.SetAnimationTrigger(id.Substring(PresCmd.AnimTrigger.Length + 1));
+        }
+        // W13b：放映族 + 缩放族（语义在 PresViewModel，headless 可断言）。
+        if (id == PresCmd.ShowBegin) { this.view.presenterView = false; return this.StartShow(false); }
+        if (id == PresCmd.ShowCurrent) { this.view.presenterView = false; return this.StartShow(true); }
+        if (id == PresCmd.ShowPresenter) { return this.StartPresenterShow(); }
+        if (id == PresCmd.ShowSetup) { return this.ShowSetup(); }
+        if (id == PresCmd.ViewNormal) { return this.ViewNormal(); }
+        if (id == PresCmd.ViewMaster) { return this.ToggleMasterView(); }
+        if (id == PresCmd.ViewNotes) {
+            bool on = this.view.ToggleNotes();
+            return CmdResult.Of(true, on ? "已展开演讲者备注栏" : "已收起演讲者备注栏");
+        }
+        if (id == PresCmd.ExportNotesPdf) { return this.OpenExportNotesPdf(); }
+        if (id == PresCmd.ExportNotesText) { return this.OpenExportNotesText(); }
+        if (id == PresCmd.ExportSlidesPng) { return this.OpenExportSlidesPng(); }
+        if (id == PresCmd.ViewZoomIn) { return this.Zoom(1); }
+        if (id == PresCmd.ViewZoomOut) { return this.Zoom(0 - 1); }
+        if (id == PresCmd.ViewZoomFit) { return this.ZoomFit(); }
+        if (id == PresCmd.InsertPicture) {
+            CmdResult r = CmdResult.Of(true, "选择图片文件");
+            r.overlay = 14;
+            return r;
+        }
+        if (id == "pres.shape.delete") {
+            if (this.edit == null) { return this.NoEdit(); }
+            if (!this.edit.DeleteSelected()) { return CmdResult.Of(false, "没有选中的对象"); }
+            CmdResult r = CmdResult.Of(true, "已删除对象");
+            r.changed = true;
+            return r;
+        }
+        if (id == "pres.z.top" || id == "pres.z.bottom" || id == "pres.z.up" || id == "pres.z.down") {
+            if (this.edit == null) { return this.NoEdit(); }
+            bool ok = false;
+            if (id == "pres.z.top") { ok = this.edit.ReorderSelectedExtreme(true); }
+            else if (id == "pres.z.bottom") { ok = this.edit.ReorderSelectedExtreme(false); }
+            else if (id == "pres.z.up") { ok = this.edit.ReorderSelected(1); }
+            else { ok = this.edit.ReorderSelected(0 - 1); }
+            CmdResult r = CmdResult.Of(ok, ok ? "已调整图层顺序" : "已达边界图层");
+            r.changed = ok;
+            return r;
+        }
+        if (id == ShellCmd.ViewZoom) { return this.OpenZoomDialog(); }
+        if (id == PresCmd.InsertChart) { return this.OpenChartDialog(); }
+        if (id.StartsWith(PresCmd.InsertChart + ":")) {
+            return this.InsertChart(state, id.Substring(PresCmd.InsertChart.Length + 1));
+        }
+        if (id == PresCmd.TransSound) { return this.OpenTransSoundDialog(); }
+        if (id.StartsWith(PresCmd.TransSound + ":")) {
+            return this.SetTransitionSound(id.Substring(PresCmd.TransSound.Length + 1));
+        }
+        if (id == PresCmd.ApplyLayout) { return this.OpenLayoutDialog(); }
+        if (id.StartsWith(PresCmd.ApplyLayout + ":")) {
+            return this.ApplyLayout(id.Substring(PresCmd.ApplyLayout.Length + 1));
+        }
+        if (id == PresCmd.EditChart) { return this.OpenEditChartDialog(); }
+        if (id == PresCmd.EditTableCell) { return this.OpenTableEditDialog(); }
+        if (id == PresCmd.FormatBold) {
+            if (this.edit == null) { return this.NoEdit(); }
+            if (!this.edit.ToggleSelectedBold()) { return CmdResult.Of(false, "请先选中形状或文本框"); }
+            CmdResult r = CmdResult.Of(true, this.edit.SelectedTextBold() ? "已加粗" : "已取消加粗");
+            r.changed = true;
+            return r;
+        }
+        if (id == PresCmd.FormatItalic) {
+            if (this.edit == null) { return this.NoEdit(); }
+            if (!this.edit.ToggleSelectedItalic()) { return CmdResult.Of(false, "请先选中形状或文本框"); }
+            CmdResult r = CmdResult.Of(true, this.edit.SelectedTextItalic() ? "已斜体" : "已取消斜体");
+            r.changed = true;
+            return r;
+        }
+        if (id == PresCmd.FormatUnderline) {
+            if (this.edit == null) { return this.NoEdit(); }
+            if (!this.edit.ToggleSelectedUnderline()) { return CmdResult.Of(false, "请先选中形状或文本框"); }
+            CmdResult r = CmdResult.Of(true, this.edit.SelectedTextUnderline() ? "已下划线" : "已取消下划线");
+            r.changed = true;
+            return r;
+        }
+        if (id == PresCmd.FormatFontInc || id == PresCmd.FormatFontDec) {
+            if (this.edit == null) { return this.NoEdit(); }
+            int d = id == PresCmd.FormatFontInc ? 2 : (0 - 2);
+            if (!this.edit.StepSelectedFontSize(d)) { return CmdResult.Of(false, "请先选中形状或文本框"); }
+            CmdResult r = CmdResult.Of(true, "字号：" + this.edit.SelectedTextSizePt().ToString() + " pt");
+            r.changed = true;
+            return r;
+        }
+        if (id.StartsWith(PresCmd.FormatFontSize + ":")) {
+            if (this.edit == null) { return this.NoEdit(); }
+            int szPt = 18;
+            if (!PptxXml.TryParseInt(id.Substring(PresCmd.FormatFontSize.Length + 1), out szPt)) {
+                return CmdResult.Of(false, "无效字号");
+            }
+            if (!this.edit.SetSelectedFontSize(szPt)) { return CmdResult.Of(false, "请先选中形状或文本框"); }
+            CmdResult r = CmdResult.Of(true, "字号已设为 " + szPt.ToString() + " pt");
+            r.changed = true;
+            return r;
+        }
+        if (id.StartsWith(PresCmd.FormatFontName + ":")) {
+            if (this.edit == null) { return this.NoEdit(); }
+            string fname = id.Substring(PresCmd.FormatFontName.Length + 1);
+            if (!this.edit.SetSelectedFontName(fname)) { return CmdResult.Of(false, "请先选中形状或文本框"); }
+            CmdResult r = CmdResult.Of(true, "字体已设为 " + fname);
+            r.changed = true;
+            return r;
+        }
+        if (id == PresCmd.FormatColor || id.StartsWith(PresCmd.FormatColor + ":")) {
+            if (this.edit == null) { return this.NoEdit(); }
+            string arg = id.Length > PresCmd.FormatColor.Length ? id.Substring(PresCmd.FormatColor.Length + 1) : "FFC00000";
+            bool ok = false;
+            if (arg == "none" || arg == "auto") {
+                ok = this.edit.ClearSelectedFontColor();
+            } else {
+                Argb col = Argb.None();
+                if (!Argb.TryParse(arg, out col)) { return CmdResult.Of(false, "无效字体颜色"); }
+                ok = this.edit.SetSelectedFontColor(col.value);
+            }
+            if (!ok) { return CmdResult.Of(false, "请先选中形状或文本框"); }
+            CmdResult r = CmdResult.Of(true, (arg == "none" || arg == "auto") ? "已恢复自动字体颜色" : "已设置字体颜色");
+            r.changed = true;
+            return r;
+        }
+        if (id == PresCmd.AlignLeft || id == PresCmd.AlignCenter || id == PresCmd.AlignRight) {
+            if (this.edit == null) { return this.NoEdit(); }
+            string al = "l";
+            string alLabel = "左对齐";
+            if (id == PresCmd.AlignCenter) { al = "ctr"; alLabel = "居中对齐"; }
+            else if (id == PresCmd.AlignRight) { al = "r"; alLabel = "右对齐"; }
+            if (!this.edit.SetSelectedParaAlign(al)) { return CmdResult.Of(false, "请先选中形状或文本框"); }
+            CmdResult r = CmdResult.Of(true, "段落已" + alLabel);
+            r.changed = true;
+            return r;
+        }
+        if (id == PresCmd.BulletChar || id == PresCmd.BulletNumber) {
+            if (this.edit == null) { return this.NoEdit(); }
+            bool numbered = id == PresCmd.BulletNumber;
+            if (!this.edit.ToggleSelectedBullet(numbered)) { return CmdResult.Of(false, "请先选中形状或文本框"); }
+            int bk = this.edit.SelectedBulletKind();
+            string msg = bk == 2 ? "已启用项目符号" : (bk == 3 ? "已启用编号列表" : "已清除项目符号");
+            CmdResult r = CmdResult.Of(true, msg);
+            r.changed = true;
+            return r;
+        }
+        if (id == PresCmd.ShapeFill || id.StartsWith(PresCmd.ShapeFill + ":")) {
+            if (this.edit == null) { return this.NoEdit(); }
+            string arg = id.Length > PresCmd.ShapeFill.Length ? id.Substring(PresCmd.ShapeFill.Length + 1) : "FF2E75B6";
+            bool isNone = arg == "none" || arg == "auto";
+            int fillVal = 0;
+            if (!isNone) {
+                Argb col = Argb.None();
+                if (!Argb.TryParse(arg, out col)) { return CmdResult.Of(false, "无效填充颜色"); }
+                fillVal = col.value;
+            }
+            if (!this.edit.SetSelectedFillColor(fillVal, isNone)) { return CmdResult.Of(false, "请先选中形状"); }
+            CmdResult r = CmdResult.Of(true, isNone ? "已清除形状填充" : "已设置形状填充");
+            r.changed = true;
+            return r;
+        }
+        if (id == PresCmd.ShapeLine || id.StartsWith(PresCmd.ShapeLine + ":")) {
+            if (this.edit == null) { return this.NoEdit(); }
+            string arg = id.Length > PresCmd.ShapeLine.Length ? id.Substring(PresCmd.ShapeLine.Length + 1) : "FF1F4E79";
+            bool isNone = arg == "none" || arg == "auto";
+            int lineVal = 0;
+            if (!isNone) {
+                Argb col = Argb.None();
+                if (!Argb.TryParse(arg, out col)) { return CmdResult.Of(false, "无效轮廓颜色"); }
+                lineVal = col.value;
+            }
+            if (!this.edit.SetSelectedLineColor(lineVal, 19050, isNone)) { return CmdResult.Of(false, "请先选中形状"); }
+            CmdResult r = CmdResult.Of(true, isNone ? "已清除形状轮廓" : "已设置形状轮廓");
+            r.changed = true;
+            return r;
+        }
+        if (id.StartsWith(PresCmd.Arrange + ":")) {
+            if (this.edit == null) { return this.NoEdit(); }
+            string sub = id.Substring(PresCmd.Arrange.Length + 1);
+            bool ok = false;
+            if (sub == "match_width" || sub == "match_height" || sub == "match_size") {
+                string issue = this.edit.MatchSelectedSize(sub != "match_height", sub != "match_width");
+                if (issue != "") { return CmdResult.Of(false, issue); }
+                ok = true;
+            } else if (sub == "distribute_h" || sub == "distribute_v") {
+                string issue = this.edit.DistributeSelected(sub == "distribute_h");
+                if (issue != "") { return CmdResult.Of(false, issue); }
+                ok = true;
+            } else if (sub == "z_top") { ok = this.edit.ReorderSelectedExtreme(true); }
+            else if (sub == "z_bottom") { ok = this.edit.ReorderSelectedExtreme(false); }
+            else if (sub == "z_up") { ok = this.edit.ReorderSelected(1); }
+            else if (sub == "z_down") { ok = this.edit.ReorderSelected(0 - 1); }
+            else if (sub.StartsWith("align_")) { ok = this.edit.AlignSelectedInSlide(sub.Substring(6)); }
+            if (!ok) { return CmdResult.Of(false, "请先选中可排列的形状"); }
+            CmdResult r = CmdResult.Of(true, "已更新对象排列");
+            r.changed = true;
+            return r;
+        }
+        CmdResult unknown = CmdResult.Of(false, "未知命令 " + id);
+        unknown.handled = false;
+        return unknown;
+    }
+
+    // ---- W12b 编辑族（落 PresEditModel；无编辑模型 → 明确反馈）----
+
+    CmdResult NoEdit() {
+        return CmdResult.Of(false, "没有可编辑的演示文稿");
+    }
+
+    public CmdResult Undo() {
+        if (this.edit == null) { return this.NoEdit(); }
+        if (!this.edit.Undo()) { return CmdResult.Of(true, "没有可撤销的操作"); }
+        CmdResult r = CmdResult.Of(true, "已撤销");
+        r.changed = true;
+        return r;
+    }
+
+    public CmdResult Redo() {
+        if (this.edit == null) { return this.NoEdit(); }
+        if (!this.edit.Redo()) { return CmdResult.Of(true, "没有可重做的操作"); }
+        CmdResult r = CmdResult.Of(true, "已重做");
+        r.changed = true;
+        return r;
+    }
+
+    // 复制/剪切/粘贴：文本编辑态优先文本选区，否则形状级（选中对象进剪贴板）。
+    public CmdResult Copy() {
+        if (this.edit == null) { return this.NoEdit(); }
+        if (this.edit.textMode && this.edit.hasTextSelection) {
+            string txt = this.edit.SelectedShapeText();
+            if (txt != "") {
+                CmdResult tr = CmdResult.Of(true, "已复制文本");
+                tr.clipboardOut = txt;
+                return tr;
+            }
+        }
+        if (!this.edit.CopySelected()) { return CmdResult.Of(false, "没有选中的对象"); }
+        return CmdResult.Of(true, "已复制对象");
+    }
+
+    public CmdResult Cut() {
+        if (this.edit == null) { return this.NoEdit(); }
+        if (this.edit.textMode) {
+            if (!this.edit.hasTextSelection) {
+                return CmdResult.Of(false, "请先选中要剪切的文本");
+            }
+            string txt = this.edit.SelectedShapeText();
+            if (txt != "") {
+                this.edit.PushUndo();
+                this.edit.DeleteTextSelection();
+                CmdResult tr = CmdResult.Of(true, "已剪切文本");
+                tr.clipboardOut = txt;
+                tr.changed = true;
+                return tr;
+            }
+            return CmdResult.Of(false, "没有选中的文本");
+        }
+        if (!this.edit.CutSelected()) { return CmdResult.Of(false, "没有选中的对象"); }
+        CmdResult r = CmdResult.Of(true, "已剪切对象");
+        r.changed = true;
+        return r;
+    }
+
+    public CmdResult Paste() {
+        if (this.edit == null) { return this.NoEdit(); }
+        if (this.edit.textMode) {
+            if (this.clipboardIn == null || this.clipboardIn == "") {
+                return CmdResult.Of(false, "剪贴板为空");
+            }
+            if (!this.edit.InsertText(this.clipboardIn)) {
+                return CmdResult.Of(false, "粘贴失败");
+            }
+            CmdResult tr = CmdResult.Of(true, "已粘贴文本");
+            tr.changed = true;
+            return tr;
+        }
+        if (!this.edit.PasteShape()) { return CmdResult.Of(false, "剪贴板为空"); }
+        CmdResult r = CmdResult.Of(true, "已粘贴对象");
+        r.changed = true;
+        return r;
+    }
+
+    // 新建幻灯片：活动页之后插一页空页，活动页移到新页。
+    public CmdResult NewSlide(PresDocState state) {
+        if (this.edit == null) { return this.NoEdit(); }
+        if (this.edit.masterView) { return CmdResult.Of(false, "母版视图下不可新建幻灯片，请先关闭母版视图"); }
+        int at = this.edit.AddSlide();
+        CmdResult r = CmdResult.Of(true,
+            "已新建幻灯片 " + (at + 1).ToString() + "（共 "
+            + this.edit.SlideCount().ToString() + " 页）");
+        r.changed = true;
+        return r;
+    }
+
+    public CmdResult DuplicateSlide() {
+        if (this.edit == null) { return this.NoEdit(); }
+        if (this.edit.masterView) { return CmdResult.Of(false, "母版视图下不可复制幻灯片，请先关闭母版视图"); }
+        int at = this.edit.DuplicateSlide(this.edit.slideIndex);
+        if (at < 0) { return CmdResult.Of(false, "无法复制当前幻灯片"); }
+        CmdResult r = CmdResult.Of(true, "已复制幻灯片为第 " + (at + 1).ToString() + " 页");
+        r.changed = true;
+        return r;
+    }
+
+    public CmdResult DeleteSlide() {
+        if (this.edit == null) { return this.NoEdit(); }
+        if (this.edit.masterView) { return CmdResult.Of(false, "母版视图下不可删除幻灯片，请先关闭母版视图"); }
+        if (!this.edit.DeleteSlide(this.edit.slideIndex)) {
+            return CmdResult.Of(false, "至少保留一张幻灯片");
+        }
+        CmdResult r = CmdResult.Of(true, "已删除幻灯片");
+        r.changed = true;
+        return r;
+    }
+
+    public CmdResult DuplicateShape() {
+        if (this.edit == null) { return this.NoEdit(); }
+        if (!this.edit.DuplicateSelected()) {
+            return CmdResult.Of(false, "请先选中形状或文本框");
+        }
+        CmdResult r = CmdResult.Of(true, "已创建对象副本");
+        r.changed = true;
+        return r;
+    }
+
+    public CmdResult SetTransition(string kind) {
+        if (this.edit == null) { return this.NoEdit(); }
+        string k = kind == null ? "" : kind;
+        if (!this.edit.SetActiveSlideTransition(k, 450)) {
+            return CmdResult.Of(false, "当前没有幻灯片");
+        }
+        string label = "无切换";
+        if (k == "fade") { label = "淡入淡出"; }
+        else if (k == "push") { label = "推进"; }
+        else if (k == "wipe") { label = "擦除"; }
+        else if (k == "split") { label = "劈裂"; }
+        else if (k == "cover") { label = "覆盖"; }
+        else if (k == "zoom") { label = "缩放"; }
+        CmdResult r = CmdResult.Of(true, "已设置本页切换效果：" + label);
+        r.changed = true;
+        return r;
+    }
+
+    // 插入文本框：默认框位（页宽 40% × 页高 12%，水平居中、页高 30% 处），
+    // 插入后直接进文本编辑态（Office 口径：新文本框立刻可打字）。
+    public CmdResult InsertTextBox(PresDocState state) {
+        if (this.edit == null) { return this.NoEdit(); }
+        Presentation p = state.pres;
+        int sw = p.slideW;
+        int sh = p.slideH;
+        int cx = sw * 40 / 100;
+        int cy = sh * 12 / 100;
+        if (cy < 300000) { cy = 300000; }
+        int x = (sw - cx) / 2;
+        int y = sh * 30 / 100;
+        int at = this.edit.AddTextBox(x, y, cx, cy, "");
+        if (at < 0) { return CmdResult.Of(false, "当前没有幻灯片"); }
+        this.edit.EnterTextMode(at, 0, 0);
+        CmdResult r = CmdResult.Of(true, "已插入文本框（直接键入）");
+        r.changed = true;
+        return r;
+    }
+
+    // 插入形状：默认矩形（页宽 20% × 页高 18%，水平居中、页高 35% 处）。
+    public CmdResult InsertShape(PresDocState state, string prst) {
+        if (this.edit == null) { return this.NoEdit(); }
+        string g = (prst == null || prst == "") ? "rect" : prst;
+        Presentation p = state.pres;
+        int sw = p.slideW;
+        int sh = p.slideH;
+        int cx = sw * 20 / 100;
+        int cy = sh * 18 / 100;
+        if (g == "line") { cy = 0; }
+        int x = (sw - cx) / 2;
+        int y = sh * 35 / 100;
+        int at = this.edit.AddShape(g, x, y, cx, cy);
+        if (at < 0) { return CmdResult.Of(false, "当前没有幻灯片"); }
+        CmdResult r = CmdResult.Of(true, "已插入形状（选中可拖动/删改）");
+        r.changed = true;
+        return r;
+    }
+
+    // ---- W13b：放映族 + 缩放族（语义在 PresViewModel，headless 可断言）----
+
+    // 开始放映：fromCurrent=true = 从当前页（Shift+F5）；false = 从头开始
+    // （F5）——但"放映方式：范围=从当前幻灯片"时，F5 也从当前页起。
+    public CmdResult StartShow(bool fromCurrent) {
+        if (this.edit == null) { return this.NoEdit(); }
+        int count = this.edit.SlideCount();
+        if (count <= 0) { return CmdResult.Of(false, "没有可放映的幻灯片"); }
+        bool start = fromCurrent;
+        if (!fromCurrent && !this.view.showRangeAll) { start = true; }
+        if (!this.view.StartShow(this.edit.slideIndex, count, start)) {
+            return CmdResult.Of(false, "没有可放映的幻灯片");
+        }
+        this.view.SyncSlideAnims(this.edit.SlideAt(this.view.showIndex), false);
+        return CmdResult.Of(true, "开始放映（第 "
+            + (this.view.showIndex + 1).ToString() + " 页）");
+    }
+
+    public CmdResult StartPresenterShow() {
+        CmdResult r = this.StartShow(false);
+        if (!r.ok) { return r; }
+        this.view.presenterView = true;
+        r.status = "演讲者视图（第 " + (this.view.showIndex + 1).ToString() + " 页）";
+        return r;
+    }
+
+    public CmdResult SetAnimationEffect(string effect) {
+        if (this.edit == null) { return this.NoEdit(); }
+        string ef = effect != null ? effect.Trim() : "";
+        if (!this.edit.SetSelectedAnimation(ef, "", 500)) {
+            return CmdResult.Of(false, "请先选中幻灯片上的对象");
+        }
+        string msg = (ef == "" || ef.ToLower() == "none")
+            ? "已清除对象动画"
+            : ("已设置动画：" + PptAnimation.DisplayName(ef));
+        CmdResult r = CmdResult.Of(true, msg);
+        r.changed = true;
+        return r;
+    }
+
+    public CmdResult SetAnimationTrigger(string trigger) {
+        if (this.edit == null) { return this.NoEdit(); }
+        if (!this.edit.SetSelectedAnimationTrigger(trigger)) {
+            return CmdResult.Of(false, "请先选中幻灯片上的对象");
+        }
+        string nt = PptAnimation.NormalizeTrigger(trigger);
+        string tName = nt == "withPrev" ? "与上一动画同时" : (nt == "afterPrev" ? "上一动画之后" : "单击时");
+        CmdResult r = CmdResult.Of(true, "动画触发：" + tName);
+        r.changed = true;
+        return r;
+    }
+
+    // 退出放映或母版视图（视图 → 普通视图）。
+    public CmdResult ViewNormal() {
+        if (this.view.showMode) {
+            this.view.EndShow();
+            return CmdResult.Of(true, "已退出放映");
+        }
+        if (this.edit != null && this.edit.masterView) {
+            this.edit.ExitMasterView();
+            CmdResult r = CmdResult.Of(true, "已返回普通视图");
+            r.changed = true;
+            return r;
+        }
+        return CmdResult.Of(true, "当前为普通视图");
+    }
+
+    // 切换幻灯片母版编辑视图（可编辑母版与各版式形状并支持撤销与往返写回）。
+    public CmdResult ToggleMasterView() {
+        if (this.edit == null) { return this.NoEdit(); }
+        if (this.view.showMode) { this.view.EndShow(); }
+        if (this.edit.masterView) {
+            this.edit.ExitMasterView();
+            CmdResult r = CmdResult.Of(true, "已关闭母版视图");
+            r.changed = true;
+            return r;
+        }
+        this.edit.EnterMasterView();
+        CmdResult r = CmdResult.Of(true, "已进入母版视图："
+            + this.edit.MasterTargetName(this.edit.masterTargetIdx));
+        r.changed = true;
+        return r;
+    }
+
+    // 设置放映方式：开浮层（overlay=6；宿主胶水在 PresShell.RunCommand）。
+    public CmdResult ShowSetup() {
+        CmdResult r = CmdResult.Of(true, "");
+        r.overlay = 6;
+        return r;
+    }
+
+    public CmdResult FindReplace(bool replaceFocus) {
+        CmdResult r = CmdResult.Of(true, "");
+        r.overlay = replaceFocus ? 2 : 1;
+        return r;
+    }
+
+    public CmdResult OpenThemeDialog() {
+        CmdResult r = CmdResult.Of(true, "");
+        r.overlay = 7;
+        return r;
+    }
+
+    public CmdResult OpenPageSetupDialog() {
+        CmdResult r = CmdResult.Of(true, "");
+        r.overlay = 8;
+        return r;
+    }
+
+    public CmdResult OpenTableDialog() {
+        CmdResult r = CmdResult.Of(true, "");
+        r.overlay = 9;
+        return r;
+    }
+
+    public CmdResult OpenZoomDialog() {
+        CmdResult r = CmdResult.Of(true, "");
+        r.overlay = 15;
+        return r;
+    }
+
+    public CmdResult OpenChartDialog() {
+        CmdResult r = CmdResult.Of(true, "");
+        r.overlay = 16;
+        return r;
+    }
+
+    public CmdResult InsertChart(PresDocState state, string kindName) {
+        if (this.edit == null || state == null || state.pres == null) { return this.NoEdit(); }
+        int k = PptChartKind.Bar;
+        if (kindName == "line") { k = PptChartKind.Line; }
+        else if (kindName == "pie") { k = PptChartKind.Pie; }
+        else if (kindName == "scatter") { k = PptChartKind.Scatter; }
+        else if (kindName == "area") { k = PptChartKind.Area; }
+        else if (kindName == "radar") { k = PptChartKind.Radar; }
+        else if (kindName == "combo") { k = PptChartKind.Combo; }
+        string lbl = PptChartKind.Label(k);
+        List<string> cats = new List<string>();
+        cats.Add("Q1");
+        cats.Add("Q2");
+        cats.Add("Q3");
+        cats.Add("Q4");
+        List<double> vals = new List<double>();
+        vals.Add(42.0);
+        vals.Add(68.0);
+        vals.Add(55.0);
+        vals.Add(84.0);
+        int sw = state.pres.slideW;
+        int sh = state.pres.slideH;
+        int cw = sw * 52 / 100;
+        int ch = sh * 50 / 100;
+        int cx = (sw - cw) / 2;
+        int cy = (sh - ch) / 2;
+        int at = this.edit.AddChart(k, "演示图表", cats, vals, cx, cy, cw, ch);
+        if (at < 0) { return CmdResult.Of(false, "当前没有幻灯片"); }
+        CmdResult r = CmdResult.Of(true, "已插入" + lbl);
+        r.changed = true;
+        return r;
+    }
+
+    public CmdResult OpenTransSoundDialog() {
+        CmdResult r = CmdResult.Of(true, "");
+        r.overlay = 17;
+        return r;
+    }
+
+    public CmdResult OpenLayoutDialog() {
+        CmdResult r = CmdResult.Of(true, "");
+        r.overlay = 18;
+        return r;
+    }
+
+    public CmdResult ApplyLayout(string kind) {
+        if (this.edit == null) { return this.NoEdit(); }
+        string k = kind == null ? "" : kind;
+        if (this.edit.masterView) { return CmdResult.Of(false, "请先返回普通视图"); }
+        if (k == "reset_positions") {
+            int count = this.edit.ResetPlaceholderPositions();
+            if (count == 0) { return CmdResult.Of(false, "当前页没有可还原位置的文本占位符"); }
+            CmdResult resetResult = CmdResult.Of(true, "已按版式还原 " + count.ToString() + " 个占位符的位置和大小");
+            resetResult.changed = true;
+            return resetResult;
+        }
+        if (!this.edit.ApplySlideLayout(k)) {
+            return CmdResult.Of(false, "无法应用版式");
+        }
+        string label = "空白版式";
+        if (k == "title") { label = "标题幻灯片"; }
+        else if (k == "title_body") { label = "标题和内容"; }
+        else if (k == "two_col") { label = "两栏对比"; }
+        else if (k == "kpi_cards") { label = "核心指标"; }
+        else if (k == "chart_insights") { label = "图表洞察"; }
+        CmdResult r = CmdResult.Of(true, "已应用版式：" + label);
+        r.changed = true;
+        return r;
+    }
+
+    public CmdResult OpenEditChartDialog() {
+        if (this.edit == null) { return this.NoEdit(); }
+        PptChart ch = this.edit.SelectedShape() as PptChart;
+        if (ch == null) { return CmdResult.Of(false, "请先选中图表"); }
+        CmdResult r = CmdResult.Of(true, "");
+        r.overlay = 19;
+        return r;
+    }
+
+    public CmdResult OpenTableEditDialog() {
+        if (this.edit == null) { return this.NoEdit(); }
+        if (this.edit.selShape < 0 || !this.edit.IsTableShape(this.edit.selShape)) {
+            return CmdResult.Of(false, "请先选中表格单元格");
+        }
+        CmdResult r = CmdResult.Of(true, "");
+        r.overlay = 20;
+        return r;
+    }
+
+    public CmdResult SetTransitionSound(string sound) {
+        if (this.edit == null) { return this.NoEdit(); }
+        string s = sound == null ? "" : sound;
+        if (s == "none") { s = ""; }
+        if (!this.edit.SetActiveSlideTransitionSound(s)) {
+            return CmdResult.Of(false, "当前没有幻灯片");
+        }
+        string msg = s == "" ? "已清除切换声音" : ("已设置切换声音：" + s);
+        CmdResult r = CmdResult.Of(true, msg);
+        r.changed = true;
+        return r;
+    }
+
+    // 缩放：dir=1 放大 / dir=-1 缩小（档位见 PresViewModel 缩放档位表）。
+    public CmdResult Zoom(int dir) {
+        if (dir >= 0) { this.view.ZoomIn(); } else { this.view.ZoomOut(); }
+        return CmdResult.Of(true, "缩放 " + this.view.ZoomLabel());
+    }
+
+    // 适应窗口（回默认口径，滚动归零）。
+    public CmdResult ZoomFit() {
+        this.view.ZoomFit();
+        return CmdResult.Of(true, "缩放 适应窗口");
+    }
+
+    // 新建：换空演示（16:9 默认页面 + 一张占位空页），壳层重挂。
+    public CmdResult NewDocument(PresDocState state) {
+        Presentation p = new Presentation();
+        p.AddSlide();
+        state.pres = p;
+        state.filePath = null;
+        state.fileVersion = new OfficeFileVersion();
+        state.package = null;          // 新建 = 无原包上下文（纯模型重建）
+        state.password = "";
+        state.passwordRequired = false;
+        state.loadOk = true;
+        state.loadError = "";
+        CmdResult r = CmdResult.Of(true, "已新建（未命名演示文稿）");
+        r.rebindNew = true;
+        r.changed = true;
+        return r;
+    }
+
+    // 保存：已有路径直写；未命名新演示文稿走另存为选择器，避免静默覆盖当前目录 untitled.pptx。
+    public CmdResult Save(PresDocState state) {
+        string path = state.filePath;
+        if (path == null || path == "") { return this.SaveAs(); }
+        return this.SaveToPath(state, path);
+    }
+
+    // W8：FilePicker 确认路径落盘（壳层 OnFilePicked 胶水；成功切 filePath
+    // ——"另存为"即换当前文件，Office 口径）。
+    public CmdResult SaveToPath(PresDocState state, string path) {
+        try {
+            string saveError = "";
+            byte[] data = PresChartExport.Save(state.pres, state.package, state.password, out saveError);
+            if (data != null && OfficeFileSave.Write(path, data, state.fileVersion, out saveError)) {
+                state.filePath = path;
+                return CmdResult.Of(true, "已保存 " + path);
+            }
+            return CmdResult.Of(false, "保存失败：" + saveError);
+        } catch (Exception ex) {
+            return CmdResult.Of(false, "保存失败：" + ex.Message);
+        }
+    }
+
+    // 打开：W8 起接 FilePicker 浮层（overlay=4，pptx 过滤；确认路径经
+    // PresShell.LoadFile 重载渲染——胶水在 PresShell.OnFilePicked）。
+    public CmdResult OpenDocument() {
+        CmdResult r = CmdResult.Of(true, "");
+        r.overlay = 4;
+        return r;
+    }
+
+    // 另存为：W8 起接 FilePicker 保存模式（overlay=5；W7 的"<原名>-副本"
+    // 派生策略退役）。
+    public CmdResult SaveAs() {
+        CmdResult r = CmdResult.Of(true, "");
+        r.overlay = 5;
+        return r;
+    }
+
+    // 打印：overlay=23，壳层拉起系统打印对话框（Win32 PrintDlgW）。
+    public CmdResult PrintDocument() {
+        CmdResult r = CmdResult.Of(true, "");
+        r.overlay = 23;
+        return r;
+    }
+
+    // 导出 PDF：overlay=13，壳层开"导出"模式选择器（pdf 过滤），确认走 ExportPdfToPath。
+    public CmdResult ExportPdf() {
+        CmdResult r = CmdResult.Of(true, "");
+        r.overlay = 13;
+        return r;
+    }
+
+    public CmdResult OpenExportNotesPdf() {
+        CmdResult r = CmdResult.Of(true, "");
+        r.overlay = 24;
+        return r;
+    }
+
+    public CmdResult OpenExportNotesText() {
+        CmdResult r = CmdResult.Of(true, "");
+        r.overlay = 25;
+        return r;
+    }
+
+    public CmdResult OpenExportSlidesPng() {
+        CmdResult r = CmdResult.Of(true, "");
+        r.overlay = 26;
+        return r;
+    }
+
+    public CmdResult ExportPdfToPath(PresDocState state, string path) {
+        PdfExportResult res = PptxPdfExporter.Export(OfficePlotSurface.ForPrint(state), path);
+        if (res.ok) {
+            return CmdResult.Of(true, "已导出 PDF：" + path
+                + "（" + res.pageCount.ToString() + " 页）");
+        }
+        return CmdResult.Of(false, "导出 PDF 失败：" + res.error);
+    }
+
+    public CmdResult ExportNotesPdfToPath(PresDocState state, string path) {
+        PdfExportResult res = PptxPdfExporter.ExportWithNotes(OfficePlotSurface.ForPrint(state), path);
+        if (res.ok) {
+            return CmdResult.Of(true, "已导出备注讲义 PDF：" + path
+                + "（" + res.pageCount.ToString() + " 页）");
+        }
+        return CmdResult.Of(false, "导出备注讲义 PDF 失败：" + res.error);
+    }
+
+    public CmdResult ExportNotesTextToPath(PresDocState state, string path) {
+        PdfExportResult res = PptxPdfExporter.ExportNotesText(state.pres, path);
+        if (res.ok) {
+            return CmdResult.Of(true, "已导出演讲者备注：" + path
+                + "（" + res.pageCount.ToString() + " 页）");
+        }
+        return CmdResult.Of(false, "导出备注失败：" + res.error);
+    }
+
+    // 占位反馈（与表格 NotImplemented 同文案口径）。
+    public CmdResult NotImplemented(string id) {
+        string label = "";
+        if (this.menus != null) {
+            MenuItem it = this.menus.FindItem(id);
+            if (it != null && it.label != null) { label = it.label; }
+        }
+        string status = label == "" ? "该功能暂未支持"
+            : "暂未支持：" + label;
+        return CmdResult.Of(true, status);
+    }
+}
+
+// 演示排版度量适配器（Gui Canvas.MeasureText + 无头兜底）。
+public class PresCanvasMetrics : IFontMetrics {
+    int fontPx;
+    string latinFamily;
+    string eastAsiaFamily;
+    bool bold;
+    bool italic;
+
+    public PresCanvasMetrics(int px, bool bold) {
+        this.fontPx = px < 1 ? 1 : px;
+        this.latinFamily = "";
+        this.eastAsiaFamily = "";
+        this.bold = bold;
+        this.italic = false;
+    }
+
+    public PresCanvasMetrics(int px, string lat, string ea, bool bold, bool italic) {
+        this.fontPx = px < 1 ? 1 : px;
+        this.latinFamily = lat == null ? "" : lat;
+        this.eastAsiaFamily = ea == null ? "" : ea;
+        this.bold = bold;
+        this.italic = italic;
+    }
+
+    public double AdvanceOf(int codePoint) {
+        string fam = DocCanvasMetrics.FamilyForCodePoint(codePoint, this.latinFamily, this.eastAsiaFamily);
+        double w = DocCanvasMetrics.CachedAdvanceStyled(this.fontPx, codePoint, fam, this.bold, this.italic);
+        if (w >= 0.0) { return w; }
+        double adv = codePoint < 128 ? (this.fontPx * 0.55) : (double)this.fontPx;
+        return this.bold ? (adv * 1.08) : adv;
+    }
+
+    public double Ascent() {
+        string fam = this.eastAsiaFamily != "" ? this.eastAsiaFamily : this.latinFamily;
+        int a = DocCanvasMetrics.CachedAscentStyled(this.fontPx, fam, this.bold, this.italic);
+        if (a > 0) { return (double)a; }
+        return this.fontPx * 0.85;
+    }
+
+    public double Descent() {
+        string fam = this.eastAsiaFamily != "" ? this.eastAsiaFamily : this.latinFamily;
+        int h = DocCanvasMetrics.CachedHeightStyled(this.fontPx, fam, this.bold, this.italic);
+        int a = DocCanvasMetrics.CachedAscentStyled(this.fontPx, fam, this.bold, this.italic);
+        if (h > 0 && a >= 0 && h >= a) { return (double)(h - a); }
+        return this.fontPx * 0.25;
+    }
+
+    public double LineGap() { return 0.0; }
+    public double Size() { return (double)this.fontPx; }
+}
