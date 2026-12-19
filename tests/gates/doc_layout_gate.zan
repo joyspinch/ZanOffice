@@ -1545,7 +1545,121 @@ class DocLayoutGate {
             && panel.heightInput.GetText() == "180", "panel restores custom landscape after reopen");
     }
 
+    static void TableBordersPreviewAndBatchShading() {
+        DocDocState state = new DocDocState();
+        DocTable t = state.doc.AddTable(2400, 2400, 2400);
+        for (int r = 0; r < 3; r++) {
+            DocTableRow row = t.AddRow();
+            row.AddCell(); row.AddCell(); row.AddCell();
+        }
+        int blkIdx = state.doc.blocks.Count - 1;
+        DocEditModel edit = new DocEditModel(state.doc);
+        DocCommander cmd = new DocCommander();
+        cmd.edit = edit;
+
+        // 1. 单元格边框逐边编辑（含无框线表上单边关闭时自动物化其余 3 边）
+        Check(edit.EnterTableCellAt(blkIdx, 1, 1, 0, 0), "enter center cell for borders");
+        Check(edit.ActiveCellHasBorderEdge("top") && edit.ActiveCellHasBorderEdge("bottom")
+            && edit.ActiveCellHasBorderEdge("left") && edit.ActiveCellHasBorderEdge("right"),
+            "default table cell edges are active");
+        Check(cmd.Run(state, DocCmd.TableCellBorder + ":top").changed
+            && !edit.ActiveCellHasBorderEdge("top")
+            && edit.ActiveCellHasBorderEdge("bottom")
+            && edit.ActiveCellHasBorderEdge("left")
+            && edit.ActiveCellHasBorderEdge("right"),
+            "toggle top border off materializes other three edges");
+        Check(cmd.Run(state, DocCmd.TableCellBorder + ":top").changed
+            && edit.ActiveCellHasBorderEdge("top"),
+            "toggle top border back on");
+        Check(cmd.Run(state, DocCmd.TableCellBorder + ":none").changed
+            && !edit.ActiveCellHasBorderEdge("top") && !edit.ActiveCellHasBorderEdge("bottom")
+            && !edit.ActiveCellHasBorderEdge("left") && !edit.ActiveCellHasBorderEdge("right"),
+            "clear all cell borders");
+        Check(!cmd.Run(state, DocCmd.TableCellBorder + ":none").changed,
+            "repeated none border is no-op");
+        Check(cmd.Run(state, DocCmd.TableCellBorder + ":all").changed
+            && edit.ActiveCellHasBorderEdge("top") && edit.ActiveCellHasBorderEdge("right"),
+            "apply all borders to active cell");
+        Check(edit.Undo() && !edit.ActiveCellHasBorderEdge("top") && edit.Redo()
+            && edit.ActiveCellHasBorderEdge("top"),
+            "undo and redo single-cell border");
+
+        // 2. 多单元格选区 + 批量底纹 / 批量边框（含合并单元格去重 + 单步撤销/重做）
+        Check(edit.EnterTableCellAt(blkIdx, 0, 0, 0, 0), "enter (0,0)");
+        Check(cmd.Run(state, DocCmd.TableMergeRight).changed, "merge (0,0)-(0,1) for batch dedup");
+        Check(edit.EnterTableCellAt(blkIdx, 0, 0, 0, 0), "re-enter merged anchor");
+        edit.ExtendTableCellRange(1, 1);
+        Check(edit.HasTableCellRange() && edit.IsCellInTableRange(blkIdx, 0, 0)
+            && edit.IsCellInTableRange(blkIdx, 1, 1) && !edit.IsCellInTableRange(blkIdx, 2, 2),
+            "rectangular multi-cell range active");
+        Check(!edit.HasAnySelectedCellShading(), "no shading yet in range");
+        Check(cmd.Run(state, DocCmd.TableCellShading + ":#D9E8FB").changed,
+            "batch shading on multi-cell range");
+        Check(edit.HasAnySelectedCellShading(), "range reports active shading");
+        t = edit.ActiveTable();
+        Check(t != null
+            && t.rows[0].cells[0].shading.value == 0xFFD9E8FB
+            && t.rows[1].cells[0].shading.value == 0xFFD9E8FB
+            && t.rows[1].cells[1].shading.value == 0xFFD9E8FB
+            && t.rows[2].cells[2].shading.IsNone(),
+            "batch shading hits merged anchor and selected cells only");
+        Check(edit.Undo(), "single undo reverts entire batch shading");
+        t = edit.ActiveTable();
+        Check(t != null && t.rows[0].cells[0].shading.IsNone()
+            && t.rows[1].cells[0].shading.IsNone() && t.rows[1].cells[1].shading.IsNone(),
+            "batch shading undone atomically");
+        Check(edit.Redo(), "single redo restores batch shading");
+        Check(cmd.Run(state, DocCmd.TableCellBorder + ":outer").changed,
+            "apply outer border to multi-cell range");
+        t = edit.ActiveTable();
+        Check(t != null
+            && t.rows[0].cells[0].borders.top.val == "single"
+            && t.rows[0].cells[0].borders.left.val == "single"
+            && t.rows[1].cells[1].borders.bottom.val == "single"
+            && t.rows[1].cells[1].borders.right.val == "single",
+            "outer border applied to range perimeter");
+
+        // DOCX 往返持久化验证
+        DocxWriter writer = new DocxWriter();
+        DocxReader reader = new DocxReader();
+        DocDocument reloaded = reader.Load(writer.Save(edit.doc));
+        if (reloaded == null) { Check(false, "table border/shading DOCX reload"); return; }
+        DocTable savedTbl = reloaded.blocks[blkIdx] as DocTable;
+        Check(savedTbl != null
+            && savedTbl.rows[0].cells[0].shading.value == 0xFFD9E8FB
+            && savedTbl.rows[1].cells[1].shading.value == 0xFFD9E8FB
+            && savedTbl.rows[0].cells[0].borders.top.val == "single"
+            && savedTbl.rows[1].cells[1].borders.bottom.val == "single",
+            "DOCX roundtrip preserves cell borders and batch shading");
+
+        // 3. 表格样式预览模型与当前样式高亮检测
+        for (int preset = 0; preset < 3; preset++) {
+            DocTable pv = DocEditModel.BuildCommercialPreviewTable(preset);
+            Check(pv != null && pv.rows.Count == 3 && pv.rows[0].cells.Count == 3,
+                "preview table 3x3 for preset " + preset.ToString());
+        }
+        DocTable pvBlue = DocEditModel.BuildCommercialPreviewTable(0);
+        DocTable pvThree = DocEditModel.BuildCommercialPreviewTable(1);
+        Check(!pvBlue.rows[0].cells[0].shading.IsNone()
+            && pvThree.borders.left.val == "none" && pvThree.borders.top.val != "none",
+            "preview tables reflect commercial preset shading and borders");
+        edit.ClearTableCellRange();
+        Check(!edit.HasTableCellRange(), "clear cell range");
+        Check(cmd.Run(state, "doc.table.style.0").changed && edit.ActiveTableStylePreset() == 0,
+            "active preset detects business blue");
+        Check(cmd.Run(state, "doc.table.style.1").changed && edit.ActiveTableStylePreset() == 1,
+            "active preset detects three-line style");
+        Check(cmd.Run(state, "doc.table.style.2").changed && edit.ActiveTableStylePreset() == 2,
+            "active preset detects modern grid");
+
+        // 修订模式下拦截边框编辑
+        state.doc.trackChanges = true;
+        Check(!cmd.Run(state, DocCmd.TableCellBorder + ":none").ok,
+            "track changes blocks cell border edits");
+    }
+
     static int Main() {
+        TableBordersPreviewAndBatchShading();
         CustomPageSetup();
         LongMergeFlow();
         MergedLabelFlow();
