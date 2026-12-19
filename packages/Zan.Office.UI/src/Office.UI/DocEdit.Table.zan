@@ -1088,6 +1088,136 @@ public partial class DocEditModel {
         return true;
     }
 
+    // 规范化不规则/外部导入表格的逻辑网格：补齐缺失列宽并拉齐短行，使 CanSizeGrid 成立。
+    public bool NormalizeTableGrid(int block) {
+        if (this.doc.trackChanges || block < 0 || block >= this.doc.blocks.Count) { return false; }
+        DocTable t = this.doc.blocks[block] as DocTable;
+        if (t == null || t.rows.Count == 0) { return false; }
+        if (DocEditModel.CanSizeGrid(t)) { return false; }
+        int targetCols = t.grid.Count;
+        for (int r = 0; r < t.rows.Count; r++) {
+            int rowCols = 0;
+            DocTableRow row = t.rows[r];
+            for (int c = 0; c < row.cells.Count; c++) {
+                int sp = row.cells[c].span;
+                rowCols += sp > 1 ? sp : 1;
+            }
+            if (rowCols > targetCols) { targetCols = rowCols; }
+        }
+        if (targetCols < 1 || targetCols > 64) { return false; }
+        this.PushUndo();
+        int contentW = this.doc.page != null ? this.doc.page.ContentWidth() : 8306;
+        if (contentW < targetCols * 300) { contentW = targetCols * 300; }
+        if (t.grid.Count != targetCols) {
+            int[] widths = new int[targetCols];
+            int defaultW = Math.Max(300, contentW / targetCols);
+            for (int i = 0; i < targetCols; i++) {
+                int w = (i < t.grid.Count && t.grid[i] > 0 && t.grid[i] <= 31680) ? t.grid[i] : defaultW;
+                widths[i] = w;
+            }
+            t.grid.Clear();
+            for (int i = 0; i < targetCols; i++) { t.grid.Add(widths[i]); }
+        } else {
+            int defaultW = Math.Max(300, contentW / targetCols);
+            for (int i = 0; i < targetCols; i++) {
+                if (t.grid[i] <= 0 || t.grid[i] > 31680) { t.grid[i] = defaultW; }
+            }
+        }
+        for (int r = 0; r < t.rows.Count; r++) {
+            DocTableRow row = t.rows[r];
+            int used = 0;
+            for (int c = 0; c < row.cells.Count; c++) {
+                int sp = row.cells[c].span > 1 ? row.cells[c].span : 1;
+                if (used + sp > targetCols) {
+                    sp = Math.Max(1, targetCols - used);
+                    row.cells[c].span = sp;
+                }
+                used += sp;
+            }
+            while (used < targetCols) {
+                row.AddCell();
+                used++;
+            }
+        }
+        DocEditModel.SyncTableWidths(t);
+        this.dirty = true;
+        this.lastAction = "table";
+        return DocEditModel.CanSizeGrid(t);
+    }
+
+    static DocTable? FindNestedTable(DocTable? outer, int outerRow, int outerCol, int nestedIdx) {
+        if (outer == null || outerRow < 0 || outerRow >= outer.rows.Count) { return null; }
+        DocTableRow row = outer.rows[outerRow];
+        if (outerCol < 0 || outerCol >= row.cells.Count || nestedIdx < 0) { return null; }
+        DocTableCell cell = row.cells[outerCol];
+        int found = 0;
+        for (int i = 0; i < cell.blocks.Count; i++) {
+            DocTable? sub = cell.blocks[i] as DocTable;
+            if (sub != null) {
+                if (found == nestedIdx) { return sub; }
+                found++;
+            }
+        }
+        return null;
+    }
+
+    // 调整嵌套子表内部列宽，保持子表总宽守恒并同步 tcW，支持单步撤销/重做。
+    public bool ResizeNestedTableColumn(int block, int outerRow, int outerCol, int nestedIdx, int leftCol, int width) {
+        if (this.doc.trackChanges || block < 0 || block >= this.doc.blocks.Count) { return false; }
+        DocTable? outer = this.doc.blocks[block] as DocTable;
+        DocTable? sub = DocEditModel.FindNestedTable(outer, outerRow, outerCol, nestedIdx);
+        if (sub == null || !DocEditModel.CanSizeGrid(sub) || leftCol < 0 || leftCol >= sub.grid.Count - 1) { return false; }
+        int right = sub.grid[leftCol] + sub.grid[leftCol + 1] - width;
+        if (width == sub.grid[leftCol] || width < 1 || right < 1 || width > 31680 || right > 31680) { return false; }
+        this.PushUndo();
+        sub.grid[leftCol] = width;
+        sub.grid[leftCol + 1] = right;
+        DocEditModel.SyncTableWidths(sub);
+        this.dirty = true;
+        this.lastAction = "table";
+        return true;
+    }
+
+    // 调整嵌套子表行高，保留 exact/atLeast 规则，支持单步撤销/重做。
+    public bool ResizeNestedTableRow(int block, int outerRow, int outerCol, int nestedIdx, int rowIndex, int height) {
+        if (this.doc.trackChanges || block < 0 || block >= this.doc.blocks.Count || height < 1 || height > 31680) { return false; }
+        DocTable? outer = this.doc.blocks[block] as DocTable;
+        DocTable? sub = DocEditModel.FindNestedTable(outer, outerRow, outerCol, nestedIdx);
+        if (sub == null || rowIndex < 0 || rowIndex >= sub.rows.Count) { return false; }
+        DocTableRow row = sub.rows[rowIndex];
+        string rule = row.heightRule == "exact" ? "exact" : "atLeast";
+        if (height == row.height && rule == row.heightRule) { return false; }
+        this.PushUndo();
+        row.height = height;
+        row.heightRule = rule;
+        this.dirty = true;
+        this.lastAction = "table";
+        return true;
+    }
+
+    // 修订模式下受审计的表格列宽调整：更新网格并写入 DocRevision 修订记录，可整步撤销。
+    public bool ResizeTableColumnTracked(int block, int leftCol, int width, string author, string date) {
+        if (!this.doc.trackChanges || block < 0 || block >= this.doc.blocks.Count) { return false; }
+        DocTable t = this.doc.blocks[block] as DocTable;
+        if (!DocEditModel.CanSizeGrid(t) || leftCol < 0 || leftCol >= t.grid.Count - 1) { return false; }
+        int oldW = t.grid[leftCol];
+        int right = oldW + t.grid[leftCol + 1] - width;
+        if (width == oldW || width < 1 || right < 1 || width > 31680 || right > 31680) { return false; }
+        this.PushUndo();
+        t.grid[leftCol] = width;
+        t.grid[leftCol + 1] = right;
+        DocEditModel.SyncTableWidths(t);
+        if (this.doc.revisions == null) { this.doc.revisions = new List<DocRevision>(); }
+        int nextId = this.doc.revisions.Count + 1;
+        string who = (author != null && author != "") ? author : "Reviewer";
+        string when = (date != null && date != "") ? date : "2026-01-01T00:00:00Z";
+        string note = "列 " + (leftCol + 1).ToString() + " 宽 " + oldW.ToString() + "->" + width.ToString();
+        this.doc.revisions.Add(new DocRevision(nextId, "tblResize", who, when, block, note));
+        this.dirty = true;
+        this.lastAction = "table";
+        return true;
+    }
+
     public bool InsertTableCol(bool right) {
         DocTable t = this.ActiveTable();
         if (t == null || t.rows.Count == 0) { return false; }

@@ -2235,8 +2235,88 @@ class DocLayoutGate {
         }
     }
 
+    static void ChineseSegmentationAndAdvancedTableEdit() {
+        // 1. 中文词典双向最大匹配分词（双击选词 + Ctrl+左右按词跳转/扩选 + 自定义词条）
+        DocDocument doc = new DocDocument();
+        doc.AddText("商业化办公软件核心体验与人工智能项目管理方案");
+        DocEditModel edit = new DocEditModel(doc);
+        edit.SetCaret(0, 1);
+        Check(edit.SelectWordAtCaret() && edit.SelectedText() == "商业化", "double click selects 3-char Chinese word");
+        edit.SetCaret(0, 5);
+        Check(edit.SelectWordAtCaret() && edit.SelectedText() == "办公软件", "double click selects 4-char Chinese word");
+        edit.SetCaret(0, 8);
+        Check(edit.SelectWordAtCaret() && edit.SelectedText() == "核心", "double click selects 2-char Chinese word");
+
+        edit.MoveToTextPosition(0, 0, false);
+        Check(edit.MoveByWord(true, true) && edit.SelectedText() == "商业化", "ctrl+shift+right step 1");
+        Check(edit.MoveByWord(true, true) && edit.SelectedText() == "商业化办公软件", "ctrl+shift+right step 2");
+        Check(edit.MoveByWord(true, true) && edit.SelectedText() == "商业化办公软件核心", "ctrl+shift+right step 3");
+        Check(edit.MoveByWord(true, true) && edit.SelectedText() == "商业化办公软件核心体验", "ctrl+shift+right step 4");
+        Check(edit.MoveByWord(false, true) && edit.SelectedText() == "商业化办公软件核心", "ctrl+shift+left steps back one Chinese word");
+
+        // 自定义企业词条扩展
+        Check(ChineseWordSegmenter.RegisterWord("星河办公套件") && ChineseWordSegmenter.HasWord("星河办公套件"),
+            "register custom enterprise dictionary word");
+        doc.AddText("全新星河办公套件发布");
+        edit.SetCaret(1, 4);
+        Check(edit.SelectWordAtCaret() && edit.SelectedText() == "星河办公套件", "custom registered word selected atomically");
+
+        // 2. 不规则导入表格归一化 + 调宽 + 撤销/重做
+        DocTable ragged = doc.AddTable(1800, 1800, 1800);
+        DocTableRow rr0 = ragged.AddRow();
+        rr0.AddCell(); // 缺失 2 格
+        DocTableRow rr1 = ragged.AddRow();
+        rr1.AddCell(); rr1.AddCell(); rr1.AddCell();
+        int raggedIdx = doc.blocks.Count - 1;
+        Check(!DocEditModel.CanSizeGrid(ragged) && !edit.ResizeTableColumn(raggedIdx, 0, 1500),
+            "ragged table initially blocks direct column resize");
+        Check(edit.NormalizeTableGrid(raggedIdx) && DocEditModel.CanSizeGrid(ragged)
+            && ragged.rows[0].cells.Count == 3 && !edit.NormalizeTableGrid(raggedIdx),
+            "normalize table grid repairs short rows and is idempotent");
+        Check(edit.ResizeTableColumn(raggedIdx, 0, 1500) && ragged.grid[0] == 1500 && ragged.grid[1] == 2100,
+            "normalized table supports column resize");
+        Check(edit.Undo() && edit.Undo() && ((DocTable)doc.blocks[raggedIdx]).rows[0].cells.Count == 1
+            && edit.Redo() && edit.Redo() && ((DocTable)doc.blocks[raggedIdx]).grid[0] == 1500,
+            "undo and redo roundtrip for normalization and resize");
+
+        // 3. 嵌套子表列宽与行高调整 + 撤销/重做
+        DocTable outer = doc.AddTable(6000);
+        DocTableCell hostCell = outer.AddRow().AddCell();
+        DocTable nested = new DocTable();
+        nested.grid.Add(2400); nested.grid.Add(2400);
+        DocTableRow nr0 = nested.AddRow();
+        nr0.AddCell(); nr0.AddCell();
+        hostCell.blocks.Add(nested);
+        int outerIdx = doc.blocks.Count - 1;
+        Check(edit.ResizeNestedTableColumn(outerIdx, 0, 0, 0, 0, 3000)
+            && nested.grid[0] == 3000 && nested.grid[1] == 1800 && nr0.cells[0].width == 3000,
+            "nested table column resize preserves total width");
+        Check(edit.ResizeNestedTableRow(outerIdx, 0, 0, 0, 0, 720)
+            && nr0.height == 720 && nr0.heightRule == "atLeast",
+            "nested table row resize updates height");
+        Check(edit.Undo() && edit.Undo(), "undo nested table row and column resize");
+        DocTable outerRestored = (DocTable)doc.blocks[outerIdx];
+        DocTable nestedRestored = (DocTable)outerRestored.rows[0].cells[0].blocks[1];
+        Check(nestedRestored.grid[0] == 2400 && nestedRestored.rows[0].height == 0,
+            "nested table dimensions restored after undo");
+
+        // 4. 修订模式下受审计的表格列宽调整与修订记录
+        doc.trackChanges = true;
+        int revBefore = doc.revisions.Count;
+        Check(edit.ResizeTableColumnTracked(raggedIdx, 0, 1800, "王审核", "2026-12-19T08:00:00Z")
+            && ((DocTable)doc.blocks[raggedIdx]).grid[0] == 1800
+            && doc.revisions.Count == revBefore + 1
+            && doc.revisions[revBefore].kind == "tblResize"
+            && doc.revisions[revBefore].author == "王审核",
+            "tracked table column resize records tblResize revision");
+        Check(edit.Undo() && doc.revisions.Count == revBefore && ((DocTable)doc.blocks[raggedIdx]).grid[0] == 1500,
+            "undo reverts tracked table resize and revision entry");
+        doc.trackChanges = false;
+    }
+
     static int Main() {
         try {
+            ChineseSegmentationAndAdvancedTableEdit();
             AccessibilityAndKeyboardNavigation();
             UiI18nCoverage();
             CrossPlatformLayoutAndPrintParity();
