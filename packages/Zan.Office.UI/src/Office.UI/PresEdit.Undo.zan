@@ -1,0 +1,964 @@
+using System;
+using System.Collections.Generic;
+using System.Text;
+using Zan.Xml;
+using Zan.Office.Core;
+using Zan.Pptx;
+
+namespace Office.UI;
+
+public partial class PresEditModel {
+    // ---- 撤销域（快照式；与 DocEditModel 同口径）----
+
+    public PresSnapshot Snapshot() {
+        PresSnapshot s = new PresSnapshot();
+        if (this.pres != null) {
+            s.slideW = this.pres.slideW;
+            s.slideH = this.pres.slideH;
+        }
+        for (int i = 0; i < this.SlideCount(); i = i + 1) {
+            s.slides.Add(this.SnapshotSlide(this.pres.slides[i]));
+        }
+        if (this.pres != null) {
+            for (int i = 0; i < this.pres.masters.Count; i = i + 1) {
+                s.masters.Add(this.SnapshotMaster(this.pres.masters[i]));
+            }
+            for (int i = 0; i < this.pres.layouts.Count; i = i + 1) {
+                s.layouts.Add(this.SnapshotLayout(this.pres.layouts[i]));
+            }
+        }
+        s.slideIndex = this.slideIndex;
+        s.masterView = this.masterView;
+        s.masterTargetIdx = this.masterTargetIdx;
+        s.selShape = this.selShape;
+        for (int i = 0; i < this.selShapes.Count; i = i + 1) {
+            s.selShapes.Add(this.selShapes[i]);
+        }
+        s.textMode = this.textMode;
+        s.textTableRow = this.textTableRow;
+        s.textTableCol = this.textTableCol;
+        s.textPara = this.textPara;
+        s.textCp = this.textCp;
+        s.textSelAnchorPara = this.textSelAnchorPara;
+        s.textSelAnchorCp = this.textSelAnchorCp;
+        s.hasTextSelection = this.hasTextSelection;
+        return s;
+    }
+
+    // 快照回写（撤销/重做）：重建 slides 与母版/版式列表。
+    public void Restore(PresSnapshot s) {
+        if (this.pres == null || s == null) { return; }
+        if (s.slideW > 0 && s.slideH > 0) {
+            this.pres.slideW = s.slideW;
+            this.pres.slideH = s.slideH;
+        }
+        this.pres.slides.Clear();
+        for (int i = 0; i < s.slides.Count; i = i + 1) {
+            this.pres.slides.Add(this.BuildSlide(s.slides[i]));
+        }
+        this.pres.masters.Clear();
+        for (int i = 0; i < s.masters.Count; i = i + 1) {
+            this.pres.masters.Add(this.BuildMaster(s.masters[i]));
+        }
+        this.pres.layouts.Clear();
+        for (int i = 0; i < s.layouts.Count; i = i + 1) {
+            this.pres.layouts.Add(this.BuildLayout(s.layouts[i]));
+        }
+        this.slideIndex = s.slideIndex;
+        if (this.slideIndex >= this.SlideCount()) { this.slideIndex = this.SlideCount() - 1; }
+        if (this.slideIndex < 0) { this.slideIndex = 0; }
+        this.masterView = s.masterView;
+        this.masterTargetIdx = s.masterTargetIdx;
+        if (this.masterTargetIdx >= this.MasterTargetCount()) { this.masterTargetIdx = this.MasterTargetCount() - 1; }
+        if (this.masterTargetIdx < 0) { this.masterTargetIdx = 0; }
+        this.selShape = s.selShape;
+        this.selShapes = new List<int>();
+        List<PptShape> activeList = this.ActiveShapeList();
+        int sc = activeList != null ? activeList.Count : 0;
+        for (int i = 0; i < s.selShapes.Count; i = i + 1) {
+            if (s.selShapes[i] >= 0 && s.selShapes[i] < sc) {
+                this.selShapes.Add(s.selShapes[i]);
+            }
+        }
+        this.textMode = s.textMode;
+        this.textTableRow = s.textTableRow;
+        this.textTableCol = s.textTableCol;
+        this.textPara = s.textPara;
+        this.textCp = s.textCp;
+        this.textSelAnchorPara = s.textSelAnchorPara;
+        this.textSelAnchorCp = s.textSelAnchorCp;
+        this.hasTextSelection = s.hasTextSelection;
+        if (this.selShape < 0 || this.selShape >= sc) {
+            this.SetSingleSel(0 - 1);
+            this.textMode = false;
+            this.textTableRow = 0 - 1;
+            this.textTableCol = 0 - 1;
+            this.hasTextSelection = false;
+        } else if (this.selShapes.Count == 0) {
+            this.selShapes.Add(this.selShape);
+        }
+        if (this.textMode) {
+            PptTextBody tb = this.ActiveEditTextBody();
+            if (tb == null || tb.paras.Count == 0) {
+                this.textMode = false;
+                this.textTableRow = 0 - 1;
+                this.textTableCol = 0 - 1;
+                this.textPara = 0;
+                this.textCp = 0;
+                this.hasTextSelection = false;
+            } else {
+                if (this.textPara < 0) { this.textPara = 0; }
+                if (this.textPara >= tb.paras.Count) { this.textPara = tb.paras.Count - 1; }
+                int pLen = DocCp.CpLen(tb.paras[this.textPara].PlainText());
+                if (this.textCp < 0) { this.textCp = 0; }
+                if (this.textCp > pLen) { this.textCp = pLen; }
+                if (this.textSelAnchorPara < 0) { this.textSelAnchorPara = 0; }
+                if (this.textSelAnchorPara >= tb.paras.Count) { this.textSelAnchorPara = tb.paras.Count - 1; }
+                int aLen = DocCp.CpLen(tb.paras[this.textSelAnchorPara].PlainText());
+                if (this.textSelAnchorCp < 0) { this.textSelAnchorCp = 0; }
+                if (this.textSelAnchorCp > aLen) { this.textSelAnchorCp = aLen; }
+            }
+        }
+        this.dirty = true;
+        this.typingMerge = false;
+    }
+
+    public void PushUndo() {
+        this.PushUndoSnapshot(this.Snapshot());
+    }
+
+    public void PushUndoSnapshot(PresSnapshot snapshot) {
+        this.undoStack.Add(snapshot);
+        if (this.undoStack.Count > 100) { this.undoStack.RemoveAt(0); }
+        this.redoStack.Clear();
+        this.typingMerge = false;
+        this.editSeq = this.editSeq + 1;
+    }
+
+    // 键入专用：连续键入共用同一撤销点（一次撤销吃掉整段输入）。
+    // 非键入动作走 PushUndo 会断链。
+    void PushTypingUndo() {
+        if (!this.typingMerge) { this.PushUndo(); }
+        else { this.editSeq = this.editSeq + 1; }
+        this.typingMerge = true;
+    }
+
+    public bool CanUndo() { return this.undoStack.Count > 0; }
+    public bool CanRedo() { return this.redoStack.Count > 0; }
+
+    public bool Undo() {
+        if (this.undoStack.Count == 0) { return false; }
+        PresSnapshot cur = this.Snapshot();
+        PresSnapshot s = this.undoStack[this.undoStack.Count - 1];
+        this.undoStack.RemoveAt(this.undoStack.Count - 1);
+        this.redoStack.Add(cur);
+        if (this.redoStack.Count > 100) { this.redoStack.RemoveAt(0); }
+        this.Restore(s);
+        this.editSeq = this.editSeq + 1;
+        return true;
+    }
+
+    public bool Redo() {
+        if (this.redoStack.Count == 0) { return false; }
+        PresSnapshot cur = this.Snapshot();
+        PresSnapshot s = this.redoStack[this.redoStack.Count - 1];
+        this.redoStack.RemoveAt(this.redoStack.Count - 1);
+        this.undoStack.Add(cur);
+        if (this.undoStack.Count > 100) { this.undoStack.RemoveAt(0); }
+        this.Restore(s);
+        this.editSeq = this.editSeq + 1;
+        return true;
+    }
+
+    // ---- 快照构件（内部）----
+
+    PresSlideState SnapshotSlide(Slide sl) {
+        PresSlideState st = new PresSlideState();
+        st.id = sl.id;
+        st.layoutId = sl.layoutId;
+        st.name = sl.name;
+        st.sldRaw = PresEditModel.CloneRawBuckets(sl.sldRaw);
+        st.cSldRaw = PresEditModel.CloneRawBuckets(sl.cSldRaw);
+        st.clrMapOvrXml = sl.clrMapOvrXml;
+        st.notesText = sl.notesText;
+        st.notesDirty = sl.notesDirty;
+        st.notesPartPath = sl.notesPartPath;
+        st.origPartPath = sl.origPartPath;
+        st.transitionKind = sl.transitionKind;
+        st.transitionMs = sl.transitionMs;
+        st.transitionSound = sl.transitionSound;
+        st.transitionXml = sl.transitionXml;
+        st.timingXml = sl.timingXml;
+        st.timingDirty = sl.timingDirty;
+        if (sl.animations != null) {
+            for (int ai = 0; ai < sl.animations.Count; ai = ai + 1) {
+                if (sl.animations[ai] != null) { st.animations.Add(sl.animations[ai].Clone()); }
+            }
+        }
+        st.resolvedBgColor = sl.resolvedBgColor;
+        st.showMasterSp = sl.showMasterSp;
+        for (int i = 0; i < sl.shapes.Count; i = i + 1) {
+            st.shapes.Add(this.SnapshotShape(sl.shapes[i]));
+        }
+        return st;
+    }
+
+    PresMasterState SnapshotMaster(PptSlideMaster m) {
+        PresMasterState st = new PresMasterState();
+        st.id = m.id;
+        st.name = m.name;
+        st.bgColor = m.bgColor;
+        st.resolvedBgColor = m.resolvedBgColor;
+        st.clrMapXml = m.clrMapXml;
+        st.raw = PresEditModel.CloneRawBuckets(m.raw);
+        st.cSldRaw = PresEditModel.CloneRawBuckets(m.cSldRaw);
+        if (m.clrMap != null) {
+            List<string> keys = m.clrMap.Keys;
+            for (int i = 0; i < keys.Count; i = i + 1) {
+                string k = keys[i];
+                st.clrMap[k] = m.clrMap[k];
+            }
+        }
+        if (m.layoutIds != null) {
+            for (int i = 0; i < m.layoutIds.Count; i = i + 1) {
+                st.layoutIds.Add(m.layoutIds[i]);
+            }
+        }
+        if (m.shapes != null) {
+            for (int i = 0; i < m.shapes.Count; i = i + 1) {
+                st.shapes.Add(this.SnapshotShape(m.shapes[i]));
+            }
+        }
+        return st;
+    }
+
+    PresLayoutState SnapshotLayout(PptSlideLayout lay) {
+        PresLayoutState st = new PresLayoutState();
+        st.id = lay.id;
+        st.masterId = lay.masterId;
+        st.name = lay.name;
+        st.bgColor = lay.bgColor;
+        st.resolvedBgColor = lay.resolvedBgColor;
+        st.showMasterSp = lay.showMasterSp;
+        st.clrMapOvrXml = lay.clrMapOvrXml;
+        st.raw = PresEditModel.CloneRawBuckets(lay.raw);
+        st.cSldRaw = PresEditModel.CloneRawBuckets(lay.cSldRaw);
+        if (lay.shapes != null) {
+            for (int i = 0; i < lay.shapes.Count; i = i + 1) {
+                st.shapes.Add(this.SnapshotShape(lay.shapes[i]));
+            }
+        }
+        return st;
+    }
+
+    private const int MaxShapeTreeDepth = 64;
+
+    PresShapeState SnapshotShape(PptShape sp) {
+        return this.SnapshotShapeCore(sp, 0);
+    }
+
+    PresShapeState SnapshotShapeCore(PptShape sp, int depth) {
+        PresShapeState st = new PresShapeState();
+        if (sp == null) { return st; }
+        PptRawShape raw = sp as PptRawShape;
+        if (raw != null) {
+            st.isRaw = true;
+            st.rawShapeXml = raw.xml;
+            if (raw.expandedShapes != null && depth < PresEditModel.MaxShapeTreeDepth) {
+                for (int ri = 0; ri < raw.expandedShapes.Count; ri = ri + 1) {
+                    st.rawExpandedShapes.Add(this.SnapshotShapeCore(raw.expandedShapes[ri], depth + 1));
+                }
+            }
+        }
+        PptPicture pic = sp as PptPicture;
+        if (pic != null) {
+            st.isPic = true;
+            st.imagePath = pic.imagePath;
+            st.cNvPicPrAttrs = pic.cNvPicPrAttrs;
+            st.cNvPicPrXml = pic.cNvPicPrXml;
+            st.blipAttrs = pic.blipAttrs;
+            st.blipInnerXml = pic.blipInnerXml;
+            st.blipFillRestXml = pic.blipFillRestXml;
+            st.cropL = pic.cropL;
+            st.cropT = pic.cropT;
+            st.cropR = pic.cropR;
+            st.cropB = pic.cropB;
+        }
+        PptChart ch = sp as PptChart;
+        if (ch != null) {
+            st.isChart = true;
+            st.chartDirty = ch.dirty;
+            st.chartIs3D = ch.is3D;
+            st.chartRotX = ch.rotX;
+            st.chartRotY = ch.rotY;
+            st.chartKind = ch.chartKind;
+            st.chartTitle = ch.title;
+            st.chartSeriesName = ch.seriesName;
+            st.chartPartPath = ch.chartPartPath;
+            st.chartRawFrameXml = ch.rawFrameXml;
+            if (ch.categories != null) {
+                for (int i = 0; i < ch.categories.Count; i = i + 1) {
+                    st.chartCats.Add(ch.categories[i]);
+                }
+            }
+            if (ch.values != null) {
+                for (int i = 0; i < ch.values.Count; i = i + 1) {
+                    st.chartVals.Add(ch.values[i]);
+                }
+            }
+            List<PptChartSeries> serList = ch.EffectiveSeries();
+            for (int si = 0; si < serList.Count; si = si + 1) {
+                st.chartSeries.Add(serList[si].Clone());
+            }
+        }
+        PptTable tbl = sp as PptTable;
+        if (tbl != null) {
+            st.isTable = true;
+            st.tblFirstRow = tbl.firstRow;
+            st.tblBandRow = tbl.bandRow;
+            st.tblFirstCol = tbl.firstCol;
+            st.tblBandCol = tbl.bandCol;
+            st.tblStyleId = tbl.tblStyleId;
+            st.tblRawFrameXml = tbl.rawFrameXml;
+            st.tblDirty = tbl.dirty;
+            if (tbl.colWidths != null) {
+                for (int i = 0; i < tbl.colWidths.Count; i = i + 1) {
+                    st.tblColWidths.Add(tbl.colWidths[i]);
+                }
+            }
+            if (tbl.rows != null) {
+                for (int i = 0; i < tbl.rows.Count; i = i + 1) {
+                    st.tblRows.Add(tbl.rows[i].Clone());
+                }
+            }
+        }
+        st.id = sp.id;
+        st.name = sp.name;
+        st.isTextBox = sp.isTextBox;
+        st.spPrExtra = sp.spPrExtra;
+        st.styleXml = sp.styleXml;
+        st.rawXml = sp.rawXml;
+        st.cNvPrAttrs = sp.cNvPrAttrs;
+        st.cNvSpPrAttrs = sp.cNvSpPrAttrs;
+        st.cNvSpPrXml = sp.cNvSpPrXml;
+        st.nvPrRaw = sp.nvPrRaw;
+        st.phAttrs = sp.phAttrs;
+        st.geomXml = sp.geomXml;
+        st.resolvedFillColor = sp.resolvedFillColor;
+        st.resolvedLineColor = sp.resolvedLineColor;
+        st.resolvedTextColor = sp.resolvedTextColor;
+        st.fillArgb = sp.fillArgb;
+        st.lineArgb = sp.lineArgb;
+        st.lineWidthPt = sp.lineWidthPt;
+        st.hasGradFill = sp.hasGradFill;
+        st.gradStartColor = sp.gradStartColor;
+        st.gradEndColor = sp.gradEndColor;
+        st.gradAngleDeg = sp.gradAngleDeg;
+        st.hasShadow = sp.hasShadow;
+        st.shadowColor = sp.shadowColor;
+        st.shadowBlurPt = sp.shadowBlurPt;
+        st.shadowDistPt = sp.shadowDistPt;
+        st.shadowAngleDeg = sp.shadowAngleDeg;
+        st.isConnector = sp.isConnector;
+        if (sp.groupChildren != null && depth < PresEditModel.MaxShapeTreeDepth) {
+            for (int gi = 0; gi < sp.groupChildren.Count; gi = gi + 1) {
+                st.groupChildren.Add(this.SnapshotShapeCore(sp.groupChildren[gi], depth + 1));
+            }
+        }
+        PptPhRef ph = sp.ph;
+        if (ph != null) {
+            st.hasPh = true;
+            st.phType = ph.type;
+            st.phIdx = ph.idx;
+        }
+        st.prstGeom = sp.prstGeom;
+        PptXfrm xf = sp.xfrm;
+        if (xf != null) {
+            st.hasXfrm = true;
+            st.x = xf.x;
+            st.y = xf.y;
+            st.cx = xf.cx;
+            st.cy = xf.cy;
+            st.xfrmAttrs = xf.attrs;
+            st.xfrmExtraXml = xf.extraXml;
+        }
+        PptTextBody tb = sp.txBody;
+        if (tb != null) {
+            st.hasTextBody = true;
+            st.anchor = tb.anchor;
+            st.bodyPrAttrs = tb.bodyPrAttrs;
+            st.bodyPrXml = tb.bodyPrXml;
+            st.lstStyleXml = tb.lstStyleXml;
+            for (int i = 0; i < tb.paras.Count; i = i + 1) {
+                PptParagraph p = tb.paras[i];
+                PresParaState ps = new PresParaState();
+                ps.fmt = p.paraFormat.Clone();
+                ps.pPrAttrs = p.pPrAttrs;
+                ps.rawXml = p.rawXml;
+                ps.endParaRPrXml = p.endParaRPrXml;
+                for (int j = 0; j < p.runs.Count; j = j + 1) {
+                    PptRun r = p.runs[j];
+                    PresRunState rs = new PresRunState();
+                    rs.text = r.text;
+                    rs.isBr = r.isBr;
+                    rs.isFld = r.isFld;
+                    rs.fldXml = r.fldXml;
+                    rs.fmt = r.runFormat.Clone();
+                    rs.rPrAttrs = r.rPrAttrs;
+                    rs.rPrLnXml = r.rPrLnXml;
+                    rs.rPrMidXml = r.rPrMidXml;
+                    rs.rPrAfterXml = r.rPrAfterXml;
+                    ps.runs.Add(rs);
+                }
+                st.paras.Add(ps);
+            }
+        }
+        return st;
+    }
+
+    Slide BuildSlide(PresSlideState st) {
+        Slide sl = new Slide();
+        sl.id = st.id;
+        sl.layoutId = st.layoutId;
+        sl.name = st.name;
+        sl.sldRaw = PresEditModel.CloneRawBuckets(st.sldRaw);
+        sl.cSldRaw = PresEditModel.CloneRawBuckets(st.cSldRaw);
+        sl.clrMapOvrXml = st.clrMapOvrXml;
+        sl.notesText = st.notesText;
+        sl.notesDirty = st.notesDirty;
+        sl.notesPartPath = st.notesPartPath;
+        sl.origPartPath = st.origPartPath;
+        sl.transitionKind = st.transitionKind;
+        sl.transitionMs = st.transitionMs;
+        sl.transitionSound = st.transitionSound;
+        sl.transitionXml = st.transitionXml;
+        sl.timingXml = st.timingXml;
+        sl.timingDirty = st.timingDirty;
+        if (st.animations != null) {
+            for (int ai = 0; ai < st.animations.Count; ai = ai + 1) {
+                if (st.animations[ai] != null) { sl.animations.Add(st.animations[ai].Clone()); }
+            }
+        }
+        sl.resolvedBgColor = st.resolvedBgColor;
+        sl.showMasterSp = st.showMasterSp;
+        for (int i = 0; i < st.shapes.Count; i = i + 1) {
+            sl.shapes.Add(this.BuildShape(st.shapes[i]));
+        }
+        return sl;
+    }
+
+    PptSlideMaster BuildMaster(PresMasterState st) {
+        PptSlideMaster m = new PptSlideMaster();
+        m.id = st.id;
+        m.name = st.name;
+        m.bgColor = st.bgColor;
+        m.resolvedBgColor = st.resolvedBgColor;
+        m.clrMapXml = st.clrMapXml;
+        m.raw = PresEditModel.CloneRawBuckets(st.raw);
+        m.cSldRaw = PresEditModel.CloneRawBuckets(st.cSldRaw);
+        if (st.clrMap != null) {
+            List<string> keys = st.clrMap.Keys;
+            for (int i = 0; i < keys.Count; i = i + 1) {
+                string k = keys[i];
+                m.clrMap[k] = st.clrMap[k];
+            }
+        }
+        if (st.layoutIds != null) {
+            for (int i = 0; i < st.layoutIds.Count; i = i + 1) {
+                m.layoutIds.Add(st.layoutIds[i]);
+            }
+        }
+        for (int i = 0; i < st.shapes.Count; i = i + 1) {
+            m.shapes.Add(this.BuildShape(st.shapes[i]));
+        }
+        return m;
+    }
+
+    PptSlideLayout BuildLayout(PresLayoutState st) {
+        PptSlideLayout lay = new PptSlideLayout();
+        lay.id = st.id;
+        lay.masterId = st.masterId;
+        lay.name = st.name;
+        lay.bgColor = st.bgColor;
+        lay.resolvedBgColor = st.resolvedBgColor;
+        lay.showMasterSp = st.showMasterSp;
+        lay.clrMapOvrXml = st.clrMapOvrXml;
+        lay.raw = PresEditModel.CloneRawBuckets(st.raw);
+        lay.cSldRaw = PresEditModel.CloneRawBuckets(st.cSldRaw);
+        for (int i = 0; i < st.shapes.Count; i = i + 1) {
+            lay.shapes.Add(this.BuildShape(st.shapes[i]));
+        }
+        return lay;
+    }
+
+    PptShape BuildShape(PresShapeState st) {
+        return this.BuildShapeCore(st, 0);
+    }
+
+    PptShape BuildShapeCore(PresShapeState st, int depth) {
+        PptShape sp;
+        if (st.isRaw) {
+            PptRawShape raw = new PptRawShape();
+            raw.xml = st.rawShapeXml;
+            if (st.rawExpandedShapes != null && depth < PresEditModel.MaxShapeTreeDepth) {
+                for (int ri = 0; ri < st.rawExpandedShapes.Count; ri = ri + 1) {
+                    raw.expandedShapes.Add(this.BuildShapeCore(st.rawExpandedShapes[ri], depth + 1));
+                }
+            }
+            sp = raw;
+        } else if (st.isPic) {
+            PptPicture pic = new PptPicture();
+            pic.imagePath = st.imagePath;
+            pic.cNvPicPrAttrs = st.cNvPicPrAttrs;
+            pic.cNvPicPrXml = st.cNvPicPrXml;
+            pic.blipAttrs = st.blipAttrs;
+            pic.blipInnerXml = st.blipInnerXml;
+            pic.blipFillRestXml = st.blipFillRestXml;
+            pic.cropL = st.cropL;
+            pic.cropT = st.cropT;
+            pic.cropR = st.cropR;
+            pic.cropB = st.cropB;
+            sp = pic;
+        } else if (st.isChart) {
+            PptChart ch = new PptChart();
+            ch.chartKind = st.chartKind;
+            ch.title = st.chartTitle;
+            ch.seriesName = st.chartSeriesName;
+            ch.chartPartPath = st.chartPartPath;
+            ch.rawFrameXml = st.chartRawFrameXml;
+            for (int i = 0; i < st.chartCats.Count; i = i + 1) {
+                ch.categories.Add(st.chartCats[i]);
+            }
+            for (int i = 0; i < st.chartVals.Count; i = i + 1) {
+                ch.values.Add(st.chartVals[i]);
+            }
+            if (st.chartSeries != null && st.chartSeries.Count > 0) {
+                ch.SetSeries(st.chartSeries);
+            }
+            ch.dirty = st.chartDirty;
+            ch.is3D = st.chartIs3D;
+            ch.rotX = st.chartRotX;
+            ch.rotY = st.chartRotY;
+            sp = ch;
+        } else if (st.isTable) {
+            PptTable tbl = new PptTable();
+            tbl.firstRow = st.tblFirstRow;
+            tbl.bandRow = st.tblBandRow;
+            tbl.firstCol = st.tblFirstCol;
+            tbl.bandCol = st.tblBandCol;
+            tbl.tblStyleId = st.tblStyleId;
+            tbl.rawFrameXml = st.tblRawFrameXml;
+            tbl.dirty = st.tblDirty;
+            for (int i = 0; i < st.tblColWidths.Count; i = i + 1) {
+                tbl.colWidths.Add(st.tblColWidths[i]);
+            }
+            for (int i = 0; i < st.tblRows.Count; i = i + 1) {
+                tbl.rows.Add(st.tblRows[i].Clone());
+            }
+            sp = tbl;
+        } else {
+            sp = new PptShape();
+        }
+        sp.id = st.id;
+        sp.name = st.name;
+        sp.isTextBox = st.isTextBox;
+        sp.prstGeom = st.prstGeom;
+        sp.spPrExtra = st.spPrExtra;
+        sp.styleXml = st.styleXml;
+        sp.rawXml = st.rawXml;
+        sp.cNvPrAttrs = st.cNvPrAttrs;
+        sp.cNvSpPrAttrs = st.cNvSpPrAttrs;
+        sp.cNvSpPrXml = st.cNvSpPrXml;
+        sp.nvPrRaw = st.nvPrRaw;
+        sp.phAttrs = st.phAttrs;
+        sp.geomXml = st.geomXml;
+        sp.resolvedFillColor = st.resolvedFillColor;
+        sp.resolvedLineColor = st.resolvedLineColor;
+        sp.resolvedTextColor = st.resolvedTextColor;
+        sp.fillArgb = st.fillArgb;
+        sp.lineArgb = st.lineArgb;
+        sp.lineWidthPt = st.lineWidthPt;
+        sp.hasGradFill = st.hasGradFill;
+        sp.gradStartColor = st.gradStartColor;
+        sp.gradEndColor = st.gradEndColor;
+        sp.gradAngleDeg = st.gradAngleDeg;
+        sp.hasShadow = st.hasShadow;
+        sp.shadowColor = st.shadowColor;
+        sp.shadowBlurPt = st.shadowBlurPt;
+        sp.shadowDistPt = st.shadowDistPt;
+        sp.shadowAngleDeg = st.shadowAngleDeg;
+        sp.isConnector = st.isConnector;
+        if (st.groupChildren != null && depth < PresEditModel.MaxShapeTreeDepth) {
+            for (int gi = 0; gi < st.groupChildren.Count; gi = gi + 1) {
+                sp.groupChildren.Add(this.BuildShapeCore(st.groupChildren[gi], depth + 1));
+            }
+        }
+        if (st.hasPh) {
+            PptPhRef ph = new PptPhRef();
+            ph.type = st.phType;
+            ph.idx = st.phIdx;
+            sp.ph = ph;
+        }
+        if (st.hasXfrm) {
+            PptXfrm xf = new PptXfrm(st.x, st.y, st.cx, st.cy);
+            xf.attrs = st.xfrmAttrs;
+            xf.extraXml = st.xfrmExtraXml;
+            sp.xfrm = xf;
+        }
+        if (st.hasTextBody) {
+            PptTextBody tb = new PptTextBody();
+            tb.anchor = st.anchor;
+            tb.bodyPrAttrs = st.bodyPrAttrs;
+            tb.bodyPrXml = st.bodyPrXml;
+            tb.lstStyleXml = st.lstStyleXml;
+            for (int i = 0; i < st.paras.Count; i = i + 1) {
+                PresParaState ps = st.paras[i];
+                PptParagraph p = new PptParagraph();
+                p.paraFormat = ps.fmt.Clone();
+                p.pPrAttrs = ps.pPrAttrs;
+                p.rawXml = ps.rawXml;
+                p.endParaRPrXml = ps.endParaRPrXml;
+                for (int j = 0; j < ps.runs.Count; j = j + 1) {
+                    PresRunState rs = ps.runs[j];
+                    PptRun r = new PptRun();
+                    r.text = rs.text;
+                    r.isBr = rs.isBr;
+                    r.isFld = rs.isFld;
+                    r.fldXml = rs.fldXml;
+                    r.runFormat = rs.fmt.Clone();
+                    r.rPrAttrs = rs.rPrAttrs;
+                    r.rPrLnXml = rs.rPrLnXml;
+                    r.rPrMidXml = rs.rPrMidXml;
+                    r.rPrAfterXml = rs.rPrAfterXml;
+                    p.runs.Add(r);
+                }
+                tb.paras.Add(p);
+            }
+            sp.txBody = tb;
+        }
+        return sp;
+    }
+
+    // 文本体深拷贝（占位符继承文本落本地副本用）。
+    static PptTextBody CopyTextBody(PptTextBody src) {
+        PptTextBody dst = new PptTextBody();
+        if (src == null) { return dst; }
+        dst.anchor = src.anchor;
+        dst.bodyPrAttrs = src.bodyPrAttrs;
+        dst.bodyPrXml = src.bodyPrXml;
+        dst.lstStyleXml = src.lstStyleXml;
+        for (int i = 0; i < src.paras.Count; i = i + 1) {
+            PptParagraph p = src.paras[i];
+            PptParagraph np = new PptParagraph();
+            np.paraFormat = p.paraFormat.Clone();
+            np.pPrAttrs = p.pPrAttrs;
+            np.rawXml = p.rawXml;
+            np.endParaRPrXml = p.endParaRPrXml;
+            for (int j = 0; j < p.runs.Count; j = j + 1) {
+                PptRun r = p.runs[j];
+                PptRun nr = new PptRun();
+                nr.text = r.text;
+                nr.isBr = r.isBr;
+                nr.isFld = r.isFld;
+                nr.fldXml = r.fldXml;
+                nr.runFormat = r.runFormat.Clone();
+                nr.rPrAttrs = r.rPrAttrs;
+                nr.rPrLnXml = r.rPrLnXml;
+                nr.rPrMidXml = r.rPrMidXml;
+                nr.rPrAfterXml = r.rPrAfterXml;
+                np.runs.Add(nr);
+            }
+            dst.paras.Add(np);
+        }
+        return dst;
+    }
+
+    // ---- 段/run 级编辑原语（静态，纯模型）----
+
+    // 文本体按 "\n" 分段填充（空文本 = 一段空段落；参数 text 的 "\n" 只作分隔）。
+    static void FillTextBody(PptTextBody tb, string text) {
+        if (text == null || text.Length == 0) {
+            tb.AddParagraph();
+            return;
+        }
+        int i = 0;
+        int start = 0;
+        while (i <= text.Length) {
+            bool atEnd = i == text.Length;
+            bool isNl = false;
+            if (!atEnd) { isNl = text[i] == 10; }
+            if (isNl || atEnd) {
+                tb.AddParagraphWith(text.Substring(start, i - start));
+                start = i + 1;
+            }
+            i = i + 1;
+        }
+    }
+
+    // run 的码点长度（换行 run 记 1 个码点）。
+    static int RunCpLen(PptRun r) {
+        if (r.isBr) { return 1; }
+        return DocCp.CpLen(r.text);
+    }
+
+    // 克隆 run 样式及未建模主题色/轮廓/效果原文（防止编辑/劈分时丢失 <a:schemeClr>/<a:gradFill>/<a:effectLst>）。
+    static void CopyRunStyle(PptRun src, PptRun dst) {
+        if (src == null || dst == null) { return; }
+        dst.runFormat = src.runFormat.Clone();
+        dst.rPrAttrs = src.rPrAttrs;
+        dst.rPrLnXml = src.rPrLnXml;
+        dst.rPrMidXml = src.rPrMidXml;
+        dst.rPrAfterXml = src.rPrAfterXml;
+    }
+
+    // 段内码点插入（必要时劈开 run；新 run 继承被劈 run 的完整格式与主题色原文）。
+    static void InsertCpAt(PptParagraph p, int cp, string s) {
+        int acc = 0;
+        for (int i = 0; i < p.runs.Count; i = i + 1) {
+            PptRun r = p.runs[i];
+            int len = PresEditModel.RunCpLen(r);
+            if (cp < acc + len) {
+                if (r.isBr) {
+                    // 落在换行 run 上：插到它前面。
+                    PptRun nr = new PptRun();
+                    nr.text = s;
+                    p.runs.Insert(i, nr);
+                    return;
+                }
+                int off = cp - acc;
+                if (off == 0) {
+                    PptRun nr = new PptRun();
+                    nr.text = s;
+                    PresEditModel.CopyRunStyle(r, nr);
+                    p.runs.Insert(i, nr);
+                    return;
+                }
+                int b0 = DocCp.CpToByte(r.text, off);
+                string left = r.text.Substring(0, b0);
+                string right = r.text.Substring(b0);
+                PptRun mid = new PptRun();
+                mid.text = s;
+                PresEditModel.CopyRunStyle(r, mid);
+                PptRun tail = new PptRun();
+                tail.text = right;
+                PresEditModel.CopyRunStyle(r, tail);
+                r.text = left;
+                p.runs.Insert(i + 1, mid);
+                p.runs.Insert(i + 2, tail);
+                return;
+            }
+            if (cp == acc + len) {
+                PptRun nr = new PptRun();
+                nr.text = s;
+                if (!r.isBr) { PresEditModel.CopyRunStyle(r, nr); }
+                p.runs.Insert(i + 1, nr);
+                return;
+            }
+            acc = acc + len;
+        }
+        // 段尾追加。
+        PptRun nr = new PptRun();
+        nr.text = s;
+        p.runs.Add(nr);
+    }
+
+    // 删除段内码点 cp（换行 run 记 1 个码点）。返回是否删除。
+    static bool DeleteCpAt(PptParagraph p, int cp) {
+        int acc = 0;
+        for (int i = 0; i < p.runs.Count; i = i + 1) {
+            PptRun r = p.runs[i];
+            int len = PresEditModel.RunCpLen(r);
+            if (cp < acc + len) {
+                if (r.isBr) {
+                    p.runs.RemoveAt(i);
+                    return true;
+                }
+                int off = cp - acc;
+                int b0 = DocCp.CpToByte(r.text, off);
+                int b1 = DocCp.CpToByte(r.text, off + 1);
+                if (b1 <= b0) { return false; }
+                r.text = r.text.Substring(0, b0) + r.text.Substring(b1);
+                if (r.text.Length == 0 && p.runs.Count > 1) { p.runs.RemoveAt(i); }
+                return true;
+            }
+            acc = acc + len;
+        }
+        return false;
+    }
+
+    // 段 idx 并入段 idx-1（run 序列续接；段落格式取前段）。
+    static void MergeParaAt(PptTextBody tb, int idx) {
+        if (idx <= 0 || idx >= tb.paras.Count) { return; }
+        PptParagraph prev = tb.paras[idx - 1];
+        PptParagraph cur = tb.paras[idx];
+        for (int i = 0; i < cur.runs.Count; i = i + 1) {
+            prev.runs.Add(cur.runs[i]);
+        }
+        tb.paras.RemoveAt(idx);
+    }
+
+    // 段 idx 在码点 cp 处劈成两段（新段继承段落格式；cp 之后的内容随迁）。
+    static void SplitParaAt(PptTextBody tb, int idx, int cp) {
+        if (idx < 0 || idx >= tb.paras.Count) { return; }
+        PptParagraph p = tb.paras[idx];
+        PptParagraph np = new PptParagraph();
+        np.paraFormat = p.paraFormat.Clone();
+        int acc = 0;
+        int moveFrom = p.runs.Count;
+        for (int i = 0; i < p.runs.Count; i = i + 1) {
+            PptRun r = p.runs[i];
+            int len = PresEditModel.RunCpLen(r);
+            if (cp <= acc + len) {
+                if (!r.isBr && cp > acc && cp < acc + len) {
+                    // run 中间：劈开，右半段迁到新段。
+                    int off = cp - acc;
+                    int b0 = DocCp.CpToByte(r.text, off);
+                    string left = r.text.Substring(0, b0);
+                    string right = r.text.Substring(b0);
+                    r.text = left;
+                    PptRun tail = new PptRun();
+                    tail.text = right;
+                    PresEditModel.CopyRunStyle(r, tail);
+                    p.runs.Insert(i + 1, tail);
+                    moveFrom = i + 1;
+                } else if (cp == acc + len) {
+                    moveFrom = i + 1;
+                } else {
+                    // cp == acc（run 起点）：本 run 整个迁到新段。
+                    moveFrom = i;
+                }
+                break;
+            }
+            acc = acc + len;
+        }
+        while (p.runs.Count > moveFrom) {
+            np.runs.Add(p.runs[moveFrom]);
+            p.runs.RemoveAt(moveFrom);
+        }
+        tb.paras.Insert(idx + 1, np);
+    }
+
+    static int FindMatchByte(string hay, string needle, int startByte, bool matchCase) {
+        if (hay == null || needle == null || needle == "") { return 0 - 1; }
+        string h = matchCase ? hay : hay.ToUpper();
+        string n = matchCase ? needle : needle.ToUpper();
+        if (!matchCase && h.Length != hay.Length) {
+            h = hay;
+            n = needle;
+        }
+        if (startByte < 0) { startByte = 0; }
+        if (startByte + n.Length > h.Length) { return 0 - 1; }
+        return h.IndexOf(n, startByte);
+    }
+
+    static int ReplaceAllInPara(PptParagraph p, string query, string rep, bool matchCase) {
+        if (p == null || query == null || query == "") { return 0; }
+        string pt = p.PlainText();
+        int cnt = 0;
+        int pos = 0;
+        while (true) {
+            int hit = PresEditModel.FindMatchByte(pt, query, pos, matchCase);
+            if (hit < 0) { break; }
+            int hitCp = DocCp.CpLen(pt.Substring(0, hit));
+            int qCp = DocCp.CpLen(query);
+            for (int k = 0; k < qCp; k = k + 1) {
+                PresEditModel.DeleteCpAt(p, hitCp);
+            }
+            if (rep != "") {
+                PresEditModel.InsertCpAt(p, hitCp, rep);
+            }
+            cnt = cnt + 1;
+            pt = p.PlainText();
+            pos = DocCp.CpToByte(pt, hitCp + DocCp.CpLen(rep));
+        }
+        return cnt;
+    }
+
+    static PptRun FirstRunInRange(PptTextBody tb, int p0, int c0, int p1, int c1) {
+        if (tb == null) { return null; }
+        for (int pi = p0; pi <= p1 && pi < tb.paras.Count; pi = pi + 1) {
+            PptParagraph p = tb.paras[pi];
+            int s = pi == p0 ? c0 : 0;
+            int e = pi == p1 ? c1 : DocCp.CpLen(p.PlainText());
+            int acc = 0;
+            for (int ri = 0; ri < p.runs.Count; ri = ri + 1) {
+                PptRun r = p.runs[ri];
+                int len = PresEditModel.RunCpLen(r);
+                int rEnd = acc + len;
+                if (!r.isBr && rEnd > s && acc < e) {
+                    return r;
+                }
+                acc = rEnd;
+            }
+        }
+        return null;
+    }
+
+    static void SplitParaRunAtCp(PptParagraph p, int cp) {
+        if (p == null || cp <= 0) { return; }
+        int acc = 0;
+        for (int i = 0; i < p.runs.Count; i = i + 1) {
+            PptRun r = p.runs[i];
+            int len = PresEditModel.RunCpLen(r);
+            if (cp > acc && cp < acc + len && !r.isBr) {
+                int off = cp - acc;
+                int b0 = DocCp.CpToByte(r.text, off);
+                if (b0 <= 0 || b0 >= r.text.Length) { return; }
+                string left = r.text.Substring(0, b0);
+                string right = r.text.Substring(b0);
+                r.text = left;
+                PptRun tail = new PptRun();
+                tail.text = right;
+                PresEditModel.CopyRunStyle(r, tail);
+                p.runs.Insert(i + 1, tail);
+                return;
+            }
+            acc = acc + len;
+        }
+    }
+
+    // 对 [p0, c0)..[p1, c1) 范围的 run 做劈分并设格式。
+    // opKind: 1=bold, 2=italic, 3=underline, 4=sz, 5=color, 6=clearColor, 7=fontName
+    static void ApplyRunFormatRange(PptTextBody tb, int p0, int c0, int p1, int c1,
+        int opKind, int intVal, string strVal) {
+        if (tb == null) { return; }
+        for (int pi = p0; pi <= p1 && pi < tb.paras.Count; pi = pi + 1) {
+            PptParagraph p = tb.paras[pi];
+            int plen = DocCp.CpLen(p.PlainText());
+            int s = pi == p0 ? c0 : 0;
+            int e = pi == p1 ? c1 : plen;
+            if (s < 0) { s = 0; }
+            if (e > plen) { e = plen; }
+            if (s >= e) { continue; }
+            PresEditModel.SplitParaRunAtCp(p, s);
+            PresEditModel.SplitParaRunAtCp(p, e);
+            int acc = 0;
+            for (int ri = 0; ri < p.runs.Count; ri = ri + 1) {
+                PptRun r = p.runs[ri];
+                int len = PresEditModel.RunCpLen(r);
+                int rEnd = acc + len;
+                if (acc >= s && rEnd <= e && len > 0) {
+                    if (opKind == 1) {
+                        r.runFormat.bold = intVal != 0 ? PptTriState.On : PptTriState.Off;
+                    } else if (opKind == 2) {
+                        r.runFormat.italic = intVal != 0 ? PptTriState.On : PptTriState.Off;
+                    } else if (opKind == 3) {
+                        r.runFormat.underline = strVal;
+                    } else if (opKind == 4) {
+                        r.runFormat.sz = intVal;
+                    } else if (opKind == 5) {
+                        r.runFormat.color = new Argb(intVal);
+                        r.rPrMidXml = PresEditModel.StripRunFillTags(r.rPrMidXml);
+                    } else if (opKind == 6) {
+                        r.runFormat.color = Argb.None();
+                        r.rPrMidXml = PresEditModel.StripRunFillTags(r.rPrMidXml);
+                    } else if (opKind == 7) {
+                        r.runFormat.fontName = strVal;
+                        r.runFormat.eastAsia = strVal;
+                    }
+                }
+                acc = rEnd;
+            }
+        }
+    }
+}

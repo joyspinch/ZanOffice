@@ -1,0 +1,1358 @@
+using System;
+using System.Collections.Generic;
+using Zan.Office.Core;
+using Zan.Docx;
+
+namespace Office.UI;
+
+public partial class DocEditModel {
+    // ---- 编辑动作 ----
+
+    void RecordRevision(string kind, int paraIdx, string txt) {
+        if (this.doc == null || !this.doc.trackChanges || txt == null || txt == "") { return; }
+        int id = this.doc.NextRevisionId();
+        this.doc.revisions.Add(new DocRevision(id, kind, "当前用户", "2026-11-24", paraIdx, txt));
+    }
+
+    // 连续键入专用插入：若紧邻上次也是键入且无选区、无换行，跳过整篇文档深拷快照，
+    // 直接复用当前撤销点（与 InsertText + MergeIfTyping 语义等价，但免除每次按键 O(N) 克隆）。
+    public bool InsertTypedText(string s) {
+        if (s == null || s.Length == 0) { return false; }
+        if (this.inTable) { return this.InsertTextInCell(s); }
+        bool hasNewline = s.IndexOf("\n") >= 0 || s.IndexOf("\r") >= 0;
+        bool hadSel = !this.SelEmpty();
+        if (hadSel || hasNewline || this.lastAction != "type" || this.undoStack.Count == 0) {
+            this.PushUndo();
+        } else {
+            this.redoStack.Clear();
+            this.editSeq = this.editSeq + 1;
+        }
+        if (hadSel) { this.DeleteSelectionNoUndo(); }
+        this.InsertAtCaret(s);
+        this.RecordRevision("ins", this.caretPara, s);
+        this.dirty = true;
+        this.lastAction = hasNewline ? "para" : "type";
+        return true;
+    }
+
+    // 插入文本（UTF-8 字节串）。有选区先删选区（一次撤销点）；若在表格单元格内则写入格内段落。
+    public bool InsertText(string s) {
+        if (s == null || s.Length == 0) { return false; }
+        if (this.inTable) { return this.InsertTextInCell(s); }
+        this.PushUndo();
+        if (!this.SelEmpty()) { this.DeleteSelectionNoUndo(); }
+        this.InsertAtCaret(s);
+        this.RecordRevision("ins", this.caretPara, s);
+        this.dirty = true;
+        // 分类：含换行 = 段落动作，否则 = 键入（可与上次键入合并撤销）。
+        if (s.IndexOf("\n") >= 0 || s.IndexOf("\r") >= 0) {
+            this.lastAction = "para";
+        } else {
+            this.lastAction = "type";
+        }
+        return true;
+    }
+
+    static bool RunFormatEquals(DocRunFormat a, DocRunFormat b) {
+        if (a == null && b == null) { return true; }
+        if (a == null || b == null) { return false; }
+        if (a.rStyle != b.rStyle) { return false; }
+        if (a.bold != b.bold || a.italic != b.italic || a.strike != b.strike) { return false; }
+        if (a.underline != b.underline || a.szHalf != b.szHalf) { return false; }
+        if (a.color.IsNone() != b.color.IsNone()) { return false; }
+        if (!a.color.IsNone() && a.color.value != b.color.value) { return false; }
+        if (a.fontName != b.fontName || a.eastAsia != b.eastAsia || a.highlight != b.highlight) { return false; }
+        return true;
+    }
+
+    static bool IsPlainEditableRun(DocRun r) {
+        if (r == null) { return false; }
+        if (r.brType != DocBreakKind.None) { return false; }
+        if (r.imageRid != null && r.imageRid.Length > 0) { return false; }
+        if (r.rawXml != null && r.rawXml.Length > 0) { return false; }
+        if (r.hyperlinkUrl != null && r.hyperlinkUrl.Length > 0) { return false; }
+        if (r.hyperlinkAnchor != null && r.hyperlinkAnchor.Length > 0) { return false; }
+        if (r.revType != null && r.revType.Length > 0) { return false; }
+        if (r.isMath || r.IsShape()) { return false; }
+        return true;
+    }
+
+    // 光标处插入（不记撤销点——调用方已记）。优先合并到同格式纯文本 run，避免逐字新增 run。
+    void InsertAtCaret(string s) {
+        DocParagraph p = this.ParaAt(this.caretPara);
+        if (p == null) {
+            // 空文档：建首段。
+            p = new DocParagraph();
+            this.doc.blocks.Add(p);
+            this.caretPara = 0;
+            this.caretCp = 0;
+        }
+        int gByte = DocCp.CpToByte(this.ParaText(this.caretPara), this.caretCp);
+        DocRunPos pos = this.Locate(p, gByte);
+        // 格式：pending 优先，否则光标处（或左侧相邻）run 格式。
+        DocRunFormat fmt = this.pendingFmt;
+        if (fmt == null) {
+            if (pos.runIdx < p.runs.Count) { fmt = p.runs[pos.runIdx].runFormat; }
+            else if (p.runs.Count > 0) { fmt = p.runs[p.runs.Count - 1].runFormat; }
+        }
+        if (fmt == null) { fmt = new DocRunFormat(); }
+
+        // 快速路径 1：落在同格式纯文本 run 内部，直接就地拼接字符串（零 run 膨胀）。
+        if (pos.runIdx < p.runs.Count) {
+            DocRun cur = p.runs[pos.runIdx];
+            if (DocEditModel.IsPlainEditableRun(cur) && DocEditModel.RunFormatEquals(cur.runFormat, fmt)) {
+                cur.text = cur.text.Substring(0, pos.byteInRun) + s + cur.text.Substring(pos.byteInRun);
+                this.caretCp = this.caretCp + DocCp.CpLen(s);
+                return;
+            }
+        }
+        // 快速路径 2：落在 run 边界/段尾且左侧相邻 run 同格式纯文本，直接追加。
+        if (pos.byteInRun == 0 && pos.runIdx > 0 && pos.runIdx <= p.runs.Count) {
+            DocRun prev = p.runs[pos.runIdx - 1];
+            if (DocEditModel.IsPlainEditableRun(prev) && DocEditModel.RunFormatEquals(prev.runFormat, fmt)) {
+                prev.text = prev.text + s;
+                this.caretCp = this.caretCp + DocCp.CpLen(s);
+                return;
+            }
+        }
+
+        // 通用路径：光标落在异格式/特殊 run 中间 → 劈开后插入新 run。
+        int insertAt = pos.runIdx;
+        if (pos.runIdx < p.runs.Count) {
+            int len = p.runs[pos.runIdx].text.Length;
+            if (pos.byteInRun > 0 && pos.byteInRun < len) {
+                this.SplitRunAt(p, pos);
+                insertAt = pos.runIdx + 1;
+            }
+        }
+        DocRun nr = new DocRun();
+        nr.text = s;
+        nr.runFormat = fmt.Clone();
+        p.runs.Insert(insertAt, nr);
+        this.caretCp = this.caretCp + DocCp.CpLen(s);
+    }
+
+    // 定位全局字节偏移所在 run（跳过 revType=="del"；runIdx 可能 == runs.Count = 末尾追加位）。
+    DocRunPos Locate(DocParagraph p, int gByte) {
+        DocRunPos pos = new DocRunPos();
+        int acc = 0;
+        for (int i = 0; i < p.runs.Count; i = i + 1) {
+            if (p.runs[i].revType == "del") { continue; }
+            int len = p.runs[i].text.Length;
+            if (gByte < acc + len) {
+                pos.runIdx = i;
+                pos.byteInRun = gByte - acc;
+                return pos;
+            }
+            acc = acc + len;
+        }
+        pos.runIdx = p.runs.Count;
+        pos.byteInRun = 0;
+        return pos;
+    }
+
+    // 在字节偏移处劈开 run（命中 run 中间才劈；边界或不可劈原子 run 不劈）。
+    void SplitRunAt(DocParagraph p, DocRunPos pos) {
+        if (pos.runIdx >= p.runs.Count) { return; }
+        DocRun r = p.runs[pos.runIdx];
+        if (r.isMath || r.IsShape() || (r.rawXml != null && r.rawXml.Length > 0)) { return; }
+        if (pos.byteInRun <= 0 || pos.byteInRun >= r.text.Length) { return; }
+        DocRun left = new DocRun();
+        left.text = r.text.Substring(0, pos.byteInRun);
+        left.runFormat = r.runFormat.Clone();
+        left.brType = r.brType;
+        left.imageRid = r.imageRid;
+        left.imgCxEmu = r.imgCxEmu;
+        left.imgCyEmu = r.imgCyEmu;
+        left.imgWrapMode = r.imgWrapMode;
+        left.imgOffXEmu = r.imgOffXEmu;
+        left.imgOffYEmu = r.imgOffYEmu;
+        left.imgHAlign = r.imgHAlign;
+        left.imgVAlign = r.imgVAlign;
+        left.hyperlinkUrl = r.hyperlinkUrl;
+        left.hyperlinkAnchor = r.hyperlinkAnchor;
+        left.revType = r.revType;
+        left.revId = r.revId;
+        left.revAuthor = r.revAuthor;
+        left.revDate = r.revDate;
+        DocRun right = new DocRun();
+        right.text = r.text.Substring(pos.byteInRun);
+        right.runFormat = r.runFormat.Clone();
+        right.brType = DocBreakKind.None;
+        right.imageRid = "";
+        right.hyperlinkUrl = r.hyperlinkUrl;
+        right.hyperlinkAnchor = r.hyperlinkAnchor;
+        right.revType = r.revType;
+        right.revId = r.revId;
+        right.revAuthor = r.revAuthor;
+        right.revDate = r.revDate;
+        p.runs[pos.runIdx] = left;
+        p.runs.Insert(pos.runIdx + 1, right);
+    }
+
+    // 退格：删光标前一个码点；段首若为列表先退出列表，否则并入上一段。
+    public bool Backspace() {
+        if (this.inTable) { return this.BackspaceInCell(); }
+        if (!this.SelEmpty()) { return this.DeleteSelection(); }
+        if (this.caretCp > 0) {
+            string ptxt = this.ParaText(this.caretPara);
+            int b0 = DocCp.CpToByte(ptxt, this.caretCp - 1);
+            int b1 = DocCp.CpToByte(ptxt, this.caretCp);
+            string delCh = b1 > b0 && b1 <= ptxt.Length ? ptxt.Substring(b0, b1 - b0) : "";
+            this.PushUndo();
+            this.DeleteRange(this.caretPara, this.caretCp - 1, this.caretPara, this.caretCp);
+            this.caretCp = this.caretCp - 1;
+            this.RecordRevision("del", this.caretPara, delCh);
+            this.dirty = true;
+            this.lastAction = "del";
+            return true;
+        }
+        DocParagraph curP = this.ParaAt(this.caretPara);
+        if (curP != null && curP.paraFormat.numId > 0) {
+            this.PushUndo();
+            curP.paraFormat.numId = 0;
+            curP.paraFormat.ilvl = 0;
+            curP.paraFormat.indLeft = 0;
+            curP.paraFormat.hanging = 0;
+            this.dirty = true;
+            this.lastAction = "fmt";
+            return true;
+        }
+        if (this.caretPara > 0) {
+            this.PushUndo();
+            int prevLen = this.ParaCpLen(this.caretPara - 1);
+            this.MergePara(this.caretPara - 1, this.caretPara);
+            this.caretPara = this.caretPara - 1;
+            this.caretCp = prevLen;
+            this.dirty = true;
+            this.lastAction = "del";
+            return true;
+        }
+        return false;
+    }
+
+    // 前向删除：删光标处码点；段尾则并入下一段。
+    public bool DeleteForward() {
+        if (this.inTable) { return this.DeleteForwardInCell(); }
+        if (!this.SelEmpty()) { return this.DeleteSelection(); }
+        int len = this.ParaCpLen(this.caretPara);
+        if (this.caretCp < len) {
+            string ptxt = this.ParaText(this.caretPara);
+            int b0 = DocCp.CpToByte(ptxt, this.caretCp);
+            int b1 = DocCp.CpToByte(ptxt, this.caretCp + 1);
+            string delCh = b1 > b0 && b1 <= ptxt.Length ? ptxt.Substring(b0, b1 - b0) : "";
+            this.PushUndo();
+            this.DeleteRange(this.caretPara, this.caretCp, this.caretPara, this.caretCp + 1);
+            this.RecordRevision("del", this.caretPara, delCh);
+            this.dirty = true;
+            this.lastAction = "del";
+            return true;
+        }
+        if (this.caretPara + 1 < this.ParaCount()) {
+            this.PushUndo();
+            this.MergePara(this.caretPara, this.caretPara + 1);
+            this.dirty = true;
+            this.lastAction = "del";
+            return true;
+        }
+        return false;
+    }
+
+    // 回车分段：光标处劈成两段（表格单元格内回车在单元格内分段；列表空段回车退出列表，否则延续列表）。
+    public bool SplitParagraph() {
+        if (this.inTable) { return this.SplitCellParagraph(); }
+        DocParagraph p = this.ParaAt(this.caretPara);
+        if (p == null) { return false; }
+        if (this.SelEmpty() && p.paraFormat.numId > 0 && this.ParaCpLen(this.caretPara) == 0) {
+            this.PushUndo();
+            p.paraFormat.numId = 0;
+            p.paraFormat.ilvl = 0;
+            p.paraFormat.indLeft = 0;
+            p.paraFormat.hanging = 0;
+            this.dirty = true;
+            this.lastAction = "para";
+            return true;
+        }
+        this.PushUndo();
+        if (!this.SelEmpty()) { this.DeleteSelectionNoUndo(); }
+        p = this.ParaAt(this.caretPara);
+        if (p == null) { return false; }
+        int gByte = DocCp.CpToByte(this.ParaText(this.caretPara), this.caretCp);
+        DocRunPos pos = this.Locate(p, gByte);
+        // 迁移起点：光标落在 run 中间 → 劈开后右半段起迁；落在 run 边界 → 该
+        // run 起迁；段尾 → 无可迁。
+        int moveFrom = pos.runIdx;
+        bool inside = false;
+        if (pos.runIdx < p.runs.Count) {
+            int len = p.runs[pos.runIdx].text.Length;
+            if (pos.byteInRun > 0 && pos.byteInRun < len) {
+                inside = true;
+                moveFrom = pos.runIdx + 1;
+            }
+        }
+        if (inside) { this.SplitRunAt(p, pos); }
+        DocParagraph np = new DocParagraph();
+        np.paraFormat = DocEditModel.CopyParaFmt(p.paraFormat);
+        np.paraFormat.pageBreakBefore = DocTriState.Inherit;
+        np.paraFormat.sectPr = null;
+        for (int i = p.runs.Count - 1; i >= moveFrom; i = i - 1) {
+            DocRun r = p.runs[i];
+            p.runs.RemoveAt(i);
+            np.runs.Insert(0, r);
+        }
+        // 新段插到原段之后（块序位置），并同步后移后续段落的批注/脚注/尾注/修订锚点。
+        int blockIdx = this.BlockIndexOfPara(this.caretPara);
+        int insIdx = blockIdx >= 0 ? (blockIdx + 1) : this.doc.blocks.Count;
+        this.doc.blocks.Insert(insIdx, np);
+        this.AdjustParaAnchorsAfterInsert(this.caretPara + 1, 1);
+        this.caretPara = this.caretPara + 1;
+        this.caretCp = 0;
+        this.dirty = true;
+        this.lastAction = "para";
+        return true;
+    }
+
+    // 段落插入后平移批注/脚注/尾注/修订的 paraIndex 锚点。
+    void AdjustParaAnchorsAfterInsert(int insertAtPara, int insertedCount) {
+        if (this.doc == null || insertedCount <= 0) { return; }
+        if (this.doc.comments != null) {
+            for (int i = 0; i < this.doc.comments.Count; i = i + 1) {
+                if (this.doc.comments[i].paraIndex >= insertAtPara) {
+                    this.doc.comments[i].paraIndex = this.doc.comments[i].paraIndex + insertedCount;
+                }
+            }
+        }
+        if (this.doc.footnotes != null) {
+            for (int i = 0; i < this.doc.footnotes.Count; i = i + 1) {
+                if (this.doc.footnotes[i].paraIndex >= insertAtPara) {
+                    this.doc.footnotes[i].paraIndex = this.doc.footnotes[i].paraIndex + insertedCount;
+                }
+            }
+        }
+        if (this.doc.endnotes != null) {
+            for (int i = 0; i < this.doc.endnotes.Count; i = i + 1) {
+                if (this.doc.endnotes[i].paraIndex >= insertAtPara) {
+                    this.doc.endnotes[i].paraIndex = this.doc.endnotes[i].paraIndex + insertedCount;
+                }
+            }
+        }
+        if (this.doc.revisions != null) {
+            for (int i = 0; i < this.doc.revisions.Count; i = i + 1) {
+                if (this.doc.revisions[i].paraIndex >= insertAtPara) {
+                    this.doc.revisions[i].paraIndex = this.doc.revisions[i].paraIndex + insertedCount;
+                }
+            }
+        }
+    }
+
+    // 段落移除后同步回收/前移 [firstRemovedPara, firstRemovedPara + removedCount) 及其之后的 paraIndex 锚点。
+    void AdjustParaAnchorsAfterRemove(int firstRemovedPara, int removedCount, int clampTarget) {
+        if (this.doc == null || removedCount <= 0) { return; }
+        int endExcl = firstRemovedPara + removedCount;
+        int clamped = clampTarget < 0 ? 0 : clampTarget;
+        if (this.doc.comments != null) {
+            for (int i = 0; i < this.doc.comments.Count; i = i + 1) {
+                int pi = this.doc.comments[i].paraIndex;
+                if (pi >= endExcl) { this.doc.comments[i].paraIndex = pi - removedCount; }
+                else if (pi >= firstRemovedPara) { this.doc.comments[i].paraIndex = clamped; }
+            }
+        }
+        if (this.doc.footnotes != null) {
+            for (int i = 0; i < this.doc.footnotes.Count; i = i + 1) {
+                int pi = this.doc.footnotes[i].paraIndex;
+                if (pi >= endExcl) { this.doc.footnotes[i].paraIndex = pi - removedCount; }
+                else if (pi >= firstRemovedPara) { this.doc.footnotes[i].paraIndex = clamped; }
+            }
+        }
+        if (this.doc.endnotes != null) {
+            for (int i = 0; i < this.doc.endnotes.Count; i = i + 1) {
+                int pi = this.doc.endnotes[i].paraIndex;
+                if (pi >= endExcl) { this.doc.endnotes[i].paraIndex = pi - removedCount; }
+                else if (pi >= firstRemovedPara) { this.doc.endnotes[i].paraIndex = clamped; }
+            }
+        }
+        if (this.doc.revisions != null) {
+            for (int i = 0; i < this.doc.revisions.Count; i = i + 1) {
+                int pi = this.doc.revisions[i].paraIndex;
+                if (pi >= endExcl) { this.doc.revisions[i].paraIndex = pi - removedCount; }
+                else if (pi >= firstRemovedPara) { this.doc.revisions[i].paraIndex = clamped; }
+            }
+        }
+    }
+
+    // 段序 → 块下标（未找到返回 -1）。
+    int BlockIndexOfPara(int para) {
+        if (para < 0) { return -1; }
+        int k = 0;
+        for (int i = 0; i < this.doc.blocks.Count; i = i + 1) {
+            if (this.doc.blocks[i] is DocParagraph) {
+                if (k == para) { return i; }
+                k = k + 1;
+            }
+        }
+        return -1;
+    }
+
+    // 合并两段：把 b 段的 run 追加到 a 段尾，删 b 段。
+    void MergePara(int a, int b) {
+        DocParagraph pa = this.ParaAt(a);
+        DocParagraph pb = this.ParaAt(b);
+        if (pa == null || pb == null) { return; }
+        for (int i = 0; i < pb.runs.Count; i = i + 1) {
+            pa.runs.Add(pb.runs[i]);
+        }
+        int idx = this.BlockIndexOfPara(b);
+        if (idx >= 0) {
+            this.doc.blocks.RemoveAt(idx);
+            this.AdjustParaAnchorsAfterRemove(b, 1, a);
+        }
+    }
+
+    // 删除码点区间 [sp, sc) .. [ep, ec)（同段或跨段）。
+    void DeleteRange(int sp, int sc, int ep, int ec) {
+        if (sp == ep) {
+            this.DeleteInPara(sp, sc, ec);
+            return;
+        }
+        // 尾段：删 [sc, 段尾)。
+        this.DeleteInPara(sp, sc, this.ParaCpLen(sp));
+        // 中间整段删除（删完后原末段前移至 sp + 1）。
+        for (int p = ep - 1; p > sp; p = p - 1) {
+            int idx = this.BlockIndexOfPara(p);
+            if (idx >= 0) { this.doc.blocks.RemoveAt(idx); }
+        }
+        int endP = sp + 1;
+        // 首段剩余 + 末段头部合并。
+        DocParagraph pa = this.ParaAt(sp);
+        DocParagraph pb = this.ParaAt(endP);
+        if (pa == null || pb == null) {
+            if (ep - 1 > sp) { this.AdjustParaAnchorsAfterRemove(sp + 1, ep - sp - 1, sp); }
+            return;
+        }
+        this.DeleteInPara(endP, 0, ec);
+        for (int i = 0; i < pb.runs.Count; i = i + 1) {
+            pa.runs.Add(pb.runs[i]);
+        }
+        int idxEnd = this.BlockIndexOfPara(endP);
+        if (idxEnd >= 0) { this.doc.blocks.RemoveAt(idxEnd); }
+        this.AdjustParaAnchorsAfterRemove(sp + 1, ep - sp, sp);
+    }
+
+    // 段内删除码点区间 [from, to)（跳过 revType=="del"）。
+    void DeleteInPara(int para, int from, int to) {
+        if (to <= from) { return; }
+        DocParagraph p = this.ParaAt(para);
+        if (p == null) { return; }
+        int b0 = DocCp.CpToByte(this.ParaText(para), from);
+        int b1 = DocCp.CpToByte(this.ParaText(para), to);
+        int acc = 0;
+        for (int i = 0; i < p.runs.Count; i = i + 1) {
+            if (p.runs[i].revType == "del") { continue; }
+            int len = p.runs[i].text.Length;
+            int rs = acc;
+            int re = acc + len;
+            if (re <= b0) { acc = re; continue; }
+            if (rs >= b1) { break; }
+            int cut0 = 0;
+            int cut1 = len;
+            if (rs < b0) { cut0 = b0 - rs; }
+            if (re > b1) { cut1 = b1 - rs; }
+            string nt = p.runs[i].text.Substring(0, cut0) + p.runs[i].text.Substring(cut1);
+            p.runs[i].text = nt;
+            acc = re;
+        }
+        // 清空 run（保留换行/图片/原始透传 XML/公式/形状/已删修订，仅删完全空且无格式的普通文本 run）。
+        for (int i = p.runs.Count - 1; i >= 0; i = i - 1) {
+            DocRun r = p.runs[i];
+            if (r.text.Length == 0 && r.brType == DocBreakKind.None
+                && (r.revType == null || r.revType.Length == 0)
+                && (r.imageRid == null || r.imageRid.Length == 0)
+                && (r.rawXml == null || r.rawXml.Length == 0)
+                && !r.isMath && !r.IsShape()
+                && !r.runFormat.HasAny()) {
+                p.runs.RemoveAt(i);
+            }
+        }
+    }
+
+    // 删除选区（光标落到选区起点；支持正向与反向选区）。
+    void DeleteSelectionNoUndo() {
+        if (this.SelEmpty()) { return; }
+        int[] spArr = new int[1];
+        int[] scArr = new int[1];
+        int[] epArr = new int[1];
+        int[] ecArr = new int[1];
+        this.NormSel(spArr, scArr, epArr, ecArr);
+        int sp = spArr[0];
+        int sc = scArr[0];
+        int ep = epArr[0];
+        int ec = ecArr[0];
+        this.DeleteRange(sp, sc, ep, ec);
+        this.hasSelection = false;
+        this.caretPara = sp;
+        this.caretCp = sc;
+    }
+
+    public bool DeleteSelection() {
+        if (this.inTable) { return this.DeleteCellSelection(); }
+        if (this.SelEmpty()) { return false; }
+        this.PushUndo();
+        this.DeleteSelectionNoUndo();
+        this.dirty = true;
+        this.lastAction = "del";
+        return true;
+    }
+
+    // ---- 剪贴板（纯文本；HTML 富文本为 M0-10 平台缺口） ----
+
+    // 复制：返回选区文本（无选区返回 ""；支持正文与表格单元格内选区）。
+    public string CopyText() {
+        if (this.inTable) {
+            if (this.CellSelEmpty()) { return ""; }
+            return this.SelectedCellText();
+        }
+        if (this.SelEmpty()) { return ""; }
+        return this.SelectedText();
+    }
+
+    // 复制选区为 HTML 片段（保留粗体/斜体/下划线/删除线/字号/颜色/超链接；支持正文与表格单元格）。
+    public string CopyHtml() {
+        if (this.inTable) {
+            if (this.CellSelEmpty()) { return ""; }
+            DocTableCell cell = this.ActiveCell();
+            if (cell == null) { return ""; }
+            int[] sp0 = new int[1]; int[] sc0 = new int[1]; int[] ep0 = new int[1]; int[] ec0 = new int[1];
+            this.NormCellSel(sp0, sc0, ep0, ec0);
+            int spC = sp0[0]; int scC = sc0[0]; int epC = ep0[0]; int ecC = ec0[0];
+            List<DocParagraph> cellSelParas = new List<DocParagraph>();
+            for (int pIdx = spC; pIdx <= epC; pIdx = pIdx + 1) {
+                DocParagraph src = this.CellParaAt(cell, pIdx);
+                if (src == null) { continue; }
+                string ptxt = DocEditModel.ParaRunsText(src);
+                int fromCp = pIdx == spC ? scC : 0;
+                int toCp = pIdx == epC ? ecC : DocCp.CpLen(ptxt);
+                int b0 = DocCp.CpToByte(ptxt, fromCp);
+                int b1 = DocCp.CpToByte(ptxt, toCp);
+                DocParagraph dst = new DocParagraph();
+                int acc = 0;
+                for (int ri = 0; ri < src.runs.Count; ri = ri + 1) {
+                    DocRun r = src.runs[ri];
+                    if (r.revType == "del") { continue; }
+                    string rt = r.text == null ? "" : r.text;
+                    int rs = acc;
+                    int re = acc + rt.Length;
+                    acc = re;
+                    if (re <= b0 || rs >= b1) { continue; }
+                    int cut0 = b0 > rs ? (b0 - rs) : 0;
+                    int cut1 = b1 < re ? (b1 - rs) : rt.Length;
+                    if (cut1 <= cut0) { continue; }
+                    DocRun nr = new DocRun();
+                    nr.text = rt.Substring(cut0, cut1 - cut0);
+                    nr.runFormat = r.runFormat.Clone();
+                    nr.hyperlinkUrl = r.hyperlinkUrl == null ? "" : r.hyperlinkUrl;
+                    dst.runs.Add(nr);
+                }
+                cellSelParas.Add(dst);
+            }
+            return ClipboardHtml.BuildDocRunsHtml(cellSelParas);
+        }
+        if (this.SelEmpty()) { return ""; }
+        int[] spArr = new int[1];
+        int[] scArr = new int[1];
+        int[] epArr = new int[1];
+        int[] ecArr = new int[1];
+        this.NormSel(spArr, scArr, epArr, ecArr);
+        int sp = spArr[0];
+        int sc = scArr[0];
+        int ep = epArr[0];
+        int ec = ecArr[0];
+        List<DocParagraph> selParas = new List<DocParagraph>();
+        for (int pIdx = sp; pIdx <= ep; pIdx = pIdx + 1) {
+            DocParagraph src = this.ParaAt(pIdx);
+            if (src == null) { continue; }
+            string ptxt = this.ParaText(pIdx);
+            int fromCp = pIdx == sp ? sc : 0;
+            int toCp = pIdx == ep ? ec : DocCp.CpLen(ptxt);
+            int b0 = DocCp.CpToByte(ptxt, fromCp);
+            int b1 = DocCp.CpToByte(ptxt, toCp);
+            DocParagraph dst = new DocParagraph();
+            int acc = 0;
+            for (int ri = 0; ri < src.runs.Count; ri = ri + 1) {
+                DocRun r = src.runs[ri];
+                if (r.revType == "del") { continue; }
+                string rt = r.text == null ? "" : r.text;
+                int rs = acc;
+                int re = acc + rt.Length;
+                acc = re;
+                if (re <= b0 || rs >= b1) { continue; }
+                int cut0 = b0 > rs ? (b0 - rs) : 0;
+                int cut1 = b1 < re ? (b1 - rs) : rt.Length;
+                if (cut1 <= cut0) { continue; }
+                DocRun nr = new DocRun();
+                nr.text = rt.Substring(cut0, cut1 - cut0);
+                nr.runFormat = r.runFormat.Clone();
+                nr.hyperlinkUrl = r.hyperlinkUrl == null ? "" : r.hyperlinkUrl;
+                dst.runs.Add(nr);
+            }
+            selParas.Add(dst);
+        }
+        return ClipboardHtml.BuildDocRunsHtml(selParas);
+    }
+
+    // 剪切：取文本并删选区（支持正文与表格单元格内选区）。
+    public string CutText() {
+        if (this.inTable) {
+            if (this.CellSelEmpty()) { return ""; }
+            string cs = this.SelectedCellText();
+            this.DeleteCellSelection();
+            return cs;
+        }
+        if (this.SelEmpty()) { return ""; }
+        string s = this.SelectedText();
+        this.DeleteSelection();
+        return s;
+    }
+
+    // 粘贴：多行纯文本按换行拆为多个段落，单次撤销点（Word 口径）。
+    public bool PasteText(string s) {
+        if (s == null || s.Length == 0) { return false; }
+        string norm = s.Replace("\r\n", "\n").Replace("\r", "\n");
+        if (norm.IndexOf("\n") < 0) {
+            return this.InsertText(norm);
+        }
+        List<string> lines = norm.Split("\n");
+        if (this.inTable) {
+            if (this.ActiveCellPara() == null) { return false; }
+            this.PushUndo();
+            if (!this.CellSelEmpty()) { this.DeleteCellSelectionNoUndo(); }
+            for (int i = 0; i < lines.Count; i = i + 1) {
+                if (i > 0) { this.SplitCellParagraphNoUndo(); }
+                if (lines[i].Length > 0) { this.InsertInCellNoUndo(lines[i]); }
+            }
+            this.dirty = true;
+            this.lastAction = "para";
+            return true;
+        }
+        this.PushUndo();
+        if (!this.SelEmpty()) {
+            int[] spArr = new int[1]; int[] scArr = new int[1];
+            int[] epArr = new int[1]; int[] ecArr = new int[1];
+            this.NormSel(spArr, scArr, epArr, ecArr);
+            this.DeleteRange(spArr[0], scArr[0], epArr[0], ecArr[0]);
+            this.hasSelection = false;
+            this.caretPara = spArr[0];
+            this.caretCp = scArr[0];
+        }
+        for (int i = 0; i < lines.Count; i = i + 1) {
+            if (i > 0) { this.SplitParaNoUndo(); }
+            if (lines[i].Length > 0) { this.InsertAtCaret(lines[i]); }
+        }
+        this.dirty = true;
+        this.lastAction = "para";
+        return true;
+    }
+
+    void SplitParaNoUndo() {
+        DocParagraph p = this.ParaAt(this.caretPara);
+        if (p == null) { return; }
+        int gByte = DocCp.CpToByte(this.ParaText(this.caretPara), this.caretCp);
+        DocRunPos pos = this.Locate(p, gByte);
+        int moveFrom = pos.runIdx;
+        bool inside = false;
+        if (pos.runIdx < p.runs.Count) {
+            int len = p.runs[pos.runIdx].text.Length;
+            if (pos.byteInRun > 0 && pos.byteInRun < len) {
+                inside = true;
+                moveFrom = pos.runIdx + 1;
+            }
+        }
+        if (inside) { this.SplitRunAt(p, pos); }
+        DocParagraph np = new DocParagraph();
+        np.paraFormat = DocEditModel.CopyParaFmt(p.paraFormat);
+        np.paraFormat.pageBreakBefore = DocTriState.Inherit;
+        np.paraFormat.sectPr = null;
+        for (int i = p.runs.Count - 1; i >= moveFrom; i = i - 1) {
+            DocRun r = p.runs[i];
+            p.runs.RemoveAt(i);
+            np.runs.Insert(0, r);
+        }
+        int blockIdx = this.BlockIndexOfPara(this.caretPara);
+        int insIdx = blockIdx >= 0 ? (blockIdx + 1) : this.doc.blocks.Count;
+        this.doc.blocks.Insert(insIdx, np);
+        this.AdjustParaAnchorsAfterInsert(this.caretPara + 1, 1);
+        this.caretPara = this.caretPara + 1;
+        this.caretCp = 0;
+    }
+
+    void SplitCellParaNoUndo() {
+        DocTableCell cell = this.ActiveCell();
+        DocParagraph p = this.ActiveCellPara();
+        if (cell == null || p == null) { return; }
+        int gByte = DocCp.CpToByte(DocEditModel.ParaRunsText(p), this.tblCp);
+        DocRunPos pos = this.Locate(p, gByte);
+        int moveFrom = pos.runIdx;
+        bool inside = false;
+        if (pos.runIdx < p.runs.Count) {
+            int len = p.runs[pos.runIdx].text.Length;
+            if (pos.byteInRun > 0 && pos.byteInRun < len) {
+                inside = true;
+                moveFrom = pos.runIdx + 1;
+            }
+        }
+        if (inside) { this.SplitRunAt(p, pos); }
+        DocParagraph np = new DocParagraph();
+        np.paraFormat = DocEditModel.CopyParaFmt(p.paraFormat);
+        for (int i = p.runs.Count - 1; i >= moveFrom; i = i - 1) {
+            DocRun r = p.runs[i];
+            p.runs.RemoveAt(i);
+            np.runs.Insert(0, r);
+        }
+        int blkIdx = this.CellBlockIndexOfPara(cell, this.tblPara);
+        if (blkIdx < 0) { blkIdx = cell.blocks.Count - 1; }
+        cell.blocks.Insert(blkIdx + 1, np);
+        this.tblPara = this.tblPara + 1;
+        this.tblCp = 0;
+    }
+
+    // 粘贴 HTML 富文本片段（保留样式/超链接/分段；支持正文与表格单元格，一次撤销）。
+    public bool PasteHtml(string html) {
+        if (html == null || html == "") { return false; }
+        List<HtmlClipRun> runs = ClipboardHtml.ParseHtmlToDocRuns(html);
+        if (runs == null || runs.Count == 0) { return false; }
+        if (this.inTable) {
+            DocTableCell cell = this.ActiveCell();
+            if (cell == null) { return false; }
+            this.PushUndo();
+            if (!this.CellSelEmpty()) { this.DeleteCellSelectionNoUndo(); }
+            cell = this.ActiveCell();
+            if (cell == null) { return false; }
+            for (int i = 0; i < runs.Count; i = i + 1) {
+                HtmlClipRun hr = runs[i];
+                if (hr.newPara) {
+                    this.SplitCellParaNoUndo();
+                }
+                if (hr.text == null || hr.text == "") { continue; }
+                DocParagraph p = this.ActiveCellPara();
+                if (p == null) {
+                    p = new DocParagraph();
+                    cell.blocks.Add(p);
+                    this.tblPara = 0;
+                    this.tblCp = 0;
+                }
+                int gByte = DocCp.CpToByte(DocEditModel.ParaRunsText(p), this.tblCp);
+                DocRunPos pos = this.Locate(p, gByte);
+                int insertAt = pos.runIdx;
+                if (pos.runIdx < p.runs.Count) {
+                    int len = p.runs[pos.runIdx].text.Length;
+                    if (pos.byteInRun > 0 && pos.byteInRun < len) {
+                        this.SplitRunAt(p, pos);
+                        insertAt = pos.runIdx + 1;
+                    }
+                }
+                DocRun nr = new DocRun();
+                nr.text = hr.text;
+                DocRunFormat rf = new DocRunFormat();
+                if (hr.bold) { rf.SetBold(true); }
+                if (hr.italic) { rf.SetItalic(true); }
+                if (hr.underline) { rf.SetUnderline("single"); }
+                if (hr.strike) { rf.SetStrike(true); }
+                if (hr.colorArgb != 0) { rf.SetColor(new Argb(hr.colorArgb)); }
+                if (hr.szHalf > 0) { rf.SetSizeHalf(hr.szHalf); }
+                nr.runFormat = rf;
+                nr.hyperlinkUrl = hr.hyperlinkUrl == null ? "" : hr.hyperlinkUrl;
+                p.runs.Insert(insertAt, nr);
+                this.tblCp = this.tblCp + DocCp.CpLen(hr.text);
+            }
+            this.tblHasSelection = false;
+            this.dirty = true;
+            this.lastAction = "paste";
+            return true;
+        }
+        this.PushUndo();
+        if (!this.SelEmpty()) { this.DeleteSelectionNoUndo(); }
+        for (int i = 0; i < runs.Count; i = i + 1) {
+            HtmlClipRun hr = runs[i];
+            if (hr.newPara) {
+                this.SplitParaNoUndo();
+            }
+            if (hr.text == null || hr.text == "") { continue; }
+            DocParagraph p = this.ParaAt(this.caretPara);
+            if (p == null) {
+                p = new DocParagraph();
+                this.doc.blocks.Add(p);
+                this.caretPara = 0;
+                this.caretCp = 0;
+            }
+            int gByte = DocCp.CpToByte(this.ParaText(this.caretPara), this.caretCp);
+            DocRunPos pos = this.Locate(p, gByte);
+            int insertAt = pos.runIdx;
+            if (pos.runIdx < p.runs.Count) {
+                int len = p.runs[pos.runIdx].text.Length;
+                if (pos.byteInRun > 0 && pos.byteInRun < len) {
+                    this.SplitRunAt(p, pos);
+                    insertAt = pos.runIdx + 1;
+                }
+            }
+            DocRun nr = new DocRun();
+            nr.text = hr.text;
+            DocRunFormat rf = new DocRunFormat();
+            if (hr.bold) { rf.SetBold(true); }
+            if (hr.italic) { rf.SetItalic(true); }
+            if (hr.underline) { rf.SetUnderline("single"); }
+            if (hr.strike) { rf.SetStrike(true); }
+            if (hr.colorArgb != 0) { rf.SetColor(new Argb(hr.colorArgb)); }
+            if (hr.szHalf > 0) { rf.SetSizeHalf(hr.szHalf); }
+            nr.runFormat = rf;
+            nr.hyperlinkUrl = hr.hyperlinkUrl == null ? "" : hr.hyperlinkUrl;
+            p.runs.Insert(insertAt, nr);
+            this.caretCp = this.caretCp + DocCp.CpLen(hr.text);
+        }
+        this.dirty = true;
+        this.lastAction = "paste";
+        return true;
+    }
+
+    // ---- 格式切换（加粗/斜体/下划线） ----
+
+    // 只将直接格式存回 run，样式继承用于按钮显示和判断下一次切换方向。
+    private DocRunFormat InputFormat() {
+        return this.pendingFmt != null ? this.pendingFmt : this.CaretFormat();
+    }
+
+    public DocRunFormat EffectiveInputFormat() {
+        // 光标可能位于选区后的相邻 run。正向、反向选择均以首个选中文字为准。
+        if (this.HasTextSelection()) {
+            int ap = this.inTable ? this.tblAnchorPara : this.anchorPara;
+            int ac = this.inTable ? this.tblAnchorCp : this.anchorCp;
+            int ep = this.inTable ? this.tblPara : this.caretPara;
+            int ec = this.inTable ? this.tblCp : this.caretCp;
+            bool forward = ap < ep || (ap == ep && ac <= ec);
+            int first = forward ? ap : ep;
+            int start = forward ? ac : ec;
+            DocParagraph selected = this.inTable ? this.CellParaAt(this.ActiveCell(), first) : this.ParaAt(first);
+            if (selected != null) {
+                for (int i = 0; i < selected.runs.Count; i++) {
+                    DocRun r = selected.runs[i];
+                    if (r.revType == "del") { continue; }
+                    int length = DocCp.CpLen(r.text);
+                    if (start < length) { return DocStyles.EffectiveRun(this.doc.styles, selected.paraFormat.styleId, r.runFormat); }
+                    start -= length;
+                }
+            }
+        }
+        DocParagraph p = this.inTable ? this.ActiveCellPara() : this.ParaAt(this.caretPara);
+        return DocStyles.EffectiveRun(this.doc.styles, p == null ? "" : p.paraFormat.styleId, this.InputFormat());
+    }
+
+    // 当前光标处 run 格式（无 run 时返回空格式对象）。
+    public DocRunFormat CaretFormat() {
+        if (this.inTable) {
+            DocParagraph cp = this.ActiveCellPara();
+            if (cp == null || cp.runs.Count == 0) { return new DocRunFormat(); }
+            int gByte = DocCp.CpToByte(DocEditModel.ParaRunsText(cp), this.tblCp);
+            DocRunPos pos = this.Locate(cp, gByte);
+            int idx = pos.runIdx >= cp.runs.Count ? cp.runs.Count - 1 : pos.runIdx;
+            if (idx < 0) { return new DocRunFormat(); }
+            return cp.runs[idx].runFormat;
+        }
+        DocParagraph p = this.ParaAt(this.caretPara);
+        if (p == null) { return new DocRunFormat(); }
+        int gByte = DocCp.CpToByte(this.ParaText(this.caretPara), this.caretCp);
+        DocRunPos pos = this.Locate(p, gByte);
+        int idx = pos.runIdx;
+        if (idx >= p.runs.Count) { idx = p.runs.Count - 1; }
+        if (idx < 0 || p.runs.Count == 0) { return new DocRunFormat(); }
+        return p.runs[idx].runFormat;
+    }
+
+    // 切换加粗：无选区 = 设待输入格式；有选区 = 直接改选区 run 格式。
+    public bool ToggleBold() {
+        return this.ToggleFormat(0);
+    }
+
+    public bool ToggleItalic() {
+        return this.ToggleFormat(1);
+    }
+
+    public bool ToggleUnderline() {
+        return this.ToggleFormat(2);
+    }
+
+    public bool ToggleStrike() {
+        return this.ToggleFormat(3);
+    }
+
+    // kind: 0 加粗 / 1 斜体 / 2 下划线 / 3 删除线。
+    bool ToggleFormat(int kind) {
+        if (this.inTable && !this.CellSelEmpty()) {
+            this.PushUndo();
+            bool on = !this.CellSelectionAllHas(kind);
+            this.ApplyFormatToCellSelection(kind, on);
+            this.dirty = true;
+            this.lastAction = "fmt";
+            return true;
+        }
+        if (!this.inTable && !this.SelEmpty()) {
+            this.PushUndo();
+            // 选区整体已带该格式 → 取消；否则施加（Word 口径：再按一次取消）。
+            bool on = !this.SelectionAllHas(kind);
+            this.ApplyFormatToSelection(kind, on);
+            this.dirty = true;
+            this.lastAction = "fmt";
+            return true;
+        }
+        // 无选区：切待输入格式（取光标处格式做基准）。
+        DocRunFormat fmtBase = this.InputFormat().Clone();
+        bool cur = DocEditModel.HasFormat(this.EffectiveInputFormat(), kind);
+        if (kind == 0) {
+            if (cur) { fmtBase.SetBold(false); } else { fmtBase.SetBold(true); }
+        } else if (kind == 1) {
+            if (cur) { fmtBase.SetItalic(false); } else { fmtBase.SetItalic(true); }
+        } else if (kind == 2) {
+            if (cur) { fmtBase.SetUnderline("none"); } else { fmtBase.SetUnderline("single"); }
+        } else {
+            if (cur) { fmtBase.SetStrike(false); } else { fmtBase.SetStrike(true); }
+        }
+        this.pendingFmt = fmtBase;
+        this.lastAction = "fmt";
+        return true;
+    }
+
+    // 选区是否整体已带某格式（无带格式的 run 记为未带）。
+    bool SelectionAllHas(int kind) {
+        int[] sp = new int[1];
+        int[] sc = new int[1];
+        int[] ep = new int[1];
+        int[] ec = new int[1];
+        this.NormSel(sp, sc, ep, ec);
+        bool any = false;
+        for (int p = sp[0]; p <= ep[0]; p = p + 1) {
+            DocParagraph para = this.ParaAt(p);
+            if (para == null) { continue; }
+            int from = 0;
+            int to = this.ParaCpLen(p);
+            if (p == sp[0]) { from = sc[0]; }
+            if (p == ep[0]) { to = ec[0]; }
+            if (to <= from) { continue; }
+            int b0 = DocCp.CpToByte(this.ParaText(p), from);
+            int b1 = DocCp.CpToByte(this.ParaText(p), to);
+            int acc = 0;
+            for (int i = 0; i < para.runs.Count; i = i + 1) {
+                if (para.runs[i].revType == "del") { continue; }
+                int len = para.runs[i].text.Length;
+                int rs = acc;
+                int re = acc + len;
+                acc = re;
+                if (re <= b0 || rs >= b1) { continue; }
+                any = true;
+                if (!DocEditModel.HasFormat(DocStyles.EffectiveRun(this.doc.styles, para.paraFormat.styleId, para.runs[i].runFormat), kind)) { return false; }
+            }
+        }
+        return any;
+    }
+
+    // run 是否带某格式。
+    static bool HasFormat(DocRunFormat fmt, int kind) {
+        if (kind == 0) { return fmt.bold == DocTriState.On; }
+        if (kind == 1) { return fmt.italic == DocTriState.On; }
+        if (kind == 3) { return fmt.strike == DocTriState.On; }
+        string u = fmt.underline;
+        return u != null && u != "" && u != "none";
+    }
+
+    // 选区加格式（覆盖式，Word 口径：显式开/关）。
+    void ApplyFormatToSelection(int kind, bool on) {
+        int[] sp = new int[1];
+        int[] sc = new int[1];
+        int[] ep = new int[1];
+        int[] ec = new int[1];
+        this.NormSel(sp, sc, ep, ec);
+        for (int p = sp[0]; p <= ep[0]; p = p + 1) {
+            DocParagraph para = this.ParaAt(p);
+            if (para == null) { continue; }
+            int from = 0;
+            int to = this.ParaCpLen(p);
+            if (p == sp[0]) { from = sc[0]; }
+            if (p == ep[0]) { to = ec[0]; }
+            if (to <= from) { continue; }
+            int b0 = DocCp.CpToByte(this.ParaText(p), from);
+            int b1 = DocCp.CpToByte(this.ParaText(p), to);
+            this.SplitParaRunsForRange(para, b0, b1);
+            int acc = 0;
+            for (int i = 0; i < para.runs.Count; i = i + 1) {
+                if (para.runs[i].revType == "del") { continue; }
+                int len = para.runs[i].text.Length;
+                int rs = acc;
+                int re = acc + len;
+                acc = re;
+                if (re <= b0 || rs >= b1) { continue; }
+                if (kind == 0) { para.runs[i].runFormat.SetBold(on); }
+                else if (kind == 1) { para.runs[i].runFormat.SetItalic(on); }
+                else if (kind == 3) { para.runs[i].runFormat.SetStrike(on); }
+                else if (on) { para.runs[i].runFormat.SetUnderline("single"); }
+                else { para.runs[i].runFormat.SetUnderline("none"); }
+            }
+        }
+    }
+
+    // 设置选区或待输入字号（half-point，如 12pt = 24）。
+    public bool SetFontSize(int sizeHalf) {
+        if (sizeHalf < 12 || sizeHalf > 144) { return false; }
+        if (this.inTable && !this.CellSelEmpty()) {
+            this.PushUndo();
+            this.ApplyRunPropToCellSelection(4, sizeHalf, Argb.None(), "", "");
+            this.dirty = true;
+            this.lastAction = "fmt";
+            return true;
+        }
+        if (!this.inTable && !this.SelEmpty()) {
+            this.PushUndo();
+            int[] sp = new int[1];
+            int[] sc = new int[1];
+            int[] ep = new int[1];
+            int[] ec = new int[1];
+            this.NormSel(sp, sc, ep, ec);
+            for (int p = sp[0]; p <= ep[0]; p = p + 1) {
+                DocParagraph para = this.ParaAt(p);
+                if (para == null) { continue; }
+                int from = 0;
+                int to = this.ParaCpLen(p);
+                if (p == sp[0]) { from = sc[0]; }
+                if (p == ep[0]) { to = ec[0]; }
+                if (to <= from) { continue; }
+                int b0 = DocCp.CpToByte(this.ParaText(p), from);
+                int b1 = DocCp.CpToByte(this.ParaText(p), to);
+                this.SplitParaRunsForRange(para, b0, b1);
+                int acc = 0;
+                for (int i = 0; i < para.runs.Count; i = i + 1) {
+                    if (para.runs[i].revType == "del") { continue; }
+                    int len = para.runs[i].text.Length;
+                    int rs = acc;
+                    int re = acc + len;
+                    acc = re;
+                    if (re <= b0 || rs >= b1) { continue; }
+                    para.runs[i].runFormat.SetSizeHalf(sizeHalf);
+                }
+            }
+            this.dirty = true;
+            this.lastAction = "fmt";
+            return true;
+        }
+        DocRunFormat fmtBase = this.InputFormat().Clone();
+        fmtBase.SetSizeHalf(sizeHalf);
+        this.pendingFmt = fmtBase;
+        this.lastAction = "fmt";
+        return true;
+    }
+
+    // 设置选区或待输入字体颜色（Argb.None = 自动）。
+    public bool SetFontColor(Argb col) {
+        if (this.inTable && !this.CellSelEmpty()) {
+            this.PushUndo();
+            this.ApplyRunPropToCellSelection(5, 0, col, "", "");
+            this.dirty = true;
+            this.lastAction = "fmt";
+            return true;
+        }
+        if (!this.inTable && !this.SelEmpty()) {
+            this.PushUndo();
+            int[] sp = new int[1];
+            int[] sc = new int[1];
+            int[] ep = new int[1];
+            int[] ec = new int[1];
+            this.NormSel(sp, sc, ep, ec);
+            for (int p = sp[0]; p <= ep[0]; p = p + 1) {
+                DocParagraph para = this.ParaAt(p);
+                if (para == null) { continue; }
+                int from = 0;
+                int to = this.ParaCpLen(p);
+                if (p == sp[0]) { from = sc[0]; }
+                if (p == ep[0]) { to = ec[0]; }
+                if (to <= from) { continue; }
+                int b0 = DocCp.CpToByte(this.ParaText(p), from);
+                int b1 = DocCp.CpToByte(this.ParaText(p), to);
+                this.SplitParaRunsForRange(para, b0, b1);
+                int acc = 0;
+                for (int i = 0; i < para.runs.Count; i = i + 1) {
+                    if (para.runs[i].revType == "del") { continue; }
+                    int len = para.runs[i].text.Length;
+                    int rs = acc;
+                    int re = acc + len;
+                    acc = re;
+                    if (re <= b0 || rs >= b1) { continue; }
+                    para.runs[i].runFormat.SetColor(col);
+                }
+            }
+            this.dirty = true;
+            this.lastAction = "fmt";
+            return true;
+        }
+        DocRunFormat fmtBase = this.InputFormat().Clone();
+        fmtBase.SetColor(col);
+        this.pendingFmt = fmtBase;
+        this.lastAction = "fmt";
+        return true;
+    }
+
+    // 设置选区或待输入字体名（同时写 fontName 与 eastAsia）。
+    public bool SetFontName(string name) {
+        string fn = name == null ? "" : name.Trim();
+        if (this.inTable && !this.CellSelEmpty()) {
+            this.PushUndo();
+            this.ApplyRunPropToCellSelection(6, 0, Argb.None(), fn, "");
+            this.dirty = true;
+            this.lastAction = "fmt";
+            return true;
+        }
+        if (!this.inTable && !this.SelEmpty()) {
+            this.PushUndo();
+            int[] sp = new int[1];
+            int[] sc = new int[1];
+            int[] ep = new int[1];
+            int[] ec = new int[1];
+            this.NormSel(sp, sc, ep, ec);
+            for (int p = sp[0]; p <= ep[0]; p = p + 1) {
+                DocParagraph para = this.ParaAt(p);
+                if (para == null) { continue; }
+                int from = 0;
+                int to = this.ParaCpLen(p);
+                if (p == sp[0]) { from = sc[0]; }
+                if (p == ep[0]) { to = ec[0]; }
+                if (to <= from) { continue; }
+                int b0 = DocCp.CpToByte(this.ParaText(p), from);
+                int b1 = DocCp.CpToByte(this.ParaText(p), to);
+                this.SplitParaRunsForRange(para, b0, b1);
+                int acc = 0;
+                for (int i = 0; i < para.runs.Count; i = i + 1) {
+                    if (para.runs[i].revType == "del") { continue; }
+                    int len = para.runs[i].text.Length;
+                    int rs = acc;
+                    int re = acc + len;
+                    acc = re;
+                    if (re <= b0 || rs >= b1) { continue; }
+                    para.runs[i].runFormat.fontName = fn;
+                    para.runs[i].runFormat.eastAsia = fn;
+                }
+            }
+            this.dirty = true;
+            this.lastAction = "fmt";
+            return true;
+        }
+        DocRunFormat fmtBase = this.InputFormat().Clone();
+        fmtBase.fontName = fn;
+        fmtBase.eastAsia = fn;
+        this.pendingFmt = fmtBase;
+        this.lastAction = "fmt";
+        return true;
+    }
+
+    // 设置选区或待输入荧光笔高亮（"yellow"/"green"/"cyan"/"pink"/"none"）。
+    public bool SetHighlight(string val) {
+        string hl = (val == null || val == "" || val == "auto") ? "none" : val;
+        if (this.inTable && !this.CellSelEmpty()) {
+            this.PushUndo();
+            this.ApplyRunPropToCellSelection(7, 0, Argb.None(), "", hl);
+            this.dirty = true;
+            this.lastAction = "fmt";
+            return true;
+        }
+        if (!this.inTable && !this.SelEmpty()) {
+            this.PushUndo();
+            int[] sp = new int[1];
+            int[] sc = new int[1];
+            int[] ep = new int[1];
+            int[] ec = new int[1];
+            this.NormSel(sp, sc, ep, ec);
+            for (int p = sp[0]; p <= ep[0]; p = p + 1) {
+                DocParagraph para = this.ParaAt(p);
+                if (para == null) { continue; }
+                int from = 0;
+                int to = this.ParaCpLen(p);
+                if (p == sp[0]) { from = sc[0]; }
+                if (p == ep[0]) { to = ec[0]; }
+                if (to <= from) { continue; }
+                int b0 = DocCp.CpToByte(this.ParaText(p), from);
+                int b1 = DocCp.CpToByte(this.ParaText(p), to);
+                this.SplitParaRunsForRange(para, b0, b1);
+                int acc = 0;
+                for (int i = 0; i < para.runs.Count; i = i + 1) {
+                    if (para.runs[i].revType == "del") { continue; }
+                    int len = para.runs[i].text.Length;
+                    int rs = acc;
+                    int re = acc + len;
+                    acc = re;
+                    if (re <= b0 || rs >= b1) { continue; }
+                    para.runs[i].runFormat.highlight = hl;
+                }
+            }
+            this.dirty = true;
+            this.lastAction = "fmt";
+            return true;
+        }
+        DocRunFormat fmtBase = this.InputFormat().Clone();
+        fmtBase.highlight = hl;
+        this.pendingFmt = fmtBase;
+        this.lastAction = "fmt";
+        return true;
+    }
+
+    // 清除格式：清除选区（或当前段落全 run）的直接字符格式。
+    public bool ClearFormatting() {
+        if (this.inTable) {
+            if (this.CellSelEmpty() && this.ActiveCellPara() == null) { return false; }
+            this.PushUndo();
+            if (!this.CellSelEmpty()) {
+                this.ApplyRunPropToCellSelection(8, 0, Argb.None(), "", "");
+            } else {
+                DocParagraph cur = this.ActiveCellPara();
+                if (cur != null) {
+                    for (int i = 0; i < cur.runs.Count; i = i + 1) {
+                        cur.runs[i].runFormat = new DocRunFormat();
+                    }
+                    cur.paraFormat.styleId = "Normal";
+                }
+            }
+            this.pendingFmt = new DocRunFormat();
+            this.dirty = true;
+            this.lastAction = "fmt";
+            return true;
+        }
+        if (this.SelEmpty() && this.ParaAt(this.caretPara) == null) { return false; }
+        this.PushUndo();
+        if (!this.SelEmpty()) {
+            int[] sp = new int[1];
+            int[] sc = new int[1];
+            int[] ep = new int[1];
+            int[] ec = new int[1];
+            this.NormSel(sp, sc, ep, ec);
+            for (int p = sp[0]; p <= ep[0]; p = p + 1) {
+                DocParagraph para = this.ParaAt(p);
+                if (para == null) { continue; }
+                int from = 0;
+                int to = this.ParaCpLen(p);
+                if (p == sp[0]) { from = sc[0]; }
+                if (p == ep[0]) { to = ec[0]; }
+                if (to <= from) { continue; }
+                int b0 = DocCp.CpToByte(this.ParaText(p), from);
+                int b1 = DocCp.CpToByte(this.ParaText(p), to);
+                this.SplitParaRunsForRange(para, b0, b1);
+                int acc = 0;
+                for (int i = 0; i < para.runs.Count; i = i + 1) {
+                    if (para.runs[i].revType == "del") { continue; }
+                    int len = para.runs[i].text.Length;
+                    int rs = acc;
+                    int re = acc + len;
+                    acc = re;
+                    if (re <= b0 || rs >= b1) { continue; }
+                    para.runs[i].runFormat = new DocRunFormat();
+                }
+            }
+        } else {
+            DocParagraph cur = this.ParaAt(this.caretPara);
+            if (cur == null) { return false; }
+            for (int i = 0; i < cur.runs.Count; i = i + 1) {
+                cur.runs[i].runFormat = new DocRunFormat();
+            }
+            cur.paraFormat.styleId = "Normal";
+        }
+        this.pendingFmt = new DocRunFormat();
+        this.dirty = true;
+        this.lastAction = "fmt";
+        return true;
+    }
+
+    // ---- 段落格式 ----
+
+    // 段对齐（left/center/right/both）——写段落直接格式 jc。
+    public bool SetParaAlign(int para, string jc) {
+        if (this.inTable) {
+            DocParagraph cp = this.ActiveCellPara();
+            if (cp == null) { return false; }
+            this.PushUndo();
+            cp.paraFormat.jc = jc;
+            this.dirty = true;
+            this.lastAction = "fmt";
+            return true;
+        }
+        DocParagraph p = this.ParaAt(para);
+        if (p == null) { return false; }
+        this.PushUndo();
+        p.paraFormat.jc = jc;
+        this.dirty = true;
+        this.lastAction = "fmt";
+        return true;
+    }
+
+    // 对齐命令入口：有选区 → 选区覆盖的所有段；否则光标所在段。
+    public bool SetAlign(string jc) {
+        if (this.inTable) {
+            if (this.CellSelEmpty()) { return this.SetParaAlign(this.caretPara, jc); }
+            DocTableCell cell = this.ActiveCell();
+            if (cell == null) { return false; }
+            int[] sp = new int[1]; int[] sc = new int[1]; int[] ep = new int[1]; int[] ec = new int[1];
+            this.NormCellSel(sp, sc, ep, ec);
+            this.PushUndo();
+            for (int p = sp[0]; p <= ep[0]; p = p + 1) {
+                DocParagraph para = this.CellParaAt(cell, p);
+                if (para != null) { para.paraFormat.jc = jc; }
+            }
+            this.dirty = true;
+            this.lastAction = "fmt";
+            return true;
+        }
+        if (this.SelEmpty()) { return this.SetParaAlign(this.caretPara, jc); }
+        int[] sp = new int[1];
+        int[] sc = new int[1];
+        int[] ep = new int[1];
+        int[] ec = new int[1];
+        this.NormSel(sp, sc, ep, ec);
+        this.PushUndo();
+        for (int p = sp[0]; p <= ep[0]; p = p + 1) {
+            DocParagraph para = this.ParaAt(p);
+            if (para == null) { continue; }
+            para.paraFormat.jc = jc;
+        }
+        this.dirty = true;
+        this.lastAction = "fmt";
+        return true;
+    }
+
+    // 在光标处插入 OMML 数学公式（支持 LaTeX/表达式如 \frac{a}{b}、\sqrt{x}、\sum_{i=1}^{n} x_i^2）。
+    public bool InsertEquation(string expr) {
+        string clean = expr == null ? "" : expr.Trim();
+        if (clean == "") { return false; }
+        this.PushUndo();
+        if (!this.SelEmpty()) { this.DeleteSelectionNoUndo(); }
+        DocParagraph p = this.ParaAt(this.caretPara);
+        if (p == null) {
+            p = new DocParagraph();
+            this.doc.blocks.Add(p);
+            this.caretPara = 0;
+            this.caretCp = 0;
+        }
+        int gByte = DocCp.CpToByte(this.ParaText(this.caretPara), this.caretCp);
+        DocRunPos pos = this.Locate(p, gByte);
+        DocRun mr = DocOmml.CreateMathRun(clean);
+        int insertAt = pos.runIdx;
+        if (pos.runIdx < p.runs.Count && pos.byteInRun > 0) {
+            DocRun cur = p.runs[pos.runIdx];
+            if (cur != null && cur.text != null && pos.byteInRun < cur.text.Length) {
+                string tailTxt = cur.text.Substring(pos.byteInRun);
+                cur.text = cur.text.Substring(0, pos.byteInRun);
+                DocRun tailRun = new DocRun();
+                tailRun.text = tailTxt;
+                tailRun.runFormat = cur.runFormat != null ? cur.runFormat.Clone() : new DocRunFormat();
+                p.runs.Insert(pos.runIdx + 1, tailRun);
+            }
+            insertAt = pos.runIdx + 1;
+        }
+        p.runs.Insert(insertAt, mr);
+        this.caretCp = this.caretCp + DocCp.CpLen(mr.text);
+        this.anchorPara = this.caretPara;
+        this.anchorCp = this.caretCp;
+        this.dirty = true;
+        this.lastAction = "equation";
+        return true;
+    }
+
+}

@@ -1,0 +1,1459 @@
+using System;
+using System.Collections.Generic;
+using Zan.Office.Core;
+using Zan.Docx;
+
+namespace Office.UI;
+
+public partial class DocEditModel {
+    // ---- Wave 2：表格内联编辑 / 列表 / 段落间距缩进 / 插图 / 页眉页脚 / 批注修订 / 目录 ----
+
+    static string ParaRunsText(DocParagraph p) {
+        if (p == null || p.runs.Count == 0) { return ""; }
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < p.runs.Count; i = i + 1) {
+            if (p.runs[i].revType == "del") { continue; }
+            sb.Append(p.runs[i].text);
+        }
+        return sb.ToString();
+    }
+
+    public DocTable ActiveTable() {
+        if (!this.inTable || this.doc == null) { return null; }
+        if (this.tblBlockIdx < 0 || this.tblBlockIdx >= this.doc.blocks.Count) { return null; }
+        DocBlock b = this.doc.blocks[this.tblBlockIdx];
+        if (b is DocTable) { return (DocTable)b; }
+        return null;
+    }
+
+    public DocTableCell ActiveCell() {
+        DocTable t = this.ActiveTable();
+        if (t == null) { return null; }
+        if (this.tblRow < 0 || this.tblRow >= t.rows.Count) { return null; }
+        DocTableRow row = t.rows[this.tblRow];
+        if (this.tblCol < 0 || this.tblCol >= row.cells.Count) { return null; }
+        return row.cells[this.tblCol];
+    }
+
+    public static int CellParaCount(DocTableCell cell) {
+        if (cell == null) { return 0; }
+        int cnt = 0;
+        for (int i = 0; i < cell.blocks.Count; i = i + 1) {
+            if (cell.blocks[i] is DocParagraph) { cnt = cnt + 1; }
+        }
+        return cnt;
+    }
+
+    public DocParagraph ActiveCellPara() {
+        DocTableCell cell = this.ActiveCell();
+        if (cell == null) { return null; }
+        int pCount = 0;
+        DocParagraph lastP = null;
+        for (int i = 0; i < cell.blocks.Count; i = i + 1) {
+            if (cell.blocks[i] is DocParagraph) {
+                if (pCount == this.tblPara) { return (DocParagraph)cell.blocks[i]; }
+                lastP = (DocParagraph)cell.blocks[i];
+                pCount = pCount + 1;
+            }
+        }
+        if (lastP != null) {
+            this.tblPara = pCount - 1;
+            return lastP;
+        }
+        DocParagraph np = new DocParagraph();
+        cell.blocks.Add(np);
+        this.tblPara = 0;
+        return np;
+    }
+
+    public DocParagraph CellParaAt(DocTableCell cell, int paraIdx) {
+        if (cell == null || paraIdx < 0) { return null; }
+        int pCount = 0;
+        for (int i = 0; i < cell.blocks.Count; i = i + 1) {
+            if (cell.blocks[i] is DocParagraph) {
+                if (pCount == paraIdx) { return (DocParagraph)cell.blocks[i]; }
+                pCount = pCount + 1;
+            }
+        }
+        return null;
+    }
+
+    int CellBlockIndexOfPara(DocTableCell cell, int paraIdx) {
+        if (cell == null || paraIdx < 0) { return 0 - 1; }
+        int pCount = 0;
+        for (int i = 0; i < cell.blocks.Count; i = i + 1) {
+            if (cell.blocks[i] is DocParagraph) {
+                if (pCount == paraIdx) { return i; }
+                pCount = pCount + 1;
+            }
+        }
+        return 0 - 1;
+    }
+
+    public bool CellSelEmpty() {
+        if (!this.inTable || !this.tblHasSelection) { return true; }
+        return this.tblAnchorPara == this.tblPara && this.tblAnchorCp == this.tblCp;
+    }
+
+    public void NormCellSel(int[] outSp, int[] outSc, int[] outEp, int[] outEc) {
+        int sp = this.tblAnchorPara;
+        int sc = this.tblAnchorCp;
+        int ep = this.tblPara;
+        int ec = this.tblCp;
+        if (sp > ep || (sp == ep && sc > ec)) {
+            int tp = sp; int tc = sc;
+            sp = ep; sc = ec;
+            ep = tp; ec = tc;
+        }
+        outSp[0] = sp;
+        outSc[0] = sc;
+        outEp[0] = ep;
+        outEc[0] = ec;
+    }
+
+    public void SetCellSelection(int sp, int sc, int ep, int ec) {
+        this.pendingFmt = null;
+        DocTableCell cell = this.ActiveCell();
+        int pc = DocEditModel.CellParaCount(cell);
+        if (pc <= 0) { this.tblHasSelection = false; return; }
+        if (sp < 0) { sp = 0; }
+        if (sp >= pc) { sp = pc - 1; }
+        if (ep < 0) { ep = 0; }
+        if (ep >= pc) { ep = pc - 1; }
+        DocParagraph p0 = this.CellParaAt(cell, sp);
+        DocParagraph p1 = this.CellParaAt(cell, ep);
+        int l0 = DocCp.CpLen(DocEditModel.ParaRunsText(p0));
+        int l1 = DocCp.CpLen(DocEditModel.ParaRunsText(p1));
+        if (sc < 0) { sc = 0; }
+        if (sc > l0) { sc = l0; }
+        if (ec < 0) { ec = 0; }
+        if (ec > l1) { ec = l1; }
+        this.tblAnchorPara = sp;
+        this.tblAnchorCp = sc;
+        this.tblPara = ep;
+        this.tblCp = ec;
+        this.tblHasSelection = (sp != ep || sc != ec);
+    }
+
+    string SelectedCellText() {
+        if (this.CellSelEmpty()) { return ""; }
+        DocTableCell cell = this.ActiveCell();
+        if (cell == null) { return ""; }
+        int[] sp = new int[1]; int[] sc = new int[1]; int[] ep = new int[1]; int[] ec = new int[1];
+        this.NormCellSel(sp, sc, ep, ec);
+        if (sp[0] == ep[0]) {
+            DocParagraph p = this.CellParaAt(cell, sp[0]);
+            return DocCp.CpSlice(DocEditModel.ParaRunsText(p), sc[0], ec[0]);
+        }
+        DocParagraph pFirst = this.CellParaAt(cell, sp[0]);
+        string tFirst = DocEditModel.ParaRunsText(pFirst);
+        string s = DocCp.CpSlice(tFirst, sc[0], DocCp.CpLen(tFirst));
+        for (int pi = sp[0] + 1; pi < ep[0]; pi = pi + 1) {
+            s = s + "\n" + DocEditModel.ParaRunsText(this.CellParaAt(cell, pi));
+        }
+        DocParagraph pLast = this.CellParaAt(cell, ep[0]);
+        s = s + "\n" + DocCp.CpSlice(DocEditModel.ParaRunsText(pLast), 0, ec[0]);
+        return s;
+    }
+
+    bool DeleteCellSelection() {
+        if (this.CellSelEmpty()) { return false; }
+        this.PushUndo();
+        this.DeleteCellSelectionNoUndo();
+        this.dirty = true;
+        this.lastAction = "del";
+        return true;
+    }
+
+    void DeleteCellSelectionNoUndo() {
+        if (this.CellSelEmpty()) { return; }
+        DocTableCell cell = this.ActiveCell();
+        if (cell == null) { return; }
+        int[] sp = new int[1]; int[] sc = new int[1]; int[] ep = new int[1]; int[] ec = new int[1];
+        this.NormCellSel(sp, sc, ep, ec);
+        if (sp[0] == ep[0]) {
+            DocParagraph p = this.CellParaAt(cell, sp[0]);
+            this.DeleteInDirectPara(p, sc[0], ec[0]);
+        } else {
+            DocParagraph pFirst = this.CellParaAt(cell, sp[0]);
+            DocParagraph pLast = this.CellParaAt(cell, ep[0]);
+            int firstLen = DocCp.CpLen(DocEditModel.ParaRunsText(pFirst));
+            this.DeleteInDirectPara(pFirst, sc[0], firstLen);
+            this.DeleteInDirectPara(pLast, 0, ec[0]);
+            if (pFirst != null && pLast != null) {
+                for (int i = 0; i < pLast.runs.Count; i = i + 1) {
+                    pFirst.runs.Add(pLast.runs[i]);
+                }
+            }
+            for (int pi = ep[0]; pi >= sp[0] + 1; pi = pi - 1) {
+                int bIdx = this.CellBlockIndexOfPara(cell, pi);
+                if (bIdx >= 0) { cell.blocks.RemoveAt(bIdx); }
+            }
+        }
+        this.tblPara = sp[0];
+        this.tblCp = sc[0];
+        this.tblHasSelection = false;
+    }
+
+    void SplitParaRunsForRange(DocParagraph para, int b0, int b1) {
+        if (para == null || b1 <= b0) { return; }
+        DocRunPos p1 = this.Locate(para, b1);
+        if (p1.runIdx < para.runs.Count && p1.byteInRun > 0 && p1.byteInRun < para.runs[p1.runIdx].text.Length) {
+            this.SplitRunAt(para, p1);
+        }
+        DocRunPos p0 = this.Locate(para, b0);
+        if (p0.runIdx < para.runs.Count && p0.byteInRun > 0 && p0.byteInRun < para.runs[p0.runIdx].text.Length) {
+            this.SplitRunAt(para, p0);
+        }
+    }
+
+    bool CellSelectionAllHas(int kind) {
+        DocTableCell cell = this.ActiveCell();
+        if (cell == null) { return false; }
+        int[] sp = new int[1]; int[] sc = new int[1]; int[] ep = new int[1]; int[] ec = new int[1];
+        this.NormCellSel(sp, sc, ep, ec);
+        bool any = false;
+        for (int p = sp[0]; p <= ep[0]; p = p + 1) {
+            DocParagraph para = this.CellParaAt(cell, p);
+            if (para == null) { continue; }
+            string full = DocEditModel.ParaRunsText(para);
+            int from = (p == sp[0]) ? sc[0] : 0;
+            int to = (p == ep[0]) ? ec[0] : DocCp.CpLen(full);
+            if (to <= from) { continue; }
+            int b0 = DocCp.CpToByte(full, from);
+            int b1 = DocCp.CpToByte(full, to);
+            int acc = 0;
+            for (int i = 0; i < para.runs.Count; i = i + 1) {
+                if (para.runs[i].revType == "del") { continue; }
+                int len = para.runs[i].text.Length;
+                int rs = acc; int re = acc + len; acc = re;
+                if (re <= b0 || rs >= b1) { continue; }
+                any = true;
+                if (!DocEditModel.HasFormat(DocStyles.EffectiveRun(this.doc.styles, para.paraFormat.styleId, para.runs[i].runFormat), kind)) { return false; }
+            }
+        }
+        return any;
+    }
+
+    void ApplyFormatToCellSelection(int kind, bool on) {
+        DocTableCell cell = this.ActiveCell();
+        if (cell == null) { return; }
+        int[] sp = new int[1]; int[] sc = new int[1]; int[] ep = new int[1]; int[] ec = new int[1];
+        this.NormCellSel(sp, sc, ep, ec);
+        for (int p = sp[0]; p <= ep[0]; p = p + 1) {
+            DocParagraph para = this.CellParaAt(cell, p);
+            if (para == null) { continue; }
+            string full = DocEditModel.ParaRunsText(para);
+            int from = (p == sp[0]) ? sc[0] : 0;
+            int to = (p == ep[0]) ? ec[0] : DocCp.CpLen(full);
+            if (to <= from) { continue; }
+            int b0 = DocCp.CpToByte(full, from);
+            int b1 = DocCp.CpToByte(full, to);
+            this.SplitParaRunsForRange(para, b0, b1);
+            int acc = 0;
+            for (int i = 0; i < para.runs.Count; i = i + 1) {
+                if (para.runs[i].revType == "del") { continue; }
+                int len = para.runs[i].text.Length;
+                int rs = acc; int re = acc + len; acc = re;
+                if (re <= b0 || rs >= b1) { continue; }
+                if (kind == 0) { para.runs[i].runFormat.SetBold(on); }
+                else if (kind == 1) { para.runs[i].runFormat.SetItalic(on); }
+                else if (kind == 3) { para.runs[i].runFormat.SetStrike(on); }
+                else if (on) { para.runs[i].runFormat.SetUnderline("single"); }
+                else { para.runs[i].runFormat.SetUnderline("none"); }
+            }
+        }
+    }
+
+    void ApplyRunPropToCellSelection(int propKind, int sizeHalf, Argb col, string fontName, string hl) {
+        DocTableCell cell = this.ActiveCell();
+        if (cell == null) { return; }
+        int[] sp = new int[1]; int[] sc = new int[1]; int[] ep = new int[1]; int[] ec = new int[1];
+        this.NormCellSel(sp, sc, ep, ec);
+        for (int p = sp[0]; p <= ep[0]; p = p + 1) {
+            DocParagraph para = this.CellParaAt(cell, p);
+            if (para == null) { continue; }
+            string full = DocEditModel.ParaRunsText(para);
+            int from = (p == sp[0]) ? sc[0] : 0;
+            int to = (p == ep[0]) ? ec[0] : DocCp.CpLen(full);
+            if (to <= from) { continue; }
+            int b0 = DocCp.CpToByte(full, from);
+            int b1 = DocCp.CpToByte(full, to);
+            this.SplitParaRunsForRange(para, b0, b1);
+            int acc = 0;
+            for (int i = 0; i < para.runs.Count; i = i + 1) {
+                if (para.runs[i].revType == "del") { continue; }
+                int len = para.runs[i].text.Length;
+                int rs = acc; int re = acc + len; acc = re;
+                if (re <= b0 || rs >= b1) { continue; }
+                if (propKind == 4) { para.runs[i].runFormat.SetSizeHalf(sizeHalf); }
+                else if (propKind == 5) { para.runs[i].runFormat.SetColor(col); }
+                else if (propKind == 6) { para.runs[i].runFormat.fontName = fontName; para.runs[i].runFormat.eastAsia = fontName; }
+                else if (propKind == 7) { para.runs[i].runFormat.highlight = hl; }
+                else if (propKind == 8) { para.runs[i].runFormat = new DocRunFormat(); }
+            }
+        }
+    }
+
+    public bool EnterTableCell(int blockIdx, int row, int col, int cp) {
+        return this.EnterTableCellAt(blockIdx, row, col, 0, cp);
+    }
+
+    public bool EnterTableCellAt(int blockIdx, int row, int col, int paraIdx, int cp) {
+        if (this.doc == null || blockIdx < 0 || blockIdx >= this.doc.blocks.Count) { return false; }
+        if (!(this.doc.blocks[blockIdx] is DocTable)) { return false; }
+        DocTable t = (DocTable)this.doc.blocks[blockIdx];
+        if (row < 0 || row >= t.rows.Count) { return false; }
+        if (col < 0 || col >= t.rows[row].cells.Count) { return false; }
+        this.inTable = true;
+        this.tblBlockIdx = blockIdx;
+        this.tblRow = row;
+        this.tblCol = col;
+        int pCnt = DocEditModel.CellParaCount(t.rows[row].cells[col]);
+        if (paraIdx < 0) { paraIdx = 0; }
+        if (pCnt > 0 && paraIdx >= pCnt) { paraIdx = pCnt - 1; }
+        if (pCnt == 0) { paraIdx = 0; }
+        this.tblPara = paraIdx;
+        DocParagraph p = this.ActiveCellPara();
+        int maxCp = DocCp.CpLen(DocEditModel.ParaRunsText(p));
+        if (cp < 0) { cp = 0; }
+        if (cp > maxCp) { cp = maxCp; }
+        this.tblCp = cp;
+        this.tblAnchorPara = paraIdx;
+        this.tblAnchorCp = cp;
+        this.tblHasSelection = false;
+        this.hasSelection = false;
+        this.pendingFmt = null;
+        return true;
+    }
+
+    public void ExitTableCell() {
+        this.inTable = false;
+        this.tblBlockIdx = -1;
+        this.tblRow = 0;
+        this.tblCol = 0;
+        this.tblPara = 0;
+        this.tblCp = 0;
+        this.tblAnchorPara = 0;
+        this.tblAnchorCp = 0;
+        this.tblHasSelection = false;
+    }
+
+    bool SplitCellParagraph() {
+        DocTableCell cell = this.ActiveCell();
+        DocParagraph p = this.ActiveCellPara();
+        if (cell == null || p == null) { return false; }
+        if (this.CellSelEmpty() && p.paraFormat.numId > 0 && DocCp.CpLen(DocEditModel.ParaRunsText(p)) == 0) {
+            this.PushUndo();
+            p.paraFormat.numId = 0;
+            p.paraFormat.ilvl = 0;
+            p.paraFormat.indLeft = 0;
+            p.paraFormat.hanging = 0;
+            this.dirty = true;
+            this.lastAction = "para";
+            return true;
+        }
+        this.PushUndo();
+        if (!this.CellSelEmpty()) { this.DeleteCellSelectionNoUndo(); }
+        this.SplitCellParagraphNoUndo();
+        this.dirty = true;
+        this.lastAction = "para";
+        return true;
+    }
+
+    void SplitCellParagraphNoUndo() {
+        DocTableCell cell = this.ActiveCell();
+        DocParagraph p = this.ActiveCellPara();
+        if (cell == null || p == null) { return; }
+        string full = DocEditModel.ParaRunsText(p);
+        int gByte = DocCp.CpToByte(full, this.tblCp);
+        DocRunPos pos = this.Locate(p, gByte);
+        int moveFrom = pos.runIdx;
+        bool inside = false;
+        if (pos.runIdx < p.runs.Count) {
+            int len = p.runs[pos.runIdx].text.Length;
+            if (pos.byteInRun > 0 && pos.byteInRun < len) {
+                inside = true;
+                moveFrom = pos.runIdx + 1;
+            }
+        }
+        if (inside) { this.SplitRunAt(p, pos); }
+        DocParagraph np = new DocParagraph();
+        np.paraFormat = DocEditModel.CopyParaFmt(p.paraFormat);
+        np.paraFormat.pageBreakBefore = DocTriState.Inherit;
+        np.paraFormat.sectPr = null;
+        for (int i = p.runs.Count - 1; i >= moveFrom; i = i - 1) {
+            DocRun r = p.runs[i];
+            p.runs.RemoveAt(i);
+            np.runs.Insert(0, r);
+        }
+        int blkIdx = this.CellBlockIndexOfPara(cell, this.tblPara);
+        if (blkIdx < 0) { blkIdx = cell.blocks.Count - 1; }
+        cell.blocks.Insert(blkIdx + 1, np);
+        this.tblPara = this.tblPara + 1;
+        this.tblCp = 0;
+        this.tblHasSelection = false;
+    }
+
+    bool InsertTextInCell(string s) {
+        DocParagraph p = this.ActiveCellPara();
+        if (p == null) { return false; }
+        bool hadSel = !this.CellSelEmpty();
+        if (hadSel || this.lastAction != "type" || this.undoStack.Count == 0) {
+            this.PushUndo();
+        } else {
+            this.redoStack.Clear();
+            this.editSeq = this.editSeq + 1;
+        }
+        if (hadSel) { this.DeleteCellSelectionNoUndo(); }
+        this.InsertInCellNoUndo(s);
+        this.dirty = true;
+        this.lastAction = "type";
+        return true;
+    }
+
+    void InsertInCellNoUndo(string s) {
+        DocParagraph p = this.ActiveCellPara();
+        if (p == null) { return; }
+        string full = DocEditModel.ParaRunsText(p);
+        int gByte = DocCp.CpToByte(full, this.tblCp);
+        DocRunPos pos = this.Locate(p, gByte);
+        DocRunFormat fmt = this.pendingFmt;
+        if (fmt == null) {
+            if (pos.runIdx < p.runs.Count) { fmt = p.runs[pos.runIdx].runFormat; }
+            else if (p.runs.Count > 0) { fmt = p.runs[p.runs.Count - 1].runFormat; }
+        }
+        if (fmt == null) { fmt = new DocRunFormat(); }
+        if (pos.runIdx < p.runs.Count) {
+            DocRun cur = p.runs[pos.runIdx];
+            if (DocEditModel.IsPlainEditableRun(cur) && DocEditModel.RunFormatEquals(cur.runFormat, fmt)) {
+                cur.text = cur.text.Substring(0, pos.byteInRun) + s + cur.text.Substring(pos.byteInRun);
+                this.tblCp = this.tblCp + DocCp.CpLen(s);
+                return;
+            }
+        }
+        if (pos.byteInRun == 0 && pos.runIdx > 0 && pos.runIdx <= p.runs.Count) {
+            DocRun prev = p.runs[pos.runIdx - 1];
+            if (DocEditModel.IsPlainEditableRun(prev) && DocEditModel.RunFormatEquals(prev.runFormat, fmt)) {
+                prev.text = prev.text + s;
+                this.tblCp = this.tblCp + DocCp.CpLen(s);
+                return;
+            }
+        }
+        int insertAt = pos.runIdx;
+        if (pos.runIdx < p.runs.Count) {
+            int len = p.runs[pos.runIdx].text.Length;
+            if (pos.byteInRun > 0 && pos.byteInRun < len) {
+                this.SplitRunAt(p, pos);
+                insertAt = pos.runIdx + 1;
+            }
+        }
+        DocRun nr = new DocRun();
+        nr.text = s;
+        nr.runFormat = fmt.Clone();
+        p.runs.Insert(insertAt, nr);
+        this.tblCp = this.tblCp + DocCp.CpLen(s);
+    }
+
+    bool BackspaceInCell() {
+        if (!this.CellSelEmpty()) { return this.DeleteCellSelection(); }
+        DocTableCell cell = this.ActiveCell();
+        DocParagraph p = this.ActiveCellPara();
+        if (cell == null || p == null) { return false; }
+        if (this.tblCp > 0) {
+            this.PushUndo();
+            this.DeleteInDirectPara(p, this.tblCp - 1, this.tblCp);
+            this.tblCp = this.tblCp - 1;
+            this.dirty = true;
+            this.lastAction = "del";
+            return true;
+        }
+        if (p.paraFormat.numId > 0) {
+            this.PushUndo();
+            p.paraFormat.numId = 0;
+            p.paraFormat.ilvl = 0;
+            p.paraFormat.indLeft = 0;
+            p.paraFormat.hanging = 0;
+            this.dirty = true;
+            this.lastAction = "del";
+            return true;
+        }
+        if (this.tblPara > 0) {
+            DocParagraph prevP = this.CellParaAt(cell, this.tblPara - 1);
+            int curBlk = this.CellBlockIndexOfPara(cell, this.tblPara);
+            if (prevP == null || curBlk < 0) { return false; }
+            this.PushUndo();
+            int prevLen = DocCp.CpLen(DocEditModel.ParaRunsText(prevP));
+            for (int i = 0; i < p.runs.Count; i = i + 1) {
+                prevP.runs.Add(p.runs[i]);
+            }
+            cell.blocks.RemoveAt(curBlk);
+            this.tblPara = this.tblPara - 1;
+            this.tblCp = prevLen;
+            this.dirty = true;
+            this.lastAction = "del";
+            return true;
+        }
+        return false;
+    }
+
+    bool DeleteForwardInCell() {
+        if (!this.CellSelEmpty()) { return this.DeleteCellSelection(); }
+        DocTableCell cell = this.ActiveCell();
+        DocParagraph p = this.ActiveCellPara();
+        if (cell == null || p == null) { return false; }
+        int len = DocCp.CpLen(DocEditModel.ParaRunsText(p));
+        if (this.tblCp < len) {
+            this.PushUndo();
+            this.DeleteInDirectPara(p, this.tblCp, this.tblCp + 1);
+            this.dirty = true;
+            this.lastAction = "del";
+            return true;
+        }
+        int pCnt = DocEditModel.CellParaCount(cell);
+        if (this.tblPara + 1 < pCnt) {
+            DocParagraph nextP = this.CellParaAt(cell, this.tblPara + 1);
+            int nextBlk = this.CellBlockIndexOfPara(cell, this.tblPara + 1);
+            if (nextP == null || nextBlk < 0) { return false; }
+            this.PushUndo();
+            for (int i = 0; i < nextP.runs.Count; i = i + 1) {
+                p.runs.Add(nextP.runs[i]);
+            }
+            cell.blocks.RemoveAt(nextBlk);
+            this.dirty = true;
+            this.lastAction = "del";
+            return true;
+        }
+        return false;
+    }
+
+    void DeleteInDirectPara(DocParagraph p, int from, int to) {
+        if (p == null || to <= from) { return; }
+        string full = DocEditModel.ParaRunsText(p);
+        int b0 = DocCp.CpToByte(full, from);
+        int b1 = DocCp.CpToByte(full, to);
+        int acc = 0;
+        for (int i = 0; i < p.runs.Count; i = i + 1) {
+            if (p.runs[i].revType == "del") { continue; }
+            int len = p.runs[i].text.Length;
+            int rs = acc;
+            int re = acc + len;
+            if (re <= b0) { acc = re; continue; }
+            if (rs >= b1) { break; }
+            int cut0 = rs < b0 ? (b0 - rs) : 0;
+            int cut1 = re > b1 ? (b1 - rs) : len;
+            p.runs[i].text = p.runs[i].text.Substring(0, cut0) + p.runs[i].text.Substring(cut1);
+            acc = re;
+        }
+        for (int i = p.runs.Count - 1; i >= 0; i = i - 1) {
+            DocRun r = p.runs[i];
+            if (r.text.Length == 0 && r.brType == DocBreakKind.None
+                && (r.revType == null || r.revType.Length == 0)
+                && (r.imageRid == null || r.imageRid.Length == 0)
+                && (r.rawXml == null || r.rawXml.Length == 0)
+                && !r.isMath && !r.IsShape()
+                && !r.runFormat.HasAny()) {
+                p.runs.RemoveAt(i);
+            }
+        }
+    }
+
+    int ParaBeforeBlock(int blockIdx) {
+        if (this.doc == null) { return 0 - 1; }
+        int pIdx = 0;
+        int lastP = 0 - 1;
+        for (int i = 0; i < blockIdx && i < this.doc.blocks.Count; i = i + 1) {
+            if (this.doc.blocks[i] is DocParagraph) {
+                lastP = pIdx;
+                pIdx = pIdx + 1;
+            }
+        }
+        return lastP;
+    }
+
+    int ParaAfterBlock(int blockIdx) {
+        if (this.doc == null) { return 0 - 1; }
+        int pIdx = 0;
+        for (int i = 0; i < this.doc.blocks.Count; i = i + 1) {
+            if (this.doc.blocks[i] is DocParagraph) {
+                if (i > blockIdx) { return pIdx; }
+                pIdx = pIdx + 1;
+            }
+        }
+        return 0 - 1;
+    }
+
+    bool MoveCellHorizontal(int dir, bool extend) {
+        DocParagraph p = this.ActiveCellPara();
+        if (p == null) { return false; }
+        if (!extend && !this.CellSelEmpty()) {
+            int[] sp = new int[1]; int[] sc = new int[1]; int[] ep = new int[1]; int[] ec = new int[1];
+            this.NormCellSel(sp, sc, ep, ec);
+            if (dir == 0) { this.tblPara = sp[0]; this.tblCp = sc[0]; }
+            else { this.tblPara = ep[0]; this.tblCp = ec[0]; }
+            this.tblHasSelection = false;
+            return true;
+        }
+        if (extend && !this.tblHasSelection) {
+            this.tblAnchorPara = this.tblPara;
+            this.tblAnchorCp = this.tblCp;
+            this.tblHasSelection = true;
+        }
+        int len = DocCp.CpLen(DocEditModel.ParaRunsText(p));
+        if (dir == 0) {
+            if (this.tblCp > 0) { this.tblCp = this.tblCp - 1; return true; }
+            if (this.tblPara > 0) {
+                if (extend) {
+                    this.tblPara = this.tblPara - 1;
+                    this.tblCp = DocCp.CpLen(DocEditModel.ParaRunsText(this.ActiveCellPara()));
+                    return true;
+                }
+                return this.EnterTableCellAt(this.tblBlockIdx, this.tblRow, this.tblCol, this.tblPara - 1, 99999);
+            }
+            if (extend) { return false; }
+            return this.TabInTable(true);
+        }
+        if (this.tblCp < len) { this.tblCp = this.tblCp + 1; return true; }
+        int pCnt = DocEditModel.CellParaCount(this.ActiveCell());
+        if (this.tblPara + 1 < pCnt) {
+            if (extend) {
+                this.tblPara = this.tblPara + 1;
+                this.tblCp = 0;
+                return true;
+            }
+            return this.EnterTableCellAt(this.tblBlockIdx, this.tblRow, this.tblCol, this.tblPara + 1, 0);
+        }
+        if (extend) { return false; }
+        return this.TabInTable(false);
+    }
+
+    public bool MoveCellVertical(int dir) {
+        DocTable t = this.ActiveTable();
+        if (t == null || t.rows.Count == 0) { return false; }
+        if (dir < 0) {
+            if (this.tblPara > 0) {
+                return this.EnterTableCellAt(this.tblBlockIdx, this.tblRow, this.tblCol, this.tblPara - 1, this.tblCp);
+            }
+            if (this.tblRow > 0) {
+                int nr = this.tblRow - 1;
+                int nc = this.tblCol;
+                if (nc >= t.rows[nr].cells.Count) { nc = t.rows[nr].cells.Count - 1; }
+                if (nc < 0) { return false; }
+                int pCnt = DocEditModel.CellParaCount(t.rows[nr].cells[nc]);
+                int np = pCnt > 0 ? (pCnt - 1) : 0;
+                return this.EnterTableCellAt(this.tblBlockIdx, nr, nc, np, this.tblCp);
+            }
+            int prevP = this.ParaBeforeBlock(this.tblBlockIdx);
+            if (prevP >= 0) {
+                this.ExitTableCell();
+                this.SetCaret(prevP, this.ParaCpLen(prevP));
+                this.hasSelection = false;
+                return true;
+            }
+            return false;
+        }
+        int curPCnt = DocEditModel.CellParaCount(this.ActiveCell());
+        if (this.tblPara + 1 < curPCnt) {
+            return this.EnterTableCellAt(this.tblBlockIdx, this.tblRow, this.tblCol, this.tblPara + 1, this.tblCp);
+        }
+        if (this.tblRow + 1 < t.rows.Count) {
+            int nr = this.tblRow + 1;
+            int nc = this.tblCol;
+            if (nc >= t.rows[nr].cells.Count) { nc = t.rows[nr].cells.Count - 1; }
+            if (nc < 0) { return false; }
+            return this.EnterTableCellAt(this.tblBlockIdx, nr, nc, 0, this.tblCp);
+        }
+        int nextP = this.ParaAfterBlock(this.tblBlockIdx);
+        if (nextP >= 0) {
+            this.ExitTableCell();
+            this.SetCaret(nextP, 0);
+            this.hasSelection = false;
+            return true;
+        }
+        return false;
+    }
+
+    public bool TabInTable(bool shift) {
+        DocTable t = this.ActiveTable();
+        if (t == null || t.rows.Count == 0) { return false; }
+        int r = this.tblRow;
+        int c = this.tblCol;
+        if (shift) {
+            if (c > 0) {
+                int pCnt = DocEditModel.CellParaCount(t.rows[r].cells[c - 1]);
+                return this.EnterTableCellAt(this.tblBlockIdx, r, c - 1, pCnt > 0 ? pCnt - 1 : 0, 99999);
+            }
+            if (r > 0) {
+                int lastC = t.rows[r - 1].cells.Count - 1;
+                if (lastC >= 0) {
+                    int pCnt = DocEditModel.CellParaCount(t.rows[r - 1].cells[lastC]);
+                    return this.EnterTableCellAt(this.tblBlockIdx, r - 1, lastC, pCnt > 0 ? pCnt - 1 : 0, 99999);
+                }
+            }
+            return false;
+        }
+        if (c + 1 < t.rows[r].cells.Count) {
+            return this.EnterTableCellAt(this.tblBlockIdx, r, c + 1, 0, 0);
+        }
+        if (r + 1 < t.rows.Count) {
+            return this.EnterTableCellAt(this.tblBlockIdx, r + 1, 0, 0, 0);
+        }
+        // 末格按 Tab：自动在表格末尾追加一行并进入首格。
+        this.PushUndo();
+        int cols = t.grid.Count > 0 ? t.grid.Count : (t.rows.Count > 0 ? t.rows[0].cells.Count : 1);
+        if (cols < 1) { cols = 1; }
+        if (cols > 64) { cols = 64; }
+        DocTableRow nr = t.AddRow();
+        for (int i = 0; i < cols; i = i + 1) { nr.AddCell(); }
+        this.dirty = true;
+        this.lastAction = "table";
+        return this.EnterTableCellAt(this.tblBlockIdx, t.rows.Count - 1, 0, 0, 0);
+    }
+
+    public static int LogicalColCount(DocTable t) {
+        if (t == null) { return 0; }
+        if (t.grid != null && t.grid.Count > 0) {
+            return t.grid.Count > 64 ? 64 : t.grid.Count;
+        }
+        int best = 0;
+        for (int r = 0; r < t.rows.Count; r = r + 1) {
+            int sum = 0;
+            DocTableRow row = t.rows[r];
+            for (int i = 0; i < row.cells.Count; i = i + 1) {
+                int sp = row.cells[i].span;
+                if (sp < 1) { sp = 1; }
+                if (sp > 64) { sp = 64; }
+                sum = sum + sp;
+                if (sum >= 64) { sum = 64; break; }
+            }
+            if (sum > best) { best = sum; }
+        }
+        return best;
+    }
+
+    public bool InsertTableRow(bool below) {
+        DocTable t = this.ActiveTable();
+        if (t == null || t.rows.Count == 0) { return false; }
+        this.PushUndo();
+        int cols = DocEditModel.LogicalColCount(t);
+        if (cols < 1) { cols = 1; }
+        int insRow = below ? (this.tblRow + 1) : this.tblRow;
+        if (insRow < 0) { insRow = 0; }
+        if (insRow > t.rows.Count) { insRow = t.rows.Count; }
+        DocTableRow nr = new DocTableRow();
+        if (insRow > 0 && insRow < t.rows.Count) {
+            // 插入在上下两行之间：若某逻辑列被纵向合并跨越（上行 Restart/Continue 且下行 Continue），
+            // 新行对应格须标为 vMerge=Continue 并承接水平 span，避免切断合并区域。
+            DocTableRow upRow = t.rows[insRow - 1];
+            DocTableRow dnRow = t.rows[insRow];
+            int g = 0;
+            while (g < cols) {
+                int dnIdx = DocEditModel.FindCellIdxAtGridCol(dnRow, g);
+                int upIdx = DocEditModel.FindCellIdxAtGridCol(upRow, g);
+                bool spansVMerge = dnIdx >= 0 && dnRow.cells[dnIdx].vMerge == DocVMerge.Continue
+                    && upIdx >= 0 && (upRow.cells[upIdx].vMerge == DocVMerge.Restart || upRow.cells[upIdx].vMerge == DocVMerge.Continue);
+                DocTableCell nc = nr.AddCell();
+                if (spansVMerge) {
+                    int sp = dnRow.cells[dnIdx].span > 1 ? dnRow.cells[dnIdx].span : 1;
+                    if (g + sp > cols) { sp = cols - g; }
+                    nc.vMerge = DocVMerge.Continue;
+                    nc.span = sp;
+                    g = g + sp;
+                } else {
+                    g = g + 1;
+                }
+            }
+        } else {
+            for (int i = 0; i < cols; i = i + 1) { nr.AddCell(); }
+        }
+        t.rows.Insert(insRow, nr);
+        this.tblRow = insRow;
+        if (this.tblCol < 0) { this.tblCol = 0; }
+        if (this.tblCol >= nr.cells.Count) { this.tblCol = nr.cells.Count - 1; }
+        this.tblPara = 0;
+        this.tblCp = 0;
+        this.tblHasSelection = false;
+        DocEditModel.SyncTableWidths(t);
+        this.dirty = true;
+        this.lastAction = "table";
+        return true;
+    }
+
+    public bool DeleteTableRow() {
+        DocTable t = this.ActiveTable();
+        if (t == null || t.rows.Count <= 1) { return false; }
+        if (this.tblRow < 0 || this.tblRow >= t.rows.Count) { return false; }
+        this.PushUndo();
+        int delRow = this.tblRow;
+        // 若被删行是某列纵向合并的 Restart 顶格，将紧邻下一行的 Continue 格提升为 Restart（或独立格）以免孤立 Continue。
+        if (delRow + 1 < t.rows.Count) {
+            DocTableRow curR = t.rows[delRow];
+            DocTableRow nextR = t.rows[delRow + 1];
+            for (int ci = 0; ci < nextR.cells.Count; ci = ci + 1) {
+                DocTableCell nc = nextR.cells[ci];
+                if (nc.vMerge == DocVMerge.Continue) {
+                    int gCol = DocEditModel.GridColOfCell(nextR, ci);
+                    int upIdx = DocEditModel.FindCellIdxAtGridCol(curR, gCol);
+                    bool wasRestart = upIdx >= 0 && curR.cells[upIdx].vMerge == DocVMerge.Restart;
+                    if (wasRestart || delRow == 0) {
+                        bool hasMoreBelow = false;
+                        if (delRow + 2 < t.rows.Count) {
+                            int dnIdx = DocEditModel.FindCellIdxAtGridCol(t.rows[delRow + 2], gCol);
+                            if (dnIdx >= 0 && t.rows[delRow + 2].cells[dnIdx].vMerge == DocVMerge.Continue) {
+                                hasMoreBelow = true;
+                            }
+                        }
+                        nc.vMerge = hasMoreBelow ? DocVMerge.Restart : DocVMerge.None;
+                    }
+                }
+            }
+        }
+        t.rows.RemoveAt(delRow);
+        if (this.tblRow >= t.rows.Count) { this.tblRow = t.rows.Count - 1; }
+        if (this.tblCol >= t.rows[this.tblRow].cells.Count) {
+            this.tblCol = t.rows[this.tblRow].cells.Count - 1;
+        }
+        if (this.tblCol < 0) { this.tblCol = 0; }
+        this.tblPara = 0;
+        this.tblCp = 0;
+        this.tblHasSelection = false;
+        this.dirty = true;
+        this.lastAction = "table";
+        return true;
+    }
+
+    // 拖动的列界按逻辑网格编号。缺失列宽或行跨度不完整时无法安全换算。
+    public static bool CanSizeGrid(DocTable t) {
+        if (t == null || t.grid.Count < 1 || t.grid.Count > 64 || t.rows.Count == 0) { return false; }
+        for (int i = 0; i < t.grid.Count; i++) {
+            if (t.grid[i] <= 0 || t.grid[i] > 31680) { return false; }
+        }
+        for (int r = 0; r < t.rows.Count; r++) {
+            DocTableRow row = t.rows[r];
+            int n = 0;
+            for (int c = 0; c < row.cells.Count; c++) {
+                int span = row.cells[c].span;
+                if (span > t.grid.Count - n) { return false; }
+                n += span > 1 ? span : 1;
+            }
+            if (n != t.grid.Count) { return false; }
+        }
+        return true;
+    }
+
+    // Word 同时读取 tblGrid 和 tcW。水平合并格和纵向续格都必须按跨度同步。
+    private static void SyncTableWidths(DocTable t) {
+        if (!DocEditModel.CanSizeGrid(t)) { return; }
+        for (int r = 0; r < t.rows.Count; r++) {
+            DocTableRow row = t.rows[r];
+            int g = 0;
+            for (int c = 0; c < row.cells.Count; c++) {
+                DocTableCell cell = row.cells[c];
+                int end = g + (cell.span > 1 ? cell.span : 1);
+                int width = 0;
+                while (g < end) { width += t.grid[g]; g++; }
+                cell.width = width;
+            }
+        }
+    }
+
+    public int ActiveGridColumn() {
+        DocTable t = this.ActiveTable();
+        if (t == null || this.ActiveCell() == null) { return -1; }
+        return DocEditModel.GridColOfCell(t.rows[this.tblRow], this.tblCol);
+    }
+
+    public static int MinGridWidth(DocTable t, int col) {
+        return Math.Min(t.grid[col], Math.Max(300, t.cellMarginX * 2 + 120));
+    }
+
+    // 指定当前列的绝对宽度，末列借用左邻，其余列借用右邻。0 宽表示保留，0 高恢复自动。
+    public bool SetTableDimensions(int width, int height) {
+        DocTable t = this.ActiveTable();
+        int col = this.ActiveGridColumn();
+        if (t == null || col < 0 || this.doc.trackChanges || width < 0 || height < 0) { return false; }
+        DocTableRow row = t.rows[this.tblRow];
+        bool resizeHeight = height != row.height || (height == 0 && row.heightRule != "" && row.heightRule != "auto");
+        if (resizeHeight && height > Math.Min(31680, this.doc.page.ContentHeight())) { return false; }
+        int other = col + 1 < t.grid.Count ? col + 1 : col - 1;
+        int delta = 0;
+        if (width != 0) {
+            DocTableCell cell = this.ActiveCell();
+            if (cell == null || !DocEditModel.CanSizeGrid(t) || cell.span > 1 || other < 0 || width > 31680) { return false; }
+            delta = width - t.grid[col];
+            if (width < DocEditModel.MinGridWidth(t, col) || t.grid[other] - delta < DocEditModel.MinGridWidth(t, other)
+                || t.grid[other] - delta > 31680) { return false; }
+        }
+        if (delta == 0 && !resizeHeight) { return false; }
+        this.PushUndo();
+        if (delta != 0) {
+            t.grid[col] = width;
+            t.grid[other] = t.grid[other] - delta;
+            DocEditModel.SyncTableWidths(t);
+        }
+        if (resizeHeight) {
+            row.height = height;
+            row.heightRule = height == 0 ? "" : (row.heightRule == "exact" ? "exact" : "atLeast");
+        }
+        this.dirty = true;
+        this.lastAction = "table";
+        return true;
+    }
+
+    // 按累计边界取整，避免每列舍入造成整表总宽偏移。已经相差不到两缇时保留原排列。
+    public bool DistributeTableColumns() {
+        DocTable t = this.ActiveTable();
+        if (t == null || this.doc.trackChanges || !DocEditModel.CanSizeGrid(t) || t.grid.Count < 2) { return false; }
+        int n = t.grid.Count;
+        int total = 0;
+        int minW = t.grid[0];
+        int maxW = minW;
+        for (int i = 0; i < n; i++) {
+            total += t.grid[i];
+            minW = Math.Min(minW, t.grid[i]);
+            maxW = Math.Max(maxW, t.grid[i]);
+        }
+        if (maxW - minW <= 1) { return false; }
+        this.PushUndo();
+        int prev = 0;
+        for (int i = 0; i < n; i++) {
+            int edge = (total * (i + 1) + n / 2) / n;
+            t.grid[i] = edge - prev;
+            prev = edge;
+        }
+        DocEditModel.SyncTableWidths(t);
+        this.dirty = true;
+        this.lastAction = "table";
+        return true;
+    }
+
+    public bool ResizeTableColumn(int block, int leftCol, int width) {
+        if (this.doc.trackChanges || block < 0 || block >= this.doc.blocks.Count) { return false; }
+        DocTable t = this.doc.blocks[block] as DocTable;
+        if (!DocEditModel.CanSizeGrid(t) || leftCol < 0 || leftCol >= t.grid.Count - 1) { return false; }
+        int right = t.grid[leftCol] + t.grid[leftCol + 1] - width;
+        if (width == t.grid[leftCol] || width < 1 || right < 1 || width > 31680 || right > 31680) { return false; }
+        this.PushUndo();
+        t.grid[leftCol] = width;
+        t.grid[leftCol + 1] = right;
+        DocEditModel.SyncTableWidths(t);
+        this.dirty = true;
+        this.lastAction = "table";
+        return true;
+    }
+
+    public bool ResizeTableRow(int block, int rowIndex, int height) {
+        if (this.doc.trackChanges || block < 0 || block >= this.doc.blocks.Count || height < 1 || height > 31680) { return false; }
+        DocTable t = this.doc.blocks[block] as DocTable;
+        if (t == null || rowIndex < 0 || rowIndex >= t.rows.Count) { return false; }
+        DocTableRow row = t.rows[rowIndex];
+        string rule = row.heightRule == "exact" ? "exact" : "atLeast";
+        if (height == row.height && rule == row.heightRule) { return false; }
+        this.PushUndo();
+        row.height = height;
+        row.heightRule = rule;
+        this.dirty = true;
+        this.lastAction = "table";
+        return true;
+    }
+
+    public bool InsertTableCol(bool right) {
+        DocTable t = this.ActiveTable();
+        if (t == null || t.rows.Count == 0) { return false; }
+        if (this.tblRow < 0 || this.tblRow >= t.rows.Count) { return false; }
+        DocTableRow activeRow = t.rows[this.tblRow];
+        if (activeRow.cells.Count == 0) { return false; }
+        if (DocEditModel.LogicalColCount(t) >= 64) { return false; }
+        this.PushUndo();
+        int curCellIdx = this.tblCol;
+        if (curCellIdx < 0) { curCellIdx = 0; }
+        if (curCellIdx >= activeRow.cells.Count) { curCellIdx = activeRow.cells.Count - 1; }
+        int gCol = DocEditModel.GridColOfCell(activeRow, curCellIdx);
+        if (gCol < 0) { gCol = 0; }
+        int curSpan = activeRow.cells[curCellIdx].span > 1 ? activeRow.cells[curCellIdx].span : 1;
+        if (curSpan > 64) { curSpan = 64; }
+        int insGridCol = right ? (gCol + curSpan) : gCol;
+        int newCols = DocEditModel.LogicalColCount(t) + 1;
+        if (DocEditModel.CanSizeGrid(t) && insGridCol <= t.grid.Count) {
+            // 各列按原宽度比例为新增列腾出空间，保留整表宽度和原列的相对大小。
+            int reserved = 0;
+            for (int c = 0; c < t.grid.Count; c++) {
+                int take = (t.grid[c] + newCols / 2) / newCols;
+                if (take >= t.grid[c]) { take = t.grid[c] - 1; }
+                reserved += take;
+                t.grid[c] = t.grid[c] - take;
+            }
+            t.grid.Insert(insGridCol, Math.Max(1, reserved));
+        } else {
+            int contentW = this.doc.page != null ? this.doc.page.ContentWidth() : 8306;
+            t.grid.Clear();
+            for (int c = 0; c < newCols; c++) { t.grid.Add(contentW / newCols); }
+        }
+        int newActiveCellIdx = curCellIdx;
+        for (int r = 0; r < t.rows.Count; r = r + 1) {
+            DocTableRow row = t.rows[r];
+            int g = 0;
+            bool handled = false;
+            int insIdx = row.cells.Count;
+            for (int i = 0; i < row.cells.Count; i = i + 1) {
+                int sp = row.cells[i].span > 1 ? row.cells[i].span : 1;
+                if (insGridCol == g) {
+                    insIdx = i;
+                    break;
+                }
+                if (insGridCol > g && insGridCol < g + sp) {
+                    // 插入点落在水平合并格内部：撑大合并跨度以维持逻辑列齐平。
+                    row.cells[i].span = sp + 1;
+                    handled = true;
+                    if (r == this.tblRow) { newActiveCellIdx = i; }
+                    break;
+                }
+                g = g + sp;
+            }
+            if (!handled) {
+                DocTableCell cell = new DocTableCell();
+                cell.blocks.Add(new DocParagraph());
+                row.cells.Insert(insIdx, cell);
+                if (r == this.tblRow) { newActiveCellIdx = insIdx; }
+            }
+        }
+        this.tblCol = newActiveCellIdx;
+        this.tblPara = 0;
+        this.tblCp = 0;
+        this.tblHasSelection = false;
+        DocEditModel.SyncTableWidths(t);
+        this.dirty = true;
+        this.lastAction = "table";
+        return true;
+    }
+
+    public bool DeleteTableCol() {
+        DocTable t = this.ActiveTable();
+        if (t == null || t.rows.Count == 0) { return false; }
+        if (this.tblRow < 0 || this.tblRow >= t.rows.Count) { return false; }
+        int totalCols = DocEditModel.LogicalColCount(t);
+        if (totalCols <= 1) { return false; }
+        DocTableRow activeRow = t.rows[this.tblRow];
+        if (this.tblCol < 0 || this.tblCol >= activeRow.cells.Count) { return false; }
+        int delGridCol = DocEditModel.GridColOfCell(activeRow, this.tblCol);
+        if (delGridCol < 0 || delGridCol >= totalCols) { return false; }
+        this.PushUndo();
+        for (int r = 0; r < t.rows.Count; r = r + 1) {
+            DocTableRow row = t.rows[r];
+            int cIdx = DocEditModel.FindCellIdxAtGridCol(row, delGridCol);
+            if (cIdx < 0 || cIdx >= row.cells.Count) { continue; }
+            int sp = row.cells[cIdx].span > 1 ? row.cells[cIdx].span : 1;
+            if (sp > 1) {
+                row.cells[cIdx].span = sp - 1;
+            } else if (row.cells.Count > 1) {
+                row.cells.RemoveAt(cIdx);
+            }
+        }
+        if (delGridCol < t.grid.Count) { t.grid.RemoveAt(delGridCol); }
+        int curRowCells = t.rows[this.tblRow].cells.Count;
+        if (this.tblCol >= curRowCells) { this.tblCol = curRowCells - 1; }
+        if (this.tblCol < 0) { this.tblCol = 0; }
+        this.tblPara = 0;
+        this.tblCp = 0;
+        this.tblHasSelection = false;
+        DocEditModel.SyncTableWidths(t);
+        this.dirty = true;
+        this.lastAction = "table";
+        return true;
+    }
+
+    static int GridColOfCell(DocTableRow row, int cellIdx) {
+        if (row == null || cellIdx < 0 || cellIdx >= row.cells.Count) { return 0 - 1; }
+        int g = 0;
+        for (int i = 0; i < cellIdx; i = i + 1) {
+            int sp = row.cells[i].span;
+            g = g + (sp > 1 ? sp : 1);
+        }
+        return g;
+    }
+
+    static int FindCellIdxAtGridCol(DocTableRow row, int targetGridCol) {
+        if (row == null || targetGridCol < 0) { return 0 - 1; }
+        int g = 0;
+        for (int i = 0; i < row.cells.Count; i = i + 1) {
+            int sp = row.cells[i].span;
+            int w = sp > 1 ? sp : 1;
+            if (targetGridCol >= g && targetGridCol < g + w) { return i; }
+            g = g + w;
+        }
+        return 0 - 1;
+    }
+
+    static bool ResolveTableAnchor(DocTable t, int r, int c, out int outR, out int outC) {
+        outR = r;
+        outC = c;
+        if (t == null || r < 0 || r >= t.rows.Count) { return false; }
+        if (c < 0 || c >= t.rows[r].cells.Count) { return false; }
+        int gCol = DocEditModel.GridColOfCell(t.rows[r], c);
+        if (gCol < 0) { return false; }
+        while (outR > 0 && t.rows[outR].cells[outC].vMerge == DocVMerge.Continue) {
+            int upC = DocEditModel.FindCellIdxAtGridCol(t.rows[outR - 1], gCol);
+            if (upC < 0) { break; }
+            outR = outR - 1;
+            outC = upC;
+        }
+        return true;
+    }
+
+    static int TableVMergeBottomRow(DocTable t, int anchorR, int gCol) {
+        if (t == null || anchorR < 0 || anchorR >= t.rows.Count) { return anchorR; }
+        int ac = DocEditModel.FindCellIdxAtGridCol(t.rows[anchorR], gCol);
+        if (ac < 0) { return anchorR; }
+        if (t.rows[anchorR].cells[ac].vMerge != DocVMerge.Restart) { return anchorR; }
+        int botR = anchorR;
+        while (botR + 1 < t.rows.Count) {
+            int nc = DocEditModel.FindCellIdxAtGridCol(t.rows[botR + 1], gCol);
+            if (nc < 0 || t.rows[botR + 1].cells[nc].vMerge != DocVMerge.Continue) { break; }
+            botR = botR + 1;
+        }
+        return botR;
+    }
+
+    static bool DocCellHasContent(DocTableCell cell) {
+        if (cell == null) { return false; }
+        for (int i = 0; i < cell.blocks.Count; i = i + 1) {
+            DocBlock b = cell.blocks[i];
+            if (b is DocParagraph) {
+                DocParagraph p = (DocParagraph)b;
+                for (int j = 0; j < p.runs.Count; j = j + 1) {
+                    DocRun r = p.runs[j];
+                    if ((r.text != null && r.text != "") || (r.imageRid != null && r.imageRid != "")) {
+                        return true;
+                    }
+                }
+            } else {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static void AbsorbDocCellBlocks(DocTableCell dst, DocTableCell src) {
+        if (dst == null || src == null) { return; }
+        if (!DocEditModel.DocCellHasContent(src)) { return; }
+        if (!DocEditModel.DocCellHasContent(dst)) { dst.blocks.Clear(); }
+        for (int i = 0; i < src.blocks.Count; i = i + 1) {
+            DocBlock b = src.blocks[i];
+            if (b is DocParagraph) {
+                DocParagraph p = (DocParagraph)b;
+                bool has = false;
+                for (int j = 0; j < p.runs.Count; j = j + 1) {
+                    DocRun r = p.runs[j];
+                    if ((r.text != null && r.text != "") || (r.imageRid != null && r.imageRid != "")) {
+                        has = true;
+                        break;
+                    }
+                }
+                if (has || dst.blocks.Count == 0) {
+                    dst.blocks.Add(DocEditModel.CloneParagraph(p));
+                }
+            } else if (b is DocTable) {
+                dst.blocks.Add(DocEditModel.CloneTable((DocTable)b));
+            }
+        }
+        if (dst.blocks.Count == 0) { dst.blocks.Add(new DocParagraph()); }
+    }
+
+    public bool CanMergeTableCellRight() { return this.TryMergeTableCellRight(false); }
+    public bool MergeTableCellRight() { return this.TryMergeTableCellRight(true); }
+
+    private bool TryMergeTableCellRight(bool apply) {
+        DocTable t = this.ActiveTable();
+        if (t == null || t.rows.Count == 0) { return false; }
+        int ar = 0;
+        int ac = 0;
+        if (!DocEditModel.ResolveTableAnchor(t, this.tblRow, this.tblCol, out ar, out ac)) { return false; }
+        DocTableRow aRow = t.rows[ar];
+        if (ac + 1 >= aRow.cells.Count) { return false; }
+        DocTableCell leftCell = aRow.cells[ac];
+        DocTableCell rightCell = aRow.cells[ac + 1];
+        int gLeft = DocEditModel.GridColOfCell(aRow, ac);
+        int spanL = leftCell.span > 1 ? leftCell.span : 1;
+        int gRight = gLeft + spanL;
+        int spanR = rightCell.span > 1 ? rightCell.span : 1;
+        int botL = DocEditModel.TableVMergeBottomRow(t, ar, gLeft);
+        if (rightCell.vMerge == DocVMerge.Continue) { return false; }
+        int botR = DocEditModel.TableVMergeBottomRow(t, ar, gRight);
+        if (botL != botR) { return false; }
+        for (int rr = ar + 1; rr <= botL; rr = rr + 1) {
+            int cL = DocEditModel.FindCellIdxAtGridCol(t.rows[rr], gLeft);
+            int cR = DocEditModel.FindCellIdxAtGridCol(t.rows[rr], gRight);
+            if (cL < 0 || cR != cL + 1) { return false; }
+            if (t.rows[rr].cells[cL].vMerge != DocVMerge.Continue || t.rows[rr].cells[cR].vMerge != DocVMerge.Continue) {
+                return false;
+            }
+        }
+        if (!apply) { return true; }
+        this.PushUndo();
+        DocEditModel.AbsorbDocCellBlocks(leftCell, rightCell);
+        leftCell.span = spanL + spanR;
+        aRow.cells.RemoveAt(ac + 1);
+        for (int rr = ar + 1; rr <= botL; rr = rr + 1) {
+            int cL = DocEditModel.FindCellIdxAtGridCol(t.rows[rr], gLeft);
+            if (cL >= 0 && cL + 1 < t.rows[rr].cells.Count) {
+                int s1 = t.rows[rr].cells[cL].span > 1 ? t.rows[rr].cells[cL].span : 1;
+                int s2 = t.rows[rr].cells[cL + 1].span > 1 ? t.rows[rr].cells[cL + 1].span : 1;
+                t.rows[rr].cells[cL].span = s1 + s2;
+                t.rows[rr].cells.RemoveAt(cL + 1);
+            }
+        }
+        this.tblRow = ar;
+        this.tblCol = ac;
+        this.tblPara = 0;
+        this.tblCp = 0;
+        this.tblHasSelection = false;
+        DocEditModel.SyncTableWidths(t);
+        this.dirty = true;
+        this.lastAction = "table";
+        return true;
+    }
+
+    public bool CanMergeTableCellDown() { return this.TryMergeTableCellDown(false); }
+    public bool MergeTableCellDown() { return this.TryMergeTableCellDown(true); }
+
+    private bool TryMergeTableCellDown(bool apply) {
+        DocTable t = this.ActiveTable();
+        if (t == null || t.rows.Count == 0) { return false; }
+        int ar = 0;
+        int ac = 0;
+        if (!DocEditModel.ResolveTableAnchor(t, this.tblRow, this.tblCol, out ar, out ac)) { return false; }
+        DocTableRow aRow = t.rows[ar];
+        DocTableCell anchorCell = aRow.cells[ac];
+        int gCol = DocEditModel.GridColOfCell(aRow, ac);
+        int spanA = anchorCell.span > 1 ? anchorCell.span : 1;
+        int botR = DocEditModel.TableVMergeBottomRow(t, ar, gCol);
+        int nextR = botR + 1;
+        if (nextR >= t.rows.Count) { return false; }
+        int nextC = DocEditModel.FindCellIdxAtGridCol(t.rows[nextR], gCol);
+        if (nextC < 0) { return false; }
+        int gNext = DocEditModel.GridColOfCell(t.rows[nextR], nextC);
+        DocTableCell downCell = t.rows[nextR].cells[nextC];
+        int spanD = downCell.span > 1 ? downCell.span : 1;
+        if (gNext != gCol || spanD != spanA || downCell.vMerge == DocVMerge.Continue) { return false; }
+        int downBot = DocEditModel.TableVMergeBottomRow(t, nextR, gCol);
+        if (!apply) { return true; }
+        this.PushUndo();
+        DocEditModel.AbsorbDocCellBlocks(anchorCell, downCell);
+        anchorCell.vMerge = DocVMerge.Restart;
+        downCell.blocks.Clear();
+        downCell.blocks.Add(new DocParagraph());
+        downCell.vMerge = DocVMerge.Continue;
+        for (int rr = nextR + 1; rr <= downBot; rr = rr + 1) {
+            int cc = DocEditModel.FindCellIdxAtGridCol(t.rows[rr], gCol);
+            if (cc >= 0) {
+                t.rows[rr].cells[cc].vMerge = DocVMerge.Continue;
+            }
+        }
+        this.tblRow = ar;
+        this.tblCol = ac;
+        this.tblPara = 0;
+        this.tblCp = 0;
+        this.tblHasSelection = false;
+        this.dirty = true;
+        this.lastAction = "table";
+        return true;
+    }
+
+    public bool CanUnmergeTableCell() { return this.TryUnmergeTableCell(false); }
+    public bool UnmergeTableCell() { return this.TryUnmergeTableCell(true); }
+
+    private bool TryUnmergeTableCell(bool apply) {
+        DocTable t = this.ActiveTable();
+        if (t == null || t.rows.Count == 0) { return false; }
+        int ar = 0;
+        int ac = 0;
+        if (!DocEditModel.ResolveTableAnchor(t, this.tblRow, this.tblCol, out ar, out ac)) { return false; }
+        DocTableRow aRow = t.rows[ar];
+        DocTableCell anchorCell = aRow.cells[ac];
+        int gCol = DocEditModel.GridColOfCell(aRow, ac);
+        int spanA = anchorCell.span > 1 ? anchorCell.span : 1;
+        int botR = DocEditModel.TableVMergeBottomRow(t, ar, gCol);
+        if (spanA > 64) { spanA = 64; }
+        if (spanA <= 1 && botR == ar && anchorCell.vMerge == DocVMerge.None) { return false; }
+        if (!apply) { return true; }
+        this.PushUndo();
+        anchorCell.vMerge = DocVMerge.None;
+        anchorCell.span = 1;
+        for (int s = 1; s < spanA; s = s + 1) {
+            DocTableCell nc = new DocTableCell();
+            nc.blocks.Add(new DocParagraph());
+            nc.shading = anchorCell.shading;
+            nc.borders = DocEditModel.CloneBorderSet(anchorCell.borders);
+            nc.vAlign = anchorCell.vAlign;
+            nc.CopyMargins(anchorCell);
+            aRow.cells.Insert(ac + s, nc);
+        }
+        for (int rr = ar + 1; rr <= botR; rr = rr + 1) {
+            DocTableRow row = t.rows[rr];
+            int cc = DocEditModel.FindCellIdxAtGridCol(row, gCol);
+            if (cc < 0) { continue; }
+            DocTableCell cell = row.cells[cc];
+            int cSpan = cell.span > 1 ? cell.span : 1;
+            if (cSpan > 64) { cSpan = 64; }
+            cell.vMerge = DocVMerge.None;
+            cell.span = 1;
+            if (cell.blocks.Count == 0) { cell.blocks.Add(new DocParagraph()); }
+            for (int s = 1; s < cSpan; s = s + 1) {
+                DocTableCell nc = new DocTableCell();
+                nc.blocks.Add(new DocParagraph());
+                nc.shading = cell.shading;
+                nc.borders = DocEditModel.CloneBorderSet(cell.borders);
+                nc.vAlign = cell.vAlign;
+                nc.CopyMargins(cell);
+                row.cells.Insert(cc + s, nc);
+            }
+        }
+        this.tblRow = ar;
+        this.tblCol = ac;
+        this.tblPara = 0;
+        this.tblCp = 0;
+        this.tblHasSelection = false;
+        DocEditModel.SyncTableWidths(t);
+        this.dirty = true;
+        this.lastAction = "table";
+        return true;
+    }
+
+    public DocTableCell ActiveAnchorCell() {
+        DocTable t = this.ActiveTable();
+        int ar = 0; int ac = 0;
+        if (t == null || !DocEditModel.ResolveTableAnchor(t, this.tblRow, this.tblCol, out ar, out ac)) { return null; }
+        return t.rows[ar].cells[ac];
+    }
+
+    // 重复表头只能从首行连续开始。取消时同时清掉后续表头，避免留下悬空的 tblHeader。
+    public bool ToggleTableHeader() {
+        DocTable t = this.ActiveTable();
+        if (t == null || this.ActiveCell() == null) { return false; }
+        return this.SetHeaderRows(t.rows[0].isHeader ? 0 : 1);
+    }
+
+    public bool SetHeaderRows(int count) {
+        DocTable t = this.ActiveTable();
+        if (t == null || this.doc.trackChanges || this.ActiveCell() == null || count < 0 || count >= t.rows.Count) { return false; }
+        if (count > 0) {
+            DocTableRow next = t.rows[count];
+            for (int c = 0; c < next.cells.Count; c++) {
+                if (next.cells[c].vMerge == DocVMerge.Continue) { return false; }
+            }
+        }
+        bool changed = false;
+        for (int r = 0; r < t.rows.Count; r++) {
+            if (t.rows[r].isHeader != (r < count)) { changed = true; break; }
+        }
+        if (!changed) { return false; }
+        this.PushUndo();
+        for (int r = 0; r < t.rows.Count; r++) { t.rows[r].isHeader = r < count; }
+        this.dirty = true;
+        this.lastAction = "table";
+        return true;
+    }
+
+    public bool EqualizeTableRows(int outerHeight) {
+        DocTable t = this.ActiveTable();
+        if (t == null || this.doc.trackChanges || this.ActiveCell() == null || t.rows.Count < 2) { return false; }
+        bool changed = false;
+        for (int r = 0; r < t.rows.Count; r++) {
+            DocTableRow row = t.rows[r];
+            for (int c = 0; c < row.cells.Count; c++) {
+                if (row.cells[c].vMerge != DocVMerge.None) { return false; }
+            }
+            int height = outerHeight - t.RowInset(row, false);
+            if (height < 1 || height > 31680) { return false; }
+            if (row.height != height || row.heightRule != "atLeast") { changed = true; }
+        }
+        if (!changed) { return false; }
+        this.PushUndo();
+        for (int r = 0; r < t.rows.Count; r++) {
+            t.rows[r].height = outerHeight - t.RowInset(t.rows[r], false);
+            t.rows[r].heightRule = "atLeast";
+        }
+        this.dirty = true;
+        this.lastAction = "table";
+        return true;
+    }
+
+    public bool SetTableCellVAlign(string value) {
+        DocTableCell cell = this.ActiveAnchorCell();
+        if (cell == null || this.doc.trackChanges || (value != "top" && value != "center" && value != "bottom")) { return false; }
+        if (cell.vAlign == value || (value == "top" && (cell.vAlign == null || cell.vAlign == ""))) { return false; }
+        this.PushUndo();
+        cell.vAlign = value;
+        this.dirty = true;
+        this.lastAction = "table";
+        return true;
+    }
+
+    public bool SetTableCellShading(Argb color) {
+        DocTableCell cell = this.ActiveAnchorCell();
+        if (cell == null || this.doc.trackChanges || cell.shading.value == color.value) { return false; }
+        this.PushUndo();
+        cell.shading = color;
+        this.dirty = true;
+        this.lastAction = "table";
+        return true;
+    }
+
+    public string ActiveCellVAlignLabel() {
+        DocTable t = this.ActiveTable();
+        int ar = 0; int ac = 0;
+        if (t == null || !DocEditModel.ResolveTableAnchor(t, this.tblRow, this.tblCol, out ar, out ac)) { return "顶"; }
+        string va = t.rows[ar].cells[ac].vAlign;
+        if (va == "center") { return "中"; }
+        if (va == "bottom") { return "底"; }
+        return "顶";
+    }
+
+    public bool CycleTableCellVAlign() {
+        DocTableCell cell = this.ActiveAnchorCell();
+        if (cell == null) { return false; }
+        string cur = cell.vAlign;
+        return this.SetTableCellVAlign(cur == "center" ? "bottom" : (cur == "bottom" ? "top" : "center"));
+    }
+
+    public string ActiveCellShadingLabel() {
+        DocTable t = this.ActiveTable();
+        int ar = 0; int ac = 0;
+        if (t == null || !DocEditModel.ResolveTableAnchor(t, this.tblRow, this.tblCol, out ar, out ac)) { return "无"; }
+        Argb sh = t.rows[ar].cells[ac].shading;
+        if (sh.IsNone()) { return "无"; }
+        int rgb = sh.value & 0x00FFFFFF;
+        if (rgb == 0x00E6F0FF) { return "浅蓝"; }
+        if (rgb == 0x00E6F6EE) { return "浅绿"; }
+        if (rgb == 0x00FEF3C7) { return "浅黄"; }
+        if (rgb == 0x00FEE2E2) { return "浅红"; }
+        if (rgb == 0x00F1F5F9) { return "浅灰"; }
+        return "底纹";
+    }
+
+    public bool ApplyActiveTableStyle(int preset) {
+        DocTable t = this.ActiveTable();
+        if (!this.inTable || t == null) { return false; }
+        this.PushUndo();
+        t = this.ActiveTable();
+        if (t == null) { return false; }
+        t.ApplyCommercialStyle(preset);
+        this.dirty = true;
+        this.lastAction = "table";
+        return true;
+    }
+
+    public bool CycleTableCellShading() {
+        DocTableCell cell = this.ActiveAnchorCell();
+        if (cell == null) { return false; }
+        Argb cur = cell.shading;
+        int rgb = cur.IsNone() ? 0 : (cur.value & 0x00FFFFFF);
+        if (cur.IsNone()) { return this.SetTableCellShading(Argb.FromRgb(230, 240, 255)); }
+        else if (rgb == 0x00E6F0FF) { return this.SetTableCellShading(Argb.FromRgb(230, 246, 238)); }
+        else if (rgb == 0x00E6F6EE) { return this.SetTableCellShading(Argb.FromRgb(254, 243, 199)); }
+        else if (rgb == 0x00FEF3C7) { return this.SetTableCellShading(Argb.FromRgb(254, 226, 226)); }
+        else if (rgb == 0x00FEE2E2) { return this.SetTableCellShading(Argb.FromRgb(241, 245, 249)); }
+        else { return this.SetTableCellShading(Argb.None()); }
+    }
+
+}

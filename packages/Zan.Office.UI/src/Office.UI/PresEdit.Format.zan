@@ -1,0 +1,1400 @@
+using System;
+using System.Collections.Generic;
+using System.Text;
+using Zan.Xml;
+using Zan.Office.Core;
+using Zan.Pptx;
+
+namespace Office.UI;
+
+public partial class PresEditModel {
+    // ---- Step 3B：插入图片 + 属性检查器修改原语 ----
+
+    // 插入图片到活动页（登记媒体字节 + 居中放缩到合适尺寸 + 选中）。
+    public int AddPictureBytes(string ext, byte[] data, int imgW, int imgH) {
+        List<PptShape> shapes = this.ActiveShapeList();
+        if (shapes == null || this.pres == null || data == null || data.Length == 0) {
+            return 0 - 1;
+        }
+        string cleanExt = (ext == null || ext == "") ? "png" : ext.ToLower();
+        if (cleanExt.StartsWith(".")) { cleanExt = cleanExt.Substring(1); }
+        string mediaPath = "";
+        for (int n = 1; n < 10000; n = n + 1) {
+            string cand = "ppt/media/image" + n.ToString() + "." + cleanExt;
+            if (this.pres.FindImage(cand) == null) {
+                mediaPath = cand;
+                break;
+            }
+        }
+        if (mediaPath == "") { return 0 - 1; }
+        this.PushUndo();
+        shapes = this.ActiveShapeList();
+        this.pres.AddImage(mediaPath, PptxXml.ContentTypeOf(cleanExt), data);
+        int sw = this.pres.slideW > 0 ? this.pres.slideW : 12192000;
+        int sh = this.pres.slideH > 0 ? this.pres.slideH : 6858000;
+        double maxW = sw * 0.48;
+        double maxH = sh * 0.56;
+        double iw = imgW > 0 ? (double)imgW : 640.0;
+        double ih = imgH > 0 ? (double)imgH : 480.0;
+        double aspect = iw / ih;
+        if (aspect <= 0.05) { aspect = 1.0; }
+        double fitW = maxW;
+        double fitH = fitW / aspect;
+        if (fitH > maxH) {
+            fitH = maxH;
+            fitW = fitH * aspect;
+        }
+        int cx = Units.RoundHalfUp(fitW);
+        int cy = Units.RoundHalfUp(fitH);
+        if (cx < 200000) { cx = 200000; }
+        if (cy < 200000) { cy = 200000; }
+        int x = (sw - cx) / 2;
+        int y = (sh - cy) / 2;
+        PptPicture pic = new PptPicture();
+        pic.imagePath = mediaPath;
+        pic.prstGeom = "rect";
+        pic.xfrm = new PptXfrm(x, y, cx, cy);
+        if (shapes == null) { return 0 - 1; }
+        shapes.Add(pic);
+        this.SetSingleSel(shapes.Count - 1);
+        this.textMode = false;
+        this.dirty = true;
+        return this.selShape;
+    }
+
+    PptXfrm EnsureLocalXfrm(PptShape sp) {
+        if (sp == null) { return null; }
+        if (sp.xfrm != null) { return sp.xfrm; }
+        Slide sl = this.masterView ? null : this.ActiveSlide();
+        PptXfrm eff = PptInherit.EffectiveXfrm(this.pres, sl, sp);
+        if (eff == null) { return null; }
+        sp.xfrm = eff.Clone();
+        return sp.xfrm;
+    }
+
+    // 设定选中形状几何框（EMU）；pushUndo=false 供画布手柄拖拽期间连续更新。
+    public bool SetSelectedBox(int nx, int ny, int ncx, int ncy, bool pushUndo) {
+        PptShape sp = this.SelectedShape();
+        if (sp == null) { return false; }
+        if (ncx < 91440) { ncx = 91440; }
+        if (ncy < 91440) { ncy = 91440; }
+        if (pushUndo) { this.PushUndo(); sp = this.SelectedShape(); }
+        PptXfrm xf = this.EnsureLocalXfrm(sp);
+        if (xf == null) { return false; }
+        xf.x = nx;
+        xf.y = ny;
+        xf.cx = ncx;
+        xf.cy = ncy;
+        PresEditModel.MarkFrameDirty(sp);
+        this.dirty = true;
+        return true;
+    }
+
+    public int SelectedRotationDeg() {
+        PptShape sp = this.SelectedShape();
+        if (sp == null) { return 0; }
+        Slide sl = this.masterView ? null : this.ActiveSlide();
+        PptXfrm xf = sp.xfrm != null ? sp.xfrm : PptInherit.EffectiveXfrm(this.pres, sl, sp);
+        if (xf == null || xf.attrs == null || xf.attrs == "") { return 0; }
+        int rot60k = PresEditModel.ParseXfrmRot60k(xf.attrs);
+        return Units.RoundHalfUp(rot60k / 60000.0);
+    }
+
+    public bool SetSelectedRotation(int deg) {
+        return this.SetSelectedRotation(deg, true);
+    }
+
+    public bool SetSelectedRotation(int deg, bool pushUndo) {
+        PptShape sp = this.SelectedShape();
+        if (sp == null) { return false; }
+        if (pushUndo) { this.PushUndo(); sp = this.SelectedShape(); }
+        PptXfrm xf = this.EnsureLocalXfrm(sp);
+        if (xf == null) { return false; }
+        int norm = deg % 360;
+        if (norm < 0) { norm = norm + 360; }
+        int rot60k = norm * 60000;
+        string cleaned = PresEditModel.StripAttr(xf.attrs, "rot");
+        if (rot60k != 0) {
+            cleaned = cleaned + " rot=\"" + rot60k.ToString() + "\"";
+        }
+        xf.attrs = cleaned;
+        PresEditModel.MarkFrameDirty(sp);
+        this.dirty = true;
+        return true;
+    }
+
+    public bool SetSelectedFillColor(int argb, bool none) {
+        PptShape sp = this.SelectedShape();
+        if (sp == null) { return false; }
+        this.PushUndo();
+        sp = this.SelectedShape();
+        string cur = sp.spPrExtra == null ? "" : sp.spPrExtra;
+        cur = PresEditModel.StripSpPrTag(cur, "noFill");
+        cur = PresEditModel.StripSpPrTag(cur, "solidFill");
+        cur = PresEditModel.StripSpPrTag(cur, "gradFill");
+        string fillXml = none
+            ? "<a:noFill/>"
+            : ("<a:solidFill><a:srgbClr val=\"" + PresEditModel.HexRgb(argb) + "\"/></a:solidFill>");
+        sp.spPrExtra = fillXml + cur;
+        sp.hasGradFill = false;
+        if (none) {
+            sp.resolvedFillColor = Argb.None();
+            sp.fillArgb = 0;
+        } else {
+            sp.resolvedFillColor = new Argb(argb);
+            sp.fillArgb = argb;
+        }
+        this.dirty = true;
+        return true;
+    }
+
+    // 设置选中形状线性渐变填充（起点色/终点色/角度；可撤销）。
+    public bool SetSelectedGradientFill(int startArgb, int endArgb, int angleDeg) {
+        PptShape sp = this.SelectedShape();
+        if (sp == null) { return false; }
+        this.PushUndo();
+        sp = this.SelectedShape();
+        int deg = angleDeg % 360;
+        if (deg < 0) { deg = deg + 360; }
+        int ang60k = deg * 60000;
+        string cur = sp.spPrExtra == null ? "" : sp.spPrExtra;
+        cur = PresEditModel.StripSpPrTag(cur, "noFill");
+        cur = PresEditModel.StripSpPrTag(cur, "solidFill");
+        cur = PresEditModel.StripSpPrTag(cur, "gradFill");
+        string gradXml = "<a:gradFill><a:gsLst><a:gs pos=\"0\"><a:srgbClr val=\""
+            + PresEditModel.HexRgb(startArgb) + "\"/></a:gs><a:gs pos=\"100000\"><a:srgbClr val=\""
+            + PresEditModel.HexRgb(endArgb) + "\"/></a:gs></a:gsLst><a:lin ang=\""
+            + ang60k.ToString() + "\" scaled=\"1\"/></a:gradFill>";
+        sp.spPrExtra = gradXml + cur;
+        sp.hasGradFill = true;
+        sp.gradStartColor = new Argb(startArgb);
+        sp.gradEndColor = new Argb(endArgb);
+        sp.gradAngleDeg = deg;
+        sp.resolvedFillColor = new Argb(startArgb);
+        sp.fillArgb = startArgb;
+        this.dirty = true;
+        return true;
+    }
+
+    // 设置/关闭选中形状外阴影（a:effectLst/a:outerShdw；可撤销）。
+    public bool SetSelectedShadow(bool enable, int shadowArgb, double blurPt, double distPt, int angleDeg) {
+        PptShape sp = this.SelectedShape();
+        if (sp == null) { return false; }
+        this.PushUndo();
+        sp = this.SelectedShape();
+        string cur = sp.spPrExtra == null ? "" : sp.spPrExtra;
+        cur = PresEditModel.StripSpPrTag(cur, "effectLst");
+        if (!enable) {
+            sp.spPrExtra = cur;
+            sp.hasShadow = false;
+            sp.shadowColor = Argb.None();
+            this.dirty = true;
+            return true;
+        }
+        int deg = angleDeg % 360;
+        if (deg < 0) { deg = deg + 360; }
+        double bPt = blurPt > 0.0 ? blurPt : 4.0;
+        double dPt = distPt >= 0.0 ? distPt : 3.0;
+        int blurEmu = (int)(bPt * 12700.0 + 0.5);
+        int distEmu = (int)(dPt * 12700.0 + 0.5);
+        int dir60k = deg * 60000;
+        int alphaPct = (((shadowArgb >> 24) & 255) * 100000) / 255;
+        if (alphaPct <= 0) { alphaPct = 40000; }
+        string effXml = "<a:effectLst><a:outerShdw blurRad=\"" + blurEmu.ToString()
+            + "\" dist=\"" + distEmu.ToString() + "\" dir=\"" + dir60k.ToString()
+            + "\" algn=\"tl\"><a:srgbClr val=\"" + PresEditModel.HexRgb(shadowArgb)
+            + "\"><a:alpha val=\"" + alphaPct.ToString()
+            + "\"/></a:srgbClr></a:outerShdw></a:effectLst>";
+        sp.spPrExtra = cur + effXml;
+        sp.hasShadow = true;
+        sp.shadowColor = new Argb(shadowArgb);
+        sp.shadowBlurPt = bPt;
+        sp.shadowDistPt = dPt;
+        sp.shadowAngleDeg = deg;
+        this.dirty = true;
+        return true;
+    }
+
+    // 设置选中图片的裁剪比例（万分比 0..90000，对应 OOXML a:srcRect l/t/r/b；可撤销）。
+    public bool SetSelectedImageCrop(int cropL, int cropT, int cropR, int cropB) {
+        PptPicture pic = this.SelectedShape() as PptPicture;
+        if (pic == null) { return false; }
+        if (cropL < 0) { cropL = 0; }
+        if (cropT < 0) { cropT = 0; }
+        if (cropR < 0) { cropR = 0; }
+        if (cropB < 0) { cropB = 0; }
+        if (cropL > 95000) { cropL = 95000; }
+        if (cropT > 95000) { cropT = 95000; }
+        if (cropR > 95000) { cropR = 95000; }
+        if (cropB > 95000) { cropB = 95000; }
+        if (cropL + cropR > 95000) { cropR = 95000 - cropL; }
+        if (cropT + cropB > 95000) { cropB = 95000 - cropT; }
+        this.PushUndo();
+        pic = this.SelectedShape() as PptPicture;
+        if (pic == null) { return false; }
+        pic.cropL = cropL;
+        pic.cropT = cropT;
+        pic.cropR = cropR;
+        pic.cropB = cropB;
+        if (pic.blipFillRestXml != null && pic.blipFillRestXml.Contains("srcRect")) {
+            pic.blipFillRestXml = PresEditModel.StripSpPrTag(pic.blipFillRestXml, "srcRect");
+        }
+        this.dirty = true;
+        return true;
+    }
+
+    public bool SetSelectedLineColor(int argb, int widthEmu, bool none) {
+        PptShape sp = this.SelectedShape();
+        if (sp == null) { return false; }
+        this.PushUndo();
+        sp = this.SelectedShape();
+        string cur = sp.spPrExtra == null ? "" : sp.spPrExtra;
+        cur = PresEditModel.StripSpPrTag(cur, "ln");
+        int effW = widthEmu > 0 ? widthEmu : 19050;
+        string lnXml = none
+            ? "<a:ln><a:noFill/></a:ln>"
+            : ("<a:ln w=\"" + effW.ToString()
+                + "\"><a:solidFill><a:srgbClr val=\"" + PresEditModel.HexRgb(argb) + "\"/></a:solidFill></a:ln>");
+        sp.spPrExtra = cur + lnXml;
+        if (none) {
+            sp.resolvedLineColor = Argb.None();
+            sp.lineArgb = 0;
+            sp.lineWidthPt = 0.0;
+        } else {
+            sp.resolvedLineColor = new Argb(argb);
+            sp.lineArgb = argb;
+            sp.lineWidthPt = (double)effW / 12700.0;
+        }
+        this.dirty = true;
+        return true;
+    }
+
+    // 图层顺序调整（delta = -1 下移一层 / +1 上移一层）。
+    public bool ReorderSelected(int delta) {
+        List<PptShape> shapes = this.ActiveShapeList();
+        if (shapes == null || this.selShape < 0 || this.selShape >= shapes.Count) { return false; }
+        int target = this.selShape + delta;
+        if (target < 0 || target >= shapes.Count) { return false; }
+        this.PushUndo();
+        shapes = this.ActiveShapeList();
+        if (shapes == null) { return false; }
+        PptShape sp = shapes[this.selShape];
+        shapes.RemoveAt(this.selShape);
+        shapes.Insert(target, sp);
+        this.SetSingleSel(target);
+        this.dirty = true;
+        return true;
+    }
+
+    // 置顶 / 置底（top = true 置顶，false 置底）。
+    public bool ReorderSelectedExtreme(bool toTop) {
+        List<PptShape> shapes = this.ActiveShapeList();
+        if (shapes == null || this.selShape < 0 || this.selShape >= shapes.Count) { return false; }
+        int target = toTop ? (shapes.Count - 1) : 0;
+        if (target == this.selShape) { return false; }
+        this.PushUndo();
+        shapes = this.ActiveShapeList();
+        if (shapes == null) { return false; }
+        PptShape sp = shapes[this.selShape];
+        shapes.RemoveAt(this.selShape);
+        shapes.Insert(target, sp);
+        this.SetSingleSel(target);
+        this.dirty = true;
+        return true;
+    }
+
+    // ---- 选中形状文本格式与对齐 ----
+
+    PptTextBody EnsureSelectedLocalTextBody() {
+        if (this.IsTableTextMode()) {
+            return this.ActiveEditTextBody();
+        }
+        PptShape sp = this.SelectedShape();
+        if (sp == null) { return null; }
+        if (sp.txBody == null) {
+            Slide sl = this.masterView ? null : this.ActiveSlide();
+            PptTextBody eff = PptInherit.EffectiveTextBody(this.pres, sl, sp);
+            if (eff != null && eff.paras.Count > 0) {
+                sp.txBody = PresEditModel.CopyTextBody(eff);
+            } else {
+                sp.txBody = new PptTextBody();
+                sp.txBody.AddParagraph();
+            }
+        }
+        if (sp.txBody.paras.Count == 0) { sp.txBody.AddParagraph(); }
+        return sp.txBody;
+    }
+
+    PptTextBody ReadSelectedEffectiveTextBody() {
+        if (this.IsTableTextMode()) {
+            return this.ActiveEditTextBody();
+        }
+        PptShape sp = this.SelectedShape();
+        if (sp == null) { return null; }
+        Slide sl = this.masterView ? null : this.ActiveSlide();
+        return PptInherit.EffectiveTextBody(this.pres, sl, sp);
+    }
+
+    public bool SelectedTextBold() {
+        PptTextBody tb = this.ReadSelectedEffectiveTextBody();
+        if (tb == null) { return false; }
+        int p0; int c0; int p1; int c1;
+        if (this.GetOrderedTextSel(out p0, out c0, out p1, out c1)) {
+            PptRun hit = PresEditModel.FirstRunInRange(tb, p0, c0, p1, c1);
+            if (hit != null) { return hit.runFormat.bold == PptTriState.On; }
+        }
+        for (int i = 0; i < tb.paras.Count; i = i + 1) {
+            for (int r = 0; r < tb.paras[i].runs.Count; r = r + 1) {
+                PptRun run = tb.paras[i].runs[r];
+                if (!run.isBr) { return run.runFormat.bold == PptTriState.On; }
+            }
+        }
+        return false;
+    }
+
+    public bool SelectedTextItalic() {
+        PptTextBody tb = this.ReadSelectedEffectiveTextBody();
+        if (tb == null) { return false; }
+        int p0; int c0; int p1; int c1;
+        if (this.GetOrderedTextSel(out p0, out c0, out p1, out c1)) {
+            PptRun hit = PresEditModel.FirstRunInRange(tb, p0, c0, p1, c1);
+            if (hit != null) { return hit.runFormat.italic == PptTriState.On; }
+        }
+        for (int i = 0; i < tb.paras.Count; i = i + 1) {
+            for (int r = 0; r < tb.paras[i].runs.Count; r = r + 1) {
+                PptRun run = tb.paras[i].runs[r];
+                if (!run.isBr) { return run.runFormat.italic == PptTriState.On; }
+            }
+        }
+        return false;
+    }
+
+    public bool SelectedTextUnderline() {
+        PptTextBody tb = this.ReadSelectedEffectiveTextBody();
+        if (tb == null) { return false; }
+        int p0; int c0; int p1; int c1;
+        if (this.GetOrderedTextSel(out p0, out c0, out p1, out c1)) {
+            PptRun hit = PresEditModel.FirstRunInRange(tb, p0, c0, p1, c1);
+            if (hit != null) {
+                string ul = hit.runFormat.underline;
+                return ul != null && ul != "" && ul != "none";
+            }
+        }
+        for (int i = 0; i < tb.paras.Count; i = i + 1) {
+            for (int r = 0; r < tb.paras[i].runs.Count; r = r + 1) {
+                PptRun run = tb.paras[i].runs[r];
+                if (!run.isBr) {
+                    string ul = run.runFormat.underline;
+                    return ul != null && ul != "" && ul != "none";
+                }
+            }
+        }
+        return false;
+    }
+
+    public int SelectedTextSizePt() {
+        PptTextBody tb = this.ReadSelectedEffectiveTextBody();
+        if (tb == null) { return 18; }
+        int p0; int c0; int p1; int c1;
+        if (this.GetOrderedTextSel(out p0, out c0, out p1, out c1)) {
+            PptRun hit = PresEditModel.FirstRunInRange(tb, p0, c0, p1, c1);
+            if (hit != null && hit.runFormat.sz > 0) {
+                return Units.RoundHalfUp(hit.runFormat.sz / 100.0);
+            }
+        }
+        for (int i = 0; i < tb.paras.Count; i = i + 1) {
+            for (int r = 0; r < tb.paras[i].runs.Count; r = r + 1) {
+                PptRun run = tb.paras[i].runs[r];
+                if (!run.isBr && run.runFormat.sz > 0) {
+                    return Units.RoundHalfUp(run.runFormat.sz / 100.0);
+                }
+            }
+        }
+        return 18;
+    }
+
+    public string SelectedTextFontName() {
+        PptTextBody tb = this.ReadSelectedEffectiveTextBody();
+        if (tb == null) { return "微软雅黑"; }
+        int p0; int c0; int p1; int c1;
+        if (this.GetOrderedTextSel(out p0, out c0, out p1, out c1)) {
+            PptRun hit = PresEditModel.FirstRunInRange(tb, p0, c0, p1, c1);
+            if (hit != null && hit.runFormat != null) {
+                if (hit.runFormat.eastAsia != null && hit.runFormat.eastAsia != "") { return hit.runFormat.eastAsia; }
+                if (hit.runFormat.fontName != null && hit.runFormat.fontName != "") { return hit.runFormat.fontName; }
+            }
+        }
+        for (int i = 0; i < tb.paras.Count; i = i + 1) {
+            for (int r = 0; r < tb.paras[i].runs.Count; r = r + 1) {
+                PptRun run = tb.paras[i].runs[r];
+                if (!run.isBr && run.runFormat != null) {
+                    if (run.runFormat.eastAsia != null && run.runFormat.eastAsia != "") { return run.runFormat.eastAsia; }
+                    if (run.runFormat.fontName != null && run.runFormat.fontName != "") { return run.runFormat.fontName; }
+                }
+            }
+        }
+        return "微软雅黑";
+    }
+
+    public string SelectedTextAlign() {
+        PptTextBody tb = this.ReadSelectedEffectiveTextBody();
+        if (tb == null || tb.paras.Count == 0) { return "l"; }
+        int pi = 0;
+        if (this.textMode && this.textPara >= 0 && this.textPara < tb.paras.Count) {
+            pi = this.textPara;
+        }
+        string a = tb.paras[pi].paraFormat.algn;
+        return (a == null || a == "") ? "l" : a;
+    }
+
+    public string SelectedTextAnchor() {
+        PptTextBody tb = this.ReadSelectedEffectiveTextBody();
+        if (tb == null || tb.anchor == null || tb.anchor == "") { return "t"; }
+        return tb.anchor;
+    }
+
+    static bool TextBodyHasAnyRun(PptTextBody tb) {
+        if (tb == null) { return false; }
+        for (int i = 0; i < tb.paras.Count; i = i + 1) {
+            if (tb.paras[i].runs.Count > 0) { return true; }
+        }
+        return false;
+    }
+
+    bool CanFormatSelectedText() {
+        if (this.SelectedShape() == null) { return false; }
+        PptTextBody eff = this.ReadSelectedEffectiveTextBody();
+        if (eff == null) { return false; }
+        int p0; int c0; int p1; int c1;
+        if (this.GetOrderedTextSel(out p0, out c0, out p1, out c1)) { return true; }
+        return PresEditModel.TextBodyHasAnyRun(eff);
+    }
+
+    public bool ToggleSelectedBold() {
+        if (!this.CanFormatSelectedText()) { return false; }
+        bool next = !this.SelectedTextBold();
+        this.PushUndo();
+        PptTextBody tb = this.EnsureSelectedLocalTextBody();
+        if (tb == null) { return false; }
+        int p0; int c0; int p1; int c1;
+        if (this.GetOrderedTextSel(out p0, out c0, out p1, out c1)) {
+            PresEditModel.ApplyRunFormatRange(tb, p0, c0, p1, c1, 1, next ? 1 : 0, "");
+        } else {
+            for (int i = 0; i < tb.paras.Count; i = i + 1) {
+                for (int r = 0; r < tb.paras[i].runs.Count; r = r + 1) {
+                    tb.paras[i].runs[r].runFormat.bold = next ? PptTriState.On : PptTriState.Off;
+                }
+            }
+        }
+        this.MarkActiveTableDirty();
+        this.dirty = true;
+        return true;
+    }
+
+    public bool ToggleSelectedItalic() {
+        if (!this.CanFormatSelectedText()) { return false; }
+        bool next = !this.SelectedTextItalic();
+        this.PushUndo();
+        PptTextBody tb = this.EnsureSelectedLocalTextBody();
+        if (tb == null) { return false; }
+        int p0; int c0; int p1; int c1;
+        if (this.GetOrderedTextSel(out p0, out c0, out p1, out c1)) {
+            PresEditModel.ApplyRunFormatRange(tb, p0, c0, p1, c1, 2, next ? 1 : 0, "");
+        } else {
+            for (int i = 0; i < tb.paras.Count; i = i + 1) {
+                for (int r = 0; r < tb.paras[i].runs.Count; r = r + 1) {
+                    tb.paras[i].runs[r].runFormat.italic = next ? PptTriState.On : PptTriState.Off;
+                }
+            }
+        }
+        this.MarkActiveTableDirty();
+        this.dirty = true;
+        return true;
+    }
+
+    public bool ToggleSelectedUnderline() {
+        if (!this.CanFormatSelectedText()) { return false; }
+        bool next = !this.SelectedTextUnderline();
+        this.PushUndo();
+        PptTextBody tb = this.EnsureSelectedLocalTextBody();
+        if (tb == null) { return false; }
+        int p0; int c0; int p1; int c1;
+        if (this.GetOrderedTextSel(out p0, out c0, out p1, out c1)) {
+            PresEditModel.ApplyRunFormatRange(tb, p0, c0, p1, c1, 3, next ? 1 : 0, next ? "sng" : "none");
+        } else {
+            for (int i = 0; i < tb.paras.Count; i = i + 1) {
+                for (int r = 0; r < tb.paras[i].runs.Count; r = r + 1) {
+                    tb.paras[i].runs[r].runFormat.underline = next ? "sng" : "none";
+                }
+            }
+        }
+        this.MarkActiveTableDirty();
+        this.dirty = true;
+        return true;
+    }
+
+    public bool StepSelectedFontSize(int deltaPt) {
+        if (!this.CanFormatSelectedText()) { return false; }
+        int curPt = this.SelectedTextSizePt();
+        int nxt = curPt + deltaPt;
+        if (nxt < 8) { nxt = 8; }
+        if (nxt > 96) { nxt = 96; }
+        this.PushUndo();
+        PptTextBody tb = this.EnsureSelectedLocalTextBody();
+        if (tb == null) { return false; }
+        int p0; int c0; int p1; int c1;
+        if (this.GetOrderedTextSel(out p0, out c0, out p1, out c1)) {
+            PresEditModel.ApplyRunFormatRange(tb, p0, c0, p1, c1, 4, nxt * 100, "");
+        } else {
+            for (int i = 0; i < tb.paras.Count; i = i + 1) {
+                for (int r = 0; r < tb.paras[i].runs.Count; r = r + 1) {
+                    tb.paras[i].runs[r].runFormat.sz = nxt * 100;
+                }
+            }
+        }
+        this.MarkActiveTableDirty();
+        this.dirty = true;
+        return true;
+    }
+
+    public bool SetSelectedFontColor(int argb) {
+        if (!this.CanFormatSelectedText()) { return false; }
+        this.PushUndo();
+        PptTextBody tb = this.EnsureSelectedLocalTextBody();
+        if (tb == null) { return false; }
+        int p0; int c0; int p1; int c1;
+        if (this.GetOrderedTextSel(out p0, out c0, out p1, out c1)) {
+            PresEditModel.ApplyRunFormatRange(tb, p0, c0, p1, c1, 5, argb, "");
+        } else {
+            for (int i = 0; i < tb.paras.Count; i = i + 1) {
+                for (int r = 0; r < tb.paras[i].runs.Count; r = r + 1) {
+                    PptRun run = tb.paras[i].runs[r];
+                    run.runFormat.color = new Argb(argb);
+                    run.rPrMidXml = PresEditModel.StripRunFillTags(run.rPrMidXml);
+                }
+            }
+        }
+        this.MarkActiveTableDirty();
+        this.dirty = true;
+        return true;
+    }
+
+    public bool ClearSelectedFontColor() {
+        if (!this.CanFormatSelectedText()) { return false; }
+        this.PushUndo();
+        PptTextBody tb = this.EnsureSelectedLocalTextBody();
+        if (tb == null) { return false; }
+        int p0; int c0; int p1; int c1;
+        if (this.GetOrderedTextSel(out p0, out c0, out p1, out c1)) {
+            PresEditModel.ApplyRunFormatRange(tb, p0, c0, p1, c1, 6, 0, "");
+        } else {
+            for (int i = 0; i < tb.paras.Count; i = i + 1) {
+                for (int r = 0; r < tb.paras[i].runs.Count; r = r + 1) {
+                    PptRun run = tb.paras[i].runs[r];
+                    run.runFormat.color = Argb.None();
+                    run.rPrMidXml = PresEditModel.StripRunFillTags(run.rPrMidXml);
+                }
+            }
+        }
+        this.MarkActiveTableDirty();
+        this.dirty = true;
+        return true;
+    }
+
+    public bool SetSelectedFontSize(int pt) {
+        if (!this.CanFormatSelectedText()) { return false; }
+        if (pt < 8) { pt = 8; }
+        if (pt > 96) { pt = 96; }
+        this.PushUndo();
+        PptTextBody tb = this.EnsureSelectedLocalTextBody();
+        if (tb == null) { return false; }
+        int p0; int c0; int p1; int c1;
+        if (this.GetOrderedTextSel(out p0, out c0, out p1, out c1)) {
+            PresEditModel.ApplyRunFormatRange(tb, p0, c0, p1, c1, 4, pt * 100, "");
+        } else {
+            for (int i = 0; i < tb.paras.Count; i = i + 1) {
+                for (int r = 0; r < tb.paras[i].runs.Count; r = r + 1) {
+                    tb.paras[i].runs[r].runFormat.sz = pt * 100;
+                }
+            }
+        }
+        this.MarkActiveTableDirty();
+        this.dirty = true;
+        return true;
+    }
+
+    public bool SetSelectedFontName(string fontName) {
+        if (fontName == null || fontName == "" || !this.CanFormatSelectedText()) { return false; }
+        this.PushUndo();
+        PptTextBody tb = this.EnsureSelectedLocalTextBody();
+        if (tb == null) { return false; }
+        int p0; int c0; int p1; int c1;
+        if (this.GetOrderedTextSel(out p0, out c0, out p1, out c1)) {
+            PresEditModel.ApplyRunFormatRange(tb, p0, c0, p1, c1, 7, 0, fontName);
+        } else {
+            for (int i = 0; i < tb.paras.Count; i = i + 1) {
+                for (int r = 0; r < tb.paras[i].runs.Count; r = r + 1) {
+                    tb.paras[i].runs[r].runFormat.fontName = fontName;
+                    tb.paras[i].runs[r].runFormat.eastAsia = fontName;
+                }
+            }
+        }
+        this.MarkActiveTableDirty();
+        this.dirty = true;
+        return true;
+    }
+
+    public int SelectedBulletKind() {
+        PptTextBody tb = this.ReadSelectedEffectiveTextBody();
+        if (tb == null || tb.paras.Count == 0) { return 0; }
+        int pIdx = (this.textMode && this.textPara >= 0 && this.textPara < tb.paras.Count) ? this.textPara : 0;
+        int bk = tb.paras[pIdx].paraFormat.bulletKind;
+        return (bk == 2 || bk == 3) ? bk : 0;
+    }
+
+    public bool ToggleSelectedBullet(bool numbered) {
+        if (this.SelectedShape() == null) { return false; }
+        int targetKind = numbered ? 3 : 2;
+        bool turnOff = this.SelectedBulletKind() == targetKind;
+        this.PushUndo();
+        PptTextBody tb = this.EnsureSelectedLocalTextBody();
+        if (tb == null || tb.paras.Count == 0) { return false; }
+        int pStart = 0;
+        int pEnd = tb.paras.Count - 1;
+        if (this.textMode && this.textPara >= 0 && this.textPara < tb.paras.Count) {
+            pStart = this.textPara;
+            pEnd = this.textPara;
+        }
+        for (int i = pStart; i <= pEnd; i = i + 1) {
+            PptParaFormat pf = tb.paras[i].paraFormat;
+            if (turnOff) {
+                pf.SetBulletNone();
+                if (pf.marL == 228600 && pf.indent == (0 - 228600)) {
+                    pf.marL = 0;
+                    pf.indent = 0;
+                }
+            } else {
+                if (numbered) { pf.SetBulletAutoNum("arabicPeriod", 1); }
+                else { pf.SetBulletChar("•"); }
+                if (pf.marL == 0 && pf.indent == 0) {
+                    pf.marL = 228600;
+                    pf.indent = 0 - 228600;
+                }
+            }
+        }
+        this.MarkActiveTableDirty();
+        this.dirty = true;
+        return true;
+    }
+
+    public bool SetSelectedParaAlign(string algn) {
+        if (this.SelectedShape() == null) { return false; }
+        this.PushUndo();
+        PptTextBody tb = this.EnsureSelectedLocalTextBody();
+        if (tb == null || tb.paras.Count == 0) { return false; }
+        int pStart = 0;
+        int pEnd = tb.paras.Count - 1;
+        int p0; int c0; int p1; int c1;
+        if (this.GetOrderedTextSel(out p0, out c0, out p1, out c1)) {
+            pStart = p0;
+            pEnd = p1;
+        } else if (this.textMode && this.textPara >= 0 && this.textPara < tb.paras.Count) {
+            pStart = this.textPara;
+            pEnd = this.textPara;
+        }
+        for (int i = pStart; i <= pEnd && i < tb.paras.Count; i = i + 1) {
+            tb.paras[i].paraFormat.algn = algn;
+        }
+        this.MarkActiveTableDirty();
+        this.dirty = true;
+        return true;
+    }
+
+    public bool SetSelectedTextAnchor(string anchor) {
+        if (this.SelectedShape() == null) { return false; }
+        this.PushUndo();
+        PptTextBody tb = this.EnsureSelectedLocalTextBody();
+        if (tb == null) { return false; }
+        tb.anchor = anchor;
+        this.MarkActiveTableDirty();
+        this.dirty = true;
+        return true;
+    }
+
+    public static string HexRgb(int argb) {
+        string digits = "0123456789ABCDEF";
+        int r = (argb >> 16) & 255;
+        int g = (argb >> 8) & 255;
+        int b = argb & 255;
+        byte[] buf = new byte[6];
+        buf[0] = (byte)digits[(r >> 4) & 15];
+        buf[1] = (byte)digits[r & 15];
+        buf[2] = (byte)digits[(g >> 4) & 15];
+        buf[3] = (byte)digits[g & 15];
+        buf[4] = (byte)digits[(b >> 4) & 15];
+        buf[5] = (byte)digits[b & 15];
+        return buf.ToStr(0, 6);
+    }
+
+    public static int ParseXfrmRot60k(string attrs) {
+        if (attrs == null || attrs == "") { return 0; }
+        int idx = attrs.IndexOf("rot=\"");
+        if (idx < 0) { return 0; }
+        int s = idx + 5;
+        int e = attrs.IndexOf("\"", s);
+        if (e <= s) { return 0; }
+        int v = 0;
+        if (PptxXml.TryParseInt(attrs.Substring(s, e - s), out v)) { return v; }
+        return 0;
+    }
+
+    static string StripAttr(string attrs, string name) {
+        if (attrs == null || attrs == "") { return ""; }
+        string pat = " " + name + "=\"";
+        int idx = attrs.IndexOf(pat);
+        if (idx < 0) {
+            pat = name + "=\"";
+            if (attrs.StartsWith(pat)) { idx = 0; }
+        }
+        if (idx < 0) { return attrs; }
+        int q1 = attrs.IndexOf("\"", idx);
+        if (q1 < 0) { return attrs; }
+        int q2 = attrs.IndexOf("\"", q1 + 1);
+        if (q2 < 0) { return attrs; }
+        return attrs.Substring(0, idx) + attrs.Substring(q2 + 1);
+    }
+
+    static void MarkFrameDirty(PptShape sp) {
+        if (sp == null) { return; }
+        PptTable tbl = sp as PptTable;
+        if (tbl != null) { tbl.dirty = true; }
+        PptChart ch = sp as PptChart;
+        if (ch != null) { ch.rawFrameXml = ""; }
+    }
+
+    static PptRawBuckets CloneRawBuckets(PptRawBuckets src) {
+        PptRawBuckets dst = new PptRawBuckets();
+        if (src != null && src.parts != null) {
+            for (int i = 0; i < src.parts.Count; i = i + 1) {
+                dst.parts.Add(src.parts[i]);
+            }
+        }
+        return dst;
+    }
+
+    // 仅剥离顶层匹配的 DrawingML 子元素（不误删 <a:ln> 内的 <a:solidFill> 等嵌套元素）。
+    static string StripSpPrTag(string xml, string localName) {
+        if (xml == null || xml == "") { return ""; }
+        string wrapped = "<root xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\""
+            + " xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\""
+            + " xmlns:a14=\"http://schemas.microsoft.com/office/drawing/2010/main\""
+            + " xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\""
+            + " xmlns:p14=\"http://schemas.microsoft.com/office/powerpoint/2010/main\""
+            + " xmlns:mc=\"http://schemas.openxmlformats.org/markup-compatibility/2006\""
+            + " xmlns:c=\"http://schemas.openxmlformats.org/drawingml/2006/chart\""
+            + " xmlns:dgm=\"http://schemas.openxmlformats.org/drawingml/2006/diagram\""
+            + " xmlns:pic=\"http://schemas.openxmlformats.org/drawingml/2006/picture\">"
+            + xml + "</root>";
+        try {
+            XmlDocument doc = XmlDocument.Parse(wrapped);
+            XmlNode root = doc.RootElement();
+            if (root != null) {
+                List<XmlNode> kids = root.ElementChildren();
+                StringBuilder sb = new StringBuilder();
+                for (int i = 0; i < kids.Count; i = i + 1) {
+                    if (kids[i].LocalName() == localName) { continue; }
+                    XmlDocument.WriteNode(sb, kids[i], 0, false);
+                }
+                return sb.ToString();
+            }
+        } catch (Exception ex) { }
+        string cur = xml;
+        string open1 = "<a:" + localName + ">";
+        string open2 = "<a:" + localName + " ";
+        string selfEnd = "<a:" + localName + "/>";
+        string closeTag = "</a:" + localName + ">";
+        for (int guard = 0; guard < 16; guard = guard + 1) {
+            int p = cur.IndexOf(selfEnd);
+            if (p >= 0) {
+                cur = cur.Substring(0, p) + cur.Substring(p + selfEnd.Length);
+                continue;
+            }
+            int p1 = cur.IndexOf(open1);
+            int p2 = cur.IndexOf(open2);
+            int start = p1 >= 0 ? p1 : p2;
+            if (p1 >= 0 && p2 >= 0 && p2 < p1) { start = p2; }
+            if (start < 0) { break; }
+            int closeSelf = cur.IndexOf("/>", start);
+            int gt = cur.IndexOf(">", start);
+            int endClose = cur.IndexOf(closeTag, start);
+            if (closeSelf >= 0 && gt >= 0 && closeSelf + 1 == gt && (endClose < 0 || closeSelf < endClose)) {
+                cur = cur.Substring(0, start) + cur.Substring(gt + 1);
+                continue;
+            }
+            if (endClose < 0) { break; }
+            cur = cur.Substring(0, start) + cur.Substring(endClose + closeTag.Length);
+        }
+        return cur;
+    }
+
+    static string StripRunFillTags(string xml) {
+        if (xml == null || xml == "") { return ""; }
+        string cur = PresEditModel.StripSpPrTag(xml, "noFill");
+        cur = PresEditModel.StripSpPrTag(cur, "solidFill");
+        cur = PresEditModel.StripSpPrTag(cur, "gradFill");
+        cur = PresEditModel.StripSpPrTag(cur, "blipFill");
+        cur = PresEditModel.StripSpPrTag(cur, "pattFill");
+        cur = PresEditModel.StripSpPrTag(cur, "grpFill");
+        return cur;
+    }
+
+    // ---- 形状剪贴板（复制/剪切/粘贴）----
+
+    // 复制选中形状（支持多选）到剪贴板快照。
+    public bool CopySelected() {
+        List<PptShape> shapes = this.ActiveShapeList();
+        if (shapes == null) { return false; }
+        List<PresShapeState> copied = new List<PresShapeState>();
+        if (this.selShapes != null && this.selShapes.Count > 0) {
+            // 按形状树顺序复制，保持 Z 序一致。
+            for (int i = 0; i < shapes.Count; i = i + 1) {
+                if (this.IsShapeSelected(i)) {
+                    copied.Add(this.SnapshotShape(shapes[i]));
+                }
+            }
+        } else if (this.selShape >= 0 && this.selShape < shapes.Count) {
+            copied.Add(this.SnapshotShape(shapes[this.selShape]));
+        }
+        if (copied.Count == 0) { return false; }
+        this.clipShapes = copied;
+        return true;
+    }
+
+    // 剪切 = 复制 + 删除（一个撤销单元：DeleteSelected 内部推撤销点）。
+    public bool CutSelected() {
+        if (!this.CopySelected()) { return false; }
+        return this.DeleteSelected();
+    }
+
+    // 粘贴到活动页（原位；支持多选批量粘贴），选中全部新粘贴的形状。
+    public bool PasteShape() {
+        List<PptShape> shapes = this.ActiveShapeList();
+        if (shapes == null || this.clipShapes == null || this.clipShapes.Count == 0) { return false; }
+        this.PushUndo();
+        shapes = this.ActiveShapeList();
+        if (shapes == null) { return false; }
+        int firstIdx = shapes.Count;
+        for (int i = 0; i < this.clipShapes.Count; i = i + 1) {
+            PptShape sp = this.BuildShape(this.clipShapes[i]);
+            sp.id = 0;
+            shapes.Add(sp);
+        }
+        this.selShapes.Clear();
+        for (int i = firstIdx; i < shapes.Count; i = i + 1) {
+            this.selShapes.Add(i);
+        }
+        this.selShape = shapes.Count - 1;
+        this.textMode = false;
+        this.dirty = true;
+        return true;
+    }
+
+    // 剪贴板是否有内容。
+    public bool CanPaste() { return this.clipShapes != null && this.clipShapes.Count > 0; }
+
+    // ---- 形状文本编辑 ----
+
+    // 当前编辑形状（null = 未在文本编辑态）。
+    PptShape TextShape() {
+        if (!this.textMode) { return null; }
+        return this.SelectedShape();
+    }
+
+    public bool IsTableTextMode() {
+        return this.textMode && this.textTableRow >= 0 && this.textTableCol >= 0;
+    }
+
+    PptTextBody ActiveEditTextBody() {
+        PptShape sp = this.TextShape();
+        if (sp == null) { return null; }
+        if (this.textTableRow >= 0 && this.textTableCol >= 0) {
+            PptTable tbl = sp as PptTable;
+            if (tbl == null) { return null; }
+            PptTableCell cell = tbl.CellAt(this.textTableRow, this.textTableCol);
+            if (cell == null) { return null; }
+            if (cell.txBody == null) {
+                cell.txBody = new PptTextBody();
+                cell.txBody.AddParagraph();
+            }
+            if (cell.txBody.paras.Count == 0) { cell.txBody.AddParagraph(); }
+            return cell.txBody;
+        }
+        return sp.txBody;
+    }
+
+    void MarkActiveTableDirty() {
+        if (this.textTableRow < 0 || this.textTableCol < 0) { return; }
+        PptTable tbl = this.TextShape() as PptTable;
+        if (tbl != null) { tbl.dirty = true; }
+    }
+
+    // 进入原生 PptTable 单元格画布内联文本编辑态。
+    public bool EnterTableCellTextMode(int shapeIdx, int row, int col, int para, int cp) {
+        List<PptShape> shapes = this.ActiveShapeList();
+        if (shapes == null || shapeIdx < 0 || shapeIdx >= shapes.Count) { return false; }
+        PptTable tbl = shapes[shapeIdx] as PptTable;
+        if (tbl == null) { return false; }
+        int ar = row;
+        int ac = col;
+        PresEditModel.ResolvePptTableAnchor(tbl, row, col, out ar, out ac);
+        PptTableCell cell = tbl.CellAt(ar, ac);
+        if (cell == null) { return false; }
+        if (cell.txBody == null) {
+            cell.txBody = new PptTextBody();
+            cell.txBody.AddParagraph();
+        }
+        if (cell.txBody.paras.Count == 0) { cell.txBody.AddParagraph(); }
+        this.SetSingleSel(shapeIdx);
+        this.textMode = true;
+        this.textTableRow = ar;
+        this.textTableCol = ac;
+        if (para < 0) { para = 0; }
+        if (para >= cell.txBody.paras.Count) { para = cell.txBody.paras.Count - 1; }
+        this.textPara = para;
+        int len = DocCp.CpLen(cell.txBody.paras[para].PlainText());
+        if (cp < 0) { cp = 0; }
+        if (cp > len) { cp = len; }
+        this.textCp = cp;
+        this.textSelAnchorPara = this.textPara;
+        this.textSelAnchorCp = this.textCp;
+        this.hasTextSelection = false;
+        this.typingMerge = false;
+        return true;
+    }
+
+    // Tab / Shift+Tab / 方向跨单元格流转（跳过被合并覆盖的单元格）。
+    public bool MoveTableCell(int stepDelta) {
+        if (!this.IsTableTextMode()) { return false; }
+        PptTable tbl = this.TextShape() as PptTable;
+        if (tbl == null) { return false; }
+        int rows = tbl.RowCount();
+        int cols = tbl.ColCount();
+        if (rows <= 0 || cols <= 0) { return false; }
+        int total = rows * cols;
+        int idx = this.textTableRow * cols + this.textTableCol;
+        int dir = stepDelta >= 0 ? 1 : (0 - 1);
+        for (int tries = 0; tries < total; tries = tries + 1) {
+            idx = idx + dir;
+            if (idx >= total) { idx = 0; }
+            if (idx < 0) { idx = total - 1; }
+            int nr = idx / cols;
+            int nc = idx % cols;
+            PptTableCell cell = tbl.CellAt(nr, nc);
+            if (cell != null && !cell.hMerge && !cell.vMerge) {
+                int endCp = 0;
+                if (cell.txBody != null && cell.txBody.paras.Count > 0) {
+                    endCp = DocCp.CpLen(cell.txBody.paras[0].PlainText());
+                }
+                return this.EnterTableCellTextMode(this.selShape, nr, nc, 0, endCp);
+            }
+        }
+        return false;
+    }
+
+    // 进文本编辑态（双击形状/插入文本框后调用）。para/cp 会被钳到合法范围。
+    // 形状无本地文本体时：占位符继承文本落一份本地副本（继承内容为起点）；
+    // 其余形状给一个空段落（Office：形状可直接打字）。
+    public bool EnterTextMode(int shapeIdx, int para, int cp) {
+        List<PptShape> shapes = this.ActiveShapeList();
+        if (shapes == null || shapeIdx < 0 || shapeIdx >= shapes.Count) { return false; }
+        PptShape sp = shapes[shapeIdx];
+        if (sp.txBody == null) {
+            Slide sl = this.masterView ? null : this.ActiveSlide();
+            PptTextBody eff = PptInherit.EffectiveTextBody(this.pres, sl, sp);
+            if (eff != null && eff.paras.Count > 0) {
+                sp.txBody = PresEditModel.CopyTextBody(eff);
+            } else {
+                sp.txBody = new PptTextBody();
+                sp.txBody.AddParagraph();
+            }
+        }
+        if (sp.txBody.paras.Count == 0) { sp.txBody.AddParagraph(); }
+        this.SetSingleSel(shapeIdx);
+        this.textMode = true;
+        this.textTableRow = 0 - 1;
+        this.textTableCol = 0 - 1;
+        if (para < 0) { para = 0; }
+        if (para >= sp.txBody.paras.Count) { para = sp.txBody.paras.Count - 1; }
+        this.textPara = para;
+        int len = DocCp.CpLen(sp.txBody.paras[para].PlainText());
+        if (cp < 0) { cp = 0; }
+        if (cp > len) { cp = len; }
+        this.textCp = cp;
+        this.textSelAnchorPara = this.textPara;
+        this.textSelAnchorCp = this.textCp;
+        this.hasTextSelection = false;
+        this.typingMerge = false;
+        return true;
+    }
+
+    // 退出文本编辑态（形状保持选中——Office：点外面取消选中，Esc 回选中态）。
+    public void ExitTextMode() {
+        this.textMode = false;
+        this.textTableRow = 0 - 1;
+        this.textTableCol = 0 - 1;
+        this.textSelAnchorPara = 0;
+        this.textSelAnchorCp = 0;
+        this.hasTextSelection = false;
+        this.typingMerge = false;
+    }
+
+    // 设文本光标（点选定位/Home/End）。para/cp 会钳到合法范围；断连续键入链。
+    public bool SetTextCaret(int para, int cp) {
+        return this.SetTextCaret(para, cp, false);
+    }
+
+    public bool SetTextCaret(int para, int cp, bool extend) {
+        if (!this.textMode) { return false; }
+        int n = this.TextParaCount();
+        if (n <= 0) { return false; }
+        if (para < 0) { para = 0; }
+        if (para >= n) { para = n - 1; }
+        int len = this.TextParaLen(para);
+        if (cp < 0) { cp = 0; }
+        if (cp > len) { cp = len; }
+        if (extend) {
+            if (!this.hasTextSelection) {
+                this.textSelAnchorPara = this.textPara;
+                this.textSelAnchorCp = this.textCp;
+            }
+            this.textPara = para;
+            this.textCp = cp;
+            this.hasTextSelection = (this.textPara != this.textSelAnchorPara || this.textCp != this.textSelAnchorCp);
+        } else {
+            this.textPara = para;
+            this.textCp = cp;
+            this.textSelAnchorPara = para;
+            this.textSelAnchorCp = cp;
+            this.hasTextSelection = false;
+        }
+        this.typingMerge = false;
+        return true;
+    }
+
+    public bool SelectAllText() {
+        if (!this.textMode) { return false; }
+        int n = this.TextParaCount();
+        if (n <= 0) { return false; }
+        int lastPara = n - 1;
+        int lastLen = this.TextParaLen(lastPara);
+        this.textSelAnchorPara = 0;
+        this.textSelAnchorCp = 0;
+        this.textPara = lastPara;
+        this.textCp = lastLen;
+        this.hasTextSelection = (lastPara > 0 || lastLen > 0);
+        this.typingMerge = false;
+        return true;
+    }
+
+    public bool GetOrderedTextSel(out int p0, out int c0, out int p1, out int c1) {
+        p0 = this.textPara;
+        c0 = this.textCp;
+        p1 = this.textPara;
+        c1 = this.textCp;
+        if (!this.textMode || !this.hasTextSelection) { return false; }
+        int ap = this.textSelAnchorPara;
+        int ac = this.textSelAnchorCp;
+        int cp = this.textPara;
+        int cc = this.textCp;
+        if (ap < cp || (ap == cp && ac <= cc)) {
+            p0 = ap; c0 = ac; p1 = cp; c1 = cc;
+        } else {
+            p0 = cp; c0 = cc; p1 = ap; c1 = ac;
+        }
+        return p0 != p1 || c0 != c1;
+    }
+
+    public string SelectedShapeText() {
+        int p0; int c0; int p1; int c1;
+        if (!this.GetOrderedTextSel(out p0, out c0, out p1, out c1)) { return ""; }
+        PptTextBody tb = this.ActiveEditTextBody();
+        if (tb == null) { return ""; }
+        if (p0 < 0) { p0 = 0; }
+        if (p1 >= tb.paras.Count) { p1 = tb.paras.Count - 1; }
+        if (p0 > p1) { return ""; }
+        string res = "";
+        for (int pi = p0; pi <= p1; pi = pi + 1) {
+            if (pi > p0) { res = res + "\n"; }
+            string pt = tb.paras[pi].PlainText();
+            int len = DocCp.CpLen(pt);
+            int s = pi == p0 ? c0 : 0;
+            int e = pi == p1 ? c1 : len;
+            if (s < 0) { s = 0; }
+            if (e > len) { e = len; }
+            if (e > s) {
+                res = res + DocCp.CpSlice(pt, s, e);
+            }
+        }
+        return res;
+    }
+
+    public bool DeleteTextSelection() {
+        int p0; int c0; int p1; int c1;
+        if (!this.GetOrderedTextSel(out p0, out c0, out p1, out c1)) { return false; }
+        PptTextBody tb = this.ActiveEditTextBody();
+        if (tb == null) { return false; }
+        if (p0 < 0 || p1 >= tb.paras.Count || p0 > p1) { return false; }
+        if (p0 == p1) {
+            PptParagraph p = tb.paras[p0];
+            int cnt = c1 - c0;
+            for (int k = 0; k < cnt; k = k + 1) {
+                PresEditModel.DeleteCpAt(p, c0);
+            }
+        } else {
+            PptParagraph first = tb.paras[p0];
+            int firstLen = DocCp.CpLen(first.PlainText());
+            for (int k = firstLen - 1; k >= c0; k = k - 1) {
+                PresEditModel.DeleteCpAt(first, k);
+            }
+            PptParagraph last = tb.paras[p1];
+            for (int k = 0; k < c1; k = k + 1) {
+                PresEditModel.DeleteCpAt(last, 0);
+            }
+            for (int ri = 0; ri < last.runs.Count; ri = ri + 1) {
+                first.runs.Add(last.runs[ri]);
+            }
+            for (int pi = p1; pi > p0; pi = pi - 1) {
+                tb.paras.RemoveAt(pi);
+            }
+        }
+        this.textPara = p0;
+        this.textCp = c0;
+        this.textSelAnchorPara = p0;
+        this.textSelAnchorCp = c0;
+        this.hasTextSelection = false;
+        this.MarkActiveTableDirty();
+        this.dirty = true;
+        return true;
+    }
+
+    // 形状文本体的段数（非编辑态 = 0）。
+    public int TextParaCount() {
+        PptTextBody tb = this.ActiveEditTextBody();
+        if (tb == null) { return 0; }
+        return tb.paras.Count;
+    }
+
+    // 段文本（run 拼接；换行 run 记 "\n"）。
+    public string TextParaText(int para) {
+        PptTextBody tb = this.ActiveEditTextBody();
+        if (tb == null) { return ""; }
+        if (para < 0 || para >= tb.paras.Count) { return ""; }
+        return tb.paras[para].PlainText();
+    }
+
+    // 段码点数。
+    public int TextParaLen(int para) { return DocCp.CpLen(this.TextParaText(para)); }
+
+    // 键入文本（"\n" = 分段）。有文本编辑态才有效。
+    public bool InsertText(string s) {
+        if (s == null || s.Length == 0) { return false; }
+        PptTextBody tb = this.ActiveEditTextBody();
+        if (tb == null) { return false; }
+        int sp0; int sc0; int sp1; int sc1;
+        bool hadSel = this.GetOrderedTextSel(out sp0, out sc0, out sp1, out sc1);
+        bool hasNl = s.IndexOf("\n") >= 0 || s.IndexOf("\r") >= 0;
+        if (hadSel || hasNl) {
+            this.PushUndo();
+            if (hadSel) { this.DeleteTextSelection(); }
+        } else {
+            this.PushTypingUndo();
+        }
+        tb = this.ActiveEditTextBody();
+        if (tb == null) { return false; }
+        if (tb.paras.Count == 0) {
+            tb.paras.Add(new PptParagraph());
+            this.textPara = 0;
+            this.textCp = 0;
+        }
+        if (this.textPara < 0) { this.textPara = 0; }
+        if (this.textPara >= tb.paras.Count) { this.textPara = tb.paras.Count - 1; }
+        // 剥离 Windows 剪贴板中的 CR(\r)，防止裸 \r 写入 PPTX XML run。
+        string clean = s;
+        if (s.IndexOf("\r") >= 0) {
+            StringBuilder sbC = new StringBuilder();
+            for (int ci = 0; ci < s.Length; ci = ci + 1) {
+                if (s[ci] == 13) {
+                    if (ci + 1 < s.Length && s[ci + 1] == 10) { continue; }
+                    sbC.Append("\n");
+                } else {
+                    sbC.Append(s.Substring(ci, 1));
+                }
+            }
+            clean = sbC.ToString();
+        }
+        int i = 0;
+        int start = 0;
+        while (i <= clean.Length) {
+            bool atEnd = i == clean.Length;
+            bool isNl = false;
+            if (!atEnd) { isNl = clean[i] == 10; }
+            if (isNl || atEnd) {
+                if (i > start) {
+                    string seg = clean.Substring(start, i - start);
+                    PresEditModel.InsertCpAt(tb.paras[this.textPara],
+                        this.textCp, seg);
+                    this.textCp = this.textCp + DocCp.CpLen(seg);
+                }
+                if (isNl) {
+                    PresEditModel.SplitParaAt(tb, this.textPara, this.textCp);
+                    this.textPara = this.textPara + 1;
+                    this.textCp = 0;
+                    start = i + 1;
+                }
+            }
+            i = i + 1;
+        }
+        this.textSelAnchorPara = this.textPara;
+        this.textSelAnchorCp = this.textCp;
+        this.hasTextSelection = false;
+        this.MarkActiveTableDirty();
+        this.dirty = true;
+        return true;
+    }
+
+    // 回车分段（新段继承段落格式；光标落到新段首）。
+    public bool InsertParagraph() {
+        PptTextBody tb = this.ActiveEditTextBody();
+        if (tb == null || tb.paras.Count == 0) { return false; }
+        this.PushUndo();
+        if (this.hasTextSelection) { this.DeleteTextSelection(); }
+        tb = this.ActiveEditTextBody();
+        if (tb == null || tb.paras.Count == 0) { return false; }
+        if (this.textPara < 0) { this.textPara = 0; }
+        if (this.textPara >= tb.paras.Count) { this.textPara = tb.paras.Count - 1; }
+        PresEditModel.SplitParaAt(tb, this.textPara, this.textCp);
+        this.textPara = this.textPara + 1;
+        if (this.textPara >= tb.paras.Count) { this.textPara = tb.paras.Count - 1; }
+        this.textCp = 0;
+        this.textSelAnchorPara = this.textPara;
+        this.textSelAnchorCp = 0;
+        this.hasTextSelection = false;
+        this.MarkActiveTableDirty();
+        this.dirty = true;
+        return true;
+    }
+
+    // 退格：删选区或光标前一个码点；段首并入上一段（Word/PPT 同口径）。
+    public bool Backspace() {
+        PptTextBody tb = this.ActiveEditTextBody();
+        if (tb == null) { return false; }
+        if (this.textPara < 0 || this.textPara >= tb.paras.Count) { return false; }
+        int sp0; int sc0; int sp1; int sc1;
+        if (this.GetOrderedTextSel(out sp0, out sc0, out sp1, out sc1)) {
+            this.PushUndo();
+            this.DeleteTextSelection();
+            return true;
+        }
+        if (this.textCp > 0) {
+            this.PushTypingUndo();
+            tb = this.ActiveEditTextBody();
+            if (tb == null) { return false; }
+            PptParagraph p = tb.paras[this.textPara];
+            PresEditModel.DeleteCpAt(p, this.textCp - 1);
+            this.textCp = this.textCp - 1;
+            this.textSelAnchorPara = this.textPara;
+            this.textSelAnchorCp = this.textCp;
+            this.hasTextSelection = false;
+            this.MarkActiveTableDirty();
+            this.dirty = true;
+            return true;
+        }
+        if (this.textPara > 0) {
+            this.PushUndo();
+            tb = this.ActiveEditTextBody();
+            if (tb == null) { return false; }
+            int prevLen = DocCp.CpLen(tb.paras[this.textPara - 1].PlainText());
+            PresEditModel.MergeParaAt(tb, this.textPara);
+            this.textPara = this.textPara - 1;
+            this.textCp = prevLen;
+            this.textSelAnchorPara = this.textPara;
+            this.textSelAnchorCp = this.textCp;
+            this.hasTextSelection = false;
+            this.MarkActiveTableDirty();
+            this.dirty = true;
+            return true;
+        }
+        return false;
+    }
+
+    // 前向删除：删选区或光标处码点；段尾并入下一段。
+    public bool DeleteForward() {
+        PptTextBody tb = this.ActiveEditTextBody();
+        if (tb == null) { return false; }
+        if (this.textPara < 0 || this.textPara >= tb.paras.Count) { return false; }
+        int sp0; int sc0; int sp1; int sc1;
+        if (this.GetOrderedTextSel(out sp0, out sc0, out sp1, out sc1)) {
+            this.PushUndo();
+            this.DeleteTextSelection();
+            return true;
+        }
+        int len = DocCp.CpLen(tb.paras[this.textPara].PlainText());
+        if (this.textCp < len) {
+            this.PushTypingUndo();
+            tb = this.ActiveEditTextBody();
+            if (tb == null) { return false; }
+            PptParagraph p = tb.paras[this.textPara];
+            PresEditModel.DeleteCpAt(p, this.textCp);
+            this.textSelAnchorPara = this.textPara;
+            this.textSelAnchorCp = this.textCp;
+            this.hasTextSelection = false;
+            this.MarkActiveTableDirty();
+            this.dirty = true;
+            return true;
+        }
+        if (this.textPara + 1 < tb.paras.Count) {
+            this.PushUndo();
+            tb = this.ActiveEditTextBody();
+            PresEditModel.MergeParaAt(tb, this.textPara + 1);
+            this.textSelAnchorPara = this.textPara;
+            this.textSelAnchorCp = this.textCp;
+            this.hasTextSelection = false;
+            this.MarkActiveTableDirty();
+            this.dirty = true;
+            return true;
+        }
+        return false;
+    }
+
+    // 光标左右移动（dir: -1 左 / +1 右；段边界跨段；extend=true 为 Shift 扩选）。
+    public bool MoveCaret(int dir) {
+        return this.MoveCaret(dir, false);
+    }
+
+    public bool MoveCaret(int dir, bool extend) {
+        if (!this.textMode) { return false; }
+        this.typingMerge = false;     // 移动光标断连续键入链
+        if (!extend && this.hasTextSelection) {
+            int sp0; int sc0; int sp1; int sc1;
+            if (this.GetOrderedTextSel(out sp0, out sc0, out sp1, out sc1)) {
+                if (dir < 0) { return this.SetTextCaret(sp0, sc0, false); }
+                return this.SetTextCaret(sp1, sc1, false);
+            }
+        }
+        if (dir < 0) {
+            if (this.textCp > 0) { return this.SetTextCaret(this.textPara, this.textCp - 1, extend); }
+            if (this.textPara > 0) {
+                int np = this.textPara - 1;
+                return this.SetTextCaret(np, this.TextParaLen(np), extend);
+            }
+            return false;
+        }
+        int len = this.TextParaLen(this.textPara);
+        if (this.textCp < len) { return this.SetTextCaret(this.textPara, this.textCp + 1, extend); }
+        if (this.textPara + 1 < this.TextParaCount()) {
+            return this.SetTextCaret(this.textPara + 1, 0, extend);
+        }
+        return false;
+    }
+
+}

@@ -1,0 +1,1356 @@
+using System;
+using System.Collections.Generic;
+using System.Text;
+using Zan.Xml;
+using Zan.Office.Core;
+using Zan.Pptx;
+
+namespace Office.UI;
+
+public partial class PresEditModel {
+    // ---- 表格单元格内容与行列增删（基于 TableCell:r,c 形状网格；全部可撤销）----
+
+    public bool IsTableShape(int shapeIdx) {
+        List<PptShape> shapes = this.ActiveShapeList();
+        if (shapes == null || shapeIdx < 0 || shapeIdx >= shapes.Count) { return false; }
+        if ((shapes[shapeIdx] as PptTable) != null) { return true; }
+        string nm = shapes[shapeIdx].name;
+        return nm != null && nm.StartsWith("TableCell:");
+    }
+
+    static bool ParseTableCellCoord(string name, out int r, out int c) {
+        r = 0;
+        c = 0;
+        if (name == null || !name.StartsWith("TableCell:")) { return false; }
+        string rest = name.Substring(10);
+        int comma = rest.IndexOf(",");
+        if (comma <= 0 || comma >= rest.Length - 1) { return false; }
+        if (!PptxXml.TryParseInt(rest.Substring(0, comma), out r)) { return false; }
+        if (!PptxXml.TryParseInt(rest.Substring(comma + 1), out c)) { return false; }
+        return r >= 0 && c >= 0;
+    }
+
+    public bool GetTableBounds(int shapeIdx, out int startIdx, out int count,
+        out int rows, out int cols, out int curR, out int curC) {
+        startIdx = 0 - 1;
+        count = 0;
+        rows = 0;
+        cols = 0;
+        curR = 0;
+        curC = 0;
+        List<PptShape> shapes = this.ActiveShapeList();
+        if (shapes == null || shapeIdx < 0 || shapeIdx >= shapes.Count) { return false; }
+        PptTable tbl = shapes[shapeIdx] as PptTable;
+        if (tbl != null) {
+            rows = tbl.RowCount();
+            cols = tbl.ColCount();
+            if (rows <= 0 || cols <= 0) { return false; }
+            startIdx = shapeIdx;
+            count = 1;
+            return true;
+        }
+        if (!PresEditModel.ParseTableCellCoord(shapes[shapeIdx].name, out curR, out curC)) {
+            return false;
+        }
+        int s = shapeIdx;
+        while (s > 0) {
+            int pr;
+            int pc;
+            if (PresEditModel.ParseTableCellCoord(shapes[s].name, out pr, out pc) && pr == 0 && pc == 0) {
+                break;
+            }
+            int ppr;
+            int ppc;
+            if (!PresEditModel.ParseTableCellCoord(shapes[s - 1].name, out ppr, out ppc)) {
+                break;
+            }
+            s = s - 1;
+        }
+        int e = s;
+        while (e + 1 < shapes.Count) {
+            int nr;
+            int nc;
+            if (!PresEditModel.ParseTableCellCoord(shapes[e + 1].name, out nr, out nc)) {
+                break;
+            }
+            if (nr == 0 && nc == 0) { break; }
+            e = e + 1;
+        }
+        int maxR = 0;
+        int maxC = 0;
+        for (int i = s; i <= e; i = i + 1) {
+            int cr;
+            int cc;
+            if (PresEditModel.ParseTableCellCoord(shapes[i].name, out cr, out cc)) {
+                if (cr > maxR) { maxR = cr; }
+                if (cc > maxC) { maxC = cc; }
+            }
+        }
+        startIdx = s;
+        count = e - s + 1;
+        rows = maxR + 1;
+        cols = maxC + 1;
+        return count > 0 && rows > 0 && cols > 0;
+    }
+
+    int FindTableCellIndex(List<PptShape> shapes, int startIdx, int count, int r, int c) {
+        if (shapes == null) { return 0 - 1; }
+        int end = startIdx + count;
+        if (end > shapes.Count) { end = shapes.Count; }
+        for (int i = startIdx; i < end; i = i + 1) {
+            int cr;
+            int cc;
+            if (PresEditModel.ParseTableCellCoord(shapes[i].name, out cr, out cc)
+                && cr == r && cc == c) {
+                return i;
+            }
+        }
+        return 0 - 1;
+    }
+
+    static void ResolvePptTableCellSpan(PptTable tbl, int r, int c, out int gSpan, out int rSpan) {
+        gSpan = 1;
+        rSpan = 1;
+        if (tbl == null) { return; }
+        int rCnt = tbl.RowCount();
+        int cCnt = tbl.ColCount();
+        PptTableCell tc = tbl.CellAt(r, c);
+        if (tc == null) { return; }
+        gSpan = tc.gridSpan > 1 ? tc.gridSpan : 1;
+        rSpan = tc.rowSpan > 1 ? tc.rowSpan : 1;
+        if (gSpan == 1) {
+            PptTableRow row = tbl.rows[r];
+            while (c + gSpan < cCnt && c + gSpan < row.cells.Count && row.cells[c + gSpan].hMerge) {
+                gSpan = gSpan + 1;
+            }
+        }
+        if (rSpan == 1) {
+            while (r + rSpan < rCnt && c < tbl.rows[r + rSpan].cells.Count && tbl.rows[r + rSpan].cells[c].vMerge) {
+                rSpan = rSpan + 1;
+            }
+        }
+        if (c + gSpan > cCnt) { gSpan = cCnt - c; }
+        if (r + rSpan > rCnt) { rSpan = rCnt - r; }
+        if (gSpan < 1) { gSpan = 1; }
+        if (rSpan < 1) { rSpan = 1; }
+    }
+
+    static bool ResolvePptTableAnchor(PptTable tbl, int targetR, int targetC, out int ar, out int ac) {
+        ar = targetR;
+        ac = targetC;
+        if (tbl == null) { return false; }
+        int rCnt = tbl.RowCount();
+        int cCnt = tbl.ColCount();
+        if (targetR < 0 || targetR >= rCnt || targetC < 0 || targetC >= cCnt) { return false; }
+        for (int r = 0; r < rCnt; r = r + 1) {
+            PptTableRow row = tbl.rows[r];
+            for (int c = 0; c < cCnt; c = c + 1) {
+                PptTableCell tc = c < row.cells.Count ? row.cells[c] : null;
+                if (tc != null && (tc.hMerge || tc.vMerge)) { continue; }
+                int gs; int rs;
+                PresEditModel.ResolvePptTableCellSpan(tbl, r, c, out gs, out rs);
+                if (targetR >= r && targetR < r + rs && targetC >= c && targetC < c + gs) {
+                    ar = r;
+                    ac = c;
+                    return true;
+                }
+            }
+        }
+        return true;
+    }
+
+    public bool GetTableCellInfo(int shapeIdx, int r, int c, out int ar, out int ac, out int gSpan, out int rSpan, out string algn) {
+        ar = r;
+        ac = c;
+        gSpan = 1;
+        rSpan = 1;
+        algn = "ctr";
+        int sIdx; int cnt; int rows; int cols; int curR; int curC;
+        if (!this.GetTableBounds(shapeIdx, out sIdx, out cnt, out rows, out cols, out curR, out curC)) {
+            return false;
+        }
+        List<PptShape> shapes = this.ActiveShapeList();
+        PptTable tbl = (shapes != null && sIdx >= 0 && sIdx < shapes.Count) ? (shapes[sIdx] as PptTable) : null;
+        if (tbl == null) { return true; }
+        PresEditModel.ResolvePptTableAnchor(tbl, r, c, out ar, out ac);
+        PresEditModel.ResolvePptTableCellSpan(tbl, ar, ac, out gSpan, out rSpan);
+        PptTableCell tc = tbl.CellAt(ar, ac);
+        if (tc != null && tc.txBody != null && tc.txBody.paras.Count > 0 && tc.txBody.paras[0].paraFormat.algn != "") {
+            algn = tc.txBody.paras[0].paraFormat.algn;
+        }
+        return true;
+    }
+
+    public string GetTableCellText(int shapeIdx, int r, int c) {
+        int sIdx; int cnt; int rows; int cols; int curR; int curC;
+        if (!this.GetTableBounds(shapeIdx, out sIdx, out cnt, out rows, out cols, out curR, out curC)) {
+            return "";
+        }
+        List<PptShape> shapes = this.ActiveShapeList();
+        PptTable tbl = (shapes != null && sIdx >= 0 && sIdx < shapes.Count) ? (shapes[sIdx] as PptTable) : null;
+        if (tbl != null) {
+            int ar; int ac;
+            PresEditModel.ResolvePptTableAnchor(tbl, r, c, out ar, out ac);
+            PptTableCell cell = tbl.CellAt(ar, ac);
+            return cell != null ? cell.PlainText() : "";
+        }
+        int idx = this.FindTableCellIndex(shapes, sIdx, cnt, r, c);
+        if (idx < 0) { return ""; }
+        Slide sl = this.masterView ? null : this.ActiveSlide();
+        PptTextBody tb = PptInherit.EffectiveTextBody(this.pres, sl, shapes[idx]);
+        if (tb == null || tb.paras.Count == 0) { return ""; }
+        string res = "";
+        for (int i = 0; i < tb.paras.Count; i = i + 1) {
+            if (i > 0) { res = res + "\n"; }
+            res = res + tb.paras[i].PlainText();
+        }
+        return res;
+    }
+
+    static PptTextBody RebuildCellTextBody(PptTextBody oldTb, int r, string text) {
+        int keepSz = r == 0 ? 1400 : 1200;
+        PptTriState keepBold = r == 0 ? PptTriState.On : PptTriState.Inherit;
+        PptTriState keepItalic = PptTriState.Inherit;
+        Argb keepColor = Argb.None();
+        string keepAlgn = "ctr";
+        string keepAnchor = "ctr";
+        if (oldTb != null) {
+            if (oldTb.anchor != null && oldTb.anchor != "") { keepAnchor = oldTb.anchor; }
+            if (oldTb.paras.Count > 0) {
+                PptParagraph p0 = oldTb.paras[0];
+                if (p0.paraFormat.algn != null && p0.paraFormat.algn != "") { keepAlgn = p0.paraFormat.algn; }
+                for (int ri = 0; ri < p0.runs.Count; ri = ri + 1) {
+                    PptRun rr = p0.runs[ri];
+                    if (rr.isBr) { continue; }
+                    if (rr.runFormat.sz > 0) { keepSz = rr.runFormat.sz; }
+                    keepBold = rr.runFormat.bold;
+                    keepItalic = rr.runFormat.italic;
+                    if (!rr.runFormat.color.IsNone()) { keepColor = rr.runFormat.color; }
+                    break;
+                }
+            }
+        }
+        PptTextBody ntb = new PptTextBody();
+        ntb.anchor = keepAnchor;
+        string raw = text == null ? "" : text;
+        List<string> lines = raw.Replace("\r", "").Split("\n");
+        if (lines.Count == 0) { lines.Add(""); }
+        for (int li = 0; li < lines.Count; li = li + 1) {
+            PptParagraph np = ntb.AddParagraph();
+            np.paraFormat.algn = keepAlgn;
+            PptRun nrun = np.AddRun(lines[li]);
+            nrun.runFormat.sz = keepSz;
+            nrun.runFormat.bold = keepBold;
+            nrun.runFormat.italic = keepItalic;
+            nrun.runFormat.color = keepColor;
+        }
+        return ntb;
+    }
+
+    public bool SetTableCellText(int shapeIdx, int r, int c, string text) {
+        int sIdx; int cnt; int rows; int cols; int curR; int curC;
+        if (!this.GetTableBounds(shapeIdx, out sIdx, out cnt, out rows, out cols, out curR, out curC)) {
+            return false;
+        }
+        if (r < 0 || r >= rows || c < 0 || c >= cols) { return false; }
+        List<PptShape> shapes = this.ActiveShapeList();
+        PptTable tblCheck = (shapes != null && sIdx >= 0 && sIdx < shapes.Count) ? (shapes[sIdx] as PptTable) : null;
+        if (tblCheck != null) {
+            int ar; int ac;
+            PresEditModel.ResolvePptTableAnchor(tblCheck, r, c, out ar, out ac);
+            this.PushUndo();
+            shapes = this.ActiveShapeList();
+            if (shapes == null || sIdx < 0 || sIdx >= shapes.Count) { return false; }
+            PptTable tbl = shapes[sIdx] as PptTable;
+            if (tbl == null) { return false; }
+            PptTableCell cell = tbl.CellAt(ar, ac);
+            if (cell == null) { return false; }
+            cell.txBody = PresEditModel.RebuildCellTextBody(cell.txBody, ar, text);
+            tbl.dirty = true;
+            this.dirty = true;
+            return true;
+        }
+        int idx = this.FindTableCellIndex(shapes, sIdx, cnt, r, c);
+        if (idx < 0) { return false; }
+        this.PushUndo();
+        shapes = this.ActiveShapeList();
+        if (shapes == null) { return false; }
+        idx = this.FindTableCellIndex(shapes, sIdx, cnt, r, c);
+        if (idx < 0) { return false; }
+        PptShape sp = shapes[idx];
+        sp.txBody = PresEditModel.RebuildCellTextBody(sp.txBody, r, text);
+        this.dirty = true;
+        return true;
+    }
+
+    public bool AddTableRow(int shapeIdx) {
+        int sIdx; int cnt; int rows; int cols; int curR; int curC;
+        if (!this.GetTableBounds(shapeIdx, out sIdx, out cnt, out rows, out cols, out curR, out curC)) {
+            return false;
+        }
+        if (rows >= 16) { return false; }
+        this.PushUndo();
+        List<PptShape> shapes = this.ActiveShapeList();
+        if (shapes == null) { return false; }
+        PptTable tbl = (sIdx >= 0 && sIdx < shapes.Count) ? (shapes[sIdx] as PptTable) : null;
+        if (tbl != null) {
+            int rowH = tbl.rows.Count > 0 && tbl.rows[tbl.rows.Count - 1].heightEmu > 0
+                ? tbl.rows[tbl.rows.Count - 1].heightEmu : 350000;
+            PptTableRow nrow = new PptTableRow();
+            nrow.heightEmu = rowH;
+            for (int c = 0; c < cols; c = c + 1) {
+                PptTableCell cell = new PptTableCell();
+                PptTextBody tb = new PptTextBody();
+                tb.anchor = "ctr";
+                PptParagraph para = tb.AddParagraph();
+                para.paraFormat.algn = "ctr";
+                PptRun run = para.AddRun("");
+                run.runFormat.sz = 1200;
+                cell.txBody = tb;
+                nrow.cells.Add(cell);
+            }
+            tbl.rows.Add(nrow);
+            if (tbl.xfrm != null) { tbl.xfrm.cy = tbl.xfrm.cy + rowH; }
+            tbl.dirty = true;
+            this.SetSingleSel(sIdx);
+            this.textMode = false;
+            this.dirty = true;
+            return true;
+        }
+        int[] colX = new int[cols];
+        int[] colW = new int[cols];
+        int baseX = 0;
+        int defW = 600000;
+        int lastY = 0;
+        int rowH = 350000;
+        int c00 = this.FindTableCellIndex(shapes, sIdx, cnt, 0, 0);
+        if (c00 >= 0 && shapes[c00].xfrm != null) {
+            baseX = shapes[c00].xfrm.x;
+            defW = shapes[c00].xfrm.cx;
+            rowH = shapes[c00].xfrm.cy;
+            lastY = shapes[c00].xfrm.y + rows * rowH;
+        }
+        for (int c = 0; c < cols; c = c + 1) {
+            int ci = this.FindTableCellIndex(shapes, sIdx, cnt, 0, c);
+            if (ci >= 0 && shapes[ci].xfrm != null) {
+                colX[c] = shapes[ci].xfrm.x;
+                colW[c] = shapes[ci].xfrm.cx;
+            } else {
+                colX[c] = baseX + c * defW;
+                colW[c] = defW;
+            }
+            int li = this.FindTableCellIndex(shapes, sIdx, cnt, rows - 1, c);
+            if (li >= 0 && shapes[li].xfrm != null) {
+                rowH = shapes[li].xfrm.cy;
+                lastY = shapes[li].xfrm.y + rowH;
+            }
+        }
+        int insertAt = sIdx + cnt;
+        for (int c = 0; c < cols; c = c + 1) {
+            PptShape sp = new PptShape();
+            sp.name = "TableCell:" + rows.ToString() + "," + c.ToString();
+            sp.prstGeom = "rect";
+            sp.xfrm = new PptXfrm(colX[c], lastY, colW[c], rowH);
+            PptTextBody tb = new PptTextBody();
+            tb.anchor = "ctr";
+            PptParagraph para = tb.AddParagraph();
+            para.paraFormat.algn = "ctr";
+            PptRun run = para.AddRun("");
+            run.runFormat.sz = 1200;
+            sp.txBody = tb;
+            shapes.Insert(insertAt + c, sp);
+        }
+        this.SetSingleSel(sIdx);
+        this.textMode = false;
+        this.dirty = true;
+        return true;
+    }
+
+    public bool DeleteTableRow(int shapeIdx) {
+        return this.DeleteTableRow(shapeIdx, 0 - 1);
+    }
+
+    public bool DeleteTableRow(int shapeIdx, int targetRow) {
+        int sIdx; int cnt; int rows; int cols; int curR; int curC;
+        if (!this.GetTableBounds(shapeIdx, out sIdx, out cnt, out rows, out cols, out curR, out curC)) {
+            return false;
+        }
+        if (rows <= 1) { return false; }
+        int delR = targetRow;
+        if (delR < 0 || delR >= rows) { delR = rows - 1; }
+        this.PushUndo();
+        List<PptShape> shapes = this.ActiveShapeList();
+        if (shapes == null) { return false; }
+        PptTable tbl = (sIdx >= 0 && sIdx < shapes.Count) ? (shapes[sIdx] as PptTable) : null;
+        if (tbl != null) {
+            int delH = tbl.rows[delR].heightEmu > 0 ? tbl.rows[delR].heightEmu : 350000;
+            PptTableRow delRow = tbl.rows[delR];
+            for (int c = 0; c < delRow.cells.Count; c = c + 1) {
+                PptTableCell dc = delRow.cells[c];
+                if (dc == null) { continue; }
+                if (!dc.vMerge && dc.rowSpan > 1) {
+                    if (delR + 1 < tbl.rows.Count && c < tbl.rows[delR + 1].cells.Count) {
+                        PptTableCell below = tbl.rows[delR + 1].cells[c];
+                        if (below != null) {
+                            below.vMerge = false;
+                            below.rowSpan = dc.rowSpan - 1;
+                            if (below.rowSpan < 1) { below.rowSpan = 1; }
+                            below.gridSpan = dc.gridSpan;
+                            below.hMerge = dc.hMerge;
+                        }
+                    }
+                } else if (dc.vMerge) {
+                    for (int rUp = delR - 1; rUp >= 0; rUp = rUp - 1) {
+                        if (c < tbl.rows[rUp].cells.Count) {
+                            PptTableCell anc = tbl.rows[rUp].cells[c];
+                            if (anc != null && !anc.vMerge) {
+                                if (anc.rowSpan > 1) { anc.rowSpan = anc.rowSpan - 1; }
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            tbl.rows.RemoveAt(delR);
+            if (tbl.xfrm != null && tbl.xfrm.cy > delH) { tbl.xfrm.cy = tbl.xfrm.cy - delH; }
+            tbl.dirty = true;
+            this.SetSingleSel(sIdx);
+            this.textMode = false;
+            this.dirty = true;
+            return true;
+        }
+        int delH = 350000;
+        int sample = this.FindTableCellIndex(shapes, sIdx, cnt, delR, 0);
+        if (sample >= 0 && shapes[sample].xfrm != null) {
+            delH = shapes[sample].xfrm.cy;
+        }
+        for (int i = sIdx + cnt - 1; i >= sIdx; i = i - 1) {
+            int cr;
+            int cc;
+            if (!PresEditModel.ParseTableCellCoord(shapes[i].name, out cr, out cc)) { continue; }
+            if (cr == delR) {
+                shapes.RemoveAt(i);
+            } else if (cr > delR) {
+                PptShape sp = shapes[i];
+                int nr = cr - 1;
+                sp.name = "TableCell:" + nr.ToString() + "," + cc.ToString();
+                if (sp.xfrm != null) {
+                    sp.xfrm.y = sp.xfrm.y - delH;
+                }
+            }
+        }
+        this.SetSingleSel(sIdx);
+        this.textMode = false;
+        this.dirty = true;
+        return true;
+    }
+
+    public bool AddTableCol(int shapeIdx) {
+        int sIdx; int cnt; int rows; int cols; int curR; int curC;
+        if (!this.GetTableBounds(shapeIdx, out sIdx, out cnt, out rows, out cols, out curR, out curC)) {
+            return false;
+        }
+        if (cols >= 12) { return false; }
+        this.PushUndo();
+        List<PptShape> shapes = this.ActiveShapeList();
+        if (shapes == null) { return false; }
+        PptTable tbl = (sIdx >= 0 && sIdx < shapes.Count) ? (shapes[sIdx] as PptTable) : null;
+        if (tbl != null) {
+            int totalW = 0;
+            for (int c = 0; c < tbl.colWidths.Count; c = c + 1) { totalW = totalW + tbl.colWidths[c]; }
+            if (totalW <= 0 && tbl.xfrm != null) { totalW = tbl.xfrm.cx; }
+            if (totalW < 200000) { totalW = 6000000; }
+            int newCols = cols + 1;
+            int colW = totalW / newCols;
+            if (colW < 100000) { colW = 100000; }
+            tbl.colWidths.Clear();
+            for (int c = 0; c < newCols; c = c + 1) { tbl.colWidths.Add(colW); }
+            for (int r = 0; r < tbl.rows.Count; r = r + 1) {
+                PptTableCell cell = new PptTableCell();
+                PptTextBody tb = new PptTextBody();
+                tb.anchor = "ctr";
+                PptParagraph para = tb.AddParagraph();
+                para.paraFormat.algn = "ctr";
+                PptRun run = para.AddRun(r == 0 ? ("列 " + (cols + 1).ToString()) : "");
+                run.runFormat.sz = r == 0 ? 1400 : 1200;
+                if (r == 0) { run.runFormat.bold = PptTriState.On; }
+                cell.txBody = tb;
+                tbl.rows[r].cells.Add(cell);
+            }
+            if (tbl.xfrm != null) { tbl.xfrm.cx = colW * newCols; }
+            tbl.dirty = true;
+            this.SetSingleSel(sIdx);
+            this.textMode = false;
+            this.dirty = true;
+            return true;
+        }
+        int minX = 2147483647;
+        int maxR = 0 - 2147483647;
+        for (int i = sIdx; i < sIdx + cnt; i = i + 1) {
+            PptXfrm xf = shapes[i].xfrm;
+            if (xf != null) {
+                if (xf.x < minX) { minX = xf.x; }
+                if (xf.x + xf.cx > maxR) { maxR = xf.x + xf.cx; }
+            }
+        }
+        if (minX == 2147483647) { minX = 1828800; maxR = 10363200; }
+        int totalW = maxR - minX;
+        if (totalW < 200000) { totalW = 6000000; }
+        int newCols = cols + 1;
+        int colW = totalW / newCols;
+        if (colW < 100000) { colW = 100000; }
+
+        for (int r = rows - 1; r >= 0; r = r - 1) {
+            int rowY = 0;
+            int rowH = 350000;
+            int insertPos = sIdx;
+            for (int i = sIdx; i < sIdx + cnt; i = i + 1) {
+                int cr;
+                int cc;
+                if (!PresEditModel.ParseTableCellCoord(shapes[i].name, out cr, out cc)) { continue; }
+                if (cr == r) {
+                    insertPos = i + 1;
+                    PptShape ex = shapes[i];
+                    if (ex.xfrm != null) {
+                        rowY = ex.xfrm.y;
+                        rowH = ex.xfrm.cy;
+                        ex.xfrm.x = minX + cc * colW;
+                        ex.xfrm.cx = colW;
+                    }
+                }
+            }
+            PptShape nsp = new PptShape();
+            nsp.name = "TableCell:" + r.ToString() + "," + cols.ToString();
+            nsp.prstGeom = "rect";
+            nsp.xfrm = new PptXfrm(minX + cols * colW, rowY, colW, rowH);
+            PptTextBody tb = new PptTextBody();
+            tb.anchor = "ctr";
+            PptParagraph para = tb.AddParagraph();
+            para.paraFormat.algn = "ctr";
+            PptRun run = para.AddRun(r == 0 ? ("列 " + (cols + 1).ToString()) : "");
+            run.runFormat.sz = r == 0 ? 1400 : 1200;
+            if (r == 0) { run.runFormat.bold = PptTriState.On; }
+            nsp.txBody = tb;
+            shapes.Insert(insertPos, nsp);
+        }
+        this.SetSingleSel(sIdx);
+        this.textMode = false;
+        this.dirty = true;
+        return true;
+    }
+
+    public bool DeleteTableCol(int shapeIdx) {
+        return this.DeleteTableCol(shapeIdx, 0 - 1);
+    }
+
+    public bool DeleteTableCol(int shapeIdx, int targetCol) {
+        int sIdx; int cnt; int rows; int cols; int curR; int curC;
+        if (!this.GetTableBounds(shapeIdx, out sIdx, out cnt, out rows, out cols, out curR, out curC)) {
+            return false;
+        }
+        if (cols <= 1) { return false; }
+        int delC = targetCol;
+        if (delC < 0 || delC >= cols) { delC = cols - 1; }
+        this.PushUndo();
+        List<PptShape> shapes = this.ActiveShapeList();
+        if (shapes == null) { return false; }
+        PptTable tbl = (sIdx >= 0 && sIdx < shapes.Count) ? (shapes[sIdx] as PptTable) : null;
+        if (tbl != null) {
+            int totalW = 0;
+            for (int c = 0; c < tbl.colWidths.Count; c = c + 1) { totalW = totalW + tbl.colWidths[c]; }
+            if (totalW <= 0 && tbl.xfrm != null) { totalW = tbl.xfrm.cx; }
+            if (delC < tbl.colWidths.Count) { tbl.colWidths.RemoveAt(delC); }
+            for (int r = 0; r < tbl.rows.Count; r = r + 1) {
+                PptTableRow row = tbl.rows[r];
+                if (delC < row.cells.Count) {
+                    PptTableCell dc = row.cells[delC];
+                    if (dc != null) {
+                        if (!dc.hMerge && dc.gridSpan > 1) {
+                            if (delC + 1 < row.cells.Count) {
+                                PptTableCell right = row.cells[delC + 1];
+                                if (right != null) {
+                                    right.hMerge = false;
+                                    right.gridSpan = dc.gridSpan - 1;
+                                    if (right.gridSpan < 1) { right.gridSpan = 1; }
+                                    right.rowSpan = dc.rowSpan;
+                                    right.vMerge = dc.vMerge;
+                                }
+                            }
+                        } else if (dc.hMerge) {
+                            for (int cLeft = delC - 1; cLeft >= 0; cLeft = cLeft - 1) {
+                                PptTableCell anc = row.cells[cLeft];
+                                if (anc != null && !anc.hMerge) {
+                                    if (anc.gridSpan > 1) { anc.gridSpan = anc.gridSpan - 1; }
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    row.cells.RemoveAt(delC);
+                }
+            }
+            int newCols = cols - 1;
+            if (totalW > 0 && newCols > 0) {
+                int colW = totalW / newCols;
+                if (colW < 100000) { colW = 100000; }
+                tbl.colWidths.Clear();
+                for (int c = 0; c < newCols; c = c + 1) { tbl.colWidths.Add(colW); }
+                if (tbl.xfrm != null) { tbl.xfrm.cx = colW * newCols; }
+            }
+            tbl.dirty = true;
+            this.SetSingleSel(sIdx);
+            this.textMode = false;
+            this.dirty = true;
+            return true;
+        }
+        int minX = 2147483647;
+        int maxR = 0 - 2147483647;
+        for (int i = sIdx; i < sIdx + cnt; i = i + 1) {
+            PptXfrm xf = shapes[i].xfrm;
+            if (xf != null) {
+                if (xf.x < minX) { minX = xf.x; }
+                if (xf.x + xf.cx > maxR) { maxR = xf.x + xf.cx; }
+            }
+        }
+        if (minX == 2147483647) { minX = 1828800; maxR = 10363200; }
+        int totalW = maxR - minX;
+        int newCols = cols - 1;
+        int colW = totalW / newCols;
+        if (colW < 100000) { colW = 100000; }
+
+        for (int i = sIdx + cnt - 1; i >= sIdx; i = i - 1) {
+            int cr;
+            int cc;
+            if (!PresEditModel.ParseTableCellCoord(shapes[i].name, out cr, out cc)) { continue; }
+            if (cc == delC) {
+                shapes.RemoveAt(i);
+            } else {
+                int nc = cc > delC ? (cc - 1) : cc;
+                PptShape sp = shapes[i];
+                sp.name = "TableCell:" + cr.ToString() + "," + nc.ToString();
+                if (sp.xfrm != null) {
+                    sp.xfrm.x = minX + nc * colW;
+                    sp.xfrm.cx = colW;
+                }
+            }
+        }
+        this.SetSingleSel(sIdx);
+        this.textMode = false;
+        this.dirty = true;
+        return true;
+    }
+
+    static void AbsorbPptCellText(PptTableCell dst, PptTableCell src) {
+        if (dst == null || src == null || src.txBody == null) { return; }
+        string srcPlain = src.PlainText();
+        if (srcPlain == "") { return; }
+        if (dst.txBody == null) { dst.txBody = new PptTextBody(); }
+        if (dst.PlainText() == "") {
+            dst.txBody.paras.Clear();
+        }
+        for (int pi = 0; pi < src.txBody.paras.Count; pi = pi + 1) {
+            PptParagraph sp = src.txBody.paras[pi];
+            if (sp.PlainText() == "" && dst.txBody.paras.Count > 0) { continue; }
+            PptParagraph np = dst.txBody.AddParagraph();
+            np.paraFormat = sp.paraFormat.Clone();
+            for (int ri = 0; ri < sp.runs.Count; ri = ri + 1) {
+                PptRun sr = sp.runs[ri];
+                PptRun nr = new PptRun();
+                nr.text = sr.text;
+                nr.isBr = sr.isBr;
+                nr.runFormat = sr.runFormat.Clone();
+                np.runs.Add(nr);
+            }
+        }
+        src.txBody.paras.Clear();
+        src.txBody.AddParagraph();
+    }
+
+    public bool MergeTableCellRight(int shapeIdx, int r, int c) {
+        int sIdx; int cnt; int rows; int cols; int curR; int curC;
+        if (!this.GetTableBounds(shapeIdx, out sIdx, out cnt, out rows, out cols, out curR, out curC)) { return false; }
+        List<PptShape> shapes = this.ActiveShapeList();
+        PptTable tblChk = (shapes != null && sIdx >= 0 && sIdx < shapes.Count) ? (shapes[sIdx] as PptTable) : null;
+        if (tblChk == null) { return false; }
+        int ar; int ac;
+        PresEditModel.ResolvePptTableAnchor(tblChk, r, c, out ar, out ac);
+        int gs; int rs;
+        PresEditModel.ResolvePptTableCellSpan(tblChk, ar, ac, out gs, out rs);
+        int nextC = ac + gs;
+        if (nextC >= cols) { return false; }
+        PptTableCell nTop = tblChk.CellAt(ar, nextC);
+        if (nTop == null || nTop.hMerge || nTop.vMerge) { return false; }
+        int ngs; int nrs;
+        PresEditModel.ResolvePptTableCellSpan(tblChk, ar, nextC, out ngs, out nrs);
+        if (nrs != rs) { return false; }
+
+        this.PushUndo();
+        shapes = this.ActiveShapeList();
+        PptTable tbl = (shapes != null && sIdx >= 0 && sIdx < shapes.Count) ? (shapes[sIdx] as PptTable) : null;
+        if (tbl == null) { return false; }
+        PptTableCell anchor = tbl.CellAt(ar, ac);
+        if (anchor == null) { return false; }
+        for (int rr = ar; rr < ar + rs; rr = rr + 1) {
+            for (int cc = nextC; cc < nextC + ngs; cc = cc + 1) {
+                PptTableCell sub = tbl.CellAt(rr, cc);
+                if (sub == null) { continue; }
+                PresEditModel.AbsorbPptCellText(anchor, sub);
+                sub.gridSpan = 1;
+                sub.rowSpan = 1;
+                sub.hMerge = true;
+                sub.vMerge = rr > ar;
+            }
+        }
+        anchor.gridSpan = gs + ngs;
+        anchor.rowSpan = rs;
+        tbl.dirty = true;
+        this.dirty = true;
+        return true;
+    }
+
+    public bool MergeTableCellDown(int shapeIdx, int r, int c) {
+        int sIdx; int cnt; int rows; int cols; int curR; int curC;
+        if (!this.GetTableBounds(shapeIdx, out sIdx, out cnt, out rows, out cols, out curR, out curC)) { return false; }
+        List<PptShape> shapes = this.ActiveShapeList();
+        PptTable tblChk = (shapes != null && sIdx >= 0 && sIdx < shapes.Count) ? (shapes[sIdx] as PptTable) : null;
+        if (tblChk == null) { return false; }
+        int ar; int ac;
+        PresEditModel.ResolvePptTableAnchor(tblChk, r, c, out ar, out ac);
+        int gs; int rs;
+        PresEditModel.ResolvePptTableCellSpan(tblChk, ar, ac, out gs, out rs);
+        int nextR = ar + rs;
+        if (nextR >= rows) { return false; }
+        PptTableCell nLeft = tblChk.CellAt(nextR, ac);
+        if (nLeft == null || nLeft.hMerge || nLeft.vMerge) { return false; }
+        int ngs; int nrs;
+        PresEditModel.ResolvePptTableCellSpan(tblChk, nextR, ac, out ngs, out nrs);
+        if (ngs != gs) { return false; }
+
+        this.PushUndo();
+        shapes = this.ActiveShapeList();
+        PptTable tbl = (shapes != null && sIdx >= 0 && sIdx < shapes.Count) ? (shapes[sIdx] as PptTable) : null;
+        if (tbl == null) { return false; }
+        PptTableCell anchor = tbl.CellAt(ar, ac);
+        if (anchor == null) { return false; }
+        for (int rr = nextR; rr < nextR + nrs; rr = rr + 1) {
+            for (int cc = ac; cc < ac + gs; cc = cc + 1) {
+                PptTableCell sub = tbl.CellAt(rr, cc);
+                if (sub == null) { continue; }
+                PresEditModel.AbsorbPptCellText(anchor, sub);
+                sub.gridSpan = 1;
+                sub.rowSpan = 1;
+                sub.vMerge = true;
+                sub.hMerge = cc > ac;
+            }
+        }
+        anchor.gridSpan = gs;
+        anchor.rowSpan = rs + nrs;
+        tbl.dirty = true;
+        this.dirty = true;
+        return true;
+    }
+
+    public bool UnmergeTableCell(int shapeIdx, int r, int c) {
+        int sIdx; int cnt; int rows; int cols; int curR; int curC;
+        if (!this.GetTableBounds(shapeIdx, out sIdx, out cnt, out rows, out cols, out curR, out curC)) { return false; }
+        List<PptShape> shapes = this.ActiveShapeList();
+        PptTable tblChk = (shapes != null && sIdx >= 0 && sIdx < shapes.Count) ? (shapes[sIdx] as PptTable) : null;
+        if (tblChk == null) { return false; }
+        int ar; int ac;
+        PresEditModel.ResolvePptTableAnchor(tblChk, r, c, out ar, out ac);
+        int gs; int rs;
+        PresEditModel.ResolvePptTableCellSpan(tblChk, ar, ac, out gs, out rs);
+        if (gs <= 1 && rs <= 1) { return false; }
+
+        this.PushUndo();
+        shapes = this.ActiveShapeList();
+        PptTable tbl = (shapes != null && sIdx >= 0 && sIdx < shapes.Count) ? (shapes[sIdx] as PptTable) : null;
+        if (tbl == null) { return false; }
+        for (int rr = ar; rr < ar + rs; rr = rr + 1) {
+            for (int cc = ac; cc < ac + gs; cc = cc + 1) {
+                PptTableCell cell = tbl.CellAt(rr, cc);
+                if (cell == null) { continue; }
+                cell.gridSpan = 1;
+                cell.rowSpan = 1;
+                cell.hMerge = false;
+                cell.vMerge = false;
+            }
+        }
+        tbl.dirty = true;
+        this.dirty = true;
+        return true;
+    }
+
+    public bool SetTableCellAlign(int shapeIdx, int r, int c, string algn) {
+        int sIdx; int cnt; int rows; int cols; int curR; int curC;
+        if (!this.GetTableBounds(shapeIdx, out sIdx, out cnt, out rows, out cols, out curR, out curC)) { return false; }
+        List<PptShape> shapes = this.ActiveShapeList();
+        PptTable tblChk = (shapes != null && sIdx >= 0 && sIdx < shapes.Count) ? (shapes[sIdx] as PptTable) : null;
+        if (tblChk == null) { return false; }
+        int ar; int ac;
+        PresEditModel.ResolvePptTableAnchor(tblChk, r, c, out ar, out ac);
+        this.PushUndo();
+        shapes = this.ActiveShapeList();
+        PptTable tbl = (shapes != null && sIdx >= 0 && sIdx < shapes.Count) ? (shapes[sIdx] as PptTable) : null;
+        if (tbl == null) { return false; }
+        PptTableCell cell = tbl.CellAt(ar, ac);
+        if (cell == null) { return false; }
+        if (cell.txBody == null) { cell.txBody = new PptTextBody(); }
+        if (cell.txBody.paras.Count == 0) { cell.txBody.AddParagraph(); }
+        for (int pi = 0; pi < cell.txBody.paras.Count; pi = pi + 1) {
+            cell.txBody.paras[pi].paraFormat.algn = algn;
+        }
+        tbl.dirty = true;
+        this.dirty = true;
+        return true;
+    }
+
+    // 设定演示文稿页面尺寸（EMU，用于 16:9 / 4:3 与横竖屏切换）。
+    public bool SetPageSize(int wEmu, int hEmu) {
+        if (this.pres == null || wEmu <= 0 || hEmu <= 0) { return false; }
+        if (this.pres.slideW == wEmu && this.pres.slideH == hEmu) { return false; }
+        this.PushUndo();
+        this.pres.slideW = wEmu;
+        this.pres.slideH = hEmu;
+        this.dirty = true;
+        return true;
+    }
+
+    // 在全部幻灯片中查找下一处匹配文本（支持普通形状与 PptTable 单元格）。
+    public bool FindNext(string query, bool matchCase,
+        out int outSlide, out int outShape, out int outPara, out int outCp) {
+        outSlide = 0 - 1;
+        outShape = 0 - 1;
+        outPara = 0;
+        outCp = 0;
+        if (this.pres == null || query == null || query == "") { return false; }
+        int sc = this.SlideCount();
+        if (sc <= 0) { return false; }
+        int curSlide = this.slideIndex;
+        if (curSlide < 0 || curSlide >= sc) { curSlide = 0; }
+        int prevTblShape = this.lastFindTblShape;
+        int prevTblRow = this.lastFindTblRow;
+        int prevTblCol = this.lastFindTblCol;
+        int prevTblPara = this.lastFindTblPara;
+        int prevTblCp = this.lastFindTblCp;
+
+        for (int step = 0; step <= sc; step = step + 1) {
+            int si = (curSlide + step) % sc;
+            Slide sl = this.pres.slides[si];
+            int startShape = 0;
+            if (step == 0 && this.selShape >= 0) {
+                bool stayOnCurrent = this.textMode || (prevTblShape == this.selShape && prevTblRow >= 0);
+                startShape = stayOnCurrent ? this.selShape : (this.selShape + 1);
+            } else if (step == sc && this.selShape >= 0) {
+                startShape = 0;
+            }
+            for (int shi = startShape; shi < sl.shapes.Count; shi = shi + 1) {
+                if (step == sc && shi > this.selShape) { break; }
+                PptShape sp = sl.shapes[shi];
+                PptTable tbl = sp as PptTable;
+                if (tbl != null) {
+                    bool resumeTbl = (step == 0 && shi == prevTblShape && prevTblRow >= 0);
+                    int startR = resumeTbl ? prevTblRow : 0;
+                    for (int ri = startR; ri < tbl.rows.Count; ri = ri + 1) {
+                        PptTableRow row = tbl.rows[ri];
+                        int startC = (resumeTbl && ri == prevTblRow) ? prevTblCol : 0;
+                        for (int ci = startC; ci < row.cells.Count; ci = ci + 1) {
+                            PptTableCell cell = row.cells[ci];
+                            if (cell == null || cell.hMerge || cell.vMerge || cell.txBody == null) { continue; }
+                            int startP = (resumeTbl && ri == prevTblRow && ci == prevTblCol) ? prevTblPara : 0;
+                            for (int pi = startP; pi < cell.txBody.paras.Count; pi = pi + 1) {
+                                string pt = cell.txBody.paras[pi].PlainText();
+                                int startByte = 0;
+                                if (resumeTbl && ri == prevTblRow && ci == prevTblCol && pi == prevTblPara) {
+                                    startByte = DocCp.CpToByte(pt, prevTblCp + 1);
+                                }
+                                int hitByte = PresEditModel.FindMatchByte(pt, query, startByte, matchCase);
+                                if (hitByte >= 0) {
+                                    int cp = DocCp.CpLen(pt.Substring(0, hitByte));
+                                    this.masterView = false;
+                                    this.slideIndex = si;
+                                    this.textMode = false;
+                                    this.SetSingleSel(shi);
+                                    this.lastFindTblShape = shi;
+                                    this.lastFindTblRow = ri;
+                                    this.lastFindTblCol = ci;
+                                    this.lastFindTblPara = pi;
+                                    this.lastFindTblCp = cp;
+                                    outSlide = si;
+                                    outShape = shi;
+                                    outPara = pi;
+                                    outCp = cp;
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
+                PptTextBody tb = PptInherit.EffectiveTextBody(this.pres, sl, sp);
+                if (tb == null) { continue; }
+                int startPara = (step == 0 && this.textMode && shi == this.selShape)
+                    ? this.textPara : 0;
+                for (int pi = startPara; pi < tb.paras.Count; pi = pi + 1) {
+                    string pt = tb.paras[pi].PlainText();
+                    int startByte = 0;
+                    if (step == 0 && this.textMode && shi == this.selShape && pi == this.textPara) {
+                        startByte = DocCp.CpToByte(pt, this.textCp + 1);
+                    }
+                    int hitByte = PresEditModel.FindMatchByte(pt, query, startByte, matchCase);
+                    if (hitByte >= 0) {
+                        int cp = DocCp.CpLen(pt.Substring(0, hitByte));
+                        this.lastFindTblShape = 0 - 1;
+                        this.lastFindTblRow = 0 - 1;
+                        this.lastFindTblCol = 0 - 1;
+                        this.masterView = false;
+                        this.slideIndex = si;
+                        this.EnterTextMode(shi, pi, cp);
+                        outSlide = si;
+                        outShape = shi;
+                        outPara = pi;
+                        outCp = cp;
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    // 全文替换全部匹配文本（支持普通形状与 PptTable 单元格，一个撤销单元；返回替换次数）。
+    public int ReplaceAll(string query, string replacement, bool matchCase) {
+        if (this.pres == null || query == null || query == "") { return 0; }
+        string rep = replacement == null ? "" : replacement;
+        int total = 0;
+        bool pushed = false;
+        for (int si = 0; si < this.pres.slides.Count; si = si + 1) {
+            Slide sl = this.pres.slides[si];
+            for (int shi = 0; shi < sl.shapes.Count; shi = shi + 1) {
+                PptShape sp = sl.shapes[shi];
+                PptTable tbl = sp as PptTable;
+                if (tbl != null) {
+                    bool tblHas = false;
+                    for (int ri = 0; ri < tbl.rows.Count && !tblHas; ri = ri + 1) {
+                        PptTableRow row = tbl.rows[ri];
+                        for (int ci = 0; ci < row.cells.Count && !tblHas; ci = ci + 1) {
+                            PptTableCell cell = row.cells[ci];
+                            if (cell == null || cell.hMerge || cell.vMerge || cell.txBody == null) { continue; }
+                            for (int pi = 0; pi < cell.txBody.paras.Count; pi = pi + 1) {
+                                if (PresEditModel.FindMatchByte(cell.txBody.paras[pi].PlainText(), query, 0, matchCase) >= 0) {
+                                    tblHas = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if (!tblHas) { continue; }
+                    if (!pushed) {
+                        this.PushUndo();
+                        pushed = true;
+                        sl = this.pres.slides[si];
+                        sp = sl.shapes[shi];
+                        tbl = sp as PptTable;
+                    }
+                    if (tbl != null) {
+                        int tblRepl = 0;
+                        for (int ri = 0; ri < tbl.rows.Count; ri = ri + 1) {
+                            PptTableRow row = tbl.rows[ri];
+                            for (int ci = 0; ci < row.cells.Count; ci = ci + 1) {
+                                PptTableCell cell = row.cells[ci];
+                                if (cell == null || cell.hMerge || cell.vMerge || cell.txBody == null) { continue; }
+                                for (int pi = 0; pi < cell.txBody.paras.Count; pi = pi + 1) {
+                                    tblRepl = tblRepl + PresEditModel.ReplaceAllInPara(cell.txBody.paras[pi], query, rep, matchCase);
+                                }
+                            }
+                        }
+                        if (tblRepl > 0) {
+                            tbl.dirty = true;
+                            total = total + tblRepl;
+                        }
+                    }
+                    continue;
+                }
+                PptTextBody tb = PptInherit.EffectiveTextBody(this.pres, sl, sp);
+                if (tb == null) { continue; }
+                bool shapeHas = false;
+                for (int pi = 0; pi < tb.paras.Count; pi = pi + 1) {
+                    if (PresEditModel.FindMatchByte(tb.paras[pi].PlainText(), query, 0, matchCase) >= 0) {
+                        shapeHas = true;
+                        break;
+                    }
+                }
+                if (!shapeHas) { continue; }
+                if (!pushed) {
+                    this.PushUndo();
+                    pushed = true;
+                    // PushUndo 后重新取当前页与形状对象，避免快照影响（slides 未重建但保持一致性）
+                    sl = this.pres.slides[si];
+                    sp = sl.shapes[shi];
+                }
+                if (sp.txBody == null) {
+                    PptTextBody inh = PptInherit.EffectiveTextBody(this.pres, sl, sp);
+                    sp.txBody = inh != null ? PresEditModel.CopyTextBody(inh) : new PptTextBody();
+                }
+                for (int pi = 0; pi < sp.txBody.paras.Count; pi = pi + 1) {
+                    total = total + PresEditModel.ReplaceAllInPara(sp.txBody.paras[pi], query, rep, matchCase);
+                }
+            }
+        }
+        if (total > 0) { this.dirty = true; }
+        return total;
+    }
+
+    // 删除选中形状（支持多选批量删除，一次撤销；普通幻灯片同时清理关联动画）。
+    public bool DeleteSelected() {
+        List<PptShape> shapes = this.ActiveShapeList();
+        if (shapes == null || this.selShape < 0 || this.selShape >= shapes.Count) { return false; }
+        this.PushUndo();
+        shapes = this.ActiveShapeList();
+        if (shapes == null) { return false; }
+        Slide activeSlide = this.masterView ? null : this.ActiveSlide();
+        if (this.selShapes.Count > 1) {
+            List<int> sorted = new List<int>();
+            for (int i = 0; i < this.selShapes.Count; i = i + 1) {
+                int v = this.selShapes[i];
+                if (v >= 0 && v < shapes.Count) { sorted.Add(v); }
+            }
+            for (int i = 0; i < sorted.Count; i = i + 1) {
+                for (int j = i + 1; j < sorted.Count; j = j + 1) {
+                    if (sorted[j] > sorted[i]) {
+                        int tmp = sorted[i]; sorted[i] = sorted[j]; sorted[j] = tmp;
+                    }
+                }
+            }
+            int prev = -1;
+            for (int i = 0; i < sorted.Count; i = i + 1) {
+                if (sorted[i] != prev) {
+                    if (activeSlide != null && shapes[sorted[i]] != null && shapes[sorted[i]].id > 0) {
+                        activeSlide.RemoveAnimationForShapeId(shapes[sorted[i]].id);
+                    }
+                    shapes.RemoveAt(sorted[i]);
+                    prev = sorted[i];
+                }
+            }
+        } else {
+            if (activeSlide != null && shapes[this.selShape] != null && shapes[this.selShape].id > 0) {
+                activeSlide.RemoveAnimationForShapeId(shapes[this.selShape].id);
+            }
+            shapes.RemoveAt(this.selShape);
+        }
+        this.SetSingleSel(0 - 1);
+        this.textMode = false;
+        this.dirty = true;
+        return true;
+    }
+
+    // 复制选定形状副本（Ctrl+D；向右下偏移 152400 EMU = 16px，选中新建副本）。
+    public bool DuplicateSelected() {
+        List<PptShape> shapes = this.ActiveShapeList();
+        if (shapes == null || this.selShape < 0 || this.selShape >= shapes.Count) { return false; }
+        this.PushUndo();
+        shapes = this.ActiveShapeList();
+        if (shapes == null) { return false; }
+        Slide slInherit = this.masterView ? null : this.ActiveSlide();
+        List<int> src = new List<int>();
+        if (this.selShapes.Count > 0) {
+            for (int i = 0; i < this.selShapes.Count; i = i + 1) {
+                int idx = this.selShapes[i];
+                if (idx >= 0 && idx < shapes.Count) { src.Add(idx); }
+            }
+        } else {
+            src.Add(this.selShape);
+        }
+        if (src.Count == 0) { return false; }
+        List<int> newSel = new List<int>();
+        for (int i = 0; i < src.Count; i = i + 1) {
+            PptShape orig = shapes[src[i]];
+            PresShapeState st = this.SnapshotShape(orig);
+            st.id = 0;
+            PptShape dup = this.BuildShape(st);
+            PptXfrm xf = this.EnsureLocalXfrm(dup);
+            if (xf == null) {
+                PptXfrm eff = PptInherit.EffectiveXfrm(this.pres, slInherit, orig);
+                if (eff != null) { dup.xfrm = eff.Clone(); xf = dup.xfrm; }
+            }
+            if (xf != null) {
+                xf.x = xf.x + 152400;
+                xf.y = xf.y + 152400;
+                PresEditModel.MarkFrameDirty(dup);
+            }
+            shapes.Add(dup);
+            newSel.Add(shapes.Count - 1);
+        }
+        this.selShapes = newSel;
+        this.selShape = newSel[newSel.Count - 1];
+        this.textMode = false;
+        this.dirty = true;
+        return true;
+    }
+
+    // 选中形状按 EMU 增量移动（拖拽/方向键微移；多选时整体联动）。
+    // 注意：本方法**不**推撤销点——拖拽起手由壳层 PushUndo 一次，
+    // 拖拽过程连续调用本方法（整段拖拽 = 一个撤销单位）。
+    public bool MoveSelected(int dx, int dy) {
+        if (dx == 0 && dy == 0) { return false; }
+        List<PptShape> shapes = this.ActiveShapeList();
+        if (shapes == null) { return false; }
+        if (this.selShapes.Count > 1) {
+            bool any = false;
+            for (int i = 0; i < this.selShapes.Count; i = i + 1) {
+                int idx = this.selShapes[i];
+                if (idx < 0 || idx >= shapes.Count) { continue; }
+                PptXfrm xf = this.EnsureLocalXfrm(shapes[idx]);
+                if (xf != null) {
+                    xf.x = xf.x + dx;
+                    xf.y = xf.y + dy;
+                    PresEditModel.MarkFrameDirty(shapes[idx]);
+                    any = true;
+                }
+            }
+            if (any) { this.dirty = true; }
+            return any;
+        }
+        PptShape sp = this.SelectedShape();
+        if (sp == null) { return false; }
+        PptXfrm xf0 = this.EnsureLocalXfrm(sp);
+        if (xf0 == null) { return false; }
+        xf0.x = xf0.x + dx;
+        xf0.y = xf0.y + dy;
+        PresEditModel.MarkFrameDirty(sp);
+        this.dirty = true;
+        return true;
+    }
+
+    // 幻灯片/多选对齐（mode = "left"/"center"/"right"/"top"/"middle"/"bottom"）。
+    // 单选相对幻灯片画布对齐；多选相对所选对象联合外框对齐（PowerPoint 商用口径）。
+    public bool AlignSelectedInSlide(string mode) {
+        List<PptShape> shapes = this.ActiveShapeList();
+        if (shapes == null || this.pres == null || this.selShape < 0) { return false; }
+        int sw = this.pres.slideW > 0 ? this.pres.slideW : 12192000;
+        int sh = this.pres.slideH > 0 ? this.pres.slideH : 6858000;
+        this.PushUndo();
+        shapes = this.ActiveShapeList();
+        if (shapes == null) { return false; }
+        int n = this.selShapes.Count > 0 ? this.selShapes.Count : 1;
+        int refLeft = 0;
+        int refTop = 0;
+        int refRight = sw;
+        int refBottom = sh;
+        if (n > 1) {
+            bool hasBounds = false;
+            for (int i = 0; i < n; i = i + 1) {
+                int idx = this.selShapes[i];
+                if (idx < 0 || idx >= shapes.Count) { continue; }
+                PptXfrm xf = this.EnsureLocalXfrm(shapes[idx]);
+                if (xf == null) { continue; }
+                if (!hasBounds) {
+                    refLeft = xf.x;
+                    refTop = xf.y;
+                    refRight = xf.x + xf.cx;
+                    refBottom = xf.y + xf.cy;
+                    hasBounds = true;
+                } else {
+                    if (xf.x < refLeft) { refLeft = xf.x; }
+                    if (xf.y < refTop) { refTop = xf.y; }
+                    if (xf.x + xf.cx > refRight) { refRight = xf.x + xf.cx; }
+                    if (xf.y + xf.cy > refBottom) { refBottom = xf.y + xf.cy; }
+                }
+            }
+        }
+        int refMidX = (refLeft + refRight) / 2;
+        int refMidY = (refTop + refBottom) / 2;
+        bool any = false;
+        for (int i = 0; i < n; i = i + 1) {
+            int idx = this.selShapes.Count > 0 ? this.selShapes[i] : this.selShape;
+            if (idx < 0 || idx >= shapes.Count) { continue; }
+            PptXfrm xf = this.EnsureLocalXfrm(shapes[idx]);
+            if (xf == null) { continue; }
+            if (mode == "left") { xf.x = refLeft; }
+            else if (mode == "center") { xf.x = refMidX - xf.cx / 2; }
+            else if (mode == "right") { xf.x = refRight - xf.cx; }
+            else if (mode == "top") { xf.y = refTop; }
+            else if (mode == "middle") { xf.y = refMidY - xf.cy / 2; }
+            else if (mode == "bottom") { xf.y = refBottom - xf.cy; }
+            PresEditModel.MarkFrameDirty(shapes[idx]);
+            any = true;
+        }
+        if (any) { this.dirty = true; }
+        return any;
+    }
+
+    // 最后点选的对象为基准。全部验证完成后再写本地变换，避免修改继承的版式。
+    public string MatchSelectedSize(bool width, bool height) {
+        List<PptShape> shapes = this.ActiveShapeList();
+        if (shapes == null || this.selShapes.Count < 2 || (!width && !height)) { return "请按住 Ctrl 选择多个对象，最后选中基准对象"; }
+        Slide slide = this.masterView ? null : this.ActiveSlide();
+        PptXfrm reference = null;
+        List<PptXfrm> boxes = new List<PptXfrm>();
+        for (int i = 0; i < this.selShapes.Count; i++) {
+            int index = this.selShapes[i];
+            if (index < 0 || index >= shapes.Count) { return "选区已变化，请重新选择"; }
+            PptShape shape = shapes[index];
+            PptXfrm box = PptInherit.EffectiveXfrm(this.pres, slide, shape);
+            if (shape is PptPicture || shape is PptTable || shape is PptRawShape || shape is PptChart
+                || box == null || box.cx <= 0 || box.cy <= 0 || PresEditModel.ParseXfrmRot60k(box.attrs) % 21600000 != 0) {
+                return "请选择未旋转的文本框和普通形状";
+            }
+            if (shape.cNvSpPrXml != null && (shape.cNvSpPrXml.Contains("noResize") || shape.cNvSpPrXml.Contains("noChangeAspect"))) {
+                return "选区包含尺寸或比例受限的形状";
+            }
+            boxes.Add(box);
+            if (index == this.selShape) { reference = box; }
+        }
+        if (reference == null) { return "请重新选择基准对象"; }
+        bool changed = false;
+        for (int i = 0; i < boxes.Count; i++) {
+            PptXfrm box = boxes[i];
+            if ((!width || box.cx == reference.cx) && (!height || box.cy == reference.cy)) { continue; }
+            if (!changed) { this.PushUndo(); changed = true; }
+            PptShape shape = shapes[this.selShapes[i]];
+            shape.xfrm = box.Clone();
+            if (width) { shape.xfrm.cx = reference.cx; }
+            if (height) { shape.xfrm.cy = reference.cy; }
+            PresEditModel.MarkFrameDirty(shape);
+        }
+        if (!changed) { return "所选尺寸已一致"; }
+        this.dirty = true;
+        return "";
+    }
+
+    // 首尾对象留在原位，按外框边缘均分中间净空。返回空串表示已执行。
+    public string DistributeSelected(bool horizontal) {
+        List<PptShape> shapes = this.ActiveShapeList();
+        if (shapes == null || this.selShapes.Count < 3) { return "请至少选择三个对象"; }
+        Slide slide = this.masterView ? null : this.ActiveSlide();
+        List<PptShape> ordered = new List<PptShape>();
+        List<PptXfrm> boxes = new List<PptXfrm>();
+        long extentSum = 0;
+        for (int i = 0; i < this.selShapes.Count; i = i + 1) {
+            int index = this.selShapes[i];
+            if (index < 0 || index >= shapes.Count) { return "选区已改变，请重新选择对象"; }
+            PptShape shape = shapes[index];
+            PptXfrm box = PptInherit.EffectiveXfrm(this.pres, slide, shape);
+            if (shape is PptRawShape || box == null || box.cx < 0 || box.cy < 0
+                || PresEditModel.ParseXfrmRot60k(box.attrs) % 21600000 != 0) {
+                return "等距分布需要可编辑且未旋转的对象";
+            }
+            int pos = horizontal ? box.x : box.y;
+            int slot = boxes.Count;
+            while (slot > 0) {
+                PptXfrm prev = boxes[slot - 1];
+                int prevPos = horizontal ? prev.x : prev.y;
+                if (prevPos <= pos) { break; }
+                slot = slot - 1;
+            }
+            ordered.Insert(slot, shape);
+            boxes.Insert(slot, box);
+            extentSum = extentSum + (horizontal ? box.cx : box.cy);
+        }
+        int last = boxes.Count - 1;
+        long start = horizontal ? boxes[0].x : boxes[0].y;
+        long end = horizontal ? (long)boxes[last].x + boxes[last].cx : (long)boxes[last].y + boxes[last].cy;
+        long space = end - start - extentSum;
+        if (space < 0) { return "首尾对象之间空间不足，请先拉开距离"; }
+        List<int> positions = new List<int>();
+        bool changed = false;
+        long packed = start + (horizontal ? boxes[0].cx : boxes[0].cy);
+        for (int i = 1; i < last; i = i + 1) {
+            long next = packed + (space * i + last / 2) / last;
+            if (next < -2147483648L || next > 2147483647L) { return "分布后的位置超出坐标范围"; }
+            positions.Add((int)next);
+            int old = horizontal ? boxes[i].x : boxes[i].y;
+            if (next != old) { changed = true; }
+            packed = packed + (horizontal ? boxes[i].cx : boxes[i].cy);
+        }
+        if (!changed) { return "所选对象已等距分布"; }
+        this.PushUndo();
+        for (int i = 1; i < last; i = i + 1) {
+            PptXfrm box = boxes[i];
+            int pos = positions[i - 1];
+            int old = horizontal ? box.x : box.y;
+            if (old == pos) { continue; }
+            PptShape shape = ordered[i];
+            if (shape.xfrm == null) { shape.xfrm = box.Clone(); }
+            if (horizontal) { shape.xfrm.x = pos; }
+            else { shape.xfrm.y = pos; }
+            PresEditModel.MarkFrameDirty(shape);
+        }
+        this.dirty = true;
+        return "";
+    }
+
+    // 多选按比例缩放：将 initBoxes 中的各形状从旧基准框 [bx0, by0, bcx, bcy] 等比映射到 [nx, ny, ncx, ncy]。
+    public bool ScaleSelectedBoxes(List<int> indices, List<int[]> initBoxes,
+        int bx0, int by0, int bcx, int bcy, int nx, int ny, int ncx, int ncy) {
+        List<PptShape> shapes = this.ActiveShapeList();
+        if (shapes == null || indices == null || initBoxes == null || indices.Count != initBoxes.Count) { return false; }
+        if (bcx <= 0 || bcy <= 0) { return false; }
+        if (ncx < 91440) { ncx = 91440; }
+        if (ncy < 91440) { ncy = 91440; }
+        double sx = (double)ncx / (double)bcx;
+        double sy = (double)ncy / (double)bcy;
+        bool any = false;
+        for (int i = 0; i < indices.Count; i = i + 1) {
+            int idx = indices[i];
+            int[] b = initBoxes[i];
+            if (idx < 0 || idx >= shapes.Count || b == null || b.Length < 4) { continue; }
+            PptXfrm xf = this.EnsureLocalXfrm(shapes[idx]);
+            if (xf == null) { continue; }
+            xf.x = nx + (int)Math.Round((double)(b[0] - bx0) * sx);
+            xf.y = ny + (int)Math.Round((double)(b[1] - by0) * sy);
+            int scx = (int)Math.Round((double)b[2] * sx);
+            int scy = (int)Math.Round((double)b[3] * sy);
+            if (scx < 91440) { scx = 91440; }
+            if (scy < 91440) { scy = 91440; }
+            xf.cx = scx;
+            xf.cy = scy;
+            PresEditModel.MarkFrameDirty(shapes[idx]);
+            any = true;
+        }
+        if (any) { this.dirty = true; }
+        return any;
+    }
+
+    // 批量读取选中形状的当前 EMU 框，供多选缩放起手快照用。
+    public void CaptureSelectedBoxes(List<int> outIndices, List<int[]> outBoxes) {
+        if (outIndices == null || outBoxes == null) { return; }
+        outIndices.Clear();
+        outBoxes.Clear();
+        List<PptShape> shapes = this.ActiveShapeList();
+        if (shapes == null || this.selShapes == null) { return; }
+        Slide sl = this.masterView ? null : this.ActiveSlide();
+        for (int i = 0; i < this.selShapes.Count; i = i + 1) {
+            int idx = this.selShapes[i];
+            if (idx < 0 || idx >= shapes.Count) { continue; }
+            PptShape sp = shapes[idx];
+            PptXfrm xf = sp.xfrm != null ? sp.xfrm : PptInherit.EffectiveXfrm(this.pres, sl, sp);
+            if (xf == null) { continue; }
+            int[] box = new int[4];
+            box[0] = xf.x;
+            box[1] = xf.y;
+            box[2] = xf.cx;
+            box[3] = xf.cy;
+            outIndices.Add(idx);
+            outBoxes.Add(box);
+        }
+    }
+
+    // 选中形状的框（EMU）写入四个值（无选中/无几何 → false）。
+    public bool SelectedBox(int[] outBox) {
+        PptShape sp = this.SelectedShape();
+        if (sp == null || outBox == null) { return false; }
+        PptXfrm xf = sp.xfrm;
+        if (xf == null) {
+            Slide sl = this.masterView ? null : this.ActiveSlide();
+            xf = PptInherit.EffectiveXfrm(this.pres, sl, sp);
+            if (xf == null) { return false; }
+        }
+        outBox[0] = xf.x;
+        outBox[1] = xf.y;
+        outBox[2] = xf.cx;
+        outBox[3] = xf.cy;
+        return true;
+    }
+
+}
