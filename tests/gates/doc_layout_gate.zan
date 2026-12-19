@@ -2557,8 +2557,59 @@ class DocLayoutGate {
             "one-click rollback restores exact v1 document content");
     }
 
+    static void PowerLossAndCorruptFileRecovery() {
+        // 1. 断电安全原子落盘 + 模拟主文件截断/位翻转损坏 -> 自动从 .bak 恢复
+        string basePath = "build/gates/powerloss-atomic-test.docx";
+        DocDocument d1 = new DocDocument();
+        d1.AddText("第一版已安全提交的合同正文");
+        DocxWriter dw = new DocxWriter();
+        byte[]? b1 = dw.Save(d1);
+        if (b1 == null) { Check(false, "save v1 docx bytes"); return; }
+
+        string err = "";
+        Check(AtomicJournalFile.WriteAtomic(basePath, b1, out err) && err == "", "atomic write v1");
+        d1.AddText("第二版追加条款");
+        byte[]? b2 = dw.Save(d1);
+        if (b2 == null) { Check(false, "save v2 docx bytes"); return; }
+        Check(AtomicJournalFile.WriteAtomic(basePath, b2, out err) && err == "", "atomic write v2 rotates v1 to .bak");
+
+        // 模拟写入中途断电：主文件被截断为 8 字节垃圾数据，同时残留损坏的 .tmp
+        File.WriteAllBytes(basePath, new byte[] { 80, 75, 0, 0, 1, 2, 3, 4 });
+        File.WriteAllBytes(basePath + ".tmp", new byte[] { 1, 2, 3 });
+        AtomicJournalResult recBak = AtomicJournalFile.ReadOrRecover(basePath);
+        Check(recBak.ok && recBak.recoveredFromBackup && !recBak.recoveredFromTmp && EqualBytes(recBak.data, b1),
+            "power-loss corrupt primary automatically recovers verified .bak");
+
+        // 模拟断电发生在 target->bak 之后、tmp->target 之前，且 .tmp 与 .journal SHA-256 吻合
+        string tmpPath = "build/gates/powerloss-journal-test.docx";
+        File.Delete(tmpPath);
+        File.WriteAllBytes(tmpPath + ".tmp", b2);
+        File.WriteAllText(tmpPath + ".journal", OfficeDocSigner.Sha256BytesHex(b2));
+        AtomicJournalResult recTmp = AtomicJournalFile.ReadOrRecover(tmpPath);
+        Check(recTmp.ok && recTmp.recoveredFromTmp && EqualBytes(recTmp.data, b2) && File.Exists(tmpPath),
+            "interrupted commit with verified .tmp journal auto-completes");
+
+        // 2. 极端损坏文件抢救打开模式：正常 DOCX vs 截断畸形 XML vs 损坏 ZIP 原始文本
+        DocSalvageReport normalRep = CorruptDocumentSalvager.OpenOrSalvageDocx(b2);
+        Check(normalRep.ok && !normalRep.salvaged && normalRep.mode == "normal" && normalRep.doc.blocks.Count == 2,
+            "normal docx opens in lossless normal mode");
+
+        byte[] damagedXml = Encoding.GetBytes("PK\x03\x04broken-zip-header<w:document><w:body><w:p><w:r><w:t>抢救出的第一段核心内容</w:t></w:r></w:p><w:p><w:r><w:t>含转义 &amp; 未闭合截断尾部");
+        DocSalvageReport xmlRep = CorruptDocumentSalvager.OpenOrSalvageDocx(damagedXml);
+        Check(xmlRep.ok && xmlRep.salvaged && xmlRep.mode == "xml_fragment_salvage" && xmlRep.recoveredParagraphs == 2
+            && DocText.ParaText((DocParagraph)xmlRep.doc.blocks[0]) == "抢救出的第一段核心内容"
+            && DocText.ParaText((DocParagraph)xmlRep.doc.blocks[1]) == "含转义 & 未闭合截断尾部",
+            "corrupt truncated docx XML salvages complete and trailing truncated paragraphs");
+
+        byte[] damagedXlsx = Encoding.GetBytes("corrupt-zip<sst><si><t>华东区</t></si><si><t>128500</t></si></sst>");
+        XlsxSalvageReport xlsxRep = CorruptDocumentSalvager.OpenOrSalvageXlsx(damagedXlsx);
+        Check(xlsxRep.ok && xlsxRep.salvaged && xlsxRep.mode == "xml_cell_salvage" && xlsxRep.recoveredRows == 2,
+            "corrupt xlsx XML salvages readable cells into recovery worksheet");
+    }
+
     static int Main() {
         try {
+            PowerLossAndCorruptFileRecovery();
             EnterpriseCollabOfflineConflictAndRollback();
             DocumentSecurityAndCompliance();
             LargeDocAndEndurancePerfBaseline();

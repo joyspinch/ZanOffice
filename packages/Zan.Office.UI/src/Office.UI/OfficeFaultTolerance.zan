@@ -1,0 +1,394 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Text;
+using Zan.Docx;
+using Zan.Xlsx;
+
+namespace Office.UI;
+
+public class AtomicJournalResult {
+    public bool ok;
+    public bool recoveredFromBackup;
+    public bool recoveredFromTmp;
+    public byte[] data;
+    public string diagnostic;
+
+    public AtomicJournalResult() {
+        this.ok = false;
+        this.recoveredFromBackup = false;
+        this.recoveredFromTmp = false;
+        this.data = new byte[0];
+        this.diagnostic = "";
+    }
+}
+
+public static class AtomicJournalFile {
+    static string TmpPath(string targetPath) { return targetPath + ".tmp"; }
+    static string BakPath(string targetPath) { return targetPath + ".bak"; }
+    static string ShaPath(string targetPath) { return targetPath + ".sha256"; }
+    static string JournalPath(string targetPath) { return targetPath + ".journal"; }
+
+    static bool MatchesExpectedHash(byte[] data, string expectedHash) {
+        if (expectedHash.Length != 64) { return true; }
+        return OfficeDocSigner.Sha256BytesHex(data) == expectedHash;
+    }
+
+    static string ReadTrimmedText(string path) {
+        try {
+            if (!File.Exists(path)) { return ""; }
+            string? txt = File.ReadAllText(path);
+            if (txt == null) { return ""; }
+            return txt.Trim();
+        } catch (Exception) {
+            return "";
+        }
+    }
+
+    static byte[]? ReadBytesSafe(string path) {
+        try {
+            if (!File.Exists(path)) { return null; }
+            return File.ReadAllBytes(path);
+        } catch (Exception) {
+            return null;
+        }
+    }
+
+    public static bool WriteAtomic(string targetPath, byte[] data, out string error) {
+        error = "";
+        if (targetPath.Length == 0) {
+            error = "empty target path";
+            return false;
+        }
+        string tmp = TmpPath(targetPath);
+        string bak = BakPath(targetPath);
+        string sha = ShaPath(targetPath);
+        string journal = JournalPath(targetPath);
+        string digest = OfficeDocSigner.Sha256BytesHex(data);
+        bool movedBak = false;
+        try {
+            string? dir = Path.GetDirectoryName(targetPath);
+            if (dir != null && dir.Length > 0 && !Directory.Exists(dir)) {
+                Directory.CreateDirectoryRecursive(dir);
+            }
+            // 1. Write journal intent with expected SHA-256 before writing tmp
+            File.WriteAllText(journal, digest);
+            // 2. Write payload to .tmp and read-back verify checksum
+            File.WriteAllBytes(tmp, data);
+            byte[]? verify = ReadBytesSafe(tmp);
+            if (verify == null || verify.Length != data.Length || OfficeDocSigner.Sha256BytesHex(verify) != digest) {
+                error = "tmp write checksum verification failed";
+                try { if (File.Exists(tmp)) { File.Delete(tmp); } } catch (Exception) { }
+                return false;
+            }
+            // 3. Preserve previous committed target in .bak
+            if (File.Exists(targetPath)) {
+                if (File.Exists(bak)) { File.Delete(bak); }
+                File.Move(targetPath, bak);
+                movedBak = true;
+            }
+            // 4. Atomic swap .tmp -> target
+            File.Move(tmp, targetPath);
+            // 5. Commit verified checksum sidecar and clear in-flight journal
+            File.WriteAllText(sha, digest);
+            try { if (File.Exists(journal)) { File.Delete(journal); } } catch (Exception) { }
+            return true;
+        } catch (Exception ex) {
+            error = ex.Message;
+            if (movedBak && !File.Exists(targetPath) && File.Exists(bak)) {
+                try { File.Move(bak, targetPath); } catch (Exception) { }
+            }
+            return false;
+        }
+    }
+
+    public static AtomicJournalResult ReadOrRecover(string targetPath) {
+        AtomicJournalResult res = new AtomicJournalResult();
+        string tmp = TmpPath(targetPath);
+        string bak = BakPath(targetPath);
+        string sha = ShaPath(targetPath);
+        string journal = JournalPath(targetPath);
+
+        string committedHash = ReadTrimmedText(sha);
+        string journalHash = ReadTrimmedText(journal);
+
+        // Case 1: Power lost right after target->bak rename and before tmp->target rename, with verified tmp
+        if (!File.Exists(targetPath) && File.Exists(tmp) && journalHash.Length == 64) {
+            byte[]? tmpBytes = ReadBytesSafe(tmp);
+            if (tmpBytes != null && tmpBytes.Length > 0 && MatchesExpectedHash(tmpBytes, journalHash)) {
+                try {
+                    File.Move(tmp, targetPath);
+                    File.WriteAllText(sha, journalHash);
+                    if (File.Exists(journal)) { File.Delete(journal); }
+                } catch (Exception) { }
+                res.ok = true;
+                res.recoveredFromTmp = true;
+                res.data = tmpBytes;
+                res.diagnostic = "completed interrupted atomic commit from verified .tmp journal";
+                return res;
+            }
+        }
+
+        // Case 2: Primary target exists and passes checksum verification
+        byte[]? primary = ReadBytesSafe(targetPath);
+        if (primary != null && primary.Length > 0 && MatchesExpectedHash(primary, committedHash)) {
+            // Clean up any stale unverified .tmp left by a mid-write crash
+            if (File.Exists(tmp)) {
+                try { File.Delete(tmp); } catch (Exception) { }
+            }
+            if (File.Exists(journal)) {
+                try { File.Delete(journal); } catch (Exception) { }
+            }
+            res.ok = true;
+            res.data = primary;
+            res.diagnostic = "verified primary file";
+            return res;
+        }
+
+        // Case 3: Primary is missing, truncated, or checksum-corrupted -> fall back to .bak
+        byte[]? backup = ReadBytesSafe(bak);
+        if (backup != null && backup.Length > 0) {
+            try {
+                File.WriteAllBytes(targetPath, backup);
+                File.WriteAllText(sha, OfficeDocSigner.Sha256BytesHex(backup));
+                if (File.Exists(tmp)) { File.Delete(tmp); }
+                if (File.Exists(journal)) { File.Delete(journal); }
+            } catch (Exception) { }
+            res.ok = true;
+            res.recoveredFromBackup = true;
+            res.data = backup;
+            res.diagnostic = "primary file corrupted or truncated; restored from .bak";
+            return res;
+        }
+
+        res.ok = false;
+        res.diagnostic = "no valid primary, tmp journal, or backup available";
+        return res;
+    }
+}
+
+public class DocSalvageReport {
+    public bool ok;
+    public bool salvaged;
+    public string mode;
+    public int recoveredParagraphs;
+    public List<string> warnings;
+    public DocDocument doc;
+
+    public DocSalvageReport() {
+        this.ok = false;
+        this.salvaged = false;
+        this.mode = "";
+        this.recoveredParagraphs = 0;
+        this.warnings = new List<string>();
+        this.doc = new DocDocument();
+    }
+}
+
+public class XlsxSalvageReport {
+    public bool ok;
+    public bool salvaged;
+    public string mode;
+    public int recoveredRows;
+    public List<string> warnings;
+    public Workbook workbook;
+
+    public XlsxSalvageReport() {
+        this.ok = false;
+        this.salvaged = false;
+        this.mode = "";
+        this.recoveredRows = 0;
+        this.warnings = new List<string>();
+        this.workbook = new Workbook();
+    }
+}
+
+public static class CorruptDocumentSalvager {
+    static string UnescapeXmlEntities(string s) {
+        return s.Replace("&lt;", "<")
+            .Replace("&gt;", ">")
+            .Replace("&quot;", "\"")
+            .Replace("&apos;", "'")
+            .Replace("&amp;", "&");
+    }
+
+    static List<string> ExtractTagTexts(string xml, string openPrefix, string closeTag) {
+        List<string> items = new List<string>();
+        int pos = 0;
+        int n = xml.Length;
+        while (pos < n) {
+            int start = xml.IndexOf(openPrefix, pos);
+            if (start < 0) { break; }
+            int gt = xml.IndexOf(">", start + openPrefix.Length);
+            if (gt < 0) { break; }
+            // Skip self-closing tags like <w:t/>
+            if (gt > start && xml[gt - 1] == '/') {
+                pos = gt + 1;
+                continue;
+            }
+            int end = xml.IndexOf(closeTag, gt + 1);
+            if (end < 0) {
+                // Truncated tail XML: salvage remaining text up to next '<'
+                int nextLt = xml.IndexOf("<", gt + 1);
+                int lim = nextLt > gt ? nextLt : n;
+                string partial = UnescapeXmlEntities(xml.Substring(gt + 1, lim - (gt + 1))).Trim();
+                if (partial.Length > 0) { items.Add(partial); }
+                break;
+            }
+            string inner = UnescapeXmlEntities(xml.Substring(gt + 1, end - (gt + 1))).Trim();
+            if (inner.Length > 0) { items.Add(inner); }
+            pos = end + closeTag.Length;
+        }
+        return items;
+    }
+
+    // Extract raw printable UTF-8 text lines from arbitrary damaged payload (skipping NUL/control noise).
+    static List<string> ExtractPrintableLines(byte[] rawBytes) {
+        List<string> lines = new List<string>();
+        // Replace NUL and low control bytes with newline so Encoding.GetString stays clean
+        byte[] cleaned = new byte[rawBytes.Length];
+        for (int i = 0; i < rawBytes.Length; i++) {
+            int b = rawBytes[i] & 0xFF;
+            if (b == 10 || b == 13 || b == 9 || b >= 32) {
+                cleaned[i] = rawBytes[i];
+            } else {
+                cleaned[i] = (byte)10;
+            }
+        }
+        string text = Encoding.GetString(cleaned);
+        int start = 0;
+        for (int i = 0; i <= text.Length; i++) {
+            if (i < text.Length && text[i] != '\n' && text[i] != '\r') { continue; }
+            string line = text.Substring(start, i - start).Trim();
+            start = i + 1;
+            if (line.Length >= 2 && !line.StartsWith("PK") && !line.Contains("Content_Types")) {
+                lines.Add(line);
+            }
+        }
+        return lines;
+    }
+
+    public static DocSalvageReport OpenOrSalvageDocx(byte[] rawBytes) {
+        DocSalvageReport report = new DocSalvageReport();
+        if (rawBytes.Length == 0) {
+            report.warnings.Add("input file is empty (0 bytes)");
+            report.mode = "empty";
+            return report;
+        }
+
+        // Tier 1: Standard lossless DocxReader
+        try {
+            DocxReader reader = new DocxReader();
+            DocDocument? normal = reader.Load(rawBytes);
+            if (normal != null) {
+                report.ok = true;
+                report.salvaged = false;
+                report.mode = "normal";
+                report.doc = normal;
+                report.recoveredParagraphs = normal.blocks.Count;
+                return report;
+            }
+            if (reader.error.Length > 0) {
+                report.warnings.Add("standard docx open failed: " + reader.error);
+            }
+        } catch (Exception ex) {
+            report.warnings.Add("standard docx open threw: " + ex.Message);
+        }
+
+        // Tier 2: Salvage OOXML <w:t> / <a:t> / <p> XML fragments directly from truncated/corrupt buffer
+        string rawText = Encoding.GetString(rawBytes);
+        List<string> fragments = ExtractTagTexts(rawText, "<w:t", "</w:t>");
+        if (fragments.Count == 0) {
+            fragments = ExtractTagTexts(rawText, "<a:t", "</a:t>");
+        }
+        if (fragments.Count > 0) {
+            DocDocument salvagedDoc = new DocDocument();
+            for (int i = 0; i < fragments.Count; i++) {
+                salvagedDoc.AddText(fragments[i]);
+            }
+            report.ok = true;
+            report.salvaged = true;
+            report.mode = "xml_fragment_salvage";
+            report.doc = salvagedDoc;
+            report.recoveredParagraphs = fragments.Count;
+            report.warnings.Add("recovered " + fragments.Count.ToString() + " text fragments from damaged OOXML");
+            return report;
+        }
+
+        // Tier 3: Plain-text fallback from damaged/non-ZIP container
+        List<string> lines = ExtractPrintableLines(rawBytes);
+        if (lines.Count > 0) {
+            DocDocument salvagedDoc = new DocDocument();
+            for (int i = 0; i < lines.Count; i++) {
+                salvagedDoc.AddText(lines[i]);
+            }
+            report.ok = true;
+            report.salvaged = true;
+            report.mode = "raw_text_salvage";
+            report.doc = salvagedDoc;
+            report.recoveredParagraphs = lines.Count;
+            report.warnings.Add("archive structure unreadable; salvaged " + lines.Count.ToString() + " readable text lines");
+            return report;
+        }
+
+        report.ok = false;
+        report.mode = "unrecoverable";
+        report.warnings.Add("no readable text or XML fragments could be recovered");
+        return report;
+    }
+
+    public static XlsxSalvageReport OpenOrSalvageXlsx(byte[] rawBytes) {
+        XlsxSalvageReport report = new XlsxSalvageReport();
+        if (rawBytes.Length == 0) {
+            report.warnings.Add("input workbook is empty (0 bytes)");
+            report.mode = "empty";
+            return report;
+        }
+
+        // Tier 1: Standard XlsxReader
+        try {
+            XlsxReader reader = new XlsxReader();
+            Workbook? normal = reader.Load(rawBytes);
+            if (normal != null) {
+                report.ok = true;
+                report.salvaged = false;
+                report.mode = "normal";
+                report.workbook = normal;
+                Sheet? s0 = normal.SheetAt(0);
+                report.recoveredRows = s0 != null ? (s0.maxRow + 1) : 0;
+                return report;
+            }
+        } catch (Exception ex) {
+            report.warnings.Add("standard xlsx open failed: " + ex.Message);
+        }
+
+        // Tier 2: Salvage <t> / <v> XML tokens into a recovery worksheet
+        string rawText = Encoding.GetString(rawBytes);
+        List<string> tokens = ExtractTagTexts(rawText, "<t", "</t>");
+        if (tokens.Count == 0) {
+            tokens = ExtractTagTexts(rawText, "<v", "</v>");
+        }
+        if (tokens.Count > 0) {
+            Workbook wb = new Workbook();
+            Sheet? ws = wb.SheetAt(0);
+            if (ws != null) {
+                ws.name = "恢复数据";
+                for (int i = 0; i < tokens.Count; i++) {
+                    ws.SetCellText(i, 0, tokens[i]);
+                }
+            }
+            report.ok = true;
+            report.salvaged = true;
+            report.mode = "xml_cell_salvage";
+            report.workbook = wb;
+            report.recoveredRows = tokens.Count;
+            report.warnings.Add("recovered " + tokens.Count.ToString() + " cell values from damaged workbook XML");
+            return report;
+        }
+
+        report.ok = false;
+        report.mode = "unrecoverable";
+        report.warnings.Add("no readable workbook XML cells found");
+        return report;
+    }
+}
