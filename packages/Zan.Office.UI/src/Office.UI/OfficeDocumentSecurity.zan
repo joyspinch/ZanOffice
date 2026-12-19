@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Text;
 using Zan.Docx;
+using Zan.Pptx;
 using Zan.Xlsx;
 using Zan.Security.Cryptography;
 
@@ -433,6 +434,42 @@ public static class OfficeDlpScanner {
         return res;
     }
 
+    public static List<DlpFinding> ScanPresentation(Presentation pres) {
+        List<DlpFinding> res = new List<DlpFinding>();
+        for (int si = 0; si < pres.slides.Count; si++) {
+            Slide slide = pres.slides[si];
+            string slideLoc = "Slide" + (si + 1).ToString();
+            for (int i = 0; i < slide.shapes.Count; i++) {
+                PptShape sp = slide.shapes[i];
+                PptTable? pt = sp as PptTable;
+                if (pt != null) {
+                    for (int r = 0; r < pt.rows.Count; r++) {
+                        PptTableRow row = pt.rows[r];
+                        for (int c = 0; c < row.cells.Count; c++) {
+                            string cellTxt = row.cells[c].PlainText();
+                            if (cellTxt.Length > 0) {
+                                ScanText(cellTxt, slideLoc + ":T(" + r.ToString() + "," + c.ToString() + ")", res);
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if (sp.txBody != null) {
+                    for (int pi = 0; pi < sp.txBody.paras.Count; pi++) {
+                        string txt = sp.txBody.paras[pi].PlainText();
+                        if (txt.Length > 0) {
+                            ScanText(txt, slideLoc + ":S" + i.ToString() + "P" + pi.ToString(), res);
+                        }
+                    }
+                }
+            }
+            if (slide.notesText.Length > 0) {
+                ScanText(slide.notesText, slideLoc + ":Notes", res);
+            }
+        }
+        return res;
+    }
+
     public static void ApplyComplianceWatermark(DocDocument doc, string classification, string userLabel) {
         string cls = classification.Trim();
         string usr = userLabel.Trim();
@@ -473,6 +510,12 @@ public static class OfficeSecurityGuard {
             return true;
         }
         return false;
+    }
+
+    public static bool ContainsUnsafeUrl(string text) {
+        if (IsUnsafeUrl(text)) { return true; }
+        string u = text.ToLower();
+        return u.Contains("javascript:") || u.Contains("vbscript:") || u.Contains("file:///");
     }
 
     public static bool IsUnsafeFormula(string expr) {
@@ -551,6 +594,37 @@ public static class OfficeSecurityGuard {
                     CellValue cv = s.GetCellValue(r, c);
                     if (cv.kind == CellValueKind.Text && cv.text.Length > 0 && IsUnsafeFormula(cv.text)) {
                         threats.Add(new SecurityThreat("dde_payload", loc, cv.text, "high"));
+                    }
+                }
+            }
+        }
+        return threats;
+    }
+
+    public static List<SecurityThreat> ScanPresentation(Presentation pres, PptxPackage? pkg) {
+        List<SecurityThreat> threats = new List<SecurityThreat>();
+        if (pkg != null) {
+            if (pkg.HasPart("ppt/vbaProject.bin")) {
+                threats.Add(new SecurityThreat("vba_macro", "ppt/vbaProject.bin", "Embedded VBA macro project detected", "critical"));
+            }
+            if (pkg.HasPart("ppt/vbaData.xml")) {
+                threats.Add(new SecurityThreat("vba_macro", "ppt/vbaData.xml", "Embedded VBA macro metadata detected", "high"));
+            }
+            if (pkg.HasPart("ppt/activeX/activeX1.xml")) {
+                threats.Add(new SecurityThreat("activex_control", "ppt/activeX/activeX1.xml", "Embedded ActiveX control detected", "high"));
+            }
+        }
+        for (int si = 0; si < pres.slides.Count; si++) {
+            Slide slide = pres.slides[si];
+            string slideLoc = "Slide" + (si + 1).ToString();
+            for (int i = 0; i < slide.shapes.Count; i++) {
+                PptShape sp = slide.shapes[i];
+                if (sp.txBody != null) {
+                    for (int pi = 0; pi < sp.txBody.paras.Count; pi++) {
+                        string txt = sp.txBody.paras[pi].PlainText();
+                        if (txt.Length > 0 && ContainsUnsafeUrl(txt)) {
+                            threats.Add(new SecurityThreat("unsafe_hyperlink", slideLoc + ":S" + i.ToString(), txt, "high"));
+                        }
                     }
                 }
             }
