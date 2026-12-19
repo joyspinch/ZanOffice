@@ -1,0 +1,591 @@
+using System;
+using System.Collections.Generic;
+using System.Text;
+using Zan.Docx;
+using Zan.Xlsx;
+using Zan.Security.Cryptography;
+
+namespace Office.UI;
+
+public static class OfficeProtectionMode {
+    public static int None = 0;
+    public static int ReadOnly = 1;
+    public static int CommentsOnly = 2;
+    public static int TrackedChangesOnly = 3;
+    public static int FormFieldsOnly = 4;
+}
+
+public class OfficeDocSignature {
+    public string algorithm;
+    public string signerName;
+    public string signedAtIso;
+    public string contentHash;
+    public string signatureHex;
+
+    public OfficeDocSignature() {
+        this.algorithm = "SHA256-SEAL-V1";
+        this.signerName = "";
+        this.signedAtIso = "";
+        this.contentHash = "";
+        this.signatureHex = "";
+    }
+}
+
+public class SignatureVerifyResult {
+    public bool valid;
+    public string reason;
+    public string actualHash;
+
+    public SignatureVerifyResult(bool valid, string reason, string actualHash) {
+        this.valid = valid;
+        this.reason = reason;
+        this.actualHash = actualHash;
+    }
+}
+
+public class EditableParaRange {
+    public int startPara;
+    public int endPara;
+    public string role;
+
+    public EditableParaRange(int startPara, int endPara, string role) {
+        this.startPara = startPara;
+        this.endPara = endPara;
+        this.role = role;
+    }
+}
+
+public class OfficeProtectionPolicy {
+    public int mode;
+    public string passwordSalt;
+    public string passwordHash;
+    public List<EditableParaRange> allowedRegions;
+
+    public OfficeProtectionPolicy() {
+        this.mode = OfficeProtectionMode.None;
+        this.passwordSalt = "";
+        this.passwordHash = "";
+        this.allowedRegions = new List<EditableParaRange>();
+    }
+
+    public bool IsLocked() {
+        return this.mode != OfficeProtectionMode.None;
+    }
+
+    public void Lock(int protectionMode, string password, string salt) {
+        this.mode = protectionMode;
+        this.passwordSalt = salt;
+        if (password.Length > 0) {
+            this.passwordHash = OfficeDocSigner.Sha256Hex(salt + ":" + password + ":" + salt);
+        } else {
+            this.passwordHash = "";
+        }
+    }
+
+    public bool VerifyPassword(string password) {
+        if (this.passwordHash.Length == 0) { return true; }
+        string actual = OfficeDocSigner.Sha256Hex(this.passwordSalt + ":" + password + ":" + this.passwordSalt);
+        return actual == this.passwordHash;
+    }
+
+    public bool Unlock(string password) {
+        if (!this.VerifyPassword(password)) { return false; }
+        this.mode = OfficeProtectionMode.None;
+        this.passwordHash = "";
+        return true;
+    }
+
+    public void AllowRegion(int startPara, int endPara, string role) {
+        int s = startPara <= endPara ? startPara : endPara;
+        int e = startPara <= endPara ? endPara : startPara;
+        this.allowedRegions.Add(new EditableParaRange(s, e, role));
+    }
+
+    public bool CanEditParagraph(int paraIndex, string role) {
+        if (this.mode == OfficeProtectionMode.None) { return true; }
+        if (this.mode == OfficeProtectionMode.TrackedChangesOnly) { return true; }
+        for (int i = 0; i < this.allowedRegions.Count; i++) {
+            EditableParaRange r = this.allowedRegions[i];
+            if (paraIndex >= r.startPara && paraIndex <= r.endPara) {
+                if (r.role == "" || r.role == "*" || r.role == role) { return true; }
+            }
+        }
+        return false;
+    }
+
+    // action: "edit", "comment", "track_edit", "form_fill"
+    public bool CanPerformAction(string action, int paraIndex, string role) {
+        if (this.mode == OfficeProtectionMode.None) { return true; }
+        if (this.mode == OfficeProtectionMode.ReadOnly) {
+            if (action == "edit") { return this.CanEditParagraph(paraIndex, role); }
+            return false;
+        }
+        if (this.mode == OfficeProtectionMode.CommentsOnly) {
+            if (action == "comment") { return true; }
+            if (action == "edit") { return this.CanEditParagraph(paraIndex, role); }
+            return false;
+        }
+        if (this.mode == OfficeProtectionMode.TrackedChangesOnly) {
+            return action == "track_edit" || action == "comment";
+        }
+        if (this.mode == OfficeProtectionMode.FormFieldsOnly) {
+            if (action == "form_fill") { return true; }
+            if (action == "edit") { return this.CanEditParagraph(paraIndex, role); }
+            return false;
+        }
+        return false;
+    }
+}
+
+public static class OfficeDocSigner {
+    public static string Sha256Hex(string text) {
+        byte[] digest = Sha256.Hash(text, text.Length);
+        return Hex.Encode(digest);
+    }
+
+    public static string Sha256BytesHex(byte[] data) {
+        byte[] digest = Sha256.Hash(data, data.Length);
+        return Hex.Encode(digest);
+    }
+
+    static string ComputeKeyedSeal(string secretKey, string signerName, string signedAtIso, string contentHash) {
+        string inner = Sha256Hex(secretKey + "|v1|" + signerName + "|" + signedAtIso + "|" + contentHash);
+        return Sha256Hex(secretKey + "|outer|" + inner);
+    }
+
+    static void AppendBlocksCanonical(StringBuilder sb, List<DocBlock> blocks, int depth) {
+        if (depth > 8) { return; }
+        for (int i = 0; i < blocks.Count; i++) {
+            DocBlock blk = blocks[i];
+            if (blk is DocParagraph) {
+                DocParagraph p = (DocParagraph)blk;
+                sb.Append("P:");
+                sb.Append(p.paraFormat.styleId);
+                sb.Append("|");
+                for (int ri = 0; ri < p.runs.Count; ri++) {
+                    DocRun r = p.runs[ri];
+                    sb.Append(r.text);
+                    if (r.hyperlinkUrl.Length > 0) {
+                        sb.Append("[href=");
+                        sb.Append(r.hyperlinkUrl);
+                        sb.Append("]");
+                    }
+                }
+                sb.Append("\n");
+            } else if (blk is DocTable) {
+                DocTable t = (DocTable)blk;
+                sb.Append("T:");
+                sb.Append(t.rows.Count.ToString());
+                sb.Append("\n");
+                for (int ri = 0; ri < t.rows.Count; ri++) {
+                    DocTableRow row = t.rows[ri];
+                    sb.Append("R:");
+                    for (int ci = 0; ci < row.cells.Count; ci++) {
+                        sb.Append("C[");
+                        AppendBlocksCanonical(sb, row.cells[ci].blocks, depth + 1);
+                        sb.Append("]");
+                    }
+                    sb.Append("\n");
+                }
+            }
+        }
+    }
+
+    public static string CanonicalDocPayload(DocDocument doc) {
+        StringBuilder sb = new StringBuilder();
+        sb.Append("ZAN-DOC-CANON-V1\n");
+        sb.Append("WM:");
+        sb.Append(doc.watermarkText);
+        sb.Append("\n");
+        AppendBlocksCanonical(sb, doc.blocks, 0);
+        return sb.ToString();
+    }
+
+    public static OfficeDocSignature SignDocx(DocDocument doc, string signerName, string secretKey, string signedAtIso) {
+        OfficeDocSignature sig = new OfficeDocSignature();
+        sig.signerName = signerName;
+        sig.signedAtIso = signedAtIso;
+        string payload = CanonicalDocPayload(doc);
+        sig.contentHash = Sha256Hex(payload);
+        sig.signatureHex = ComputeKeyedSeal(secretKey, signerName, signedAtIso, sig.contentHash);
+        return sig;
+    }
+
+    public static SignatureVerifyResult VerifyDocx(DocDocument doc, OfficeDocSignature sig, string secretKey) {
+        string payload = CanonicalDocPayload(doc);
+        string actualHash = Sha256Hex(payload);
+        if (actualHash != sig.contentHash) {
+            return new SignatureVerifyResult(false, "document_content_tampered", actualHash);
+        }
+        string expectedSeal = ComputeKeyedSeal(secretKey, sig.signerName, sig.signedAtIso, actualHash);
+        if (expectedSeal != sig.signatureHex) {
+            return new SignatureVerifyResult(false, "invalid_signature_or_key", actualHash);
+        }
+        return new SignatureVerifyResult(true, "ok", actualHash);
+    }
+
+    public static OfficeDocSignature SignBytes(byte[] data, string signerName, string secretKey, string signedAtIso) {
+        OfficeDocSignature sig = new OfficeDocSignature();
+        sig.signerName = signerName;
+        sig.signedAtIso = signedAtIso;
+        sig.contentHash = Sha256BytesHex(data);
+        sig.signatureHex = ComputeKeyedSeal(secretKey, signerName, signedAtIso, sig.contentHash);
+        return sig;
+    }
+
+    public static SignatureVerifyResult VerifyBytes(byte[] data, OfficeDocSignature sig, string secretKey) {
+        string actualHash = Sha256BytesHex(data);
+        if (actualHash != sig.contentHash) {
+            return new SignatureVerifyResult(false, "archive_bytes_tampered", actualHash);
+        }
+        string expectedSeal = ComputeKeyedSeal(secretKey, sig.signerName, sig.signedAtIso, actualHash);
+        if (expectedSeal != sig.signatureHex) {
+            return new SignatureVerifyResult(false, "invalid_signature_or_key", actualHash);
+        }
+        return new SignatureVerifyResult(true, "ok", actualHash);
+    }
+}
+
+public class DlpFinding {
+    public string category;
+    public string location;
+    public string maskedSnippet;
+    public string severity;
+
+    public DlpFinding(string category, string location, string maskedSnippet, string severity) {
+        this.category = category;
+        this.location = location;
+        this.maskedSnippet = maskedSnippet;
+        this.severity = severity;
+    }
+}
+
+public static class OfficeDlpScanner {
+    static bool IsAsciiDigit(int ch) {
+        return ch >= 48 && ch <= 57;
+    }
+
+    static bool IsAlphaNum(int ch) {
+        return (ch >= 48 && ch <= 57) || (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122);
+    }
+
+    public static bool IsValidCnIdCard(string s) {
+        if (s.Length != 18) { return false; }
+        int[] weights = new int[] { 7, 9, 10, 5, 8, 4, 2, 1, 6, 3, 7, 9, 10, 5, 8, 4, 2 };
+        string checkMap = "10X98765432";
+        int sum = 0;
+        for (int i = 0; i < 17; i++) {
+            int ch = (int)s[i];
+            if (!IsAsciiDigit(ch)) { return false; }
+            sum += (ch - 48) * weights[i];
+        }
+        int last = (int)s[17];
+        if (last == 120) { last = 88; } // 'x' -> 'X'
+        int expected = (int)checkMap[sum % 11];
+        return last == expected;
+    }
+
+    public static bool IsValidLuhn(string digits) {
+        int len = digits.Length;
+        if (len < 16 || len > 19) { return false; }
+        int sum = 0;
+        bool alt = false;
+        for (int i = len - 1; i >= 0; i--) {
+            int ch = (int)digits[i];
+            if (!IsAsciiDigit(ch)) { return false; }
+            int n = ch - 48;
+            if (alt) {
+                n = n * 2;
+                if (n > 9) { n -= 9; }
+            }
+            sum += n;
+            alt = !alt;
+        }
+        return (sum % 10) == 0;
+    }
+
+    static string MaskMiddle(string raw, int keepHead, int keepTail) {
+        int len = raw.Length;
+        if (len <= keepHead + keepTail) { return "****"; }
+        return raw.Substring(0, keepHead) + "****" + raw.Substring(len - keepTail, keepTail);
+    }
+
+    public static void ScanText(string text, string location, List<DlpFinding> outFindings) {
+        int n = text.Length;
+        if (n == 0) { return; }
+
+        // 1. Secret key / private key markers
+        if (text.Contains("-----BEGIN PRIVATE KEY-----") || text.Contains("-----BEGIN RSA PRIVATE KEY-----")) {
+            outFindings.Add(new DlpFinding("secret_token", location, "-----BEGIN ***KEY-----", "critical"));
+        }
+        if (text.Contains("sk-") && n >= 20) {
+            int idx = text.IndexOf("sk-");
+            if (idx >= 0 && idx + 16 <= n) {
+                outFindings.Add(new DlpFinding("secret_token", location, "sk-****", "high"));
+            }
+        }
+        if (text.Contains("AKIA") && n >= 20) {
+            int idx = text.IndexOf("AKIA");
+            if (idx >= 0 && idx + 20 <= n) {
+                outFindings.Add(new DlpFinding("secret_token", location, "AKIA****", "high"));
+            }
+        }
+
+        // 2. Scan digit/ID runs
+        int i = 0;
+        while (i < n) {
+            int ch = (int)text[i];
+            if (!IsAsciiDigit(ch)) {
+                i++;
+                continue;
+            }
+            bool prevAlphaNum = i > 0 && IsAlphaNum((int)text[i - 1]);
+            int start = i;
+            while (i < n && IsAsciiDigit((int)text[i])) {
+                i++;
+            }
+            int digitLen = i - start;
+
+            // Check 18-char CN ID card (17 digits + X/x or 18 digits)
+            if (!prevAlphaNum) {
+                if (digitLen == 17 && i < n && ((int)text[i] == 88 || (int)text[i] == 120)) {
+                    bool nextOk = (i + 1 >= n) || !IsAlphaNum((int)text[i + 1]);
+                    if (nextOk) {
+                        string cand = text.Substring(start, 18);
+                        if (IsValidCnIdCard(cand)) {
+                            outFindings.Add(new DlpFinding("cn_id_card", location, MaskMiddle(cand, 3, 4), "high"));
+                            i++;
+                            continue;
+                        }
+                    }
+                }
+                bool nextAlphaNum = i < n && IsAlphaNum((int)text[i]);
+                if (!nextAlphaNum) {
+                    if (digitLen == 18) {
+                        string cand = text.Substring(start, 18);
+                        if (IsValidCnIdCard(cand)) {
+                            outFindings.Add(new DlpFinding("cn_id_card", location, MaskMiddle(cand, 3, 4), "high"));
+                            continue;
+                        }
+                    }
+                    if (digitLen == 11 && (int)text[start] == 49 && (int)text[start + 1] >= 51 && (int)text[start + 1] <= 57) {
+                        string cand = text.Substring(start, 11);
+                        outFindings.Add(new DlpFinding("cn_mobile", location, MaskMiddle(cand, 3, 4), "medium"));
+                        continue;
+                    }
+                    if (digitLen >= 16 && digitLen <= 19) {
+                        string cand = text.Substring(start, digitLen);
+                        if (IsValidLuhn(cand)) {
+                            outFindings.Add(new DlpFinding("bank_card", location, MaskMiddle(cand, 4, 4), "high"));
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    static void ScanBlocks(List<DocBlock> blocks, string prefix, List<DlpFinding> outFindings, int depth) {
+        if (depth > 8) { return; }
+        int pIdx = 0;
+        for (int i = 0; i < blocks.Count; i++) {
+            DocBlock blk = blocks[i];
+            if (blk is DocParagraph) {
+                DocParagraph p = (DocParagraph)blk;
+                ScanText(DocText.ParaText(p), prefix + "P" + pIdx.ToString(), outFindings);
+                pIdx++;
+            } else if (blk is DocTable) {
+                DocTable t = (DocTable)blk;
+                for (int r = 0; r < t.rows.Count; r++) {
+                    DocTableRow row = t.rows[r];
+                    for (int c = 0; c < row.cells.Count; c++) {
+                        string loc = prefix + "T(" + r.ToString() + "," + c.ToString() + "):";
+                        ScanBlocks(row.cells[c].blocks, loc, outFindings, depth + 1);
+                    }
+                }
+            }
+        }
+    }
+
+    public static List<DlpFinding> ScanDocx(DocDocument doc) {
+        List<DlpFinding> res = new List<DlpFinding>();
+        ScanBlocks(doc.blocks, "", res, 0);
+        return res;
+    }
+
+    public static List<DlpFinding> ScanWorkbook(Workbook wb) {
+        List<DlpFinding> res = new List<DlpFinding>();
+        for (int si = 0; si < wb.sheets.Count; si++) {
+            Sheet? s = wb.SheetAt(si);
+            if (s == null) { continue; }
+            int rows = s.maxRow < 2000 ? s.maxRow : 2000;
+            int cols = s.maxCol < 64 ? s.maxCol : 64;
+            for (int r = 0; r <= rows; r++) {
+                for (int c = 0; c <= cols; c++) {
+                    CellValue cv = s.GetCellValue(r, c);
+                    if (cv.kind == CellValueKind.Text && cv.text.Length > 0) {
+                        string loc = s.name + "!R" + (r + 1).ToString() + "C" + (c + 1).ToString();
+                        ScanText(cv.text, loc, res);
+                    }
+                }
+            }
+        }
+        return res;
+    }
+
+    public static void ApplyComplianceWatermark(DocDocument doc, string classification, string userLabel) {
+        string cls = classification.Trim();
+        string usr = userLabel.Trim();
+        doc.watermarkText = usr.Length > 0 ? (cls + " · " + usr) : cls;
+        string lower = cls.ToLower();
+        if (cls.Contains("绝密") || cls.Contains("机密") || lower.Contains("secret") || lower.Contains("confidential")) {
+            doc.watermarkColor = "DC2626";
+        } else if (cls.Contains("内部") || lower.Contains("internal") || lower.Contains("restricted")) {
+            doc.watermarkColor = "D97706";
+        } else {
+            doc.watermarkColor = "64748B";
+        }
+        doc.watermarkDiagonal = true;
+        doc.headerFooterModified = true;
+    }
+}
+
+public class SecurityThreat {
+    public string kind;
+    public string location;
+    public string detail;
+    public string severity;
+
+    public SecurityThreat(string kind, string location, string detail, string severity) {
+        this.kind = kind;
+        this.location = location;
+        this.detail = detail;
+        this.severity = severity;
+    }
+}
+
+public static class OfficeSecurityGuard {
+    public static bool IsUnsafeUrl(string url) {
+        string u = url.Trim().ToLower();
+        if (u.Length == 0) { return false; }
+        if (u.StartsWith("javascript:") || u.StartsWith("vbscript:") || u.StartsWith("data:")
+            || u.StartsWith("file:") || u.StartsWith("smb:") || u.StartsWith("\\\\")) {
+            return true;
+        }
+        return false;
+    }
+
+    public static bool IsUnsafeFormula(string expr) {
+        string t = expr.Trim();
+        if (t.Length == 0) { return false; }
+        string upper = t.ToUpper();
+        if (upper.Contains("CMD|") || upper.Contains("MSEXCEL|") || upper.Contains("POWERSHELL|")
+            || upper.Contains("WEBSERVICE(") || upper.Contains("IMPORTDATA(") || upper.Contains("IMPORTXML(")
+            || upper.Contains("HYPERLINK(\"JAVASCRIPT:") || upper.Contains("HYPERLINK(\"FILE:")) {
+            return true;
+        }
+        return false;
+    }
+
+    static void ScanDocBlocks(List<DocBlock> blocks, string prefix, List<SecurityThreat> outThreats, int depth) {
+        if (depth > 8) { return; }
+        int pIdx = 0;
+        for (int i = 0; i < blocks.Count; i++) {
+            DocBlock blk = blocks[i];
+            if (blk is DocParagraph) {
+                DocParagraph p = (DocParagraph)blk;
+                string loc = prefix + "P" + pIdx.ToString();
+                for (int ri = 0; ri < p.runs.Count; ri++) {
+                    DocRun r = p.runs[ri];
+                    if (r.hyperlinkUrl.Length > 0 && IsUnsafeUrl(r.hyperlinkUrl)) {
+                        outThreats.Add(new SecurityThreat("unsafe_hyperlink", loc, r.hyperlinkUrl, "high"));
+                    }
+                    if (r.rawXml.Length > 0 && (r.rawXml.Contains("<!DOCTYPE") || r.rawXml.Contains("<!ENTITY"))) {
+                        outThreats.Add(new SecurityThreat("xml_external_entity", loc, "DOCTYPE/ENTITY in run rawXml", "critical"));
+                    }
+                }
+                pIdx++;
+            } else if (blk is DocTable) {
+                DocTable t = (DocTable)blk;
+                for (int r = 0; r < t.rows.Count; r++) {
+                    DocTableRow row = t.rows[r];
+                    for (int c = 0; c < row.cells.Count; c++) {
+                        ScanDocBlocks(row.cells[c].blocks, prefix + "T(" + r.ToString() + "," + c.ToString() + "):", outThreats, depth + 1);
+                    }
+                }
+            }
+        }
+    }
+
+    public static List<SecurityThreat> ScanDocx(DocDocument doc, DocxPackage? pkg) {
+        List<SecurityThreat> threats = new List<SecurityThreat>();
+        if (pkg != null) {
+            if (pkg.HasPart("word/vbaProject.bin")) {
+                threats.Add(new SecurityThreat("vba_macro", "word/vbaProject.bin", "Embedded VBA macro project detected", "critical"));
+            }
+            if (pkg.HasPart("word/vbaData.xml")) {
+                threats.Add(new SecurityThreat("vba_macro", "word/vbaData.xml", "Embedded VBA macro metadata detected", "high"));
+            }
+            if (pkg.HasPart("word/activeX/activeX1.xml")) {
+                threats.Add(new SecurityThreat("activex_control", "word/activeX/activeX1.xml", "Embedded ActiveX control detected", "high"));
+            }
+        }
+        ScanDocBlocks(doc.blocks, "", threats, 0);
+        return threats;
+    }
+
+    public static List<SecurityThreat> ScanWorkbook(Workbook wb) {
+        List<SecurityThreat> threats = new List<SecurityThreat>();
+        for (int si = 0; si < wb.sheets.Count; si++) {
+            Sheet? s = wb.SheetAt(si);
+            if (s == null) { continue; }
+            int rows = s.maxRow < 2000 ? s.maxRow : 2000;
+            int cols = s.maxCol < 64 ? s.maxCol : 64;
+            for (int r = 0; r <= rows; r++) {
+                for (int c = 0; c <= cols; c++) {
+                    string loc = s.name + "!R" + (r + 1).ToString() + "C" + (c + 1).ToString();
+                    string? formula = s.GetFormula(r, c);
+                    if (formula != null && formula.Length > 0 && IsUnsafeFormula(formula)) {
+                        threats.Add(new SecurityThreat("formula_injection", loc, formula, "critical"));
+                    }
+                    CellValue cv = s.GetCellValue(r, c);
+                    if (cv.kind == CellValueKind.Text && cv.text.Length > 0 && IsUnsafeFormula(cv.text)) {
+                        threats.Add(new SecurityThreat("dde_payload", loc, cv.text, "high"));
+                    }
+                }
+            }
+        }
+        return threats;
+    }
+
+    static int SanitizeBlocks(List<DocBlock> blocks, int depth) {
+        if (depth > 8) { return 0; }
+        int cleaned = 0;
+        for (int i = 0; i < blocks.Count; i++) {
+            DocBlock blk = blocks[i];
+            if (blk is DocParagraph) {
+                DocParagraph p = (DocParagraph)blk;
+                for (int ri = 0; ri < p.runs.Count; ri++) {
+                    DocRun r = p.runs[ri];
+                    if (r.hyperlinkUrl.Length > 0 && IsUnsafeUrl(r.hyperlinkUrl)) {
+                        r.hyperlinkUrl = "";
+                        cleaned++;
+                    }
+                }
+            } else if (blk is DocTable) {
+                DocTable t = (DocTable)blk;
+                for (int r = 0; r < t.rows.Count; r++) {
+                    DocTableRow row = t.rows[r];
+                    for (int c = 0; c < row.cells.Count; c++) {
+                        cleaned += SanitizeBlocks(row.cells[c].blocks, depth + 1);
+                    }
+                }
+            }
+        }
+        return cleaned;
+    }
+
+    public static int SanitizeUnsafeHyperlinks(DocDocument doc) {
+        return SanitizeBlocks(doc.blocks, 0);
+    }
+}
