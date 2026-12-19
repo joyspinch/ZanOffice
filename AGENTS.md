@@ -2,12 +2,16 @@
 
 完整开发计划见 [PLAN.md](PLAN.md)，任务台账见 [TASKS.md](TASKS.md)。桌面 AI 助手的配置、数据范围和验证方法见 [AI.md](AI.md)。
 
-## 构建命令（工作目录 = 仓库根 D:\project\office）
+## 构建命令（工作目录 = 仓库根）
 
-Windows 桌面整包使用 `python -I tools/build_windows.py`，默认以 `--publish` + `--auto-stdlib` 按需加载产出零外部 DLL 的单文件 `build/ZanOffice.exe`（`--dev` 可切换 `-O0` 快速增量迭代，`--oz` 启用 `-Oz` 极致体积优化）。可通过 `--sdk` 和 `--output` 指定 SDK 与产物位置，使用 `--verify-sdk` 按 `tools/windows-sdk.lock.json` 检查已验收的 SDK 输入。以下通用命令用于单独构建 CLI 和探针。
+- **Windows 桌面整包**：`python -I tools/build_windows.py`，默认以 `--publish` + `--auto-stdlib` 按需加载产出零外部 DLL 的单文件 `build/ZanOffice.exe`（`--dev` 切换 `-O0` 快速迭代，`--oz` 启用 `-Oz` 极致体积优化，`--verify-sdk` 按 `tools/windows-sdk.lock.json` 校验锁定 SDK）。
+- **macOS 桌面整包 / 类型检查**：`python3 -I tools/build_macos.py`（自动识别本机 `zanc`/`zanc2` 与宿主架构并内嵌 `skins`/`icons`/`chartthemes`/`earthrise`，支持 `--check-only` / `--dev` / `--oz` / `--arch arm64|x64`，兼容 `../zan-lang/packages` 与同级 `../zan-packages-split/` 独立包仓）。
+- **跨平台回归门禁**：`python3 -I tools/run_gates.py`（支持 `--only <gate>` 与 `--no-publish`）。
+
+以下通用命令用于单独构建 CLI 和探针：
 
 ```
-D:/project/zan-lang/build/zanc.exe <全部.zan源文件...> --auto-stdlib -o build/<名字>.exe
+../zan-lang/build/zanc <全部.zan源文件...> --auto-stdlib -o build/<名字>
 ```
 
 - `--auto-stdlib` 自动发现 stdlib 与 `.zan-packages/` 里的包命名空间（装包用
@@ -57,7 +61,7 @@ python -I tools/build_windows.py --sdk build/sdk-release --compiler ../zan-lang/
 
 ## 纪律
 
-- 引擎包（`packages/Zan.Office.Core`、`Zan.Xlsx`、`Zan.Docx`、`Zan.Pptx`、`Zan.TextLayout`）
+- 纯 headless 引擎包（已上移至 SDK/独立包仓的 `Zan.Office.Core`、`Zan.Office.Format`、`Zan.Office.Pdf`、`Zan.Xlsx`、`Zan.Docx`、`Zan.Pptx`、`Zan.TextLayout`、`Zan.Bitable.Core` 等）
   不得依赖 Zan.Gui——headless 是包级强制。
 - GPL/AGPL 开源 Office 项目只做黑盒对照，不读源码；蓝本限 Apache/MIT/BSD 项目与 ECMA-376 规范。
 - 探针只进 `_scratch/`；一次性产物不进源码树；提交信息 `<scope>: <一句话结果>`，路径限定提交。

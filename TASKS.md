@@ -20,11 +20,9 @@
 
 ## 验证基线欠账
 
-- [ ] 将桌面应用的可空返回、字段与调用方一并迁移到新版 zanc 发布模式的严格空值检查，验证 AI、页面切换、协同与更新流程后再替换已验收编译器。
-
+- [ ] 将桌面应用及上游 SDK 引擎包的可空返回、字段与调用方一并迁移到新版 zanc `--publish --strict-null`（`[E3108]`）严格空值检查（本仓 UI 层 64 处 `[E2083]` 空值解引用已清零），验证 AI、页面切换、协同与更新流程后再替换已验收编译器。
 - [ ] 补充其他东亚字体、混排和缺字替代样本，验证编辑器、打印与独立 PDF 导出的行距及分页。
 - [ ] 用真实 Office/WPS 文档补齐 DOCX/PPTX 语料，并比对渲染、打印与编辑后重开。
-- [x] PPTX 纯模型重建保留 3D 饼图及其关系（`PptChart.is3D/rotX/rotY` + `PptxReader/Writer` `pie3DChart`/`view3D` + 关系闭合，已纳入 `tests/gates/commercial_gate.zan`）。
 - [ ] 在干净 Windows 环境验证锁定 SDK 的获取、生产签名安装与运行中自更新。
 - [ ] 验收长时间运行、真实 IME 组合输入、辅助技术及企业协作部署。
 - [ ] 验证断电恢复及跨进程并发保存的硬件断电实机验收。软件层已通过 `OfficeFileSave` 跨进程 `.zanlock` 排他锁串行化校验+原子替换，Windows 侧已切至 `MoveFileExW(MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH)`，POSIX 侧已补父目录刷盘。
@@ -45,6 +43,4 @@
   接收者漏闸——扩展候选的接收者兼容检查对"类型判不出"放行，导致链式
   `StringBuilder.Append` 编译通过但运行期段错误。当前纪律：禁止链式 `StringBuilder.Append`，
   上游 `zan-lang` 补丁待合入。
-- [x] 上游 `zanc.exe`（2026-11-26 构建）`-O1`/`-O2` 优化器类型转换误编译回归：
-  Stage2 `zanc.exe` 已修复该问题；`tools/build_windows.py` 已切换为默认 `--publish` + `--auto-stdlib`
-  按需加载并彻底移除 `zan_gui.dll` / `zan_image.dll` 依赖，产出纯单文件零外部 DLL 的 `ZanOffice.exe`。
+

@@ -1,8 +1,8 @@
 # Zan Office 开发计划
 
 - 版本：v1.0（2026-11-14 订立）
-- 产品代号：Zan Office（最终名称待定）
-- 状态：M0 进行中（spike 与基准链路待做）；**波次 1/2 完成——引擎五包全部冻结交付**，波次 3 待 spike 出结论
+- 产品代号：Zan Office
+- 状态：M1~M3 表格/文字/演示/多维表/报表/工作流/AI 主干已交付，11 个纯 headless 引擎包已上移至独立包生态；当前处于 **M4 商用打磨与保真度收敛期**
 - 任务台账：见 [TASKS.md](TASKS.md)
 
 ## 1. 产品定位
@@ -56,17 +56,18 @@
 ## 4. 技术架构
 
 ```
-office/
+ZanOffice/
   packages/
-    Zan.Office.Core/   文档模型 + 命令层（undo/redo）+ 共享类型（styles/theme/units/color）——纯 headless
-    Zan.Xlsx/          xlsx 读写 + 公式引擎（解析→依赖图→重算）——纯 headless
-    Zan.Docx/          docx 读写 ——纯 headless
-    Zan.Pptx/          pptx 读写 ——纯 headless
-    Zan.TextLayout/    流式排版引擎（行断/分页/度量），纯计算，字体度量接口注入——纯 headless
-    Zan.Office.UI/     三个编辑器控件：表格/文字/演示（依赖 Zan.Gui 及以上各包）
-  app/                 应用外壳（可执行，非包）：开始页、标签页、设置、自动更新
-  tools/               命令行工具与基准库 diff 工具：消费 headless 包（xlsx2csv、docx2pdf 等）
-  tests/               保真度基准语料与回归用例
+    Zan.Office.UI/     表格/文字/演示三大编辑器控件与共享壳层（依赖 Zan.Gui 与 headless 引擎包）
+    Zan.Bitable.UI/    多维表格 UI 视图与自动化预览
+    Zan.Workflow.UI/   AI 工作流画布与运行历史 UI
+  app/                 桌面应用外壳（ZanOffice：开始页、多标签页、报表设计、AI 面板、协同、自动更新）
+  tools/               跨平台构建脚本、门禁 runner、headless CLI（office2pdf/xlsx2csv/collab_server 等）
+  tests/               保真度基准语料、12 项自动化门禁（tests/gates/）与桌面对照脚本
+
+# 11 个纯 headless 引擎包已上移至 SDK / 独立包仓（../zan-lang/packages/ 或 ../zan-packages-split/）：
+#   Zan.Office.Core / Zan.Office.Format / Zan.Office.Pdf / Zan.Office.Collab / Zan.Office.Collab.Net / Zan.Office.Workflow
+#   Zan.Xlsx / Zan.Docx / Zan.Pptx / Zan.TextLayout / Zan.Bitable.Core
 ```
 
 依赖方向单向：`app → Zan.Office.UI → Zan.Xlsx/Docx/Pptx/TextLayout → Zan.Office.Core → 基础包`，禁止反向与跨层。
