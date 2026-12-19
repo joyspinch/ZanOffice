@@ -1,0 +1,676 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using Zan.Json;
+using System.Text;
+using Zan.Xml;
+using Zan.Office.Core;
+using Zan.Office.Core.Commands;
+using Zan.Office.Format;
+using Zan.Office.Pdf;
+using Zan.Pptx;
+using Zan.TextLayout;
+using Zan.Gui;
+using Zan.Gui.Charts;
+using Zan.Gui.Graphics.Vector;
+using Zan.Gui.Widget;
+using Zan.Gui.Backend;
+
+namespace Office.UI;
+
+public partial class PresShell {
+    void PaintConnector(Canvas c, PresShapeView v, int x, int y, int color, int linePx) {
+        if (v.lineNone) { return; }
+        PptConnectorPath route = PptConnectorPath.Build(v.prstGeom, v.connectorGuides, x, y,
+            v.w, v.h, v.flipH, v.flipV, v.rotDeg);
+        Path2D path = new Path2D();
+        path.MoveTo(route.xs[0], route.ys[0]);
+        for (int i = 1; i < route.count; i++) {
+            if (route.cubic) {
+                path.CubicTo(route.xs[i], route.ys[i], route.xs[i + 1], route.ys[i + 1], route.xs[i + 2], route.ys[i + 2]);
+                i += 2;
+            } else { path.LineTo(route.xs[i], route.ys[i]); }
+        }
+        StrokeStyle style = new StrokeStyle((double)linePx);
+        string dash = v.lineDash;
+        if (dash != null && dash != "" && dash != "solid") {
+            bool dot = dash == "dot" || dash == "sysDot";
+            bool mixed = dash.Contains("DashDot") || dash == "dashDot";
+            style.Dash = new double[mixed ? 4 : 2];
+            style.Dash[0] = dot ? 2.0 : (dash.StartsWith("lg") ? 12.0 : 7.0);
+            style.Dash[1] = dot ? 3.0 : 4.0;
+            if (mixed) { style.Dash[2] = 2.0; style.Dash[3] = 3.0; }
+        }
+        c.StrokePath(path, style, color);
+        for (int side = 0; side < 2; side++) {
+            string arrow = side == 0 ? v.lineHeadEnd : v.lineTailEnd;
+            if (arrow == null || arrow == "" || arrow == "none") { continue; }
+            int tip = side == 0 ? 0 : route.count - 1;
+            int near = route.TangentPoint(side == 1);
+            double dx = route.xs[tip] - route.xs[near];
+            double dy = route.ys[tip] - route.ys[near];
+            double length = Math.Sqrt(dx * dx + dy * dy);
+            if (length > 0.0) { this.DrawArrowHead(c, route.xs[tip], route.ys[tip], dx / length, dy / length, color, linePx, arrow); }
+        }
+    }
+
+    void DrawLineStyled(Canvas c, int x1, int y1, int x2, int y2, int col, int linePx,
+        string dash, string headEnd, string tailEnd) {
+        double dx = (double)(x2 - x1);
+        double dy = (double)(y2 - y1);
+        double len = Math.Sqrt(dx * dx + dy * dy);
+        if (len < 0.5) {
+            c.DrawLine(x1, y1, x2, y2, col, linePx);
+            return;
+        }
+        bool isDashed = dash != null && dash != "" && dash != "solid";
+        if (!isDashed) {
+            c.DrawLine(x1, y1, x2, y2, col, linePx);
+        } else {
+            double ux = dx / len;
+            double uy = dy / len;
+            double d1 = 7.0;
+            double g1 = 4.0;
+            double d2 = 0.0;
+            double g2 = 0.0;
+            if (dash == "dot" || dash == "sysDot") {
+                d1 = 2.0; g1 = 3.0;
+            } else if (dash == "lgDash") {
+                d1 = 12.0; g1 = 5.0;
+            } else if (dash == "dashDot" || dash == "lgDashDot" || dash == "sysDashDot") {
+                d1 = 8.0; g1 = 3.0; d2 = 2.0; g2 = 3.0;
+            }
+            double pos = 0.0;
+            int step = 0;
+            while (pos < len) {
+                double segLen = (d2 > 0.0 && (step % 2 == 1)) ? d2 : d1;
+                double gapLen = (d2 > 0.0 && (step % 2 == 1)) ? g2 : g1;
+                double endPos = pos + segLen;
+                if (endPos > len) { endPos = len; }
+                int sx1 = Units.RoundHalfUp((double)x1 + ux * pos);
+                int sy1 = Units.RoundHalfUp((double)y1 + uy * pos);
+                int sx2 = Units.RoundHalfUp((double)x1 + ux * endPos);
+                int sy2 = Units.RoundHalfUp((double)y1 + uy * endPos);
+                c.DrawLine(sx1, sy1, sx2, sy2, col, linePx);
+                pos = endPos + gapLen;
+                step = step + 1;
+            }
+        }
+        double ux2 = dx / len;
+        double uy2 = dy / len;
+        if (headEnd != null && headEnd != "" && headEnd != "none") {
+            this.DrawArrowHead(c, (double)x1, (double)y1, -ux2, -uy2, col, linePx, headEnd);
+        }
+        if (tailEnd != null && tailEnd != "" && tailEnd != "none") {
+            this.DrawArrowHead(c, (double)x2, (double)y2, ux2, uy2, col, linePx, tailEnd);
+        }
+    }
+
+    void DrawArrowHead(Canvas c, double tipX, double tipY, double ux, double uy,
+        int col, int linePx, string kind) {
+        double sz = (double)(linePx * 4);
+        if (sz < 7.0) { sz = 7.0; }
+        if (sz > 18.0) { sz = 18.0; }
+        double px = -uy;
+        double py = ux;
+        if (kind == "oval") {
+            int r = Units.RoundHalfUp(sz * 0.42);
+            if (r < 2) { r = 2; }
+            this.FillEllipse(c, Units.RoundHalfUp(tipX) - r, Units.RoundHalfUp(tipY) - r, r * 2, r * 2, col);
+            return;
+        }
+        if (kind == "diamond") {
+            double[] ax = new double[4];
+            double[] ay = new double[4];
+            double half = sz * 0.55;
+            ax[0] = tipX; ay[0] = tipY;
+            ax[1] = tipX - ux * half + px * (half * 0.65); ay[1] = tipY - uy * half + py * (half * 0.65);
+            ax[2] = tipX - ux * (half * 2.0);              ay[2] = tipY - uy * (half * 2.0);
+            ax[3] = tipX - ux * half - px * (half * 0.65); ay[3] = tipY - uy * half - py * (half * 0.65);
+            PresShell.PaintPolygon(c, ax, ay, 4, true, col, false, 0, 1);
+            return;
+        }
+        double hw = sz * 0.46;
+        if (kind == "stealth") {
+            double[] ax = new double[4];
+            double[] ay = new double[4];
+            ax[0] = tipX; ay[0] = tipY;
+            ax[1] = tipX - ux * sz + px * hw; ay[1] = tipY - uy * sz + py * hw;
+            ax[2] = tipX - ux * (sz * 0.72);  ay[2] = tipY - uy * (sz * 0.72);
+            ax[3] = tipX - ux * sz - px * hw; ay[3] = tipY - uy * sz - py * hw;
+            PresShell.PaintPolygon(c, ax, ay, 4, true, col, false, 0, 1);
+            return;
+        }
+        double[] tx = new double[3];
+        double[] ty = new double[3];
+        tx[0] = tipX; ty[0] = tipY;
+        tx[1] = tipX - ux * sz + px * hw; ty[1] = tipY - uy * sz + py * hw;
+        tx[2] = tipX - ux * sz - px * hw; ty[2] = tipY - uy * sz - py * hw;
+        PresShell.PaintPolygon(c, tx, ty, 3, true, col, false, 0, 1);
+    }
+
+    void PaintPresetPolygon(Canvas c, int kind, int x, int y, int w, int h, int rotDeg,
+        bool flipH, bool flipV, bool hasFill, int fillCol, bool hasLine, int lineCol, int linePx) {
+        double[] px = new double[16];
+        double[] py = new double[16];
+        int cnt = 0;
+        if (kind == 4) {
+            cnt = 3;
+            px[0] = x + w * 0.5; py[0] = y;
+            px[1] = x + w;       py[1] = y + h;
+            px[2] = x;           py[2] = y + h;
+        } else if (kind == 5) {
+            cnt = 4;
+            px[0] = x + w * 0.5; py[0] = y;
+            px[1] = x + w;       py[1] = y + h * 0.5;
+            px[2] = x + w * 0.5; py[2] = y + h;
+            px[3] = x;           py[3] = y + h * 0.5;
+        } else if (kind == 6) {
+            cnt = 7;
+            double sx = x + w * 0.58;
+            double y1 = y + h * 0.25;
+            double y2 = y + h * 0.75;
+            px[0] = x;     py[0] = y1;
+            px[1] = sx;    py[1] = y1;
+            px[2] = sx;    py[2] = y;
+            px[3] = x + w; py[3] = y + h * 0.5;
+            px[4] = sx;    py[4] = y + h;
+            px[5] = sx;    py[5] = y2;
+            px[6] = x;     py[6] = y2;
+        } else if (kind == 7) {
+            cnt = 10;
+            double rcx = x + w * 0.5;
+            double rcy = y + h * 0.5;
+            double rxOut = w * 0.5;
+            double ryOut = h * 0.5;
+            double rxIn = w * 0.2;
+            double ryIn = h * 0.2;
+            for (int i = 0; i < 10; i = i + 1) {
+                double ang = -1.5707963267948966 + i * 0.6283185307179586;
+                bool outer = (i % 2) == 0;
+                px[i] = rcx + (outer ? rxOut : rxIn) * Math.Cos(ang);
+                py[i] = rcy + (outer ? ryOut : ryIn) * Math.Sin(ang);
+            }
+        } else if (kind == 8) {
+            cnt = 6;
+            double tip = (w * 0.16 < h * 0.45) ? (w * 0.16) : (h * 0.45);
+            px[0] = x;           py[0] = y;
+            px[1] = x + w - tip; py[1] = y;
+            px[2] = x + w;       py[2] = y + h * 0.5;
+            px[3] = x + w - tip; py[3] = y + h;
+            px[4] = x;           py[4] = y + h;
+            px[5] = x + tip;     py[5] = y + h * 0.5;
+        } else if (kind == 9) {
+            cnt = 6;
+            double cut = (w * 0.2 < h * 0.45) ? (w * 0.2) : (h * 0.45);
+            px[0] = x + cut;     py[0] = y;
+            px[1] = x + w - cut; py[1] = y;
+            px[2] = x + w;       py[2] = y + h * 0.5;
+            px[3] = x + w - cut; py[3] = y + h;
+            px[4] = x + cut;     py[4] = y + h;
+            px[5] = x;           py[5] = y + h * 0.5;
+        } else if (kind == 10) {
+            cnt = 4;
+            double skew = w * 0.16;
+            px[0] = x + skew;    py[0] = y;
+            px[1] = x + w;       py[1] = y;
+            px[2] = x + w - skew; py[2] = y + h;
+            px[3] = x;           py[3] = y + h;
+        } else if (kind == 11) {
+            cnt = 7;
+            double sx = x + w * 0.42;
+            double y1 = y + h * 0.25;
+            double y2 = y + h * 0.75;
+            px[0] = x;     py[0] = y + h * 0.5;
+            px[1] = sx;    py[1] = y;
+            px[2] = sx;    py[2] = y1;
+            px[3] = x + w; py[3] = y1;
+            px[4] = x + w; py[4] = y2;
+            px[5] = sx;    py[5] = y2;
+            px[6] = sx;    py[6] = y + h;
+        } else if (kind == 12) {
+            cnt = 7;
+            double sy = y + h * 0.42;
+            double x1 = x + w * 0.25;
+            double x2 = x + w * 0.75;
+            px[0] = x + w * 0.5; py[0] = y;
+            px[1] = x + w;       py[1] = sy;
+            px[2] = x2;          py[2] = sy;
+            px[3] = x2;          py[3] = y + h;
+            px[4] = x1;          py[4] = y + h;
+            px[5] = x1;          py[5] = sy;
+            px[6] = x;           py[6] = sy;
+        } else if (kind == 13) {
+            cnt = 7;
+            double sy = y + h * 0.58;
+            double x1 = x + w * 0.25;
+            double x2 = x + w * 0.75;
+            px[0] = x1;          py[0] = y;
+            px[1] = x2;          py[1] = y;
+            px[2] = x2;          py[2] = sy;
+            px[3] = x + w;       py[3] = sy;
+            px[4] = x + w * 0.5; py[4] = y + h;
+            px[5] = x;           py[5] = sy;
+            px[6] = x1;          py[6] = sy;
+        } else if (kind == 14) {
+            cnt = 10;
+            double xl = x + w * 0.24;
+            double xr = x + w * 0.76;
+            double y1 = y + h * 0.25;
+            double y2 = y + h * 0.75;
+            px[0] = x;     py[0] = y + h * 0.5;
+            px[1] = xl;    py[1] = y;
+            px[2] = xl;    py[2] = y1;
+            px[3] = xr;    py[3] = y1;
+            px[4] = xr;    py[4] = y;
+            px[5] = x + w; py[5] = y + h * 0.5;
+            px[6] = xr;    py[6] = y + h;
+            px[7] = xr;    py[7] = y2;
+            px[8] = xl;    py[8] = y2;
+            px[9] = xl;    py[9] = y + h;
+        } else if (kind == 15) {
+            cnt = 5;
+            double rcx = x + w * 0.5;
+            double rcy = y + h * 0.5;
+            for (int i = 0; i < 5; i = i + 1) {
+                double ang = -1.5707963267948966 + i * 1.2566370614359172;
+                px[i] = rcx + w * 0.5 * Math.Cos(ang);
+                py[i] = rcy + h * 0.5 * Math.Sin(ang);
+            }
+        } else if (kind == 16) {
+            cnt = 4;
+            double inset = w * 0.18;
+            px[0] = x + inset;     py[0] = y;
+            px[1] = x + w - inset; py[1] = y;
+            px[2] = x + w;         py[2] = y + h;
+            px[3] = x;             py[3] = y + h;
+        } else if (kind == 17) {
+            cnt = 8;
+            double cx0 = w * 0.28;
+            double cy0 = h * 0.28;
+            px[0] = x + cx0;     py[0] = y;
+            px[1] = x + w - cx0; py[1] = y;
+            px[2] = x + w;       py[2] = y + cy0;
+            px[3] = x + w;       py[3] = y + h - cy0;
+            px[4] = x + w - cx0; py[4] = y + h;
+            px[5] = x + cx0;     py[5] = y + h;
+            px[6] = x;           py[6] = y + h - cy0;
+            px[7] = x;           py[7] = y + cy0;
+        } else if (kind == 18) {
+            cnt = 3;
+            px[0] = x;     py[0] = y;
+            px[1] = x + w; py[1] = y + h;
+            px[2] = x;     py[2] = y + h;
+        } else if (kind == 19) {
+            cnt = 12;
+            double x1 = x + w * 0.32; double x2 = x + w * 0.68;
+            double y1 = y + h * 0.32; double y2 = y + h * 0.68;
+            px[0] = x1;    py[0] = y;
+            px[1] = x2;    py[1] = y;
+            px[2] = x2;    py[2] = y1;
+            px[3] = x + w; py[3] = y1;
+            px[4] = x + w; py[4] = y2;
+            px[5] = x2;    py[5] = y2;
+            px[6] = x2;    py[6] = y + h;
+            px[7] = x1;    py[7] = y + h;
+            px[8] = x1;    py[8] = y2;
+            px[9] = x;     py[9] = y2;
+            px[10] = x;    py[10] = y1;
+            px[11] = x1;   py[11] = y1;
+        } else if (kind == 20) {
+            cnt = 5;
+            double snp = (w < h ? w : h) * 0.22;
+            px[0] = x;           py[0] = y;
+            px[1] = x + w - snp; py[1] = y;
+            px[2] = x + w;       py[2] = y + snp;
+            px[3] = x + w;       py[3] = y + h;
+            px[4] = x;           py[4] = y + h;
+        } else if (kind == 21) {
+            cnt = 6;
+            double snp = (w < h ? w : h) * 0.22;
+            px[0] = x + snp;     py[0] = y;
+            px[1] = x + w - snp; py[1] = y;
+            px[2] = x + w;       py[2] = y + snp;
+            px[3] = x + w;       py[3] = y + h;
+            px[4] = x;           py[4] = y + h;
+            px[5] = x;           py[5] = y + snp;
+        } else if (kind == 22) {
+            cnt = 7;
+            double bh = h * 0.78;
+            px[0] = x;            py[0] = y;
+            px[1] = x + w;        py[1] = y;
+            px[2] = x + w;        py[2] = y + bh;
+            px[3] = x + w * 0.42; py[3] = y + bh;
+            px[4] = x + w * 0.22; py[4] = y + h;
+            px[5] = x + w * 0.25; py[5] = y + bh;
+            px[6] = x;            py[6] = y + bh;
+        } else if (kind == 23) {
+            cnt = 8;
+            double rcx = x + w * 0.5;
+            double rcy = y + h * 0.5;
+            for (int i = 0; i < 8; i = i + 1) {
+                double ang = -1.5707963267948966 + i * 0.7853981633974483;
+                double rf = (i % 2 == 0) ? 0.5 : 0.18;
+                px[i] = rcx + w * rf * Math.Cos(ang);
+                py[i] = rcy + h * rf * Math.Sin(ang);
+            }
+        } else if (kind == 24) {
+            cnt = 12;
+            double rcx = x + w * 0.5;
+            double rcy = y + h * 0.5;
+            for (int i = 0; i < 12; i = i + 1) {
+                double ang = -1.5707963267948966 + i * 0.5235987755982988;
+                double rf = (i % 2 == 0) ? 0.5 : 0.26;
+                px[i] = rcx + w * rf * Math.Cos(ang);
+                py[i] = rcy + h * rf * Math.Sin(ang);
+            }
+        } else if (kind == 25) {
+            cnt = 10;
+            double yt = y + h * 0.24;
+            double yb = y + h * 0.76;
+            double x1 = x + w * 0.25;
+            double x2 = x + w * 0.75;
+            px[0] = x + w * 0.5; py[0] = y;
+            px[1] = x + w;       py[1] = yt;
+            px[2] = x2;          py[2] = yt;
+            px[3] = x2;          py[3] = yb;
+            px[4] = x + w;       py[4] = yb;
+            px[5] = x + w * 0.5; py[5] = y + h;
+            px[6] = x;           py[6] = yb;
+            px[7] = x1;          py[7] = yb;
+            px[8] = x1;          py[8] = yt;
+            px[9] = x;           py[9] = yt;
+        } else if (kind == 26) {
+            cnt = 8;
+            double sx = x + w * 0.62;
+            double nt = x + w * 0.14;
+            double y1 = y + h * 0.24;
+            double y2 = y + h * 0.76;
+            px[0] = x;     py[0] = y1;
+            px[1] = sx;    py[1] = y1;
+            px[2] = sx;    py[2] = y;
+            px[3] = x + w; py[3] = y + h * 0.5;
+            px[4] = sx;    py[4] = y + h;
+            px[5] = sx;    py[5] = y2;
+            px[6] = x;     py[6] = y2;
+            px[7] = nt;    py[7] = y + h * 0.5;
+        }
+        if (cnt < 3) { return; }
+        if (flipH || flipV) {
+            double fcx = x + w * 0.5;
+            double fcy = y + h * 0.5;
+            for (int i = 0; i < cnt; i = i + 1) {
+                if (flipH) { px[i] = 2.0 * fcx - px[i]; }
+                if (flipV) { py[i] = 2.0 * fcy - py[i]; }
+            }
+        }
+        if (rotDeg != 0) {
+            double rad = rotDeg * 3.141592653589793 / 180.0;
+            double cs = Math.Cos(rad);
+            double sn = Math.Sin(rad);
+            double mcx = x + w * 0.5;
+            double mcy = y + h * 0.5;
+            for (int i = 0; i < cnt; i = i + 1) {
+                double dx = px[i] - mcx;
+                double dy = py[i] - mcy;
+                px[i] = mcx + dx * cs - dy * sn;
+                py[i] = mcy + dx * sn + dy * cs;
+            }
+        }
+        PresShell.PaintPolygon(c, px, py, cnt, hasFill, fillCol, hasLine, lineCol, linePx);
+    }
+
+    static void PaintPolygon(Canvas c, double[] px, double[] py, int cnt,
+        bool hasFill, int fillCol, bool hasLine, int lineCol, int linePx) {
+        if (cnt < 3) { return; }
+        Path2D path = new Path2D();
+        path.MoveTo(px[0], py[0]);
+        for (int i = 1; i < cnt; i++) { path.LineTo(px[i], py[i]); }
+        path.Close();
+        if (hasFill) { c.FillPath(path, fillCol, FillRule.EvenOdd); }
+        if (hasLine) { c.StrokePath(path, new StrokeStyle((double)linePx), lineCol); }
+    }
+
+    void PaintCustomPaths(Canvas c, List<PptCustomPath> paths, int x, int y, int w, int h,
+        int rotDeg, bool flipH, bool flipV, bool hasFill, int fillCol, bool hasLine, int lineCol, int linePx) {
+        double rad = rotDeg * 3.141592653589793 / 180.0;
+        double cs = rotDeg != 0 ? Math.Cos(rad) : 1.0;
+        double sn = rotDeg != 0 ? Math.Sin(rad) : 0.0;
+        double mcx = (double)x + (double)w * 0.5;
+        double mcy = (double)y + (double)h * 0.5;
+        for (int pi = 0; pi < paths.Count; pi = pi + 1) {
+            PptCustomPath cp = paths[pi];
+            if (cp == null || cp.xs == null || cp.ys == null) { continue; }
+            int cnt = cp.xs.Count < cp.ys.Count ? cp.xs.Count : cp.ys.Count;
+            if (cnt < 2) { continue; }
+            Path2D path = new Path2D();
+            for (int k = 0; k < cnt; k = k + 1) {
+                double nx = flipH ? (1.0 - cp.xs[k]) : cp.xs[k];
+                double ny = flipV ? (1.0 - cp.ys[k]) : cp.ys[k];
+                double vx = (double)x + nx * (double)w;
+                double vy = (double)y + ny * (double)h;
+                if (rotDeg != 0) {
+                    double dx = vx - mcx;
+                    double dy = vy - mcy;
+                    vx = mcx + dx * cs - dy * sn;
+                    vy = mcy + dx * sn + dy * cs;
+                }
+                if (k == 0) { path.MoveTo(vx, vy); } else { path.LineTo(vx, vy); }
+            }
+            if (cp.closed && cnt >= 3) {
+                path.Close();
+                if (hasFill && !cp.noFill) { c.FillPath(path, fillCol, FillRule.EvenOdd); }
+            }
+            if (hasLine && !cp.noStroke) { c.StrokePath(path, new StrokeStyle((double)linePx), lineCol); }
+        }
+    }
+
+    void FillEllipse(Canvas c, int x, int y, int w, int h, int color) {
+        if (w <= 0 || h <= 0) { return; }
+        c.FillEllipseF(x + w * 0.5, y + h * 0.5, w * 0.5, h * 0.5, color);
+    }
+
+    void PaintOval(Canvas c, int x, int y, int w, int h, int rotDeg,
+        bool hasFill, int fillCol, bool hasLine, int lineCol, int linePx) {
+        if (w <= 0 || h <= 0) { return; }
+        c.SaveTransform();
+        try {
+            c.Translate(x + w * 0.5, y + h * 0.5);
+            if (rotDeg != 0) { c.Rotate((double)rotDeg); }
+            if (hasFill) { c.FillEllipseF(0.0, 0.0, w * 0.5, h * 0.5, fillCol); }
+            if (hasLine) { c.StrokeEllipseF(0.0, 0.0, w * 0.5, h * 0.5, new StrokeStyle((double)linePx), lineCol); }
+        } finally { c.RestoreTransform(); }
+    }
+
+    void PaintRotatedRect(Canvas c, int x, int y, int w, int h, int rotDeg,
+        bool hasFill, int fillCol, bool hasLine, int lineCol, int linePx) {
+        double rad = rotDeg * 3.141592653589793 / 180.0;
+        double cs = Math.Cos(rad);
+        double sn = Math.Sin(rad);
+        double cx = x + w * 0.5;
+        double cy = y + h * 0.5;
+        double hw = w * 0.5;
+        double hh = h * 0.5;
+        double[] px = new double[4];
+        double[] py = new double[4];
+        px[0] = cx + (-hw) * cs - (-hh) * sn; py[0] = cy + (-hw) * sn + (-hh) * cs;
+        px[1] = cx + (hw) * cs - (-hh) * sn;  py[1] = cy + (hw) * sn + (-hh) * cs;
+        px[2] = cx + (hw) * cs - (hh) * sn;   py[2] = cy + (hw) * sn + (hh) * cs;
+        px[3] = cx + (-hw) * cs - (hh) * sn;  py[3] = cy + (-hw) * sn + (hh) * cs;
+        PresShell.PaintPolygon(c, px, py, 4, hasFill, fillCol, hasLine, lineCol, linePx);
+    }
+
+    void PaintTextLines(Canvas c, List<PresTextLine> lines, int baseX, int baseY,
+        int defaultInk, int italicTint, int rot, int rotClamped, double mcx, double mcy, double cs, double sn) {
+        for (int i = 0; i < lines.Count; i = i + 1) {
+            PresTextLine ln = lines[i];
+            bool hasSegs = ln.segs != null && ln.segs.Count > 0;
+            bool hasBullet = ln.bulletPrefix != null && ln.bulletPrefix != "";
+            if (!hasSegs && !hasBullet && (ln.text == null || ln.text == "")) { continue; }
+            int dx = baseX + ln.xOff;
+            int dy = baseY + ln.yOff;
+            if (hasBullet) {
+                int bInk = ln.color != 0 ? ln.color : defaultInk;
+                int bx = baseX + ln.bulletXOff;
+                if (rot != 0) {
+                    double box0 = bx - mcx;
+                    double boy0 = dy - mcy;
+                    int brx = Units.RoundHalfUp(mcx + box0 * cs - boy0 * sn);
+                    int bry = Units.RoundHalfUp(mcy + box0 * sn + boy0 * cs);
+                    c.DrawTextRot(brx, bry, ln.bulletPrefix, bInk, ln.fontPx, rotClamped);
+                } else {
+                    c.DrawText(bx, dy, ln.bulletPrefix, bInk, ln.fontPx);
+                }
+            }
+            if (!hasSegs && (ln.text == null || ln.text == "")) { continue; }
+            if (hasSegs) {
+                double curX = (double)dx;
+                string lnRefFam = (ln.eastAsia != null && ln.eastAsia != "") ? ln.eastAsia : ln.fontName;
+                int lnAsc = DocCanvasMetrics.CachedAscentStyled(ln.fontPx, lnRefFam, ln.bold, ln.italic);
+                for (int si = 0; si < ln.segs.Count; si = si + 1) {
+                    PresTextSeg seg = ln.segs[si];
+                    if (seg.text == null || seg.text == "") { continue; }
+                    int segInk = seg.color != 0 ? seg.color : defaultInk;
+                    int effPx = seg.fontPx;
+                    int baseShiftY = 0;
+                    if (seg.baseline != 0) {
+                        effPx = Units.RoundHalfUp((double)seg.fontPx * 0.65);
+                        if (effPx < 6) { effPx = 6; }
+                        if (seg.baseline > 0) {
+                            baseShiftY = 0 - Units.RoundHalfUp((double)lnAsc * 0.34);
+                        } else {
+                            baseShiftY = Units.RoundHalfUp((double)lnAsc * 0.22);
+                        }
+                    }
+                    string sRefFam = (seg.eastAsia != null && seg.eastAsia != "") ? seg.eastAsia : seg.fontName;
+                    int segAsc = DocCanvasMetrics.CachedAscentStyled(effPx, sRefFam, seg.bold, seg.italic);
+                    int segY = dy + (lnAsc - segAsc) + baseShiftY;
+                    int sx = Units.RoundHalfUp(curX);
+                    double adv = 0.0;
+                    double totCharExtra = ln.charExtra + seg.charExtraPx;
+                    if (rot != 0) {
+                        double ox0 = sx - mcx;
+                        double oy0 = segY - mcy;
+                        int rdx = Units.RoundHalfUp(mcx + ox0 * cs - oy0 * sn);
+                        int rdy = Units.RoundHalfUp(mcy + ox0 * sn + oy0 * cs);
+                        string rfam = (seg.eastAsia != null && seg.eastAsia != "") ? seg.eastAsia : seg.fontName;
+                        c.DrawTextStyledRot(rdx, rdy, seg.text, segInk, effPx, rfam, seg.bold, seg.italic, rotClamped);
+                        adv = DocCanvasMetrics.MeasureTextSplit(seg.text, effPx, seg.fontName, seg.eastAsia, seg.bold, seg.italic);
+                    } else if (ln.spaceExtra > 0.001 || totCharExtra > 0.001 || totCharExtra < -0.001) {
+                        double runX = curX;
+                        int pos = 0;
+                        int[] cpBuf = new int[1];
+                        while (pos < seg.text.Length) {
+                            int used = Encoding.DecodeCodePoint(seg.text, pos, cpBuf);
+                            if (used <= 0) { break; }
+                            string chStr = seg.text.Substring(pos, used);
+                            double cw = DocCanvasMetrics.DrawTextSplit(c, Units.RoundHalfUp(runX), segY, chStr, segInk, effPx,
+                                seg.fontName, seg.eastAsia, seg.bold, seg.italic);
+                            if (cw < 0.0) { cw = (double)this.MeasurePrefix(chStr, effPx); }
+                            runX = runX + cw + totCharExtra;
+                            if (cpBuf[0] == 32 && ln.spaceExtra > 0.001) {
+                                runX = runX + ln.spaceExtra;
+                            }
+                            pos = pos + used;
+                        }
+                        adv = runX - curX;
+                    } else {
+                        adv = DocCanvasMetrics.DrawTextSplit(c, sx, segY, seg.text, segInk, effPx,
+                            seg.fontName, seg.eastAsia, seg.bold, seg.italic);
+                        if (adv < 0.0) { adv = (double)this.MeasurePrefix(seg.text, effPx); }
+                    }
+                    if (rot == 0 && adv > 0.0) {
+                        int iw = Units.RoundHalfUp(adv);
+                        if (iw < 1) { iw = 1; }
+                        if (seg.underline) {
+                            int uy = segY + segAsc + 2;
+                            c.DrawLine(sx, uy, sx + iw, uy, segInk, 1);
+                            if (seg.underlineStyle == "dbl") {
+                                c.DrawLine(sx, uy + 2, sx + iw, uy + 2, segInk, 1);
+                            }
+                        }
+                        if (seg.strike) {
+                            int sty = segY + (segAsc * 62) / 100;
+                            c.DrawLine(sx, sty, sx + iw, sty, segInk, 1);
+                            if (seg.doubleStrike) {
+                                c.DrawLine(sx, sty + 2, sx + iw, sty + 2, segInk, 1);
+                            }
+                        }
+                    }
+                    if (adv < 0.0) { adv = 0.0; }
+                    curX = curX + adv;
+                }
+                continue;
+            }
+            int ink = ln.color != 0 ? ln.color : defaultInk;
+            if (rot != 0) {
+                double ox0 = dx - mcx;
+                double oy0 = dy - mcy;
+                int rdx = Units.RoundHalfUp(mcx + ox0 * cs - oy0 * sn);
+                int rdy = Units.RoundHalfUp(mcy + ox0 * sn + oy0 * cs);
+                string rfam = (ln.eastAsia != null && ln.eastAsia != "") ? ln.eastAsia : ln.fontName;
+                c.DrawTextStyledRot(rdx, rdy, ln.text, ink, ln.fontPx, rfam, ln.bold, ln.italic, rotClamped);
+                continue;
+            }
+            double lw = DocCanvasMetrics.DrawTextSplit(c, dx, dy, ln.text, ink, ln.fontPx,
+                ln.fontName, ln.eastAsia, ln.bold, ln.italic);
+            if (ln.underline) {
+                int ilw = lw > 0.0 ? Units.RoundHalfUp(lw) : this.MeasurePrefix(ln.text, ln.fontPx);
+                if (ilw > 0) {
+                    c.DrawLine(dx, dy + ln.fontPx + 1, dx + ilw, dy + ln.fontPx + 1, ink, 1);
+                }
+            }
+        }
+    }
+
+    // 形状文本（TextLayout 折行行优先，无折行数据时回退段级文本；支持 rotDeg 旋转文本）。
+    void PaintShapeText(Canvas c, PresShapeView v, int unit, int ox, int oy, PresThemeSpec pth) {
+        int defaultInk = v.textColor != 0 ? v.textColor : (pth != null ? pth.ink : this.colInk);
+        if (v.isTableHeader && pth != null) { defaultInk = pth.headerInk; }
+        int rot = v.rotDeg;
+        if (rot == 0) {
+            c.PushClip(v.x + ox, v.y + oy, v.w, v.h + 1);
+        }
+        int rotClamped = rot % 360;
+        if (rotClamped > 180) { rotClamped = rotClamped - 360; }
+        if (rotClamped < -180) { rotClamped = rotClamped + 360; }
+        if (rotClamped > 90) { rotClamped = rotClamped - 180; }
+        if (rotClamped < -90) { rotClamped = rotClamped + 180; }
+        double rad = rot * 3.141592653589793 / 180.0;
+        double cs = Math.Cos(rad);
+        double sn = Math.Sin(rad);
+        double mcx = v.x + ox + v.w * 0.5;
+        double mcy = v.y + oy + v.h * 0.5;
+
+        int italicTint = (pth != null && pth.id == 1) ? 0xFF93C5FD : 0xFF334E68;
+        if (v.lines != null && v.lines.Count > 0) {
+            this.PaintTextLines(c, v.lines, v.x + ox, v.y + oy, defaultInk, italicTint, rot, rotClamped, mcx, mcy, cs, sn);
+            if (rot == 0) { c.PopClip(); }
+            return;
+        }
+        int pad = this.SpxByUnit(unit, 4);
+        int lineH = v.fontPx + pad;
+        int total = v.texts.Count * lineH;
+        int top = v.y + oy;
+        int ty = top + pad;
+        if (v.anchor == "ctr") { ty = top + (v.h - total) / 2; }
+        else if (v.anchor == "b") { ty = top + v.h - pad - total; }
+        if (ty < top) { ty = top; }
+        for (int i = 0; i < v.texts.Count; i = i + 1) {
+            string s = v.texts[i];
+            if (s == null || s == "") { continue; }
+            if (rot != 0) {
+                double ox0 = (v.x + ox + pad) - mcx;
+                double oy0 = ty - mcy;
+                int rdx = Units.RoundHalfUp(mcx + ox0 * cs - oy0 * sn);
+                int rdy = Units.RoundHalfUp(mcy + ox0 * sn + oy0 * cs);
+                c.DrawTextRot(rdx, rdy, s, defaultInk, v.fontPx, rotClamped);
+            } else {
+                c.DrawText(v.x + ox + pad, ty, s, defaultInk, v.fontPx);
+            }
+            ty = ty + lineH;
+        }
+        if (rot == 0) { c.PopClip(); }
+    }
+
+}

@@ -142,7 +142,7 @@ def main():
         (
             "grid",
             [pkg_src("Zan.Office.Core"), pkg_src("Zan.Office.Format"), pkg_src("Zan.Xlsx"),
-             ui / "EditorDoc.zan", ui / "GridMetrics.zan", ui / "FindReplace.zan",
+             ui / "EditorDoc.zan", ui / "EditorDocCommands.zan", ui / "GridMetrics.zan", ui / "FindReplace.zan",
              ui / "ClipboardOps.zan", ui / "HtmlClipCell.zan", ROOT / "tests/gates/grid_gate.zan"] + sdk_base,
             [[gate_bin("grid")]],
         ),
