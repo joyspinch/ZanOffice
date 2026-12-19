@@ -2314,8 +2314,99 @@ class DocLayoutGate {
         doc.trackChanges = false;
     }
 
+    static void CrossFormatConversionAndCharts() {
+        // 1. Word (标题 + 正文 + 表格 + 嵌入原生图表) -> PPTX -> 写盘并重新加载验证
+        DocDocument srcDoc = new DocDocument();
+        DocParagraph h1 = srcDoc.AddText("季度业务复盘");
+        h1.paraFormat.styleId = "Heading1";
+        DocParagraph b1 = srcDoc.AddText("营收同比增长 32.5%，核心客户留存率达 96%。");
+        b1.paraFormat.numId = 1;
+        DocTable dt = srcDoc.AddTable(2400, 2400);
+        DocTableRow r0 = dt.AddRow();
+        r0.isHeader = true;
+        ((DocParagraph)r0.AddCell().blocks[0]).AddRun("指标");
+        ((DocParagraph)r0.AddCell().blocks[0]).AddRun("达成值");
+        DocTableRow r1 = dt.AddRow();
+        ((DocParagraph)r1.AddCell().blocks[0]).AddRun("合同额");
+        ((DocParagraph)r1.AddCell().blocks[0]).AddRun("1,280万");
+        List<string> cNames = new List<string>(); cNames.Add("季度营收");
+        List<string> cCats = new List<string>(); cCats.Add("Q1"); cCats.Add("Q2"); cCats.Add("Q3");
+        List<List<string>> cVals = new List<List<string>>();
+        List<string> s0 = new List<string>(); s0.Add("320"); s0.Add("410"); s0.Add("550");
+        cVals.Add(s0);
+        OfficeChartData wChart = OfficeChartData.Create(PptChartKind.Combo, "营收趋势", cNames, cCats, cVals);
+        List<OfficeChartData> drawings = new List<OfficeChartData>();
+        drawings.Add(wChart);
+        OfficeChartData.Draw(srcDoc, 1);
+        DocxPackage wPkg = PresChartExport.WordPackage(drawings);
+
+        string err = "";
+        Presentation ppt = OfficeCrossFormatConverter.DocxToPptx(srcDoc, wPkg, out err);
+        Check(err == "" && ppt.slides.Count == 3, "docx->pptx creates body, table and chart slides");
+        bool hasPptTable = false;
+        bool hasPptChart = false;
+        for (int si = 0; si < ppt.slides.Count; si++) {
+            for (int k = 0; k < ppt.slides[si].shapes.Count; k++) {
+                if (ppt.slides[si].shapes[k] is PptTable) { hasPptTable = true; }
+                PptChart ch = ppt.slides[si].shapes[k] as PptChart;
+                if (ch != null && ch.title == "营收趋势" && ch.series.Count == 1 && ch.series[0].values[2] == 550.0) {
+                    hasPptChart = true;
+                }
+            }
+        }
+        Check(hasPptTable && hasPptChart, "docx->pptx preserves native PptTable and PptChart");
+        ppt.slides[0].notesText = "强调 Q3 增长动因";
+        byte[] pptBytes = PresChartExport.Save(ppt, null, "", out err);
+        PptxReader pr = new PptxReader();
+        Presentation pptReloaded = pr.Load(pptBytes);
+        Check(pptBytes != null && pptReloaded != null && pptReloaded.slides.Count == 3,
+            "docx->pptx output saves and reloads cleanly via OOXML");
+
+        // 2. PPTX (含标题、表格、原生图表、演讲者备注) -> DOCX -> 写盘并重新加载验证
+        DocDocument backDoc = OfficeCrossFormatConverter.PptxToDocx(ppt, out err);
+        Check(err == "" && backDoc.blocks.Count >= 5, "pptx->docx produces structured headings, tables and notes");
+        DocxWriter dw = new DocxWriter();
+        DocxReader dr = new DocxReader();
+        DocDocument backReloaded = dr.Load(dw.Save(backDoc));
+        if (backReloaded == null) { Check(false, "pptx->docx reload failed"); return; }
+        Check(backReloaded.blocks.Count == backDoc.blocks.Count,
+            "pptx->docx output roundtrips cleanly via DocxWriter/DocxReader");
+        bool foundNote = false;
+        int docTables = 0;
+        for (int i = 0; i < backReloaded.blocks.Count; i++) {
+            if (backReloaded.blocks[i] is DocTable) { docTables++; }
+            DocParagraph dp = backReloaded.blocks[i] as DocParagraph;
+            if (dp != null && DocText.ParaText(dp).Contains("强调 Q3 增长动因")) { foundNote = true; }
+        }
+        Check(docTables == 2 && foundNote, "pptx->docx preserves table, chart data table and speaker notes");
+
+        // 3. 复杂工作簿 (多工作表 + SheetChart) -> DOCX 报告 & PPTX 演示文稿
+        Workbook wb = new Workbook();
+        Sheet ws = wb.SheetAt(0);
+        if (ws == null) { Check(false, "missing workbook sheet"); return; }
+        ws.name = "销售明细";
+        ws.SetCellText(0, 0, "区域"); ws.SetCellText(0, 1, "Q1"); ws.SetCellText(0, 2, "Q2");
+        ws.SetCellText(1, 0, "华东"); ws.SetCellValue(1, 1, CellValue.Number(120.5)); ws.SetCellValue(1, 2, CellValue.Number(165.0));
+        ws.SetCellText(2, 0, "华南"); ws.SetCellValue(2, 1, CellValue.Number(95.0)); ws.SetCellValue(2, 2, CellValue.Number(142.25));
+        SheetChart sc = new SheetChart();
+        sc.title = "区域季度对比";
+        sc.chartKind = SheetChartKind.Bar;
+        sc.dataRange = RangeRef.Rect(0, 0, 2, 2);
+        ws.charts.Add(sc);
+
+        DocDocument wbDoc = OfficeCrossFormatConverter.WorkbookToDocx(wb, out err);
+        Check(err == "" && wbDoc.blocks.Count >= 3, "workbook->docx generates heading, data table and chart summary");
+        Presentation wbPpt = OfficeCrossFormatConverter.WorkbookToPptx(wb, out err);
+        Check(err == "" && wbPpt.slides.Count == 2, "workbook->pptx generates table slide and native chart slide");
+        byte[] wbPptBytes = PresChartExport.Save(wbPpt, null, "", out err);
+        Presentation wbPptReloaded = pr.Load(wbPptBytes);
+        Check(wbPptBytes != null && wbPptReloaded != null && wbPptReloaded.slides.Count == 2,
+            "workbook->pptx with embedded SheetChart saves and reloads cleanly");
+    }
+
     static int Main() {
         try {
+            CrossFormatConversionAndCharts();
             ChineseSegmentationAndAdvancedTableEdit();
             AccessibilityAndKeyboardNavigation();
             UiI18nCoverage();

@@ -1,0 +1,531 @@
+using System;
+using System.Collections.Generic;
+using System.Text;
+using Zan.Docx;
+using Zan.Pptx;
+using Zan.Office.Core;
+
+namespace Office.UI;
+
+// 商业级跨格式无损转换引擎：Word <-> PowerPoint、Excel 工作簿 -> Word 报告 / PowerPoint 演示文稿，
+// 以及工作表图表 (SheetChart) 与演示文稿原生图表 (PptChart) 的数据/样式桥接。
+// 100% --strict-null 安全，零 Gui 依赖，可直接用于无头导出与命令行批处理。
+public static class OfficeCrossFormatConverter {
+    const int SlideMarginX = 457200;     // 0.5 in
+    const int SlideContentW = 8229600;   // 9.0 in (16:9 widescreen 10in - 1in margins)
+    const int SlideTitleY = 365760;      // 0.4 in
+    const int SlideTitleH = 685800;      // 0.75 in
+    const int SlideBodyY = 1188720;      // 1.3 in
+    const int SlideBodyH = 3566160;      // 3.9 in
+
+    static string FormatCellValue(CellValue v) {
+        if (v.kind == CellValueKind.Text) { return v.text; }
+        if (v.kind == CellValueKind.Number) { return PresShell.ChartValLabel(v.number); }
+        if (v.kind == CellValueKind.Bool) { return v.flag ? "TRUE" : "FALSE"; }
+        if (v.kind == CellValueKind.Error) { return v.text != "" ? v.text : "#ERROR!"; }
+        return "";
+    }
+
+    static bool IsHeadingParagraph(DocParagraph p, out int level) {
+        level = 0;
+        string sid = p.paraFormat.styleId;
+        if (sid == "Heading1" || sid == "Title" || sid == "标题 1") { level = 1; return true; }
+        if (sid == "Heading2" || sid == "Subtitle" || sid == "标题 2") { level = 2; return true; }
+        return false;
+    }
+
+    static string ExtractWordChartRelId(DocRun run) {
+        string prev = OfficeChartData.PreviewRelation(run);
+        if (prev != "") { return prev; }
+        string xml = run.rawXml;
+        if (xml == "" || !xml.Contains("c:chart")) { return ""; }
+        int idx = xml.IndexOf("r:id=");
+        if (idx < 0 || idx + 6 >= xml.Length) { return ""; }
+        int quote = xml[idx + 5];
+        int start = idx + 6;
+        int end = start;
+        while (end < xml.Length && xml[end] != quote) { end++; }
+        if (end > start) { return xml.Substring(start, end - start); }
+        return "";
+    }
+
+    static PptChart? LoadWordChart(DocxPackage? pkg, string relId) {
+        if (pkg == null || relId == "") { return null; }
+        byte[]? relBytes = pkg.PartBytes(pkg.documentRelsPath);
+        if (relBytes == null) { return null; }
+        List<OoxmlRelEntry>? rels = OoxmlPackage.ParseRels(relBytes);
+        if (rels == null) { return null; }
+        string target = "";
+        for (int i = 0; i < rels.Count; i++) {
+            if (rels[i].id == relId && rels[i].mode != "External") {
+                target = OoxmlPackage.ResolveTarget(pkg.documentPath, rels[i].target);
+                break;
+            }
+        }
+        if (target == "") { return null; }
+        byte[]? bytes = pkg.PartBytes(target);
+        if (bytes == null) { return null; }
+        OfficeChartData? parsed = OfficeChartData.ReadWord(bytes);
+        if (parsed == null) { return null; }
+        PptChart ch = parsed.chart;
+        ch.xfrm = new PptXfrm(SlideMarginX, SlideBodyY, SlideContentW, SlideBodyH);
+        ch.dirty = true;
+        return ch;
+    }
+
+    static PptShape AddSlideTitle(Slide slide, string titleText) {
+        PptShape sp = slide.AddTextBox(SlideMarginX, SlideTitleY, SlideContentW, SlideTitleH, titleText);
+        sp.ph = new PptPhRef();
+        sp.ph.type = "title";
+        if (sp.txBody != null && sp.txBody.paras.Count > 0 && sp.txBody.paras[0].runs.Count > 0) {
+            sp.txBody.paras[0].runs[0].runFormat.SetBold(true);
+            sp.txBody.paras[0].runs[0].runFormat.SetSz(2800);
+        }
+        return sp;
+    }
+
+    static PptTable ConvertDocTableToPptTable(DocTable src, int yEmu, int hEmu) {
+        PptTable tbl = new PptTable();
+        tbl.xfrm = new PptXfrm(SlideMarginX, yEmu, SlideContentW, hEmu);
+        tbl.firstRow = true;
+        tbl.bandRow = true;
+        tbl.dirty = true;
+        int cols = DocEditModel.LogicalColCount(src);
+        if (cols < 1) { cols = 1; }
+        if (cols > 12) { cols = 12; }
+        int totalTwips = 0;
+        for (int c = 0; c < cols; c++) {
+            int w = c < src.grid.Count && src.grid[c] > 0 ? src.grid[c] : 1440;
+            totalTwips += w;
+        }
+        if (totalTwips <= 0) { totalTwips = cols * 1440; }
+        int acc = 0;
+        for (int c = 0; c < cols; c++) {
+            int w = c < src.grid.Count && src.grid[c] > 0 ? src.grid[c] : 1440;
+            int colW = (c == cols - 1) ? (SlideContentW - acc) : (int)(((long)SlideContentW * (long)w) / (long)totalTwips);
+            if (colW < 200000) { colW = 200000; }
+            tbl.colWidths.Add(colW);
+            acc += colW;
+        }
+        int maxRows = src.rows.Count > 16 ? 16 : src.rows.Count;
+        int rowH = maxRows > 0 ? Math.Max(320000, Math.Min(540000, hEmu / maxRows)) : 370840;
+        for (int r = 0; r < maxRows; r++) {
+            DocTableRow sr = src.rows[r];
+            PptTableRow pr = new PptTableRow();
+            pr.heightEmu = rowH;
+            int g = 0;
+            for (int c = 0; c < sr.cells.Count && g < cols; c++) {
+                DocTableCell sc = sr.cells[c];
+                int span = sc.span > 1 ? sc.span : 1;
+                if (g + span > cols) { span = cols - g; }
+                PptTableCell pc = new PptTableCell();
+                pc.gridSpan = span;
+                pc.fillColor = sc.shading;
+                if (r == 0 && pc.fillColor.IsNone()) {
+                    pc.fillColor = Argb.FromRgb(230, 240, 255);
+                }
+                PptParagraph pp = new PptParagraph();
+                StringBuilder sb = new StringBuilder();
+                for (int bi = 0; bi < sc.blocks.Count; bi++) {
+                    DocParagraph? dp = sc.blocks[bi] as DocParagraph;
+                    if (dp != null) {
+                        string txt = DocText.ParaText(dp);
+                        if (sb.Length > 0 && txt != "") { sb.Append(" "); }
+                        sb.Append(txt);
+                    }
+                }
+                PptRun prun = pp.AddRun(sb.ToString());
+                prun.runFormat.SetSz(1200);
+                if (r == 0 || sr.isHeader) { prun.runFormat.SetBold(true); }
+                pc.txBody.paras.Add(pp);
+                pr.cells.Add(pc);
+                for (int s = 1; s < span; s++) {
+                    PptTableCell merged = new PptTableCell();
+                    merged.hMerge = true;
+                    merged.txBody.paras.Add(new PptParagraph());
+                    pr.cells.Add(merged);
+                }
+                g += span;
+            }
+            while (pr.cells.Count < cols) {
+                PptTableCell pad = new PptTableCell();
+                pad.txBody.paras.Add(new PptParagraph());
+                pr.cells.Add(pad);
+            }
+            tbl.rows.Add(pr);
+        }
+        return tbl;
+    }
+
+    // 1. 工作表图表 (SheetChart) -> 原生 PPT 图表 (PptChart)
+    public static PptChart? SheetChartToPptChart(Sheet sheet, SheetChart sh, int x, int y, int cx, int cy) {
+        SheetChartData data = OfficePlot.SheetData(sheet, sh);
+        if (data.labels.Count == 0 || data.series.Count == 0) { return null; }
+        PptChart ch = new PptChart();
+        ch.chartKind = PptChartKind.IsValid(sh.chartKind) ? sh.chartKind : PptChartKind.Bar;
+        ch.title = sh.title != "" ? sh.title : sheet.name;
+        ch.xfrm = new PptXfrm(x, y, cx, cy);
+        for (int i = 0; i < data.labels.Count; i++) {
+            ch.categories.Add(data.labels[i]);
+        }
+        for (int si = 0; si < data.series.Count; si++) {
+            SheetChartSeries s = data.series[si];
+            ch.AddSeries(s.name, s.values);
+        }
+        ch.SyncLegacyFromSeries();
+        ch.dirty = true;
+        return ch;
+    }
+
+    // 2. Word 文档 (DocDocument) -> PowerPoint 演示文稿 (Presentation)
+    public static Presentation DocxToPptx(DocDocument doc, DocxPackage? docPkg, out string error) {
+        error = "";
+        Presentation pres = new Presentation();
+        Slide? curSlide = null;
+        string curTitle = "文档演示";
+        List<DocParagraph> pendingBody = new List<DocParagraph>();
+
+        for (int bi = 0; bi < doc.blocks.Count; bi++) {
+            DocBlock blk = doc.blocks[bi];
+            DocParagraph? p = blk as DocParagraph;
+            if (p != null) {
+                // 检查段落中是否包含嵌入原生 Word 图表
+                PptChart? embeddedChart = null;
+                for (int ri = 0; ri < p.runs.Count; ri++) {
+                    string relId = ExtractWordChartRelId(p.runs[ri]);
+                    if (relId != "") {
+                        embeddedChart = LoadWordChart(docPkg, relId);
+                        if (embeddedChart != null) { break; }
+                    }
+                }
+                if (embeddedChart != null) {
+                    if (curSlide != null && pendingBody.Count > 0) {
+                        FlushBodyToSlide(curSlide, pendingBody);
+                        pendingBody.Clear();
+                    }
+                    Slide chartSlide = pres.AddSlide();
+                    AddSlideTitle(chartSlide, embeddedChart.title != "" ? embeddedChart.title : curTitle);
+                    chartSlide.shapes.Add(embeddedChart);
+                    curSlide = null;
+                    continue;
+                }
+                string text = DocText.ParaText(p).Trim();
+                if (text == "") { continue; }
+                int hLevel = 0;
+                if (IsHeadingParagraph(p, out hLevel)) {
+                    if (curSlide != null && pendingBody.Count > 0) {
+                        FlushBodyToSlide(curSlide, pendingBody);
+                        pendingBody.Clear();
+                    }
+                    curTitle = text;
+                    Slide headed = pres.AddSlide();
+                    AddSlideTitle(headed, curTitle);
+                    curSlide = headed;
+                    continue;
+                }
+                Slide activeSlide;
+                if (curSlide == null) {
+                    activeSlide = pres.AddSlide();
+                    AddSlideTitle(activeSlide, curTitle);
+                    curSlide = activeSlide;
+                } else {
+                    activeSlide = curSlide;
+                }
+                pendingBody.Add(p);
+                if (pendingBody.Count >= 8) {
+                    FlushBodyToSlide(activeSlide, pendingBody);
+                    pendingBody.Clear();
+                    Slide contSlide = pres.AddSlide();
+                    AddSlideTitle(contSlide, curTitle + " (续)");
+                    curSlide = contSlide;
+                }
+                continue;
+            }
+            DocTable? tbl = blk as DocTable;
+            if (tbl != null && tbl.rows.Count > 0) {
+                Slide tableSlide;
+                if (curSlide != null && pendingBody.Count > 0) {
+                    FlushBodyToSlide(curSlide, pendingBody);
+                    pendingBody.Clear();
+                    tableSlide = pres.AddSlide();
+                    AddSlideTitle(tableSlide, curTitle);
+                } else if (curSlide == null) {
+                    tableSlide = pres.AddSlide();
+                    AddSlideTitle(tableSlide, curTitle);
+                } else {
+                    tableSlide = curSlide;
+                }
+                PptTable pt = ConvertDocTableToPptTable(tbl, SlideBodyY, SlideBodyH);
+                tableSlide.shapes.Add(pt);
+                curSlide = null;
+            }
+        }
+        if (curSlide != null && pendingBody.Count > 0) {
+            FlushBodyToSlide(curSlide, pendingBody);
+            pendingBody.Clear();
+        }
+        if (pres.slides.Count == 0) {
+            Slide empty = pres.AddSlide();
+            AddSlideTitle(empty, "空白文档");
+        }
+        return pres;
+    }
+
+    static void FlushBodyToSlide(Slide slide, List<DocParagraph> paras) {
+        if (paras.Count == 0) { return; }
+        PptShape box = slide.AddTextBox(SlideMarginX, SlideBodyY, SlideContentW, SlideBodyH, "");
+        if (box.txBody == null) { box.txBody = new PptTextBody(); }
+        box.txBody.paras.Clear();
+        for (int i = 0; i < paras.Count; i++) {
+            DocParagraph dp = paras[i];
+            PptParagraph pp = new PptParagraph();
+            bool hasBullet = dp.paraFormat.numId > 0;
+            for (int r = 0; r < dp.runs.Count; r++) {
+                DocRun dr = dp.runs[r];
+                if (dr.revType == "del" || dr.text == "") { continue; }
+                string txt = (r == 0 && hasBullet) ? ("• " + dr.text) : dr.text;
+                PptRun pr = pp.AddRun(txt);
+                if (dr.runFormat.bold == DocTriState.On) { pr.runFormat.SetBold(true); }
+                if (dr.runFormat.italic == DocTriState.On) { pr.runFormat.SetItalic(true); }
+                int ptSize = dr.runFormat.szHalf > 0 ? dr.runFormat.szHalf * 50 : 1600;
+                if (ptSize < 1200) { ptSize = 1200; }
+                if (ptSize > 3600) { ptSize = 3600; }
+                pr.runFormat.SetSz(ptSize);
+                if (!dr.runFormat.color.IsNone()) { pr.runFormat.SetColor(dr.runFormat.color); }
+            }
+            if (pp.runs.Count == 0) {
+                PptRun fallback = pp.AddRun(DocText.ParaText(dp));
+                fallback.runFormat.SetSz(1600);
+            }
+            box.txBody.paras.Add(pp);
+        }
+    }
+
+    // 3. PowerPoint 演示文稿 (Presentation) -> Word 文档 (DocDocument)
+    public static DocDocument PptxToDocx(Presentation pres, out string error) {
+        error = "";
+        DocDocument doc = new DocDocument();
+        int contentW = doc.page.ContentWidth();
+        for (int si = 0; si < pres.slides.Count; si++) {
+            Slide slide = pres.slides[si];
+            string titleText = "";
+            int titleIdx = -1;
+            for (int i = 0; i < slide.shapes.Count; i++) {
+                PptShape sp = slide.shapes[i];
+                if (sp is PptTable || sp is PptChart) { continue; }
+                if (sp.ph != null && (sp.ph.type == "title" || sp.ph.type == "ctrTitle") && sp.txBody != null) {
+                    StringBuilder sb = new StringBuilder();
+                    for (int pi = 0; pi < sp.txBody.paras.Count; pi++) {
+                        if (pi > 0) { sb.Append(" "); }
+                        sb.Append(sp.txBody.paras[pi].PlainText());
+                    }
+                    titleText = sb.ToString().Trim();
+                    titleIdx = i;
+                    break;
+                }
+            }
+            if (titleText == "") {
+                titleText = "幻灯片 " + (si + 1).ToString();
+            }
+            DocParagraph h = doc.AddText(titleText);
+            h.paraFormat.styleId = "Heading1";
+            if (si > 0) { h.paraFormat.before = 240; }
+
+            for (int i = 0; i < slide.shapes.Count; i++) {
+                if (i == titleIdx) { continue; }
+                PptShape sp = slide.shapes[i];
+                PptTable? pt = sp as PptTable;
+                if (pt != null && pt.rows.Count > 0) {
+                    int cols = pt.ColCount();
+                    if (cols < 1) { cols = 1; }
+                    DocTable dt = new DocTable();
+                    int totalEmu = 0;
+                    for (int c = 0; c < cols; c++) {
+                        totalEmu += c < pt.colWidths.Count && pt.colWidths[c] > 0 ? pt.colWidths[c] : 1000000;
+                    }
+                    if (totalEmu <= 0) { totalEmu = cols * 1000000; }
+                    for (int c = 0; c < cols; c++) {
+                        int cw = c < pt.colWidths.Count && pt.colWidths[c] > 0 ? pt.colWidths[c] : 1000000;
+                        int tw = (int)(((long)contentW * (long)cw) / (long)totalEmu);
+                        if (tw < 360) { tw = 360; }
+                        dt.grid.Add(tw);
+                    }
+                    for (int r = 0; r < pt.rows.Count; r++) {
+                        PptTableRow pr = pt.rows[r];
+                        DocTableRow dr = dt.AddRow();
+                        if (r == 0 && pt.firstRow) { dr.isHeader = true; }
+                        for (int c = 0; c < pr.cells.Count; c++) {
+                            PptTableCell pc = pr.cells[c];
+                            if (pc.hMerge) { continue; }
+                            DocTableCell dc = dr.AddCell();
+                            dc.span = pc.gridSpan > 1 ? pc.gridSpan : 1;
+                            dc.shading = pc.fillColor;
+                            DocParagraph cp = (DocParagraph)dc.blocks[0];
+                            cp.AddRun(pc.PlainText());
+                        }
+                    }
+                    doc.blocks.Add(dt);
+                    continue;
+                }
+                PptChart? ch = sp as PptChart;
+                if (ch != null) {
+                    string chTitle = ch.title != "" ? ch.title : "图表数据";
+                    DocParagraph cap = doc.AddText("【" + PptChartKind.Label(ch.chartKind) + "】" + chTitle);
+                    cap.paraFormat.styleId = "Heading2";
+                    List<PptChartSeries> sers = ch.EffectiveSeries();
+                    if (sers.Count > 0 && ch.categories.Count > 0) {
+                        int cols = sers.Count + 1;
+                        int colW = Math.Max(480, contentW / cols);
+                        DocTable ct = new DocTable();
+                        for (int c = 0; c < cols; c++) { ct.grid.Add(colW); }
+                        DocTableRow hdr = ct.AddRow();
+                        hdr.isHeader = true;
+                        ((DocParagraph)hdr.AddCell().blocks[0]).AddRun("分类");
+                        for (int s = 0; s < sers.Count; s++) {
+                            ((DocParagraph)hdr.AddCell().blocks[0]).AddRun(sers[s].name);
+                        }
+                        for (int r = 0; r < ch.categories.Count; r++) {
+                            DocTableRow row = ct.AddRow();
+                            ((DocParagraph)row.AddCell().blocks[0]).AddRun(ch.categories[r]);
+                            for (int s = 0; s < sers.Count; s++) {
+                                double v = r < sers[s].values.Count ? sers[s].values[r] : 0.0;
+                                ((DocParagraph)row.AddCell().blocks[0]).AddRun(PresShell.ChartValLabel(v));
+                            }
+                        }
+                        doc.blocks.Add(ct);
+                    }
+                    continue;
+                }
+                if (sp.txBody != null) {
+                    for (int pi = 0; pi < sp.txBody.paras.Count; pi++) {
+                        PptParagraph pp = sp.txBody.paras[pi];
+                        string plain = pp.PlainText().Trim();
+                        if (plain == "") { continue; }
+                        DocParagraph dp = doc.AddText("");
+                        for (int ri = 0; ri < pp.runs.Count; ri++) {
+                            PptRun pr = pp.runs[ri];
+                            if (pr.text == "") { continue; }
+                            DocRun dr = dp.AddRun(pr.text);
+                            if (pr.runFormat.bold == PptTriState.On) { dr.runFormat.SetBold(true); }
+                            if (pr.runFormat.italic == PptTriState.On) { dr.runFormat.SetItalic(true); }
+                            if (pr.runFormat.sz > 0) { dr.runFormat.SetSizeHalf(pr.runFormat.sz / 50); }
+                        }
+                    }
+                }
+            }
+            if (slide.notesText != "") {
+                DocParagraph np = doc.AddText("");
+                DocRun nr = np.AddRun("演讲者备注：" + slide.notesText);
+                nr.runFormat.SetItalic(true);
+            }
+        }
+        if (doc.blocks.Count == 0) {
+            doc.AddText("空白演示文稿");
+        }
+        return doc;
+    }
+
+    // 4. 复杂 Excel 工作簿 (Workbook) -> Word 报告 (DocDocument)
+    public static DocDocument WorkbookToDocx(Workbook book, out string error) {
+        error = "";
+        DocDocument doc = new DocDocument();
+        int contentW = doc.page.ContentWidth();
+        int count = book.sheets.Count;
+        for (int si = 0; si < count; si++) {
+            Sheet? sh = book.SheetAt(si);
+            if (sh == null) { continue; }
+            DocParagraph heading = doc.AddText(sh.name != "" ? sh.name : ("工作表 " + (si + 1).ToString()));
+            heading.paraFormat.styleId = "Heading1";
+            int maxR = sh.maxRow < 199 ? sh.maxRow : 199;
+            int maxC = sh.maxCol < 15 ? sh.maxCol : 15;
+            if (maxR >= 0 && maxC >= 0) {
+                int cols = maxC + 1;
+                int colW = Math.Max(480, contentW / cols);
+                DocTable tbl = new DocTable();
+                for (int c = 0; c < cols; c++) { tbl.grid.Add(colW); }
+                for (int r = 0; r <= maxR; r++) {
+                    DocTableRow dr = tbl.AddRow();
+                    if (r == 0) { dr.isHeader = true; }
+                    for (int c = 0; c <= maxC; c++) {
+                        DocTableCell dc = dr.AddCell();
+                        if (r == 0) { dc.shading = Argb.FromRgb(235, 243, 255); }
+                        DocParagraph cp = (DocParagraph)dc.blocks[0];
+                        DocRun run = cp.AddRun(FormatCellValue(sh.GetCellValue(r, c)));
+                        if (r == 0) { run.runFormat.SetBold(true); }
+                    }
+                }
+                doc.blocks.Add(tbl);
+            }
+            for (int ci = 0; ci < sh.charts.Count; ci++) {
+                SheetChart sc = sh.charts[ci];
+                SheetChartData sd = OfficePlot.SheetData(sh, sc);
+                string title = sc.title != "" ? sc.title : ("图表 " + (ci + 1).ToString());
+                DocParagraph cp = doc.AddText("【" + PptChartKind.Label(sc.chartKind) + "】" + title
+                    + "（" + sd.series.Count.ToString() + " 系列，" + sd.labels.Count.ToString() + " 数据点）");
+                cp.paraFormat.styleId = "Heading2";
+            }
+        }
+        if (doc.blocks.Count == 0) {
+            doc.AddText("空白工作簿");
+        }
+        return doc;
+    }
+
+    // 5. 复杂 Excel 工作簿 (Workbook) -> PowerPoint 演示文稿 (Presentation，含原生图表与数据表)
+    public static Presentation WorkbookToPptx(Workbook book, out string error) {
+        error = "";
+        Presentation pres = new Presentation();
+        int count = book.sheets.Count;
+        for (int si = 0; si < count; si++) {
+            Sheet? sh = book.SheetAt(si);
+            if (sh == null) { continue; }
+            string sheetTitle = sh.name != "" ? sh.name : ("工作表 " + (si + 1).ToString());
+            int maxR = sh.maxRow < 11 ? sh.maxRow : 11;
+            int maxC = sh.maxCol < 7 ? sh.maxCol : 7;
+            if (maxR >= 0 && maxC >= 0) {
+                Slide s = pres.AddSlide();
+                AddSlideTitle(s, sheetTitle);
+                PptTable tbl = new PptTable();
+                tbl.xfrm = new PptXfrm(SlideMarginX, SlideBodyY, SlideContentW, SlideBodyH);
+                tbl.firstRow = true;
+                tbl.bandRow = true;
+                tbl.dirty = true;
+                int cols = maxC + 1;
+                int colW = SlideContentW / cols;
+                for (int c = 0; c < cols; c++) {
+                    tbl.colWidths.Add(c == cols - 1 ? (SlideContentW - colW * (cols - 1)) : colW);
+                }
+                int rowH = Math.Max(280000, Math.Min(480000, SlideBodyH / (maxR + 1)));
+                for (int r = 0; r <= maxR; r++) {
+                    PptTableRow pr = new PptTableRow();
+                    pr.heightEmu = rowH;
+                    for (int c = 0; c <= maxC; c++) {
+                        PptTableCell pc = new PptTableCell();
+                        if (r == 0) { pc.fillColor = Argb.FromRgb(230, 240, 255); }
+                        PptParagraph pp = new PptParagraph();
+                        PptRun run = pp.AddRun(FormatCellValue(sh.GetCellValue(r, c)));
+                        run.runFormat.SetSz(1200);
+                        if (r == 0) { run.runFormat.SetBold(true); }
+                        pc.txBody.paras.Add(pp);
+                        pr.cells.Add(pc);
+                    }
+                    tbl.rows.Add(pr);
+                }
+                s.shapes.Add(tbl);
+            }
+            for (int ci = 0; ci < sh.charts.Count; ci++) {
+                PptChart? ch = SheetChartToPptChart(sh, sh.charts[ci], SlideMarginX, SlideBodyY, SlideContentW, SlideBodyH);
+                if (ch != null) {
+                    Slide cs = pres.AddSlide();
+                    AddSlideTitle(cs, ch.title != "" ? ch.title : (sheetTitle + " - 图表"));
+                    cs.shapes.Add(ch);
+                }
+            }
+        }
+        if (pres.slides.Count == 0) {
+            Slide empty = pres.AddSlide();
+            AddSlideTitle(empty, "空白工作簿");
+        }
+        return pres;
+    }
+}

@@ -22,6 +22,7 @@ STRICT_NULL_CLEAN_MODULES = (
     "app/ZanOffice/OfficeWinShell.zan",
     "packages/Zan.Office.UI/src/Office.UI/UiI18n.zan",
     "packages/Zan.Office.UI/src/Office.UI/ChineseWordSegmenter.zan",
+    "packages/Zan.Office.UI/src/Office.UI/OfficeCrossFormatConverter.zan",
 )
 
 # Non-regressing ceiling for legacy E3108 count inside ZanOffice/** until upstream packages finish migrating.
