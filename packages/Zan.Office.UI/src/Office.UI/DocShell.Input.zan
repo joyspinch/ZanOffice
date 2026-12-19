@@ -147,15 +147,33 @@ public partial class DocShell {
                 int left = ox + Units.RoundHalfUp(cell.x);
                 int right = ox + Units.RoundHalfUp(cell.x + cell.w);
                 if (x < left || x > right + tolerance) { continue; }
-                bool col = row.gridScale > 0.0 && cell.gridEnd < t.grid.Count && Math.Abs(x - right) <= tolerance && y < bottom;
+                bool innerCol = row.gridScale > 0.0 && cell.gridEnd < t.grid.Count && Math.Abs(x - right) <= tolerance && y < bottom;
+                bool outerRight = row.gridScale > 0.0 && cell.gridEnd == t.grid.Count && Math.Abs(x - right) <= tolerance && y < bottom;
+                bool col = innerCol || outerRight;
                 if (!col && (cell.mergeBelow || x >= right || Math.Abs(y - bottom) > tolerance)) { continue; }
                 DocTableResize hit = new DocTableResize();
                 hit.column = col;
+                hit.outerRight = outerRight;
                 hit.seq = this.edit.editSeq;
                 hit.block = row.blockIdx;
                 hit.start = col ? x : y;
                 hit.edge = col ? right : bottom;
-                if (col) {
+                if (outerRight) {
+                    hit.index = t.grid.Count - 1;
+                    hit.scale = row.gridScale;
+                    int totalW = 0;
+                    int minTotal = 0;
+                    for (int gi = 0; gi < t.grid.Count; gi++) {
+                        totalW += t.grid[gi];
+                        minTotal += DocEditModel.MinGridWidth(t, gi);
+                    }
+                    int contentW = this.edit.doc.page != null ? this.edit.doc.page.ContentWidth() : 8306;
+                    hit.original = totalW;
+                    hit.minimum = minTotal;
+                    hit.maximum = Math.Min(31680, Math.Max(totalW, contentW));
+                    hit.fromPx = top;
+                    hit.toPx = bottom;
+                } else if (col) {
                     hit.index = cell.gridEnd - 1;
                     hit.scale = row.gridScale;
                     hit.original = t.grid[hit.index];
@@ -189,6 +207,37 @@ public partial class DocShell {
             }
         }
         return null;
+    }
+
+    // 按单列非合并格的最宽文本实测自适应目标列宽（twips）。
+    private int MeasureTableColumnFitTwips(DocTable t, int colIndex) {
+        if (t == null || colIndex < 0 || colIndex >= t.grid.Count) { return 0; }
+        int bestTwips = DocEditModel.MinGridWidth(t, colIndex);
+        int baseFont = DocShell.BASE_FONT;
+        int padTwips = t.cellMarginX * 2 + 180;
+        for (int r = 0; r < t.rows.Count; r++) {
+            DocTableRow row = t.rows[r];
+            int g = 0;
+            for (int c = 0; c < row.cells.Count; c++) {
+                DocTableCell cell = row.cells[c];
+                int sp = cell.span > 1 ? cell.span : 1;
+                if (g == colIndex && sp == 1) {
+                    for (int bi = 0; bi < cell.blocks.Count; bi++) {
+                        DocParagraph p = cell.blocks[bi] as DocParagraph;
+                        if (p == null) { continue; }
+                        string txt = DocText.ParaText(p);
+                        if (txt == null || txt == "") { continue; }
+                        double pxW = Canvas.MeasureText(txt, baseFont);
+                        int tw = Units.RoundHalfUp(pxW * 15.0) + padTwips;
+                        if (tw > bestTwips) { bestTwips = tw; }
+                    }
+                    break;
+                }
+                g += sp;
+                if (g > colIndex) { break; }
+            }
+        }
+        return bestTwips;
     }
 
     // 悬停仅标记当前行。开始拖动后，参考线延伸到同页同栏的整张表。
@@ -402,6 +451,32 @@ public partial class DocShell {
                 this.tableEdge = this.TableEdgeAt(e.x, e.y, app.Scale(3));
                 if (this.tableEdge != null) {
                     this.textClicks = 0;
+                    if (this.tableEdge.column) {
+                        long edgeNow = Environment.TickCount64;
+                        if (this.lastTableEdgeClickMs > 0L && edgeNow - this.lastTableEdgeClickMs <= 400L
+                            && this.lastTableEdgeBlock == this.tableEdge.block
+                            && this.lastTableEdgeCol == this.tableEdge.index) {
+                            int fitBlock = this.tableEdge.block;
+                            int fitCol = this.tableEdge.index;
+                            this.lastTableEdgeClickMs = 0L;
+                            this.ClearTableEdge();
+                            DocTable fitTbl = (this.edit != null && fitBlock >= 0 && fitBlock < this.edit.doc.blocks.Count)
+                                ? (this.edit.doc.blocks[fitBlock] as DocTable) : null;
+                            if (fitTbl != null) {
+                                int desired = this.MeasureTableColumnFitTwips(fitTbl, fitCol);
+                                if (this.edit.AutoFitTableColumnWidth(fitBlock, fitCol, desired)) {
+                                    this.RecomputeLayout(this.layoutFont);
+                                    this.statusText = "已按内容适应第 " + (fitCol + 1).ToString() + " 列宽";
+                                }
+                            }
+                            this.Focus(app);
+                            app.RequestRedraw();
+                            e.Handle(); return;
+                        }
+                        this.lastTableEdgeClickMs = edgeNow;
+                        this.lastTableEdgeBlock = this.tableEdge.block;
+                        this.lastTableEdgeCol = this.tableEdge.index;
+                    }
                     this.sizingTable = true;
                     if (this.tableEdge.column) { this.ExtendColumnGuide(this.tableEdge); }
                     this.tableEdge.Move(e.x, e.y, app.Scale(2));

@@ -1658,7 +1658,77 @@ class DocLayoutGate {
             "track changes blocks cell border edits");
     }
 
+    static void TableOuterWidthAutoFitAndRangeDistribute() {
+        DocDocument doc = new DocDocument();
+        doc.AddText("table sizing v2");
+        DocTable t = doc.AddTable(1200, 2400, 3600);
+        for (int r = 0; r < 3; r++) {
+            DocTableRow row = t.AddRow();
+            row.AddCell(); row.AddCell(); row.AddCell();
+        }
+        int blkIdx = 1;
+        DocEditModel edit = new DocEditModel(doc);
+        Check(edit.EnterTableCellAt(blkIdx, 0, 0, 0, 0), "enter table for sizing v2");
+
+        // 1. 按选区均分列宽：仅选 [0..1] 列，第 2 列 3600 保持不变，前两列总宽 3600 均分为 1800+1800
+        edit.ExtendTableCellRange(1, 1);
+        Check(edit.DistributeTableColumns(), "distribute selected columns 0..1");
+        Check(t.grid[0] == 1800 && t.grid[1] == 1800 && t.grid[2] == 3600
+            && t.rows[0].cells[0].width == 1800 && t.rows[0].cells[2].width == 3600,
+            "range distribute preserves unselected column");
+        Check(!edit.DistributeTableColumns(), "already equal selected columns is no-op");
+        Check(edit.Undo() && ((DocTable)doc.blocks[blkIdx]).grid[0] == 1200
+            && ((DocTable)doc.blocks[blkIdx]).grid[1] == 2400 && edit.Redo(),
+            "undo and redo range distribute");
+        t = (DocTable)doc.blocks[blkIdx];
+
+        // 2. 外右边框按比例调整整表宽度（7200 -> 5400，单步撤销/重做，总宽精确守恒）
+        DocTableResize outerDrag = new DocTableResize();
+        outerDrag.column = true; outerDrag.outerRight = true;
+        outerDrag.seq = edit.editSeq; outerDrag.block = blkIdx; outerDrag.index = 2;
+        outerDrag.start = 200; outerDrag.original = 7200; outerDrag.scale = 0.05;
+        outerDrag.minimum = 900; outerDrag.maximum = 9000;
+        outerDrag.Move(110, 0, 3);
+        Check(outerDrag.target == 5400 && outerDrag.Label().StartsWith("整表宽度"), "outer right preview label");
+        Check(outerDrag.Commit(edit), "commit outer right resize");
+        Check(t.grid[0] + t.grid[1] + t.grid[2] == 5400 && t.grid[0] == 1350 && t.grid[1] == 1350 && t.grid[2] == 2700,
+            "outer right resize scales columns proportionally with exact total");
+        Check(edit.Undo() && ((DocTable)doc.blocks[blkIdx]).grid[2] == 3600 && edit.Redo(),
+            "undo and redo outer right resize");
+        t = (DocTable)doc.blocks[blkIdx];
+
+        // 3. 双击列边框按内容自适应列宽（内部列界保总宽，末列调整总宽）
+        Check(edit.AutoFitTableColumnWidth(blkIdx, 0, 900)
+            && t.grid[0] == 900 && t.grid[1] == 1800 && t.grid[0] + t.grid[1] + t.grid[2] == 5400,
+            "autofit internal column shifts delta to right neighbor");
+        Check(edit.AutoFitTableColumnWidth(blkIdx, 2, 2000)
+            && t.grid[2] == 2000 && t.grid[0] + t.grid[1] + t.grid[2] == 4700,
+            "autofit rightmost column adjusts total width");
+
+        // 4. 纵向合并行高度分配 + DOCX 往返持久化
+        Check(edit.DistributeMergedRowHeights(blkIdx, 0, 1, 1500)
+            && t.rows[0].height > 0 && t.rows[1].height > 0 && t.rows[0].heightRule == "atLeast",
+            "distribute merged row heights");
+        Check(!edit.DistributeMergedRowHeights(blkIdx, 0, 1, 1500),
+            "repeated merged row height distribution is no-op");
+        DocxWriter writer = new DocxWriter();
+        DocxReader reader = new DocxReader();
+        DocDocument copy = reader.Load(writer.Save(doc));
+        if (copy == null) { Check(false, "table sizing v2 DOCX reload"); return; }
+        DocTable saved = copy.blocks[blkIdx] as DocTable;
+        Check(saved != null && saved.grid[0] == 900 && saved.grid[1] == 1800 && saved.grid[2] == 2000
+            && saved.rows[0].height == t.rows[0].height && saved.rows[1].height == t.rows[1].height,
+            "DOCX roundtrip preserves outer width, autofit and distributed row heights");
+
+        // 修订模式下拦截全部新尺寸操作
+        doc.trackChanges = true;
+        Check(!edit.ResizeTableWidth(blkIdx, 6000) && !edit.AutoFitTableColumnWidth(blkIdx, 0, 1200)
+            && !edit.DistributeMergedRowHeights(blkIdx, 0, 1, 1800),
+            "track changes blocks all table sizing v2 operations");
+    }
+
     static int Main() {
+        TableOuterWidthAutoFitAndRangeDistribute();
         TableBordersPreviewAndBatchShading();
         CustomPageSetup();
         LongMergeFlow();

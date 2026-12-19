@@ -908,15 +908,25 @@ public partial class DocEditModel {
         return true;
     }
 
-    // 按累计边界取整，避免每列舍入造成整表总宽偏移。已经相差不到两缇时保留原排列。
+    // 按累计边界取整，避免每列舍入造成总宽偏移。有多列单元格选区时仅均分选区覆盖的列。
     public bool DistributeTableColumns() {
         DocTable t = this.ActiveTable();
         if (t == null || this.doc.trackChanges || !DocEditModel.CanSizeGrid(t) || t.grid.Count < 2) { return false; }
-        int n = t.grid.Count;
+        int g0 = 0;
+        int g1 = t.grid.Count - 1;
+        if (this.HasTableCellRange()) {
+            int r0 = 0; int sg0 = 0; int r1 = 0; int sg1 = 0;
+            if (this.NormTableCellRange(out r0, out sg0, out r1, out sg1)
+                && sg0 >= 0 && sg1 < t.grid.Count && sg1 > sg0) {
+                g0 = sg0;
+                g1 = sg1;
+            }
+        }
+        int n = g1 - g0 + 1;
         int total = 0;
-        int minW = t.grid[0];
+        int minW = t.grid[g0];
         int maxW = minW;
-        for (int i = 0; i < n; i++) {
+        for (int i = g0; i <= g1; i++) {
             total += t.grid[i];
             minW = Math.Min(minW, t.grid[i]);
             maxW = Math.Max(maxW, t.grid[i]);
@@ -926,10 +936,123 @@ public partial class DocEditModel {
         int prev = 0;
         for (int i = 0; i < n; i++) {
             int edge = (total * (i + 1) + n / 2) / n;
-            t.grid[i] = edge - prev;
+            t.grid[g0 + i] = edge - prev;
             prev = edge;
         }
         DocEditModel.SyncTableWidths(t);
+        this.dirty = true;
+        this.lastAction = "table";
+        return true;
+    }
+
+    // 拖动外右边框按比例缩放整表总宽：先保障各列最小宽，再按原宽余量累计取整分配，总宽精确守恒。
+    public bool ResizeTableWidth(int block, int targetWidth) {
+        if (this.doc.trackChanges || block < 0 || block >= this.doc.blocks.Count || targetWidth < 1 || targetWidth > 31680) { return false; }
+        DocTable t = this.doc.blocks[block] as DocTable;
+        if (!DocEditModel.CanSizeGrid(t)) { return false; }
+        int n = t.grid.Count;
+        int oldTotal = 0;
+        int minTotal = 0;
+        int[] mins = new int[n];
+        for (int i = 0; i < n; i++) {
+            oldTotal += t.grid[i];
+            mins[i] = DocEditModel.MinGridWidth(t, i);
+            minTotal += mins[i];
+        }
+        if (targetWidth == oldTotal || targetWidth < minTotal) { return false; }
+        int extraNew = targetWidth - minTotal;
+        int extraOld = oldTotal - minTotal;
+        int[] proposed = new int[n];
+        bool allAboveMin = true;
+        int accOld = 0;
+        int prevProp = 0;
+        for (int i = 0; i < n; i++) {
+            accOld += t.grid[i];
+            int edge = (int)(((long)targetWidth * (long)accOld + (long)(oldTotal / 2)) / (long)oldTotal);
+            proposed[i] = edge - prevProp;
+            prevProp = edge;
+            if (proposed[i] < mins[i]) { allAboveMin = false; }
+        }
+        this.PushUndo();
+        if (allAboveMin) {
+            for (int i = 0; i < n; i++) { t.grid[i] = proposed[i]; }
+        } else {
+            int accWeight = 0;
+            int totalWeight = extraOld > 0 ? extraOld : n;
+            int prevExtra = 0;
+            for (int i = 0; i < n; i++) {
+                int w = extraOld > 0 ? Math.Max(0, t.grid[i] - mins[i]) : 1;
+                accWeight += w;
+                int edge = (int)(((long)extraNew * (long)accWeight + (long)(totalWeight / 2)) / (long)totalWeight);
+                t.grid[i] = mins[i] + (edge - prevExtra);
+                prevExtra = edge;
+            }
+        }
+        DocEditModel.SyncTableWidths(t);
+        this.dirty = true;
+        this.lastAction = "table";
+        return true;
+    }
+
+    // 按内容测量值自动适应单列宽：内部列界与右邻互补保整表总宽，末列外边框调整该列与总宽。
+    public bool AutoFitTableColumnWidth(int block, int colIndex, int desiredTwips) {
+        if (this.doc.trackChanges || block < 0 || block >= this.doc.blocks.Count || desiredTwips < 1) { return false; }
+        DocTable t = this.doc.blocks[block] as DocTable;
+        if (!DocEditModel.CanSizeGrid(t) || colIndex < 0 || colIndex >= t.grid.Count) { return false; }
+        int minCol = DocEditModel.MinGridWidth(t, colIndex);
+        if (colIndex + 1 < t.grid.Count) {
+            int pair = t.grid[colIndex] + t.grid[colIndex + 1];
+            int minRight = DocEditModel.MinGridWidth(t, colIndex + 1);
+            int maxLeft = Math.Min(31680, pair - minRight);
+            if (maxLeft < minCol) { return false; }
+            int target = Math.Max(minCol, Math.Min(maxLeft, desiredTwips));
+            return this.ResizeTableColumn(block, colIndex, target);
+        }
+        int oldTotal = 0;
+        for (int i = 0; i < t.grid.Count; i++) { oldTotal += t.grid[i]; }
+        int contentW = this.doc.page != null ? this.doc.page.ContentWidth() : 8306;
+        int maxTotal = Math.Min(31680, Math.Max(oldTotal, contentW));
+        int maxCol = Math.Min(31680, maxTotal - (oldTotal - t.grid[colIndex]));
+        if (maxCol < minCol) { return false; }
+        int lastTarget = Math.Max(minCol, Math.Min(maxCol, desiredTwips));
+        if (lastTarget == t.grid[colIndex]) { return false; }
+        this.PushUndo();
+        t.grid[colIndex] = lastTarget;
+        DocEditModel.SyncTableWidths(t);
+        this.dirty = true;
+        this.lastAction = "table";
+        return true;
+    }
+
+    // 纵向合并跨越的多行按累计边界均分总高度，保留各行 exact/atLeast 规则与内边距。
+    public bool DistributeMergedRowHeights(int block, int startRow, int endRow, int totalOuterHeight) {
+        if (this.doc.trackChanges || block < 0 || block >= this.doc.blocks.Count) { return false; }
+        DocTable t = this.doc.blocks[block] as DocTable;
+        if (t == null || startRow < 0 || endRow <= startRow || endRow >= t.rows.Count) { return false; }
+        int span = endRow - startRow + 1;
+        if (totalOuterHeight < span * 120 || totalOuterHeight > span * 31680) { return false; }
+        int[] targets = new int[span];
+        bool changed = false;
+        int prev = 0;
+        for (int i = 0; i < span; i++) {
+            int edge = (totalOuterHeight * (i + 1) + span / 2) / span;
+            int outer = edge - prev;
+            prev = edge;
+            DocTableRow row = t.rows[startRow + i];
+            bool exact = row.heightRule == "exact";
+            int inner = outer - t.RowInset(row, exact);
+            if (inner < 1 || inner > 31680) { return false; }
+            targets[i] = inner;
+            string rule = exact ? "exact" : "atLeast";
+            if (row.height != inner || row.heightRule != rule) { changed = true; }
+        }
+        if (!changed) { return false; }
+        this.PushUndo();
+        for (int i = 0; i < span; i++) {
+            DocTableRow row = t.rows[startRow + i];
+            row.height = targets[i];
+            row.heightRule = row.heightRule == "exact" ? "exact" : "atLeast";
+        }
         this.dirty = true;
         this.lastAction = "table";
         return true;
