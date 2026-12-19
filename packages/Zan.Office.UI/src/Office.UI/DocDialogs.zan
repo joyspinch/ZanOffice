@@ -164,9 +164,25 @@ public class DocFindPanel : ShellDialog {
 
 public class DocPageSetupInput : OfficeInput {
     public weak DocPageSetupPanel panel;
+    public bool isPaperSize;
 
     public DocPageSetupInput(DocPageSetupPanel p) : base("") {
         this.panel = p;
+        this.isPaperSize = false;
+    }
+
+    public DocPageSetupInput(DocPageSetupPanel p, bool paperSize) : base("") {
+        this.panel = p;
+        this.isPaperSize = paperSize;
+    }
+
+    public override void OnTextInput(RoutedEventArgs e) {
+        string before = this.GetText();
+        base.OnTextInput(e);
+        if (this.isPaperSize && this.GetText() != before) {
+            DocPageSetupPanel p = this.panel;
+            if (p != null) { p.OnSizeInputEdited(); }
+        }
     }
 
     public override void OnKeyDown(RoutedEventArgs e) {
@@ -177,16 +193,26 @@ public class DocPageSetupInput : OfficeInput {
                 if (e.keyCode == 13) { e.Handle(); p.OnConfirm(); return; }
             }
         }
+        string before = this.GetText();
         base.OnKeyDown(e);
+        if (this.isPaperSize && this.GetText() != before) {
+            DocPageSetupPanel p = this.panel;
+            if (p != null) { p.OnSizeInputEdited(); }
+        }
     }
 }
 
 public class DocPageSetupPanel : ShellDialog {
+    public const int MinPageTwips = 1440;   // 25.4 mm (1 in)
+    public const int MaxPageTwips = 31680;  // 558.8 mm (22 in, OOXML 上限)
+
     public weak DocShell host;
     public int paperKind;          // 0=A4 1=A3 2=Letter 3=自定义
     public bool landscape;
     public int customW;
     public int customH;
+    public DocPageSetupInput widthInput;
+    public DocPageSetupInput heightInput;
     public DocPageSetupInput topInput;
     public DocPageSetupInput bottomInput;
     public DocPageSetupInput leftInput;
@@ -194,6 +220,7 @@ public class DocPageSetupPanel : ShellDialog {
     public string errorText;
 
     int paperY;
+    int sizeY;
     int orientY;
     int presetY;
     int row1Y;
@@ -205,13 +232,15 @@ public class DocPageSetupPanel : ShellDialog {
     int inH;
     int errY;
 
-    public DocPageSetupPanel(DocShell h) : base("页面设置", 380, 308) {
+    public DocPageSetupPanel(DocShell h) : base("页面设置", 380, 344) {
         this.host = h;
         this.basePad = 12;
         this.paperKind = 0;
         this.landscape = false;
         this.customW = 11906;
         this.customH = 16838;
+        this.widthInput = new DocPageSetupInput(this, true);
+        this.heightInput = new DocPageSetupInput(this, true);
         this.topInput = new DocPageSetupInput(this);
         this.bottomInput = new DocPageSetupInput(this);
         this.leftInput = new DocPageSetupInput(this);
@@ -219,22 +248,24 @@ public class DocPageSetupPanel : ShellDialog {
         this.errorText = "";
         this.confirmLabel = "确定";
         this.cancelLabel = "取消";
+        this.SyncSizeInputsFromSelection();
         this.SyncScale();
     }
 
     public override void SyncScale() {
         base.SyncScale();
         this.paperY = this.DpiPx(36);
-        this.orientY = this.DpiPx(70);
-        this.presetY = this.DpiPx(104);
-        this.row1Y = this.DpiPx(144);
-        this.row2Y = this.DpiPx(180);
+        this.sizeY = this.DpiPx(72);
+        this.orientY = this.DpiPx(108);
+        this.presetY = this.DpiPx(142);
+        this.row1Y = this.DpiPx(180);
+        this.row2Y = this.DpiPx(216);
         this.chipH = this.DpiPx(26);
         this.col2X = this.DpiPx(198);
         this.inOff = this.DpiPx(60);
         this.inW = this.DpiPx(96);
         this.inH = this.DpiPx(26);
-        this.errY = this.DpiPx(218);
+        this.errY = this.DpiPx(254);
     }
 
     public override string Kind() { return "DocPageSetupPanel"; }
@@ -248,23 +279,85 @@ public class DocPageSetupPanel : ShellDialog {
         return FormatCode.General(mm);
     }
 
+    void SyncSizeInputsFromSelection() {
+        int pw;
+        int ph;
+        this.SelectedPageSize(out pw, out ph);
+        this.widthInput.SetText(DocPageSetupPanel.MmStr(pw));
+        this.heightInput.SetText(DocPageSetupPanel.MmStr(ph));
+    }
+
+    bool TryParseCustomInputs(out int outW, out int outH) {
+        outW = 0;
+        outH = 0;
+        double wMm = 0.0;
+        double hMm = 0.0;
+        if (!NumText.TryParse(this.widthInput.GetText(), out wMm)
+            || !NumText.TryParse(this.heightInput.GetText(), out hMm)) {
+            return false;
+        }
+        if (wMm <= 0.0 || hMm <= 0.0) { return false; }
+        outW = DocPageSetupPanel.TwipsFromMm(wMm);
+        outH = DocPageSetupPanel.TwipsFromMm(hMm);
+        return true;
+    }
+
+    public void OnSizeInputEdited() {
+        this.paperKind = 3;
+        int tw;
+        int th;
+        if (this.TryParseCustomInputs(out tw, out th)
+            && tw >= DocPageSetupPanel.MinPageTwips && th >= DocPageSetupPanel.MinPageTwips
+            && tw <= DocPageSetupPanel.MaxPageTwips && th <= DocPageSetupPanel.MaxPageTwips) {
+            this.customW = tw <= th ? tw : th;
+            this.customH = tw >= th ? tw : th;
+            if (tw != th) {
+                this.landscape = tw > th;
+            }
+        }
+        this.errorText = "";
+    }
+
+    public void SetOrientation(bool wantLandscape) {
+        int presetW;
+        int presetH;
+        this.SelectedPageSize(out presetW, out presetH);
+        bool inputsEdited = this.paperKind == 3
+            || this.widthInput.GetText() != DocPageSetupPanel.MmStr(presetW)
+            || this.heightInput.GetText() != DocPageSetupPanel.MmStr(presetH);
+        if (inputsEdited) {
+            int tw;
+            int th;
+            if (this.TryParseCustomInputs(out tw, out th) && tw > 0 && th > 0) {
+                this.paperKind = 3;
+                this.customW = tw <= th ? tw : th;
+                this.customH = tw >= th ? tw : th;
+            }
+        }
+        this.landscape = wantLandscape;
+        this.SyncSizeInputsFromSelection();
+        this.errorText = "";
+    }
+
     public void OpenFrom(DocPageSetup pg) {
         if (pg != null) {
             int shortEdge = pg.pageW <= pg.pageH ? pg.pageW : pg.pageH;
             int longEdge = pg.pageW >= pg.pageH ? pg.pageW : pg.pageH;
             this.landscape = (pg.orient == "landscape" || pg.pageW > pg.pageH);
+            this.customW = shortEdge;
+            this.customH = longEdge;
             if (shortEdge == 11906 && longEdge == 16838) { this.paperKind = 0; }
             else if (shortEdge == 16838 && longEdge == 23811) { this.paperKind = 1; }
             else if (shortEdge == 12240 && longEdge == 15840) { this.paperKind = 2; }
-            else {
-                this.paperKind = 3;
-                this.customW = shortEdge;
-                this.customH = longEdge;
-            }
+            else { this.paperKind = 3; }
+            this.widthInput.SetText(DocPageSetupPanel.MmStr(pg.pageW));
+            this.heightInput.SetText(DocPageSetupPanel.MmStr(pg.pageH));
             this.topInput.SetText(DocPageSetupPanel.MmStr(pg.marginTop));
             this.bottomInput.SetText(DocPageSetupPanel.MmStr(pg.marginBottom));
             this.leftInput.SetText(DocPageSetupPanel.MmStr(pg.marginLeft));
             this.rightInput.SetText(DocPageSetupPanel.MmStr(pg.marginRight));
+        } else {
+            this.SyncSizeInputsFromSelection();
         }
         this.errorText = "";
         this.visible = true;
@@ -305,6 +398,31 @@ public class DocPageSetupPanel : ShellDialog {
     }
 
     public override void OnConfirm() {
+        int presetW;
+        int presetH;
+        this.SelectedPageSize(out presetW, out presetH);
+        bool useCustom = this.paperKind == 3
+            || this.widthInput.GetText() != DocPageSetupPanel.MmStr(presetW)
+            || this.heightInput.GetText() != DocPageSetupPanel.MmStr(presetH);
+        int pw = presetW;
+        int ph = presetH;
+        if (useCustom) {
+            if (!this.TryParseCustomInputs(out pw, out ph)) {
+                this.errorText = "请输入有效纸张宽高（毫米）";
+                return;
+            }
+            if (pw < DocPageSetupPanel.MinPageTwips || ph < DocPageSetupPanel.MinPageTwips
+                || pw > DocPageSetupPanel.MaxPageTwips || ph > DocPageSetupPanel.MaxPageTwips) {
+                this.errorText = "纸张宽高需在 25.4 ~ 558.8 mm 之间";
+                return;
+            }
+            this.paperKind = 3;
+            this.customW = pw <= ph ? pw : ph;
+            this.customH = pw >= ph ? pw : ph;
+            if (pw != ph) {
+                this.landscape = pw > ph;
+            }
+        }
         double topMm = 0.0;
         double botMm = 0.0;
         double leftMm = 0.0;
@@ -316,9 +434,6 @@ public class DocPageSetupPanel : ShellDialog {
             this.errorText = "请输入有效边距数值（毫米）";
             return;
         }
-        int pw;
-        int ph;
-        this.SelectedPageSize(out pw, out ph);
         int mt = DocPageSetupPanel.TwipsFromMm(topMm);
         int mb = DocPageSetupPanel.TwipsFromMm(botMm);
         int ml = DocPageSetupPanel.TwipsFromMm(leftMm);
@@ -339,6 +454,8 @@ public class DocPageSetupPanel : ShellDialog {
         base.Render(app, x, y);
         int x0 = x + this.pad + this.inOff;
         int x1 = x + this.col2X + this.inOff;
+        this.widthInput.Render(app, x0, y + this.sizeY, this.inW, this.inH);
+        this.heightInput.Render(app, x1, y + this.sizeY, this.inW, this.inH);
         this.topInput.Render(app, x0, y + this.row1Y, this.inW, this.inH);
         this.bottomInput.Render(app, x1, y + this.row1Y, this.inW, this.inH);
         this.leftInput.Render(app, x0, y + this.row2Y, this.inW, this.inH);
@@ -363,14 +480,19 @@ public class DocPageSetupPanel : ShellDialog {
         int font = this.DpiFont(13);
         int subFont = this.DpiFont(12);
 
-        int pw0 = this.DpiPx(58);
-        int pw1 = this.DpiPx(58);
-        int pw2 = this.DpiPx(68);
+        int pw0 = this.DpiPx(56);
+        int pw1 = this.DpiPx(56);
+        int pw2 = this.DpiPx(66);
+        int pw3 = this.DpiPx(66);
         int gap = this.DpiPx(6);
         c.DrawText(lx, Canvas.CenterTextY(y0 + this.paperY, this.chipH, font), "纸张：", t.textSecondary, font);
         this.PaintChip(c, t, bx0, y0 + this.paperY, pw0, "A4", this.paperKind == 0);
         this.PaintChip(c, t, bx0 + pw0 + gap, y0 + this.paperY, pw1, "A3", this.paperKind == 1);
         this.PaintChip(c, t, bx0 + pw0 + pw1 + gap * 2, y0 + this.paperY, pw2, "Letter", this.paperKind == 2);
+        this.PaintChip(c, t, bx0 + pw0 + pw1 + pw2 + gap * 3, y0 + this.paperY, pw3, "自定义", this.paperKind == 3);
+
+        c.DrawText(lx, Canvas.CenterTextY(y0 + this.sizeY, this.inH, subFont), "宽(mm):", t.textSecondary, subFont);
+        c.DrawText(x0 + this.col2X, Canvas.CenterTextY(y0 + this.sizeY, this.inH, subFont), "高(mm):", t.textSecondary, subFont);
 
         int ow = this.DpiPx(72);
         c.DrawText(lx, Canvas.CenterTextY(y0 + this.orientY, this.chipH, font), "方向：", t.textSecondary, font);
@@ -397,10 +519,13 @@ public class DocPageSetupPanel : ShellDialog {
         } else {
             int pw;
             int ph;
-            this.SelectedPageSize(out pw, out ph);
+            if (this.paperKind != 3 || !this.TryParseCustomInputs(out pw, out ph) || pw <= 0 || ph <= 0) {
+                this.SelectedPageSize(out pw, out ph);
+            }
             c.DrawText(lx, y0 + this.errY,
                 "尺寸：" + DocPageSetupPanel.MmStr(pw) + " × "
-                + DocPageSetupPanel.MmStr(ph) + " mm", t.textDisabled, subFont);
+                + DocPageSetupPanel.MmStr(ph) + " mm"
+                + (this.landscape ? "（横向）" : "（纵向）"), t.textDisabled, subFont);
         }
     }
 
@@ -408,21 +533,44 @@ public class DocPageSetupPanel : ShellDialog {
         int bx0 = this.pad + this.DpiPx(50);
         int gap = this.DpiPx(6);
         if (ly >= this.paperY && ly < this.paperY + this.chipH) {
-            int pw0 = this.DpiPx(58);
-            int pw1 = this.DpiPx(58);
-            int pw2 = this.DpiPx(68);
+            int pw0 = this.DpiPx(56);
+            int pw1 = this.DpiPx(56);
+            int pw2 = this.DpiPx(66);
+            int pw3 = this.DpiPx(66);
             int x1 = bx0 + pw0 + gap;
             int x2 = x1 + pw1 + gap;
-            if (lx >= bx0 && lx < bx0 + pw0) { this.paperKind = 0; }
-            else if (lx >= x1 && lx < x1 + pw1) { this.paperKind = 1; }
-            else if (lx >= x2 && lx < x2 + pw2) { this.paperKind = 2; }
+            int x3 = x2 + pw2 + gap;
+            if (lx >= bx0 && lx < bx0 + pw0) {
+                this.paperKind = 0;
+                this.SyncSizeInputsFromSelection();
+                this.errorText = "";
+            } else if (lx >= x1 && lx < x1 + pw1) {
+                this.paperKind = 1;
+                this.SyncSizeInputsFromSelection();
+                this.errorText = "";
+            } else if (lx >= x2 && lx < x2 + pw2) {
+                this.paperKind = 2;
+                this.SyncSizeInputsFromSelection();
+                this.errorText = "";
+            } else if (lx >= x3 && lx < x3 + pw3) {
+                int tw;
+                int th;
+                if (this.TryParseCustomInputs(out tw, out th) && tw > 0 && th > 0) {
+                    this.customW = tw <= th ? tw : th;
+                    this.customH = tw >= th ? tw : th;
+                }
+                this.paperKind = 3;
+                this.errorText = "";
+                this.widthInput.Focus();
+                this.widthInput.SelectAll();
+            }
             return;
         }
         if (ly >= this.orientY && ly < this.orientY + this.chipH) {
             int ow = this.DpiPx(72);
             int x1 = bx0 + ow + gap;
-            if (lx >= bx0 && lx < bx0 + ow) { this.landscape = false; }
-            else if (lx >= x1 && lx < x1 + ow) { this.landscape = true; }
+            if (lx >= bx0 && lx < bx0 + ow) { this.SetOrientation(false); }
+            else if (lx >= x1 && lx < x1 + ow) { this.SetOrientation(true); }
             return;
         }
         if (ly >= this.presetY && ly < this.presetY + this.chipH) {
