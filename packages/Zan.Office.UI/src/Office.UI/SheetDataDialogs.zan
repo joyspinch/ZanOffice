@@ -1,0 +1,822 @@
+using System;
+using System.Collections.Generic;
+using Zan.Office.Core;
+using Zan.Office.Core.Commands;
+using Zan.Office.Format;
+using Zan.Xlsx.Formula;
+using Zan.Xlsx;
+using Zan.Gui;
+using Zan.Gui.Widget;
+using Zan.Gui.Backend;
+using Zan.Gui.Dialogs;
+
+namespace Office.UI;
+
+// 查找/替换输入框（Input 之上补面板键）：Enter → 面板动作（不走 Submit 委托，
+// 直接在 OnKeyDown 收口），Esc → 关浮层。panel 为 weak 背向引用（面板强持有
+// 输入框，输入框 weak 回看——ARC 无环纪律）。
+// ---- W12d：排序浮层（overlay=9）----
+
+// 排序对话框：排序列选择（< / > 步进）+ 升序/降序切换 + 包含标题行复选框。
+public class SortPanel : ShellDialog {
+    public RangeRef sortRange;
+    public int sortCol;
+    public bool ascending;
+    public bool hasHeader;
+    List<string> colLabels;
+    int rangeY;
+    int colY;
+    int orderY;
+    int headerY;
+    int box;
+
+    public SortPanel() : base("排序", 336, 220) {
+        this.basePad = 12;
+        this.sortRange = RangeRef.Cell(0, 0);
+        this.sortCol = 0;
+        this.ascending = true;
+        this.hasHeader = true;
+        this.colLabels = new List<string>();
+        this.confirmLabel = "确定";
+        this.cancelLabel = "取消";
+        this.SyncScale();
+    }
+
+    public override void SyncScale() {
+        base.SyncScale();
+        this.rangeY = this.DpiPx(36);
+        this.colY = this.DpiPx(64);
+        this.orderY = this.DpiPx(100);
+        this.headerY = this.DpiPx(138);
+        this.box = this.DpiPx(14);
+    }
+
+    public override string Kind() { return "SortPanel"; }
+
+    // 打开（依据待排序区域与当前活动列初始化）。
+    public void OpenFor(Workbook wb, Sheet sheet, RangeRef rangeIn, int activeCol) {
+        this.visible = true;
+        this.sortRange = rangeIn.Normalized();
+        this.sortCol = activeCol;
+        if (this.sortCol < this.sortRange.minCol) { this.sortCol = this.sortRange.minCol; }
+        if (this.sortCol > this.sortRange.maxCol) { this.sortCol = this.sortRange.maxCol; }
+        this.ascending = true;
+        this.hasHeader = this.sortRange.RowCount() >= 3;
+        this.colLabels.Clear();
+        for (int c = this.sortRange.minCol; c <= this.sortRange.maxCol; c = c + 1) {
+            string cn = A1.ColumnName(c);
+            string hText = sheet != null ? GridMetrics.CellDisplay(wb, sheet, this.sortRange.minRow, c) : "";
+            if (hText != null && hText != "") {
+                this.colLabels.Add("列 " + cn + " (" + hText + ")");
+            } else {
+                this.colLabels.Add("列 " + cn);
+            }
+        }
+    }
+
+    public void StepCol(int delta) {
+        int cols = this.sortRange.ColCount();
+        if (cols <= 1) { return; }
+        int idx = this.sortCol - this.sortRange.minCol + delta;
+        if (idx < 0) { idx = cols - 1; }
+        if (idx >= cols) { idx = 0; }
+        this.sortCol = this.sortRange.minCol + idx;
+    }
+
+    public string CurrentColLabel() {
+        int idx = this.sortCol - this.sortRange.minCol;
+        if (idx >= 0 && idx < this.colLabels.Count) { return this.colLabels[idx]; }
+        return "列 " + A1.ColumnName(this.sortCol);
+    }
+
+    public override void PaintContent(App app) {
+        Canvas c = app.canvas;
+        Theme t = app.theme;
+        int x0 = this.bx;
+        int y0 = this.by;
+        int df = this.DpiFont(13);
+        int ctlH = this.DpiPx(26);
+        int stepW = this.DpiPx(26);
+        int colX = this.DpiPx(84);
+        int togW = this.DpiPx(80);
+        int togGap = this.DpiPx(8);
+        c.DrawText(x0 + this.pad, y0 + this.rangeY,
+            "范围：" + A1.RangeName(this.sortRange), t.textSecondary, df);
+
+        // 排序列切换行。
+        int cy = y0 + this.colY;
+        c.DrawText(x0 + this.pad, Canvas.CenterTextY(cy, ctlH, df), "排序列：", t.textSecondary, df);
+        int bxLeft = x0 + colX;
+        int bxRight = x0 + this.pw - this.pad - stepW;
+        int labelW = bxRight - (bxLeft + stepW + this.DpiPx(4));
+        c.SurfaceRoundRect(bxLeft, cy, stepW, ctlH, this.DpiPx(4), t.bgPrimary, t.borderSecondary, 1);
+        c.DrawGlyphIn("chevron-left", bxLeft, cy, stepW, ctlH, this.DpiPx(12), t.textPrimary);
+        c.FillRect(bxLeft + stepW + this.DpiPx(2), cy, labelW, ctlH, t.bgPrimary);
+        c.DrawRect(bxLeft + stepW + this.DpiPx(2), cy, labelW, ctlH, t.borderSecondary, 1);
+        c.DrawTextCentered(bxLeft + stepW + this.DpiPx(2), cy, labelW, ctlH, this.CurrentColLabel(), t.textPrimary, df);
+        c.SurfaceRoundRect(bxRight, cy, stepW, ctlH, this.DpiPx(4), t.bgPrimary, t.borderSecondary, 1);
+        c.DrawGlyphIn("chevron-right", bxRight, cy, stepW, ctlH, this.DpiPx(12), t.textPrimary);
+
+        // 升序 / 降序按钮。
+        int oy = y0 + this.orderY;
+        c.DrawText(x0 + this.pad, Canvas.CenterTextY(oy, ctlH, df), "次序：", t.textSecondary, df);
+        this.PaintToggleBtn(app, c, x0 + colX, oy, togW, ctlH, this.ascending, "升序");
+        this.PaintToggleBtn(app, c, x0 + colX + togW + togGap, oy, togW, ctlH, !this.ascending, "降序");
+
+        // 包含标题行复选框。
+        int hy = y0 + this.headerY;
+        int ins = this.DpiPx(3);
+        c.FillRect(x0 + this.pad, hy, this.box, this.box, t.bgPrimary);
+        c.DrawRect(x0 + this.pad, hy, this.box, this.box,
+            this.hasHeader ? t.primary : t.borderSecondary, 1);
+        if (this.hasHeader) {
+            c.FillRect(x0 + this.pad + ins, hy + ins, this.box - ins * 2, this.box - ins * 2, t.primary);
+        }
+        c.DrawText(x0 + this.pad + this.box + this.DpiPx(8), Canvas.CenterTextY(hy, this.box, df), "数据包含标题行",
+            t.textSecondary, df);
+    }
+
+    void PaintToggleBtn(App app, Canvas c, int x, int y, int w, int h, bool on, string text) {
+        Theme t = app.theme;
+        c.SurfaceRoundRect(x, y, w, h, this.DpiPx(4), on ? t.primary : t.bgPrimary,
+            on ? t.primary : t.borderSecondary, 1);
+        c.DrawTextCentered(x, y, w, h, text, on ? t.textInverse : t.textPrimary, this.DpiFont(13));
+    }
+
+    public override void OnContentDown(int lx, int ly) {
+        int ctlH = this.DpiPx(26);
+        int stepW = this.DpiPx(26);
+        int colX = this.DpiPx(84);
+        int togW = this.DpiPx(80);
+        int togGap = this.DpiPx(8);
+        if (ly >= this.colY && ly < this.colY + ctlH) {
+            int bxLeft = colX;
+            int bxRight = this.pw - this.pad - stepW;
+            if (lx >= bxLeft && lx < bxLeft + stepW) { this.StepCol(0 - 1); return; }
+            if (lx >= bxRight && lx < bxRight + stepW) { this.StepCol(1); return; }
+        }
+        if (ly >= this.orderY && ly < this.orderY + ctlH) {
+            if (lx >= colX && lx < colX + togW) { this.ascending = true; return; }
+            if (lx >= colX + togW + togGap && lx < colX + togW * 2 + togGap) { this.ascending = false; return; }
+        }
+        if (ly >= this.headerY && ly < this.headerY + this.box + this.DpiPx(6)
+            && lx >= this.pad && lx < this.pad + this.DpiPx(170)) {
+            this.hasHeader = !this.hasHeader;
+        }
+    }
+
+    public override void OnConfirm() {
+        EditorShell sh = this.shell;
+        if (sh != null) {
+            sh.ApplySort(this.sortRange, this.sortCol, this.ascending, this.hasHeader);
+            return;
+        }
+        this.Close();
+    }
+}
+
+// ---- W12e：自动筛选浮层（overlay=10）----
+
+// 筛选关键字输入框：Enter 应用、Esc 关闭。
+public class FilterSearchInput : OfficeInput {
+    public weak FilterPanel panel;
+
+    public FilterSearchInput(FilterPanel p) : base("") {
+        this.panel = p;
+    }
+
+    public override void OnKeyDown(RoutedEventArgs e) {
+        if (!e.handled) {
+            FilterPanel p = this.panel;
+            if (p != null) {
+                if (e.keyCode == 27) { e.Handle(); p.Close(); return; }
+                if (e.keyCode == 13) { e.Handle(); p.OnConfirm(); return; }
+            }
+        }
+        base.OnKeyDown(e);
+    }
+}
+
+// 筛选浮层：关键字包含过滤 + 去重值勾选清单（全选/清空 + 滚轮翻行 + 清除本列）。
+public class FilterPanel : ShellDialog {
+    public FilterSearchInput searchInput;
+    public int filterCol;
+    public string colTitle;
+    public List<string> values;
+    public List<bool> checkedFlags;
+    public int scrollOffset;
+    int listY;
+    int rowH;
+    int visibleRows;
+    int box;
+
+    public FilterPanel() : base("自动筛选", 336, 336) {
+        this.basePad = 12;
+        this.filterCol = 0;
+        this.colTitle = "";
+        this.values = new List<string>();
+        this.checkedFlags = new List<bool>();
+        this.scrollOffset = 0;
+        this.searchInput = new FilterSearchInput(this);
+        this.searchInput.SetHint("输入关键字包含过滤");
+        this.extraLabel = "清除本列";
+        this.confirmLabel = "确定";
+        this.cancelLabel = "取消";
+        this.SyncScale();
+    }
+
+    public override void SyncScale() {
+        base.SyncScale();
+        this.listY = this.DpiPx(94);
+        this.rowH = this.DpiPx(25);
+        this.visibleRows = 7;
+        this.box = this.DpiPx(14);
+    }
+
+    public override string Kind() { return "FilterPanel"; }
+
+    public void OpenFor(Workbook wb, Sheet sheet, SheetFilterState filter, int col) {
+        this.visible = true;
+        int c = col;
+        if (c < filter.range.minCol) { c = filter.range.minCol; }
+        if (c > filter.range.maxCol) { c = filter.range.maxCol; }
+        this.filterCol = c;
+        string h = sheet != null ? GridMetrics.CellDisplay(wb, sheet, filter.range.minRow, c) : "";
+        this.colTitle = h != null && h != "" ? ("列 " + A1.ColumnName(c) + " (" + h + ")") : ("列 " + A1.ColumnName(c));
+        this.values = filter.UniqueValues(wb, sheet, c);
+        this.checkedFlags.Clear();
+        Dictionary<string, bool> allowed = filter.AllowedSet(c);
+        for (int i = 0; i < this.values.Count; i++) {
+            this.checkedFlags.Add(allowed == null || allowed.ContainsKey(this.values[i]));
+        }
+        string q = "";
+        if (!filter.colSearch.TryGetValue(c, out q) || q == null) { q = ""; }
+        this.searchInput.SetText(q);
+        this.scrollOffset = 0;
+        this.searchInput.Focus();
+        this.searchInput.SelectAll();
+    }
+
+    public void SelectAll(bool on) {
+        for (int i = 0; i < this.checkedFlags.Count; i = i + 1) {
+            this.checkedFlags[i] = on;
+        }
+    }
+
+    public void ToggleValue(int idx) {
+        if (idx < 0 || idx >= this.checkedFlags.Count) { return; }
+        this.checkedFlags[idx] = !this.checkedFlags[idx];
+    }
+
+    public List<string> BuildAllowed(out bool useAllowed) {
+        List<string> res = new List<string>();
+        bool allOn = true;
+        for (int i = 0; i < this.values.Count; i = i + 1) {
+            if (i < this.checkedFlags.Count && this.checkedFlags[i]) {
+                res.Add(this.values[i]);
+            } else {
+                allOn = false;
+            }
+        }
+        useAllowed = !allOn;
+        return res;
+    }
+
+    public void Render(App app, int x, int y) {
+        base.Render(app, x, y);
+        this.searchInput.Render(app, x + this.pad, y + this.DpiPx(60), this.pw - this.pad * 2, this.DpiPx(26));
+    }
+
+    public override void PaintContent(App app) {
+        Canvas c = app.canvas;
+        Theme t = app.theme;
+        int x0 = this.bx;
+        int y0 = this.by;
+        int df = this.DpiFont(13);
+        int sm = this.DpiFont(12);
+        int btnY2 = y0 + this.DpiPx(32);
+        int btnH2 = this.DpiPx(22);
+        int btnW1 = this.DpiPx(46);
+        int btnW2 = this.DpiPx(46);
+        c.DrawText(x0 + this.pad, Canvas.CenterTextY(btnY2, btnH2, df), this.colTitle, t.textSecondary, df);
+        // 全选 / 清空 小按钮。
+        int allX = x0 + this.pw - this.pad - this.DpiPx(98);
+        int clrX = x0 + this.pw - this.pad - btnW2;
+        c.SurfaceRoundRect(allX, btnY2, btnW1, btnH2, this.DpiPx(4), t.bgPrimary, t.borderSecondary, 1);
+        c.DrawTextCentered(allX, btnY2, btnW1, btnH2, "全选", t.textPrimary, sm);
+        c.SurfaceRoundRect(clrX, btnY2, btnW2, btnH2, this.DpiPx(4), t.bgPrimary, t.borderSecondary, 1);
+        c.DrawTextCentered(clrX, btnY2, btnW2, btnH2, "清空", t.textPrimary, sm);
+
+        // 值清单框。
+        int lx = x0 + this.pad;
+        int ly = y0 + this.listY;
+        int lw = this.pw - this.pad * 2;
+        int lh = this.visibleRows * this.rowH;
+        int ins = this.DpiPx(3);
+        c.FillRect(lx, ly, lw, lh, t.bgPrimary);
+        c.DrawRect(lx, ly, lw, lh, t.borderSecondary, 1);
+        for (int i = 0; i < this.visibleRows; i = i + 1) {
+            int idx = this.scrollOffset + i;
+            if (idx >= this.values.Count) { break; }
+            int ry = ly + i * this.rowH;
+            int cbY = ry + (this.rowH - this.box) / 2;
+            bool on = idx < this.checkedFlags.Count && this.checkedFlags[idx];
+            c.DrawRect(lx + this.DpiPx(6), cbY, this.box, this.box,
+                on ? t.primary : t.borderSecondary, 1);
+            if (on) {
+                c.FillRect(lx + this.DpiPx(6) + ins, cbY + ins, this.box - ins * 2, this.box - ins * 2, t.primary);
+            }
+            c.DrawText(lx + this.DpiPx(28), Canvas.CenterTextY(ry, this.rowH, df), this.values[idx], t.textPrimary, df);
+        }
+    }
+
+    public override void OnContentDown(int lx, int ly) {
+        int btnTop = this.DpiPx(32);
+        int btnH2 = this.DpiPx(22);
+        int btnW1 = this.DpiPx(46);
+        int btnW2 = this.DpiPx(46);
+        if (ly >= btnTop && ly < btnTop + btnH2) {
+            int allX = this.pw - this.pad - this.DpiPx(98);
+            int clrX = this.pw - this.pad - btnW2;
+            if (lx >= allX && lx < allX + btnW1) { this.SelectAll(true); return; }
+            if (lx >= clrX && lx < clrX + btnW2) { this.SelectAll(false); return; }
+        }
+        if (ly >= this.listY && ly < this.listY + this.visibleRows * this.rowH
+            && lx >= this.pad && lx < this.pw - this.pad) {
+            int row = (ly - this.listY) / this.rowH;
+            int idx = this.scrollOffset + row;
+            if (idx >= 0 && idx < this.values.Count) {
+                this.ToggleValue(idx);
+            }
+        }
+    }
+
+    public override void OnWheel(RoutedEventArgs e) {
+        if (e.delta > 0 && this.scrollOffset > 0) {
+            this.scrollOffset = this.scrollOffset - 1;
+        } else if (e.delta < 0) {
+            int maxOff = this.values.Count - this.visibleRows;
+            if (maxOff < 0) { maxOff = 0; }
+            if (this.scrollOffset < maxOff) { this.scrollOffset = this.scrollOffset + 1; }
+        }
+        e.Handle();
+        App app = this.App;
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+    public override void OnConfirm() {
+        bool useAllowed = false;
+        List<string> allowed = this.BuildAllowed(out useAllowed);
+        EditorShell sh = this.shell;
+        if (sh != null) {
+            sh.ApplyFilter(this.filterCol, this.searchInput.GetText(), allowed, useAllowed);
+            return;
+        }
+        this.Close();
+    }
+
+    public override void OnExtra() {
+        EditorShell sh = this.shell;
+        if (sh != null) {
+            sh.ClearColFilter(this.filterCol);
+            return;
+        }
+        this.Close();
+    }
+}
+
+// ---- Wave 3：条件格式设置浮层（overlay=14）----
+
+public class CondRuleInput : OfficeInput {
+    public weak CondFormatPanel panel;
+
+    public CondRuleInput(CondFormatPanel p) : base("") {
+        this.panel = p;
+    }
+
+    public override void OnKeyDown(RoutedEventArgs e) {
+        if (!e.handled) {
+            CondFormatPanel p = this.panel;
+            if (p != null) {
+                if (e.keyCode == 27) { e.Handle(); p.Close(); return; }
+                if (e.keyCode == 13) { e.Handle(); p.OnConfirm(); return; }
+            }
+        }
+        base.OnKeyDown(e);
+    }
+}
+
+public class CondFormatPanel : ShellDialog {
+    public CondRuleInput val1Input;
+    public CondRuleInput val2Input;
+    public int ruleKind;     // CondRuleKind.CellIs / DataBar / ColorScale / TextContains
+    public int op;           // CondOp.*
+    public int presetIdx;    // 0 绿 / 1 红 / 2 黄 / 3 蓝
+    public string rangeLabel;
+    int kindY;
+    int opY;
+    int valY;
+    int styleY;
+
+    public CondFormatPanel() : base("条件格式", 370, 278) {
+        this.basePad = 12;
+        this.ruleKind = CondRuleKind.CellIs;
+        this.op = CondOp.GreaterThan;
+        this.presetIdx = 0;
+        this.rangeLabel = "A1";
+        this.val1Input = new CondRuleInput(this);
+        this.val1Input.SetHint("阈值或关键字");
+        this.val2Input = new CondRuleInput(this);
+        this.val2Input.SetHint("上限(介于)");
+        this.extraLabel = "清除规则";
+        this.confirmLabel = "应用";
+        this.cancelLabel = "取消";
+        this.SyncScale();
+    }
+
+    public override void SyncScale() {
+        base.SyncScale();
+        this.kindY = this.DpiPx(56);
+        this.opY = this.DpiPx(92);
+        this.valY = this.DpiPx(128);
+        this.styleY = this.DpiPx(168);
+    }
+
+    public override string Kind() { return "CondFormatPanel"; }
+
+    public void OpenFor(RangeRef sel) {
+        this.visible = true;
+        this.rangeLabel = A1.RangeName(sel.Normalized());
+        this.val1Input.SetText("60");
+        this.val2Input.SetText("100");
+        this.val1Input.Focus();
+        this.val1Input.SelectAll();
+    }
+
+    public void Render(App app, int x, int y) {
+        base.Render(app, x, y);
+        if (this.ruleKind == CondRuleKind.CellIs || this.ruleKind == CondRuleKind.TextContains) {
+            int ix = x + this.DpiPx(84);
+            if (this.ruleKind == CondRuleKind.CellIs && this.op == CondOp.Between) {
+                int halfW = (this.pw - this.pad - this.DpiPx(92)) / 2;
+                this.val1Input.Render(app, ix, y + this.valY, halfW, this.DpiPx(26));
+                this.val2Input.Render(app, ix + halfW + this.DpiPx(8), y + this.valY, halfW, this.DpiPx(26));
+            } else {
+                this.val1Input.Render(app, ix, y + this.valY, this.pw - this.pad - ix + x, this.DpiPx(26));
+            }
+        }
+    }
+
+    public override void PaintContent(App app) {
+        Canvas c = app.canvas;
+        Theme t = app.theme;
+        int x0 = this.bx;
+        int y0 = this.by;
+        int df = this.DpiFont(13);
+        int sm = this.DpiFont(12);
+        int ctlH = this.DpiPx(24);
+        c.DrawText(x0 + this.pad, y0 + this.DpiPx(32), "目标区域：" + this.rangeLabel, t.textSecondary, df);
+
+        // 规则类型
+        c.DrawText(x0 + this.pad, Canvas.CenterTextY(y0 + this.kindY, ctlH, df), "类型：", t.textSecondary, df);
+        int kx = x0 + this.DpiPx(64);
+        int kw = this.DpiPx(68);
+        int kg = this.DpiPx(4);
+        this.PaintPill(app, c, kx, y0 + this.kindY, kw, ctlH, this.ruleKind == CondRuleKind.CellIs, "数值比较", sm);
+        this.PaintPill(app, c, kx + (kw + kg), y0 + this.kindY, kw, ctlH, this.ruleKind == CondRuleKind.TextContains, "包含文本", sm);
+        this.PaintPill(app, c, kx + (kw + kg) * 2, y0 + this.kindY, kw, ctlH, this.ruleKind == CondRuleKind.DataBar, "数据条", sm);
+        this.PaintPill(app, c, kx + (kw + kg) * 3, y0 + this.kindY, kw, ctlH, this.ruleKind == CondRuleKind.ColorScale, "双色阶", sm);
+
+        // 条件比较符
+        if (this.ruleKind == CondRuleKind.CellIs) {
+            c.DrawText(x0 + this.pad, Canvas.CenterTextY(y0 + this.opY, ctlH, df), "条件：", t.textSecondary, df);
+            int ow = this.DpiPx(48);
+            this.PaintPill(app, c, kx, y0 + this.opY, ow, ctlH, this.op == CondOp.GreaterThan, ">", sm);
+            this.PaintPill(app, c, kx + (ow + kg), y0 + this.opY, ow, ctlH, this.op == CondOp.LessThan, "<", sm);
+            this.PaintPill(app, c, kx + (ow + kg) * 2, y0 + this.opY, ow, ctlH, this.op == CondOp.Equal, "=", sm);
+            this.PaintPill(app, c, kx + (ow + kg) * 3, y0 + this.opY, ow, ctlH, this.op == CondOp.GreaterOrEqual, ">=", sm);
+            this.PaintPill(app, c, kx + (ow + kg) * 4, y0 + this.opY, this.DpiPx(56), ctlH, this.op == CondOp.Between, "介于", sm);
+            c.DrawText(x0 + this.pad, Canvas.CenterTextY(y0 + this.valY, this.DpiPx(26), df), "阈值：", t.textSecondary, df);
+        } else if (this.ruleKind == CondRuleKind.TextContains) {
+            c.DrawText(x0 + this.pad, Canvas.CenterTextY(y0 + this.valY, this.DpiPx(26), df), "文本：", t.textSecondary, df);
+        }
+
+        // 样式色板
+        c.DrawText(x0 + this.pad, Canvas.CenterTextY(y0 + this.styleY, ctlH, df), "样式：", t.textSecondary, df);
+        int sw = this.DpiPx(66);
+        this.PaintSwatchBtn(app, c, kx, y0 + this.styleY, sw, ctlH, this.presetIdx == 0, 0xFFC6EFCE, 0xFF006100, "浅绿", sm);
+        this.PaintSwatchBtn(app, c, kx + sw + kg, y0 + this.styleY, sw, ctlH, this.presetIdx == 1, 0xFFFFC7CE, 0xFF9C0006, "浅红", sm);
+        this.PaintSwatchBtn(app, c, kx + (sw + kg) * 2, y0 + this.styleY, sw, ctlH, this.presetIdx == 2, 0xFFFFEB9C, 0xFF9C6500, "浅黄", sm);
+        this.PaintSwatchBtn(app, c, kx + (sw + kg) * 3, y0 + this.styleY, sw, ctlH, this.presetIdx == 3, 0xFFBDD7EE, 0xFF1F4E79, "浅蓝", sm);
+    }
+
+    void PaintPill(App app, Canvas c, int x, int y, int w, int h, bool on, string text, int font) {
+        Theme t = app.theme;
+        c.SurfaceRoundRect(x, y, w, h, this.DpiPx(4), on ? t.primary : t.bgPrimary,
+            on ? t.primary : t.borderSecondary, 1);
+        c.DrawTextCentered(x, y, w, h, text, on ? t.textInverse : t.textPrimary, font);
+    }
+
+    void PaintSwatchBtn(App app, Canvas c, int x, int y, int w, int h, bool on, int bg, int fg, string text, int font) {
+        Theme t = app.theme;
+        c.SurfaceRoundRect(x, y, w, h, this.DpiPx(4), bg, on ? t.primary : t.borderSecondary, on ? 2 : 1);
+        c.DrawTextCentered(x, y, w, h, text, fg, font);
+    }
+
+    public override void OnContentDown(int lx, int ly) {
+        int ctlH = this.DpiPx(24);
+        int kx = this.DpiPx(64);
+        int kg = this.DpiPx(4);
+        if (ly >= this.kindY && ly < this.kindY + ctlH) {
+            int kw = this.DpiPx(68);
+            if (lx >= kx && lx < kx + kw) { this.ruleKind = CondRuleKind.CellIs; return; }
+            if (lx >= kx + kw + kg && lx < kx + kw * 2 + kg) { this.ruleKind = CondRuleKind.TextContains; return; }
+            if (lx >= kx + (kw + kg) * 2 && lx < kx + (kw + kg) * 2 + kw) { this.ruleKind = CondRuleKind.DataBar; return; }
+            if (lx >= kx + (kw + kg) * 3 && lx < kx + (kw + kg) * 3 + kw) { this.ruleKind = CondRuleKind.ColorScale; return; }
+        }
+        if (this.ruleKind == CondRuleKind.CellIs && ly >= this.opY && ly < this.opY + ctlH) {
+            int ow = this.DpiPx(48);
+            if (lx >= kx && lx < kx + ow) { this.op = CondOp.GreaterThan; return; }
+            if (lx >= kx + ow + kg && lx < kx + ow * 2 + kg) { this.op = CondOp.LessThan; return; }
+            if (lx >= kx + (ow + kg) * 2 && lx < kx + (ow + kg) * 2 + ow) { this.op = CondOp.Equal; return; }
+            if (lx >= kx + (ow + kg) * 3 && lx < kx + (ow + kg) * 3 + ow) { this.op = CondOp.GreaterOrEqual; return; }
+            if (lx >= kx + (ow + kg) * 4 && lx < kx + (ow + kg) * 4 + this.DpiPx(56)) { this.op = CondOp.Between; return; }
+        }
+        if (ly >= this.styleY && ly < this.styleY + ctlH) {
+            int sw = this.DpiPx(66);
+            for (int i = 0; i < 4; i = i + 1) {
+                int sx = kx + i * (sw + kg);
+                if (lx >= sx && lx < sx + sw) { this.presetIdx = i; return; }
+            }
+        }
+    }
+
+    public CondFormatRule BuildRule(RangeRef sel) {
+        CondFormatRule r = new CondFormatRule();
+        r.range = sel.Normalized();
+        r.kind = this.ruleKind;
+        r.op = this.op;
+        r.val1 = this.val1Input.GetText();
+        r.val2 = this.val2Input.GetText();
+        if (this.presetIdx == 0) {
+            r.fillArgb = 0xFFC6EFCE; r.fontArgb = 0xFF006100;
+            r.minArgb = 0xFFF8696B; r.maxArgb = 0xFF63BE7B;
+        } else if (this.presetIdx == 1) {
+            r.fillArgb = 0xFFFFC7CE; r.fontArgb = 0xFF9C0006;
+            r.minArgb = 0xFF63BE7B; r.maxArgb = 0xFFF8696B;
+        } else if (this.presetIdx == 2) {
+            r.fillArgb = 0xFFFFEB9C; r.fontArgb = 0xFF9C6500;
+            r.minArgb = 0xFFFFEB9C; r.maxArgb = 0xFF63BE7B;
+        } else {
+            r.fillArgb = 0xFFBDD7EE; r.fontArgb = 0xFF1F4E79;
+            r.minArgb = 0xFFBDD7EE; r.maxArgb = 0xFF2F75B5;
+        }
+        if (r.kind == CondRuleKind.DataBar && this.presetIdx == 0) {
+            r.fillArgb = 0xFF638EC6;
+        }
+        return r;
+    }
+
+    public override void OnConfirm() {
+        EditorShell sh = this.shell;
+        if (sh != null) {
+            sh.ApplyCondFormatRule(this.BuildRule(sh.model.Selection()));
+            return;
+        }
+        this.Close();
+    }
+
+    public override void OnExtra() {
+        EditorShell sh = this.shell;
+        if (sh != null) {
+            sh.RunCommand(ShellCmd.FormatCondClear);
+            this.visible = false;
+            sh.FocusGrid();
+            return;
+        }
+        this.Close();
+    }
+}
+
+// ---- Wave 3：数据验证浮层（overlay=15）----
+
+public class ValidationInput : OfficeInput {
+    public weak ValidationPanel panel;
+
+    public ValidationInput(ValidationPanel p) : base("") {
+        this.panel = p;
+    }
+
+    public override void OnKeyDown(RoutedEventArgs e) {
+        if (!e.handled) {
+            ValidationPanel p = this.panel;
+            if (p != null) {
+                if (e.keyCode == 27) { e.Handle(); p.Close(); return; }
+                if (e.keyCode == 13) { e.Handle(); p.OnConfirm(); return; }
+            }
+        }
+        base.OnKeyDown(e);
+    }
+}
+
+public class ValidationPanel : ShellDialog {
+    public ValidationInput val1Input;
+    public ValidationInput val2Input;
+    public int dvKind;        // ValidationKind.List / WholeNumber / Decimal / TextLength
+    public int op;            // CondOp.*
+    public bool showDropDown;
+    public bool allowBlank;
+    public string rangeLabel;
+    int kindY;
+    int opY;
+    int valY;
+    int optY;
+    int box;
+
+    public ValidationPanel() : base("数据验证", 370, 276) {
+        this.basePad = 12;
+        this.dvKind = ValidationKind.List;
+        this.op = CondOp.Between;
+        this.showDropDown = true;
+        this.allowBlank = true;
+        this.rangeLabel = "A1";
+        this.val1Input = new ValidationInput(this);
+        this.val1Input.SetHint("序列如 A,B,C 或 =E1:E5");
+        this.val2Input = new ValidationInput(this);
+        this.val2Input.SetHint("最大值");
+        this.extraLabel = "清除验证";
+        this.confirmLabel = "确定";
+        this.cancelLabel = "取消";
+        this.SyncScale();
+    }
+
+    public override void SyncScale() {
+        base.SyncScale();
+        this.kindY = this.DpiPx(56);
+        this.opY = this.DpiPx(90);
+        this.valY = this.DpiPx(124);
+        this.optY = this.DpiPx(164);
+        this.box = this.DpiPx(14);
+    }
+
+    public override string Kind() { return "ValidationPanel"; }
+
+    public void OpenFor(Sheet sheet, int row, int col, RangeRef sel) {
+        this.visible = true;
+        this.rangeLabel = A1.RangeName(sel.Normalized());
+        DataValidationRule cur = sheet != null ? sheet.FindValidation(row, col) : null;
+        if (cur != null) {
+            this.dvKind = cur.kind;
+            this.op = cur.op;
+            this.showDropDown = cur.showDropDown;
+            this.allowBlank = cur.allowBlank;
+            this.val1Input.SetText(cur.formula1 == null ? "" : cur.formula1);
+            this.val2Input.SetText(cur.formula2 == null ? "" : cur.formula2);
+        } else {
+            this.dvKind = ValidationKind.List;
+            this.op = CondOp.Between;
+            this.showDropDown = true;
+            this.allowBlank = true;
+            this.val1Input.SetText("高,中,低");
+            this.val2Input.SetText("100");
+        }
+        this.val1Input.Focus();
+        this.val1Input.SelectAll();
+    }
+
+    public void Render(App app, int x, int y) {
+        base.Render(app, x, y);
+        int ix = x + this.DpiPx(84);
+        if (this.dvKind != ValidationKind.List && this.op == CondOp.Between) {
+            int halfW = (this.pw - this.pad - this.DpiPx(92)) / 2;
+            this.val1Input.Render(app, ix, y + this.valY, halfW, this.DpiPx(26));
+            this.val2Input.Render(app, ix + halfW + this.DpiPx(8), y + this.valY, halfW, this.DpiPx(26));
+        } else {
+            this.val1Input.Render(app, ix, y + this.valY, this.pw - this.pad - ix + x, this.DpiPx(26));
+        }
+    }
+
+    public override void PaintContent(App app) {
+        Canvas c = app.canvas;
+        Theme t = app.theme;
+        int x0 = this.bx;
+        int y0 = this.by;
+        int df = this.DpiFont(13);
+        int sm = this.DpiFont(12);
+        int ctlH = this.DpiPx(24);
+        c.DrawText(x0 + this.pad, y0 + this.DpiPx(32), "应用区域：" + this.rangeLabel, t.textSecondary, df);
+
+        c.DrawText(x0 + this.pad, Canvas.CenterTextY(y0 + this.kindY, ctlH, df), "允许：", t.textSecondary, df);
+        int kx = x0 + this.DpiPx(64);
+        int kw = this.DpiPx(68);
+        int kg = this.DpiPx(4);
+        this.PaintPill(app, c, kx, y0 + this.kindY, kw, ctlH, this.dvKind == ValidationKind.List, "序列下拉", sm);
+        this.PaintPill(app, c, kx + (kw + kg), y0 + this.kindY, kw, ctlH, this.dvKind == ValidationKind.WholeNumber, "整数", sm);
+        this.PaintPill(app, c, kx + (kw + kg) * 2, y0 + this.kindY, kw, ctlH, this.dvKind == ValidationKind.Decimal, "小数", sm);
+        this.PaintPill(app, c, kx + (kw + kg) * 3, y0 + this.kindY, kw, ctlH, this.dvKind == ValidationKind.TextLength, "文本长度", sm);
+
+        if (this.dvKind != ValidationKind.List) {
+            c.DrawText(x0 + this.pad, Canvas.CenterTextY(y0 + this.opY, ctlH, df), "数据：", t.textSecondary, df);
+            int ow = this.DpiPx(52);
+            this.PaintPill(app, c, kx, y0 + this.opY, ow, ctlH, this.op == CondOp.Between, "介于", sm);
+            this.PaintPill(app, c, kx + (ow + kg), y0 + this.opY, ow, ctlH, this.op == CondOp.GreaterOrEqual, ">=", sm);
+            this.PaintPill(app, c, kx + (ow + kg) * 2, y0 + this.opY, ow, ctlH, this.op == CondOp.LessOrEqual, "<=", sm);
+            this.PaintPill(app, c, kx + (ow + kg) * 3, y0 + this.opY, ow, ctlH, this.op == CondOp.GreaterThan, ">", sm);
+            this.PaintPill(app, c, kx + (ow + kg) * 4, y0 + this.opY, ow, ctlH, this.op == CondOp.LessThan, "<", sm);
+        } else {
+            c.DrawText(x0 + this.pad, Canvas.CenterTextY(y0 + this.opY, ctlH, df), "提示：逗号分隔列表，或引用区域如 =E1:E5", t.textSecondary, sm);
+        }
+
+        string valLbl = this.dvKind == ValidationKind.List ? "来源：" : (this.op == CondOp.Between ? "范围：" : "数值：");
+        c.DrawText(x0 + this.pad, Canvas.CenterTextY(y0 + this.valY, this.DpiPx(26), df), valLbl, t.textSecondary, df);
+
+        // 复选框：显示下拉箭头 / 允许空值
+        int cy = y0 + this.optY;
+        int ins = this.DpiPx(3);
+        if (this.dvKind == ValidationKind.List) {
+            c.FillRect(x0 + this.pad, cy, this.box, this.box, t.bgPrimary);
+            c.DrawRect(x0 + this.pad, cy, this.box, this.box, this.showDropDown ? t.primary : t.borderSecondary, 1);
+            if (this.showDropDown) {
+                c.FillRect(x0 + this.pad + ins, cy + ins, this.box - ins * 2, this.box - ins * 2, t.primary);
+            }
+            c.DrawText(x0 + this.pad + this.box + this.DpiPx(6), Canvas.CenterTextY(cy, this.box, df), "提供下拉箭头", t.textSecondary, df);
+        }
+        int bx2 = x0 + this.DpiPx(168);
+        c.FillRect(bx2, cy, this.box, this.box, t.bgPrimary);
+        c.DrawRect(bx2, cy, this.box, this.box, this.allowBlank ? t.primary : t.borderSecondary, 1);
+        if (this.allowBlank) {
+            c.FillRect(bx2 + ins, cy + ins, this.box - ins * 2, this.box - ins * 2, t.primary);
+        }
+        c.DrawText(bx2 + this.box + this.DpiPx(6), Canvas.CenterTextY(cy, this.box, df), "忽略空值", t.textSecondary, df);
+    }
+
+    void PaintPill(App app, Canvas c, int x, int y, int w, int h, bool on, string text, int font) {
+        Theme t = app.theme;
+        c.SurfaceRoundRect(x, y, w, h, this.DpiPx(4), on ? t.primary : t.bgPrimary,
+            on ? t.primary : t.borderSecondary, 1);
+        c.DrawTextCentered(x, y, w, h, text, on ? t.textInverse : t.textPrimary, font);
+    }
+
+    public override void OnContentDown(int lx, int ly) {
+        int ctlH = this.DpiPx(24);
+        int kx = this.DpiPx(64);
+        int kg = this.DpiPx(4);
+        if (ly >= this.kindY && ly < this.kindY + ctlH) {
+            int kw = this.DpiPx(68);
+            if (lx >= kx && lx < kx + kw) { this.dvKind = ValidationKind.List; return; }
+            if (lx >= kx + kw + kg && lx < kx + kw * 2 + kg) { this.dvKind = ValidationKind.WholeNumber; return; }
+            if (lx >= kx + (kw + kg) * 2 && lx < kx + (kw + kg) * 2 + kw) { this.dvKind = ValidationKind.Decimal; return; }
+            if (lx >= kx + (kw + kg) * 3 && lx < kx + (kw + kg) * 3 + kw) { this.dvKind = ValidationKind.TextLength; return; }
+        }
+        if (this.dvKind != ValidationKind.List && ly >= this.opY && ly < this.opY + ctlH) {
+            int ow = this.DpiPx(52);
+            if (lx >= kx && lx < kx + ow) { this.op = CondOp.Between; return; }
+            if (lx >= kx + ow + kg && lx < kx + ow * 2 + kg) { this.op = CondOp.GreaterOrEqual; return; }
+            if (lx >= kx + (ow + kg) * 2 && lx < kx + (ow + kg) * 2 + ow) { this.op = CondOp.LessOrEqual; return; }
+            if (lx >= kx + (ow + kg) * 3 && lx < kx + (ow + kg) * 3 + ow) { this.op = CondOp.GreaterThan; return; }
+            if (lx >= kx + (ow + kg) * 4 && lx < kx + (ow + kg) * 4 + ow) { this.op = CondOp.LessThan; return; }
+        }
+        if (ly >= this.optY && ly < this.optY + this.box + this.DpiPx(8)) {
+            if (this.dvKind == ValidationKind.List && lx >= this.pad && lx < this.DpiPx(150)) {
+                this.showDropDown = !this.showDropDown;
+                return;
+            }
+            if (lx >= this.DpiPx(164) && lx < this.DpiPx(280)) {
+                this.allowBlank = !this.allowBlank;
+            }
+        }
+    }
+
+    public DataValidationRule BuildRule(RangeRef sel) {
+        DataValidationRule r = new DataValidationRule();
+        r.range = sel.Normalized();
+        r.kind = this.dvKind;
+        r.op = this.op;
+        r.formula1 = this.val1Input.GetText();
+        r.formula2 = this.val2Input.GetText();
+        r.showDropDown = this.showDropDown;
+        r.allowBlank = this.allowBlank;
+        return r;
+    }
+
+    public override void OnConfirm() {
+        EditorShell sh = this.shell;
+        if (sh != null) {
+            sh.ApplyValidationRule(this.BuildRule(sh.model.Selection()));
+            return;
+        }
+        this.Close();
+    }
+
+    public override void OnExtra() {
+        EditorShell sh = this.shell;
+        if (sh != null) {
+            sh.RunCommand(ShellCmd.DataValidationClear);
+            this.visible = false;
+            sh.FocusGrid();
+            return;
+        }
+        this.Close();
+    }
+}
+

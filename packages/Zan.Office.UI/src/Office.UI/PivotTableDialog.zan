@@ -1,0 +1,625 @@
+using System;
+using System.Collections.Generic;
+using Zan.Office.Core;
+using Zan.Office.Core.Commands;
+using Zan.Office.Format;
+using Zan.Xlsx.Formula;
+using Zan.Xlsx;
+using Zan.Gui;
+using Zan.Gui.Widget;
+using Zan.Gui.Backend;
+using Zan.Gui.Dialogs;
+
+namespace Office.UI;
+
+// 查找/替换输入框（Input 之上补面板键）：Enter → 面板动作（不走 Submit 委托，
+// 直接在 OnKeyDown 收口），Esc → 关浮层。panel 为 weak 背向引用（面板强持有
+// 输入框，输入框 weak 回看——ARC 无环纪律）。
+// ---- Wave 10G：数据透视表向导/字段设置面板（overlay=26）----
+
+public class PivotTableInput : OfficeInput {
+    public weak PivotTablePanel panel;
+
+    public PivotTableInput(PivotTablePanel p) : base("") {
+        this.panel = p;
+    }
+
+    public override void OnKeyDown(RoutedEventArgs e) {
+        if (!e.handled) {
+            PivotTablePanel p = this.panel;
+            if (p != null) {
+                if (e.keyCode == 27) { e.Handle(); p.Close(); return; }
+                if (e.keyCode == 13) { e.Handle(); p.OnConfirm(); return; }
+            }
+        }
+        base.OnKeyDown(e);
+    }
+}
+
+public class PivotTablePanel : ShellDialog {
+    public PivotTableInput srcInput;
+    public PivotTableInput destInput;
+    public PivotTableInput filterInput;
+    public int editPivotIdx;
+    public int editTargetSheetId;
+    public bool createNewSheet;
+    public bool rowGrandTotals;
+    public bool colGrandTotals;
+    public List<string> fieldNames;
+    public List<int> fieldRoles;       // 0=未分配, 1=行, 2=列, 3=值, 4=筛选
+    public List<PivotAggKind> fieldAggs;
+    public int scrollOffset;
+    public string errorText;
+    public weak Workbook boundWb;
+    public int boundCurSheetId;
+
+    int srcY;
+    int destModeY;
+    int destY;
+    int listTitleY;
+    int listY;
+    int listH;
+    int listRowH;
+    int visibleRows;
+    int filterY;
+    int totY;
+
+    public PivotTablePanel() : base("插入数据透视表", 486, 488) {
+        this.basePad = 14;
+        this.srcInput = new PivotTableInput(this);
+        this.srcInput.SetHint("例如 Sheet1!A1:D6 或 A1:D6");
+        this.destInput = new PivotTableInput(this);
+        this.destInput.SetHint("目标起始单元格，例如 F2 或 Sheet2!A1");
+        this.filterInput = new PivotTableInput(this);
+        this.filterInput.SetHint("可选：对筛选字段排除的值（逗号分隔）");
+        this.editPivotIdx = 0 - 1;
+        this.editTargetSheetId = 0 - 1;
+        this.createNewSheet = true;
+        this.rowGrandTotals = true;
+        this.colGrandTotals = true;
+        this.fieldNames = new List<string>();
+        this.fieldRoles = new List<int>();
+        this.fieldAggs = new List<PivotAggKind>();
+        this.scrollOffset = 0;
+        this.errorText = "";
+        this.boundWb = null;
+        this.boundCurSheetId = 0 - 1;
+        this.confirmLabel = "确定";
+        this.cancelLabel = "取消";
+        this.SyncScale();
+    }
+
+    public override string Kind() { return "PivotTablePanel"; }
+
+    public override void SyncScale() {
+        base.SyncScale();
+        this.srcY = this.DpiPx(44);
+        this.destModeY = this.DpiPx(80);
+        this.destY = this.DpiPx(112);
+        this.listTitleY = this.DpiPx(148);
+        this.listY = this.DpiPx(168);
+        this.listRowH = this.DpiPx(26);
+        this.visibleRows = 6;
+        this.listH = this.listRowH * this.visibleRows;
+        this.filterY = this.listY + this.listH + this.DpiPx(10);
+        this.totY = this.filterY + this.DpiPx(34);
+    }
+
+    static bool HasCellContent(Sheet sh, int r, int c) {
+        if (sh == null) { return false; }
+        Cell cell = sh.GetCell(r, c);
+        if (cell == null) { return false; }
+        return cell.kind != CellValueKind.Blank || cell.HasFormula;
+    }
+
+    static RangeRef ExpandContiguousData(Sheet sh, RangeRef sel) {
+        RangeRef nr = sel.Normalized();
+        if (sh == null) { return nr; }
+        if (nr.maxRow > nr.minRow || nr.maxCol > nr.minCol) { return nr; }
+        int r0 = nr.minRow;
+        int c0 = nr.minCol;
+        if (!PivotTablePanel.HasCellContent(sh, r0, c0)) { return nr; }
+        int minR = r0;
+        int maxR = r0;
+        int minC = c0;
+        int maxC = c0;
+        while (minR > 0 && PivotTablePanel.HasCellContent(sh, minR - 1, c0)) { minR = minR - 1; }
+        while (maxR + 1 < 10000 && PivotTablePanel.HasCellContent(sh, maxR + 1, c0)) { maxR = maxR + 1; }
+        while (minC > 0 && PivotTablePanel.HasCellContent(sh, minR, minC - 1)) { minC = minC - 1; }
+        while (maxC + 1 < 1000 && PivotTablePanel.HasCellContent(sh, minR, maxC + 1)) { maxC = maxC + 1; }
+        return RangeRef.Rect(minR, minC, maxR, maxC);
+    }
+
+    public static bool TryParseSheetAndRange(Workbook wb, int defaultSheetId, string text,
+        out Sheet outSheet, out RangeRef outRange) {
+        outSheet = null;
+        outRange = RangeRef.Cell(0, 0);
+        if (wb == null || text == null) { return false; }
+        string raw = text.Trim();
+        if (raw == "") { return false; }
+        if (raw.StartsWith("=")) { raw = raw.Substring(1).Trim(); }
+        int bang = raw.LastIndexOf('!');
+        string shName = "";
+        string addr = raw;
+        if (bang > 0) {
+            shName = raw.Substring(0, bang).Trim();
+            if (shName.Length >= 2 && shName.StartsWith("'") && shName.EndsWith("'")) {
+                shName = shName.Substring(1, shName.Length - 2).Replace("''", "'");
+            }
+            addr = raw.Substring(bang + 1);
+        }
+        if (shName != "") {
+            outSheet = wb.GetSheetByName(shName);
+        } else {
+            outSheet = wb.GetSheet(defaultSheetId);
+        }
+        if (outSheet == null) { return false; }
+        addr = addr.Replace("$", "").Trim();
+        if (addr == "") { return false; }
+        if (DataValidationRule.TryParseA1Range(addr, out outRange)) {
+            outRange = outRange.Normalized();
+            return true;
+        }
+        int r0 = 0;
+        int c0 = 0;
+        if (A1.TryParseCell(addr, out r0, out c0)) {
+            outRange = RangeRef.Cell(r0, c0);
+            return true;
+        }
+        return false;
+    }
+
+    public void OpenFor(Workbook wb, Sheet curSheet, RangeRef sel, int editIdx) {
+        this.boundWb = wb;
+        this.boundCurSheetId = curSheet != null ? curSheet.id : (0 - 1);
+        this.errorText = "";
+        this.scrollOffset = 0;
+        this.fieldNames = new List<string>();
+        this.fieldRoles = new List<int>();
+        this.fieldAggs = new List<PivotAggKind>();
+
+        if (editIdx >= 0 && curSheet != null && curSheet.pivotTables != null && editIdx < curSheet.pivotTables.Count) {
+            PivotTableDef pt = curSheet.pivotTables[editIdx];
+            this.editPivotIdx = editIdx;
+            this.editTargetSheetId = curSheet.id;
+            this.title = "编辑数据透视表";
+            this.extraLabel = "删除透视表";
+            this.createNewSheet = false;
+            this.rowGrandTotals = pt.rowGrandTotals;
+            this.colGrandTotals = pt.colGrandTotals;
+            string sPrefix = pt.sourceSheetName != "" ? (pt.sourceSheetName + "!") : "";
+            this.srcInput.SetText(sPrefix + A1.RangeName(pt.sourceRange));
+            RangeRef loc = pt.locationRef.Normalized();
+            this.destInput.SetText(curSheet.name + "!" + A1.CellName(loc.minRow, loc.minCol));
+            this.LoadFieldsFromSource(false);
+            for (int i = 0; i < pt.rowFields.Count; i = i + 1) {
+                int fi = pt.rowFields[i];
+                if (fi >= 0 && fi < this.fieldRoles.Count) { this.fieldRoles[fi] = 1; }
+            }
+            for (int i = 0; i < pt.colFields.Count; i = i + 1) {
+                int fi = pt.colFields[i];
+                if (fi >= 0 && fi < this.fieldRoles.Count) { this.fieldRoles[fi] = 2; }
+            }
+            for (int i = 0; i < pt.valueFields.Count; i = i + 1) {
+                PivotValueField vf = pt.valueFields[i];
+                if (vf != null && vf.fieldIndex >= 0 && vf.fieldIndex < this.fieldRoles.Count) {
+                    this.fieldRoles[vf.fieldIndex] = 3;
+                    this.fieldAggs[vf.fieldIndex] = vf.agg;
+                }
+            }
+            string filtStr = "";
+            for (int i = 0; i < pt.pageFilters.Count; i = i + 1) {
+                PivotFilterSpec pf = pt.pageFilters[i];
+                if (pf != null && pf.fieldIndex >= 0 && pf.fieldIndex < this.fieldRoles.Count) {
+                    this.fieldRoles[pf.fieldIndex] = 4;
+                    if (pf.hiddenItems != null && pf.hiddenItems.Count > 0 && filtStr == "") {
+                        filtStr = pf.hiddenItems[0];
+                        for (int k = 1; k < pf.hiddenItems.Count; k = k + 1) {
+                            filtStr = filtStr + "," + pf.hiddenItems[k];
+                        }
+                    }
+                }
+            }
+            this.filterInput.SetText(filtStr);
+        } else {
+            this.editPivotIdx = 0 - 1;
+            this.editTargetSheetId = this.boundCurSheetId;
+            this.title = "插入数据透视表";
+            this.extraLabel = null;
+            this.createNewSheet = true;
+            this.rowGrandTotals = true;
+            this.colGrandTotals = true;
+            this.filterInput.SetText("");
+            RangeRef srcR = PivotTablePanel.ExpandContiguousData(curSheet, sel);
+            string sPrefix = (curSheet != null && curSheet.name != "") ? (curSheet.name + "!") : "";
+            this.srcInput.SetText(sPrefix + A1.RangeName(srcR));
+            int destCol = srcR.maxCol + 2;
+            if (destCol > 100) { destCol = srcR.maxCol + 1; }
+            this.destInput.SetText(sPrefix + A1.CellName(srcR.minRow, destCol));
+            this.LoadFieldsFromSource(true);
+        }
+        this.srcInput.Focus();
+    }
+
+    public void LoadFieldsFromSource(bool autoAssign) {
+        this.errorText = "";
+        Workbook wb = this.boundWb;
+        Sheet sh = null;
+        RangeRef sr = RangeRef.Cell(0, 0);
+        if (!PivotTablePanel.TryParseSheetAndRange(wb, this.boundCurSheetId, this.srcInput.GetText(), out sh, out sr)) {
+            this.fieldNames = new List<string>();
+            this.fieldRoles = new List<int>();
+            this.fieldAggs = new List<PivotAggKind>();
+            this.errorText = "无法解析源数据区域，请使用如 Sheet1!A1:D10 格式";
+            return;
+        }
+        if (sr.maxRow <= sr.minRow) {
+            this.errorText = "源数据区域至少需要 1 行表头 + 1 行数据";
+        }
+        List<string> hdrs = PivotEngine.ReadFieldHeaders(sh, sr);
+        this.fieldNames = hdrs;
+        this.fieldRoles = new List<int>();
+        this.fieldAggs = new List<PivotAggKind>();
+        for (int i = 0; i < hdrs.Count; i = i + 1) {
+            this.fieldRoles.Add(0);
+            this.fieldAggs.Add(PivotAggKind.Sum);
+        }
+        this.scrollOffset = 0;
+
+        if (autoAssign && hdrs.Count > 0 && sr.maxRow > sr.minRow) {
+            int firstTextCol = 0 - 1;
+            int secondTextCol = 0 - 1;
+            int firstNumCol = 0 - 1;
+            for (int i = 0; i < hdrs.Count; i = i + 1) {
+                Cell c = sh.GetCell(sr.minRow + 1, sr.minCol + i);
+                if (c != null && c.kind == CellValueKind.Number) {
+                    if (firstNumCol < 0) { firstNumCol = i; }
+                } else {
+                    if (firstTextCol < 0) { firstTextCol = i; }
+                    else if (secondTextCol < 0) { secondTextCol = i; }
+                }
+            }
+            if (firstTextCol >= 0) { this.fieldRoles[firstTextCol] = 1; }
+            else { this.fieldRoles[0] = 1; }
+            if (secondTextCol >= 0) { this.fieldRoles[secondTextCol] = 2; }
+            if (firstNumCol >= 0) { this.fieldRoles[firstNumCol] = 3; }
+            else if (hdrs.Count > 1 && this.fieldRoles[hdrs.Count - 1] == 0) {
+                this.fieldRoles[hdrs.Count - 1] = 3;
+                this.fieldAggs[hdrs.Count - 1] = PivotAggKind.Count;
+            }
+        }
+    }
+
+    static string ShortAggText(PivotAggKind k) {
+        if (k == PivotAggKind.Count) { return "计数"; }
+        if (k == PivotAggKind.Average) { return "平均"; }
+        if (k == PivotAggKind.Max) { return "最大"; }
+        if (k == PivotAggKind.Min) { return "最小"; }
+        return "求和";
+    }
+
+    static PivotAggKind NextAggKind(PivotAggKind k) {
+        if (k == PivotAggKind.Sum) { return PivotAggKind.Count; }
+        if (k == PivotAggKind.Count) { return PivotAggKind.Average; }
+        if (k == PivotAggKind.Average) { return PivotAggKind.Max; }
+        if (k == PivotAggKind.Max) { return PivotAggKind.Min; }
+        return PivotAggKind.Sum;
+    }
+
+    public void Render(App app, int x, int y) {
+        base.Render(app, x, y);
+        int ctlH = this.DpiPx(26);
+        int ix = x + this.DpiPx(92);
+        int srcW = this.pw - this.pad - this.DpiPx(92) - this.DpiPx(74);
+        this.srcInput.Render(app, ix, y + this.srcY, srcW, ctlH);
+        int iw = this.pw - this.pad - this.DpiPx(92);
+        if (!this.createNewSheet) {
+            this.destInput.Render(app, ix, y + this.destY, iw, ctlH);
+        }
+        this.filterInput.Render(app, ix, y + this.filterY, iw, ctlH);
+    }
+
+    public override void PaintContent(App app) {
+        Canvas c = app.canvas;
+        Theme t = app.theme;
+        int x0 = this.bx;
+        int y0 = this.by;
+        int df = this.DpiFont(12);
+        int sm = this.DpiFont(11);
+        int ctlH = this.DpiPx(26);
+        int ix = x0 + this.DpiPx(92);
+
+        c.DrawText(x0 + this.pad, Canvas.CenterTextY(y0 + this.srcY, ctlH, df), "数据源区域：", t.textSecondary, df);
+        int readBtnW = this.DpiPx(66);
+        int readBtnX = x0 + this.pw - this.pad - readBtnW;
+        this.PaintPillBtn(c, t, readBtnX, y0 + this.srcY, readBtnW, ctlH, "读取字段", false, sm);
+
+        c.DrawText(x0 + this.pad, Canvas.CenterTextY(y0 + this.destModeY, ctlH, df), "放置位置：", t.textSecondary, df);
+        int mw1 = this.DpiPx(104);
+        int mw2 = this.DpiPx(116);
+        int gap = this.DpiPx(8);
+        bool canSwitchSheet = this.editPivotIdx < 0;
+        if (canSwitchSheet) {
+            this.PaintPillBtn(c, t, ix, y0 + this.destModeY, mw1, ctlH, "新建工作表", this.createNewSheet, sm);
+            this.PaintPillBtn(c, t, ix + mw1 + gap, y0 + this.destModeY, mw2, ctlH, "现有工作表位置", !this.createNewSheet, sm);
+        } else {
+            this.PaintPillBtn(c, t, ix, y0 + this.destModeY, mw2 + this.DpiPx(20), ctlH, "原地更新当前透视表", true, sm);
+        }
+
+        if (this.createNewSheet) {
+            c.DrawText(ix, Canvas.CenterTextY(y0 + this.destY, ctlH, sm),
+                "将在新工作表（自动命名为 透视表N）的 A1 单元格生成", t.textSecondary, sm);
+        } else {
+            c.DrawText(x0 + this.pad, Canvas.CenterTextY(y0 + this.destY, ctlH, df), "起始位置：", t.textSecondary, df);
+        }
+
+        c.DrawText(x0 + this.pad, y0 + this.listTitleY,
+            "字段角色分配（点击切换 行 / 列 / 值 / 筛选，值字段可切换汇总方式）", t.textSecondary, sm);
+
+        int lx = x0 + this.pad;
+        int ly = y0 + this.listY;
+        int lw = this.pw - this.pad * 2;
+        c.SurfaceRoundRect(lx, ly, lw, this.listH, this.DpiPx(4), t.bgPrimary, t.borderSecondary, 1);
+
+        int pillW = this.DpiPx(38);
+        int pillH = this.DpiPx(20);
+        int pillGap = this.DpiPx(4);
+        int aggW = this.DpiPx(46);
+        int rolesRight = lx + lw - this.DpiPx(8);
+        int aggX = rolesRight - aggW;
+        int r4X = aggX - pillGap - pillW;
+        int r3X = r4X - pillGap - pillW;
+        int r2X = r3X - pillGap - pillW;
+        int r1X = r2X - pillGap - pillW;
+
+        c.PushClip(lx + 1, ly + 1, lw - 2, this.listH - 2);
+        if (this.fieldNames.Count == 0) {
+            c.DrawTextCentered(lx, ly, lw, this.listH, "请先填写有效的数据源区域并点击「读取字段」", t.textSecondary, sm);
+        } else {
+            for (int vi = 0; vi < this.visibleRows; vi = vi + 1) {
+                int idx = this.scrollOffset + vi;
+                if (idx >= this.fieldNames.Count) { break; }
+                int ry = ly + vi * this.listRowH;
+                if ((vi % 2) == 1) {
+                    c.FillRect(lx + 1, ry, lw - 2, this.listRowH, t.bgSecondary);
+                }
+                int cy = Canvas.CenterTextY(ry, this.listRowH, sm);
+                int py = ry + (this.listRowH - pillH) / 2;
+                c.DrawTextBold(lx + this.DpiPx(8), cy, this.fieldNames[idx], t.textPrimary, sm);
+
+                int role = this.fieldRoles[idx];
+                this.PaintRolePill(c, t, r1X, py, pillW, pillH, "行", role == 1, 0xFF2563EB, sm);
+                this.PaintRolePill(c, t, r2X, py, pillW, pillH, "列", role == 2, 0xFF0D9488, sm);
+                this.PaintRolePill(c, t, r3X, py, pillW, pillH, "值", role == 3, 0xFFD97706, sm);
+                this.PaintRolePill(c, t, r4X, py, pillW, pillH, "筛选", role == 4, 0xFF7C3AED, sm);
+                if (role == 3) {
+                    this.PaintRolePill(c, t, aggX, py, aggW, pillH,
+                        PivotTablePanel.ShortAggText(this.fieldAggs[idx]), true, 0xFF1E40AF, sm);
+                }
+            }
+        }
+        c.PopClip();
+
+        c.DrawText(x0 + this.pad, Canvas.CenterTextY(y0 + this.filterY, ctlH, df), "筛选排除项：", t.textSecondary, df);
+
+        int box = this.DpiPx(15);
+        int cbY = y0 + this.totY + this.DpiPx(2);
+        this.PaintCheckBox(c, t, x0 + this.pad, cbY, box, this.rowGrandTotals, "显示行总计", df);
+        this.PaintCheckBox(c, t, x0 + this.pad + this.DpiPx(136), cbY, box, this.colGrandTotals, "显示列总计", df);
+
+        if (this.errorText != null && this.errorText != "") {
+            c.DrawText(x0 + this.pad, y0 + this.totY + this.DpiPx(26), this.errorText, t.error != 0 ? t.error : 0xFFDC2626, sm);
+        }
+    }
+
+    void PaintPillBtn(Canvas c, Theme t, int x, int y, int w, int h, string text, bool primary, int font) {
+        c.SurfaceRoundRect(x, y, w, h, this.DpiPx(4), primary ? t.primary : t.bgPrimary,
+            primary ? t.primary : t.borderSecondary, 1);
+        c.DrawTextCentered(x, y, w, h, text, primary ? UiTheme.ContrastOn(t.primary, t.textInverse) : t.textPrimary, font);
+    }
+
+    void PaintRolePill(Canvas c, Theme t, int x, int y, int w, int h, string text, bool active, int activeColor, int font) {
+        int bg = active ? activeColor : t.bgPrimary;
+        int bd = active ? activeColor : t.borderSecondary;
+        int fg = active ? UiTheme.ContrastOn(activeColor, t.textInverse) : t.textSecondary;
+        c.SurfaceRoundRect(x, y, w, h, this.DpiPx(3), bg, bd, 1);
+        c.DrawTextCentered(x, y, w, h, text, fg, font);
+    }
+
+    void PaintCheckBox(Canvas c, Theme t, int x, int y, int box, bool on, string label, int font) {
+        c.SurfaceRoundRect(x, y, box, box, this.DpiPx(3), on ? t.primary : t.bgPrimary,
+            on ? t.primary : t.borderSecondary, 1);
+        if (on) {
+            c.DrawGlyphIn("check", x, y, box, box, this.DpiPx(11), UiTheme.ContrastOn(t.primary, t.textInverse));
+        }
+        c.DrawText(x + box + this.DpiPx(7), Canvas.CenterTextY(y, box, font), label, t.textPrimary, font);
+    }
+
+    public override void OnContentDown(int lx, int ly) {
+        int ctlH = this.DpiPx(26);
+        int readBtnW = this.DpiPx(66);
+        int readBtnX = this.pw - this.pad - readBtnW;
+        if (ly >= this.srcY && ly < this.srcY + ctlH && lx >= readBtnX && lx < readBtnX + readBtnW) {
+            this.LoadFieldsFromSource(false);
+            return;
+        }
+        int ix = this.DpiPx(92);
+        int mw1 = this.DpiPx(104);
+        int mw2 = this.DpiPx(116);
+        int gap = this.DpiPx(8);
+        if (this.editPivotIdx < 0 && ly >= this.destModeY && ly < this.destModeY + ctlH) {
+            if (lx >= ix && lx < ix + mw1) {
+                this.createNewSheet = true;
+                return;
+            }
+            if (lx >= ix + mw1 + gap && lx < ix + mw1 + gap + mw2) {
+                this.createNewSheet = false;
+                return;
+            }
+        }
+        int lw = this.pw - this.pad * 2;
+        if (lx >= this.pad && lx < this.pad + lw && ly >= this.listY && ly < this.listY + this.listH) {
+            int row = (ly - this.listY) / this.listRowH;
+            int idx = this.scrollOffset + row;
+            if (idx >= 0 && idx < this.fieldNames.Count) {
+                int pillW = this.DpiPx(38);
+                int pillGap = this.DpiPx(4);
+                int aggW = this.DpiPx(46);
+                int rolesRight = this.pad + lw - this.DpiPx(8);
+                int aggX = rolesRight - aggW;
+                int r4X = aggX - pillGap - pillW;
+                int r3X = r4X - pillGap - pillW;
+                int r2X = r3X - pillGap - pillW;
+                int r1X = r2X - pillGap - pillW;
+                if (lx >= r1X && lx < r1X + pillW) {
+                    this.fieldRoles[idx] = this.fieldRoles[idx] == 1 ? 0 : 1;
+                    return;
+                }
+                if (lx >= r2X && lx < r2X + pillW) {
+                    this.fieldRoles[idx] = this.fieldRoles[idx] == 2 ? 0 : 2;
+                    return;
+                }
+                if (lx >= r3X && lx < r3X + pillW) {
+                    this.fieldRoles[idx] = this.fieldRoles[idx] == 3 ? 0 : 3;
+                    return;
+                }
+                if (lx >= r4X && lx < r4X + pillW) {
+                    this.fieldRoles[idx] = this.fieldRoles[idx] == 4 ? 0 : 4;
+                    return;
+                }
+                if (this.fieldRoles[idx] == 3 && lx >= aggX && lx < aggX + aggW) {
+                    this.fieldAggs[idx] = PivotTablePanel.NextAggKind(this.fieldAggs[idx]);
+                    return;
+                }
+            }
+            return;
+        }
+        int cbY = this.totY + this.DpiPx(2);
+        int box = this.DpiPx(15);
+        if (ly >= cbY - this.DpiPx(4) && ly < cbY + box + this.DpiPx(6)) {
+            if (lx >= this.pad && lx < this.pad + this.DpiPx(120)) {
+                this.rowGrandTotals = !this.rowGrandTotals;
+                return;
+            }
+            if (lx >= this.pad + this.DpiPx(136) && lx < this.pad + this.DpiPx(260)) {
+                this.colGrandTotals = !this.colGrandTotals;
+                return;
+            }
+        }
+    }
+
+    public override void OnWheel(RoutedEventArgs e) {
+        if (this.fieldNames.Count <= this.visibleRows) { return; }
+        int maxOff = this.fieldNames.Count - this.visibleRows;
+        int next = this.scrollOffset + (e.delta > 0 ? (0 - 1) : 1);
+        if (next < 0) { next = 0; }
+        if (next > maxOff) { next = maxOff; }
+        if (next != this.scrollOffset) {
+            this.scrollOffset = next;
+            App app = this.App;
+            if (app != null) { app.RequestRedraw(); }
+        }
+        e.Handle();
+    }
+
+    public override void OnExtra() {
+        EditorShell sh = this.shell;
+        if (sh != null && this.editPivotIdx >= 0) {
+            sh.DeletePivotTableFromDialog(this.editTargetSheetId, this.editPivotIdx);
+            return;
+        }
+        this.Close();
+    }
+
+    public override void OnConfirm() {
+        this.errorText = "";
+        Workbook wb = this.boundWb;
+        if (wb == null) { this.Close(); return; }
+        Sheet srcSh = null;
+        RangeRef srcR = RangeRef.Cell(0, 0);
+        if (!PivotTablePanel.TryParseSheetAndRange(wb, this.boundCurSheetId, this.srcInput.GetText(), out srcSh, out srcR)) {
+            this.errorText = "数据源区域格式无效，请检查后重试";
+            return;
+        }
+        if (srcR.maxRow <= srcR.minRow) {
+            this.errorText = "数据源至少需要 1 行表头与 1 行数据";
+            return;
+        }
+        if (this.fieldNames.Count == 0) {
+            this.LoadFieldsFromSource(false);
+        }
+        int targetSid = this.boundCurSheetId;
+        RangeRef locAnchor = RangeRef.Cell(0, 0);
+        if (!this.createNewSheet) {
+            Sheet dstSh = null;
+            RangeRef dstR = RangeRef.Cell(0, 0);
+            if (!PivotTablePanel.TryParseSheetAndRange(wb, this.boundCurSheetId, this.destInput.GetText(), out dstSh, out dstR)) {
+                this.errorText = "目标起始位置无效，请使用如 F2 或 Sheet2!A1";
+                return;
+            }
+            targetSid = dstSh.id;
+            locAnchor = RangeRef.Cell(dstR.minRow, dstR.minCol);
+            if (this.editPivotIdx >= 0 && dstSh.id != this.editTargetSheetId) {
+                this.errorText = "编辑透视表时请保持在原工作表内更新";
+                return;
+            }
+        }
+        string ptName = wb.NextPivotTableName();
+        int cid = wb.NextPivotCacheId();
+        if (this.editPivotIdx >= 0) {
+            Sheet origSh = wb.GetSheet(this.editTargetSheetId);
+            if (origSh != null && origSh.pivotTables != null && this.editPivotIdx < origSh.pivotTables.Count) {
+                ptName = origSh.pivotTables[this.editPivotIdx].name;
+                cid = origSh.pivotTables[this.editPivotIdx].cacheId;
+            }
+        }
+        PivotTableDef pt = new PivotTableDef(ptName, cid, srcSh.id, srcSh.name, srcR, locAnchor);
+        pt.rowGrandTotals = this.rowGrandTotals;
+        pt.colGrandTotals = this.colGrandTotals;
+        pt.fieldNames = PivotEngine.ReadFieldHeaders(srcSh, srcR);
+
+        List<string> hiddenList = new List<string>();
+        string rawF = this.filterInput.GetText();
+        if (rawF != null && rawF.Trim() != "") {
+            string normF = rawF.Replace("，", ",");
+            List<string> parts = normF.Split(',');
+            for (int i = 0; i < parts.Count; i = i + 1) {
+                string item = parts[i].Trim();
+                if (item != "") { hiddenList.Add(item); }
+            }
+        }
+
+        for (int i = 0; i < this.fieldRoles.Count; i = i + 1) {
+            int role = this.fieldRoles[i];
+            if (role == 1) { pt.rowFields.Add(i); }
+            else if (role == 2) { pt.colFields.Add(i); }
+            else if (role == 3) {
+                string fname = i < pt.fieldNames.Count ? pt.fieldNames[i] : ("字段" + (i + 1).ToString());
+                string vTitle = PivotValueField.AggLabel(this.fieldAggs[i]) + ":" + fname;
+                pt.valueFields.Add(new PivotValueField(i, vTitle, this.fieldAggs[i]));
+            } else if (role == 4) {
+                PivotFilterSpec pf = new PivotFilterSpec(i);
+                for (int k = 0; k < hiddenList.Count; k = k + 1) {
+                    pf.hiddenItems.Add(hiddenList[k]);
+                }
+                pt.pageFilters.Add(pf);
+            }
+        }
+        if (pt.rowFields.Count == 0 && pt.colFields.Count == 0 && pt.valueFields.Count == 0) {
+            this.errorText = "请至少分配一个 行 / 列 / 值 字段";
+            return;
+        }
+        EditorShell sh = this.shell;
+        if (sh != null) {
+            string applyErr = "";
+            if (!sh.ApplyPivotTableFromDialog(targetSid, this.editPivotIdx, pt, this.createNewSheet, out applyErr)) {
+                this.errorText = applyErr;
+                return;
+            }
+            this.Close();
+            return;
+        }
+        this.Close();
+    }
+}
+
