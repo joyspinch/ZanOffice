@@ -7,6 +7,7 @@ using Zan.Xml;
 using Zan.Office.Core;
 using Zan.Office.Core.Commands;
 using Zan.Docx;
+using Zan.Pptx;
 using Zan.Office.Format;
 using Zan.Office.Pdf;
 using Zan.TextLayout;
@@ -85,6 +86,9 @@ public class DocDocState {
     public DocPageBands bands = new DocPageBands();
     public string password;
     public bool passwordRequired;
+    public VersionHistoryStore versionHistory = new VersionHistoryStore();
+    public bool salvagedOpen;
+    public string salvageSummary;
 
     public bool PrepareWriter(DocxWriter writer, DocEditModel model) {
         writer.package = this.package;
@@ -105,6 +109,8 @@ public class DocDocState {
         this.package = null;
         this.password = "";
         this.passwordRequired = false;
+        this.salvagedOpen = false;
+        this.salvageSummary = "";
     }
 }
 
@@ -138,12 +144,17 @@ public class DocCommander {
         if (id == ShellCmd.FileSaveAs) { return this.SaveAs(); }
         if (id == ShellCmd.FilePrint) { return this.PrintDocument(); }
         if (id == ShellCmd.FileExportPdf) { return this.ExportPdf(); }
+        if (id == DocCmd.ExportPptx) { return this.ExportPptx(); }
         if (id == ShellCmd.FileExit) {
             CmdResult ex = CmdResult.Of(true, "");
             ex.exit = true;
             return ex;
         }
         if (id == DocCmd.ReviewWordCount) { return this.WordCount(state); }
+        if (id == DocCmd.SecurityAudit) { return this.RunSecurityAudit(state); }
+        if (id == DocCmd.SecuritySanitize) { return this.RunSecuritySanitize(state); }
+        if (id == DocCmd.VersionCommit) { return this.CommitVersionSnapshot(state); }
+        if (id == DocCmd.VersionRollback) { return this.RollbackPreviousVersion(state); }
         // W12：编辑族命令（落 DocEditModel——headless 可断言）。
         if (id == ShellCmd.EditUndo) { return this.Undo(); }
         if (id == ShellCmd.EditRedo) { return this.Redo(); }
@@ -307,6 +318,9 @@ public class DocCommander {
         state.package = null;          // 新建 = 无原包上下文（纯模型重建）
         state.password = "";
         state.passwordRequired = false;
+        state.versionHistory = new VersionHistoryStore();
+        state.salvagedOpen = false;
+        state.salvageSummary = "";
         CmdResult r = CmdResult.Of(true, "已新建（未命名文档）");
         r.rebindNew = true;
         r.changed = true;
@@ -422,6 +436,79 @@ public class DocCommander {
         } catch (Exception ex) {
             return CmdResult.Of(false, "导出 PDF 失败：" + ex.Message);
         }
+    }
+
+    public CmdResult ExportPptx() {
+        CmdResult r = CmdResult.Of(true, "");
+        r.overlay = 27;
+        return r;
+    }
+
+    public CmdResult ExportPptxToPath(DocDocState state, string path) {
+        if (state == null || state.doc == null) { return CmdResult.Of(false, "没有可导出的文档"); }
+        try {
+            string convErr = "";
+            Presentation pres = OfficeCrossFormatConverter.DocxToPptx(state.doc, state.package, out convErr);
+            if (convErr != "") { return CmdResult.Of(false, "导出 PPTX 失败：" + convErr); }
+            PptxWriter writer = new PptxWriter();
+            byte[]? data = writer.Save(pres);
+            if (data == null) { return CmdResult.Of(false, "导出 PPTX 失败：" + writer.error); }
+            string writeErr = "";
+            if (!AtomicJournalFile.WriteAtomic(path, data, out writeErr)) {
+                return CmdResult.Of(false, "导出 PPTX 失败：" + writeErr);
+            }
+            return CmdResult.Of(true, "已导出 PPTX：" + path
+                + "（" + pres.slides.Count.ToString() + " 页幻灯片）");
+        } catch (Exception ex) {
+            return CmdResult.Of(false, "导出 PPTX 失败：" + ex.Message);
+        }
+    }
+
+    public CmdResult RunSecurityAudit(DocDocState state) {
+        if (state == null || state.doc == null) { return CmdResult.Of(false, "没有可检查的文档"); }
+        List<DlpFinding> dlp = OfficeDlpScanner.ScanDocx(state.doc);
+        List<SecurityThreat> threats = OfficeSecurityGuard.ScanDocx(state.doc, state.package);
+        if (dlp.Count == 0 && threats.Count == 0) {
+            return CmdResult.Of(true, "安全与合规检查通过：未发现敏感信息或安全威胁");
+        }
+        return CmdResult.Of(true, "安全检查发现 " + dlp.Count.ToString() + " 项敏感数据、"
+            + threats.Count.ToString() + " 项安全威胁");
+    }
+
+    public CmdResult RunSecuritySanitize(DocDocState state) {
+        if (state == null || state.doc == null) { return CmdResult.Of(false, "没有可净化的文档"); }
+        int removed = OfficeSecurityGuard.SanitizeUnsafeHyperlinks(state.doc);
+        if (removed <= 0) {
+            return CmdResult.Of(true, "未发现需要净化的危险链接");
+        }
+        CmdResult r = CmdResult.Of(true, "已净化 " + removed.ToString() + " 个危险超链接");
+        r.changed = true;
+        return r;
+    }
+
+    public CmdResult CommitVersionSnapshot(DocDocState state) {
+        if (state == null || state.doc == null) { return CmdResult.Of(false, "没有可快照的文档"); }
+        if (state.versionHistory == null) { state.versionHistory = new VersionHistoryStore(); }
+        string err = "";
+        VersionSnapshot? snap = state.versionHistory.CommitDocVersion(state.doc, "当前用户", "手动快照", "", out err);
+        if (snap == null) { return CmdResult.Of(false, "保存版本快照失败：" + err); }
+        return CmdResult.Of(true, "已保存版本快照 v" + snap.versionId.ToString()
+            + "（共 " + state.versionHistory.snapshots.Count.ToString() + " 个版本）");
+    }
+
+    public CmdResult RollbackPreviousVersion(DocDocState state) {
+        if (state == null || state.versionHistory == null || state.versionHistory.snapshots.Count < 2) {
+            return CmdResult.Of(false, "至少需要 2 个版本快照才可回滚上一版本");
+        }
+        VersionSnapshot prevSnap = state.versionHistory.snapshots[state.versionHistory.snapshots.Count - 2];
+        string err = "";
+        DocDocument? restored = state.versionHistory.RollbackDoc(prevSnap.versionId, out err);
+        if (restored == null) { return CmdResult.Of(false, "回滚版本失败：" + err); }
+        state.doc = restored;
+        CmdResult r = CmdResult.Of(true, "已回滚至版本 v" + prevSnap.versionId.ToString());
+        r.rebindNew = true;
+        r.changed = true;
+        return r;
     }
 
     // 字数统计（已接）：非空白码点数（含表格文本）+ 段数 + 页数。
