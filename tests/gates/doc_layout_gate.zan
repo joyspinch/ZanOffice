@@ -2740,8 +2740,145 @@ class DocLayoutGate {
         Check(presDoc != null && presDoc.blocks.Count >= 1, "pres exported docx reloads cleanly");
     }
 
+    static void ThreeAppEnterpriseParity() {
+        // 1. 表格与演示菜单注册版本快照与回滚命令
+        MenuBarModel sheetMb = ShellMenus.BuildTableDefaults();
+        Check(sheetMb.FindItem(ShellCmd.ReviewVersionCommit) != null
+            && sheetMb.FindItem(ShellCmd.ReviewVersionRollback) != null,
+            "sheet menus expose version commit and rollback");
+        MenuBarModel presMb = PresMenus.BuildDefaults();
+        Check(presMb.FindItem(PresCmd.VersionCommit) != null
+            && presMb.FindItem(PresCmd.VersionRollback) != null,
+            "pres menus expose version commit and rollback");
+
+        // 2. 表格版本快照提交与一键回滚上一版本
+        EditorDoc edoc = new EditorDoc();
+        Sheet? ws = edoc.wb.SheetAt(0);
+        if (ws == null) { Check(false, "sheet version parity missing sheet"); return; }
+        ws.SetCellText(0, 0, "季度初稿");
+        ws.SetCellValue(0, 1, CellValue.Number(100.0));
+        GridModel gm = new GridModel(edoc);
+        ShellCommandCenter scc = new ShellCommandCenter(edoc, gm);
+
+        CmdResult sv1 = scc.Run(ShellCmd.ReviewVersionCommit, "");
+        Check(sv1.ok && edoc.versionHistory.snapshots.Count == 1 && sv1.status.Contains("v1"),
+            "sheet version commit saves v1: " + sv1.status);
+        ws.SetCellText(0, 0, "误改数据");
+        ws.SetCellValue(0, 1, CellValue.Number(999.0));
+        CmdResult sv2 = scc.Run(ShellCmd.ReviewVersionCommit, "");
+        Check(sv2.ok && edoc.versionHistory.snapshots.Count == 2 && sv2.status.Contains("v2"),
+            "sheet version commit saves v2: " + sv2.status);
+        CmdResult srb = scc.Run(ShellCmd.ReviewVersionRollback, "");
+        Sheet? wsRestored = edoc.wb.SheetAt(0);
+        Check(srb.ok && srb.changed && srb.rebindNew && srb.status.Contains("已回滚至版本 v1")
+            && wsRestored != null && wsRestored.GetCellValue(0, 0).text == "季度初稿"
+            && wsRestored.GetCellValue(0, 1).number == 100.0,
+            "sheet version rollback restores v1 workbook cleanly: " + srb.status);
+
+        // 3. 演示版本快照提交与一键回滚上一版本
+        PresShell ps = new PresShell("");
+        ps.edit.AddTextBox(120000, 120000, 4000000, 600000, "封面初稿");
+        ps.RunCommand(PresCmd.VersionCommit);
+        Check(ps.state.versionHistory.snapshots.Count == 1 && ps.statusText.Contains("v1"),
+            "pres version commit saves v1: " + ps.statusText);
+        ps.edit.AddSlide();
+        ps.RunCommand(PresCmd.VersionCommit);
+        Check(ps.state.versionHistory.snapshots.Count == 2 && ps.state.pres.slides.Count == 2 && ps.statusText.Contains("v2"),
+            "pres version commit saves v2: " + ps.statusText);
+        ps.RunCommand(PresCmd.VersionRollback);
+        Check(ps.statusText.Contains("已回滚至版本 v1") && ps.state.pres.slides.Count == 1
+            && ps.state.pres.slides[0].shapes.Count >= 1
+            && ps.state.pres.slides[0].shapes[0].txBody != null
+            && ps.state.pres.slides[0].shapes[0].txBody.paras[0].PlainText() == "封面初稿",
+            "pres version rollback restores v1 presentation cleanly: " + ps.statusText);
+
+        // 4. PresShell.LoadFile 自动抢救损坏 .pptx 文件
+        string damagedPptxPath = "build/gates/pres-damaged.pptx";
+        byte[] damagedPptxBytes = Encoding.GetBytes("PK\x03\x04corrupt<p:sld><p:txBody><a:p><a:r><a:t>演示文稿抢救段落</a:t></a:r></a:p></p:txBody></p:sld>");
+        File.WriteAllBytes(damagedPptxPath, damagedPptxBytes);
+        ps.LoadFile(damagedPptxPath);
+        Check(ps.state.loadOk && ps.state.salvagedOpen
+            && ps.statusText.Contains("已抢救打开损坏演示文稿")
+            && ps.state.pres.slides.Count >= 1
+            && ps.state.pres.slides[0].shapes.Count >= 2
+            && ps.state.pres.slides[0].shapes[1].txBody != null
+            && ps.state.pres.slides[0].shapes[1].txBody.paras[0].PlainText().Contains("演示文稿抢救段落"),
+            "PresShell.LoadFile automatically salvages corrupt pptx: " + ps.statusText);
+
+        // 5. 三端打开时自动执行断电日志 .bak 恢复（DOCX / XLSX / PPTX）
+        string err = "";
+        // 5a. Word (.docx)
+        string recDocxPath = "build/gates/journal-open-doc.docx";
+        DocDocument jd1 = new DocDocument();
+        jd1.AddText("Word 断电恢复 v1");
+        DocxWriter dw = new DocxWriter();
+        byte[]? jdb1 = dw.Save(jd1);
+        jd1.AddText("Word v2");
+        byte[]? jdb2 = dw.Save(jd1);
+        if (jdb1 != null && jdb2 != null) {
+            Check(AtomicJournalFile.WriteAtomic(recDocxPath, jdb1, out err)
+                && AtomicJournalFile.WriteAtomic(recDocxPath, jdb2, out err), "prepare docx journal pair");
+            File.WriteAllBytes(recDocxPath, new byte[] { 80, 75, 0, 1, 2, 3 });
+            DocShell ds = new DocShell("");
+            ds.LoadFile(recDocxPath);
+            Check(ds.state.loadOk && ds.state.salvagedOpen && ds.state.doc.blocks.Count == 1
+                && DocText.ParaText((DocParagraph)ds.state.doc.blocks[0]) == "Word 断电恢复 v1",
+                "DocShell.LoadFile auto-recovers corrupt primary from .bak journal");
+        } else {
+            Check(false, "prepare docx journal bytes");
+        }
+
+        // 5b. Spreadsheet (.xlsx)
+        string recXlsxPath = "build/gates/journal-open-sheet.xlsx";
+        Workbook jw1 = new Workbook();
+        Sheet? jws1 = jw1.SheetAt(0);
+        if (jws1 != null) { jws1.SetCellText(0, 0, "Sheet 断电恢复 v1"); }
+        XlsxWriter xw = new XlsxWriter();
+        byte[]? jxb1 = xw.Save(jw1);
+        if (jws1 != null) { jws1.SetCellText(0, 0, "Sheet v2"); }
+        byte[]? jxb2 = xw.Save(jw1);
+        if (jxb1 != null && jxb2 != null) {
+            Check(AtomicJournalFile.WriteAtomic(recXlsxPath, jxb1, out err)
+                && AtomicJournalFile.WriteAtomic(recXlsxPath, jxb2, out err), "prepare xlsx journal pair");
+            File.WriteAllBytes(recXlsxPath, new byte[] { 80, 75, 0, 1, 2, 3 });
+            EditorDoc recSheet = EditorDoc.OpenFile(recXlsxPath);
+            Sheet? rws = recSheet.wb.SheetAt(0);
+            Check(recSheet.lastError == "" && recSheet.salvagedOpen && rws != null
+                && rws.GetCellValue(0, 0).text == "Sheet 断电恢复 v1",
+                "EditorDoc.OpenFile auto-recovers corrupt primary from .bak journal");
+        } else {
+            Check(false, "prepare xlsx journal bytes");
+        }
+
+        // 5c. Presentation (.pptx)
+        string recPptxPath = "build/gates/journal-open-pres.pptx";
+        Presentation jp1 = new Presentation();
+        Slide js1 = jp1.AddSlide();
+        js1.AddTextBox(100000, 100000, 4000000, 600000, "Pres 断电恢复 v1");
+        PptxWriter pw = new PptxWriter();
+        byte[]? jpb1 = pw.Save(jp1);
+        jp1.AddSlide();
+        byte[]? jpb2 = pw.Save(jp1);
+        if (jpb1 != null && jpb2 != null) {
+            Check(AtomicJournalFile.WriteAtomic(recPptxPath, jpb1, out err)
+                && AtomicJournalFile.WriteAtomic(recPptxPath, jpb2, out err), "prepare pptx journal pair");
+            File.WriteAllBytes(recPptxPath, new byte[] { 80, 75, 0, 1, 2, 3 });
+            PresShell recPres = new PresShell("");
+            recPres.LoadFile(recPptxPath);
+            Check(recPres.state.loadOk && recPres.state.salvagedOpen
+                && recPres.state.pres.slides.Count == 1
+                && recPres.state.pres.slides[0].shapes.Count >= 1
+                && recPres.state.pres.slides[0].shapes[0].txBody != null
+                && recPres.state.pres.slides[0].shapes[0].txBody.paras[0].PlainText() == "Pres 断电恢复 v1",
+                "PresShell.LoadFile auto-recovers corrupt primary from .bak journal");
+        } else {
+            Check(false, "prepare pptx journal bytes");
+        }
+    }
+
     static int Main() {
         try {
+            ThreeAppEnterpriseParity();
             SheetAndPresShellEnterpriseWiring();
             DesktopShellEnterpriseWiring();
             PowerLossAndCorruptFileRecovery();

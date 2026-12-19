@@ -4,6 +4,7 @@ using System.IO;
 using System.Text;
 using Zan.Docx;
 using Zan.Xlsx;
+using Zan.Pptx;
 
 namespace Office.UI;
 
@@ -165,6 +166,26 @@ public static class AtomicJournalFile {
         res.diagnostic = "no valid primary, tmp journal, or backup available";
         return res;
     }
+
+    // 打开前断电日志/备份自动自愈：仅当目标路径存在 .sha256/.journal/.bak 旁路文件且主文件缺失或校验失败时触发，普通文件零副作用。
+    public static bool TryRecoverBeforeOpen(string targetPath, out byte[]? recoveredBytes, out string recoveryNote) {
+        recoveredBytes = null;
+        recoveryNote = "";
+        if (targetPath.Length == 0) { return false; }
+        string bak = BakPath(targetPath);
+        string sha = ShaPath(targetPath);
+        string journal = JournalPath(targetPath);
+        if (!File.Exists(sha) && !File.Exists(journal) && !File.Exists(bak)) {
+            return false;
+        }
+        AtomicJournalResult res = ReadOrRecover(targetPath);
+        if (res.ok && (res.recoveredFromTmp || res.recoveredFromBackup) && res.data.Length > 0) {
+            recoveredBytes = res.data;
+            recoveryNote = res.diagnostic;
+            return true;
+        }
+        return false;
+    }
 }
 
 public class DocSalvageReport {
@@ -200,6 +221,24 @@ public class XlsxSalvageReport {
         this.recoveredRows = 0;
         this.warnings = new List<string>();
         this.workbook = new Workbook();
+    }
+}
+
+public class PptxSalvageReport {
+    public bool ok;
+    public bool salvaged;
+    public string mode;
+    public int recoveredSlides;
+    public List<string> warnings;
+    public Presentation presentation;
+
+    public PptxSalvageReport() {
+        this.ok = false;
+        this.salvaged = false;
+        this.mode = "";
+        this.recoveredSlides = 0;
+        this.warnings = new List<string>();
+        this.presentation = new Presentation();
     }
 }
 
@@ -389,6 +428,82 @@ public static class CorruptDocumentSalvager {
         report.ok = false;
         report.mode = "unrecoverable";
         report.warnings.Add("no readable workbook XML cells found");
+        return report;
+    }
+
+    public static PptxSalvageReport OpenOrSalvagePptx(byte[] rawBytes) {
+        PptxSalvageReport report = new PptxSalvageReport();
+        if (rawBytes.Length == 0) {
+            report.warnings.Add("input presentation is empty (0 bytes)");
+            report.mode = "empty";
+            return report;
+        }
+
+        // Tier 1: Standard PptxReader
+        try {
+            PptxReader reader = new PptxReader();
+            Presentation? normal = reader.Load(rawBytes);
+            if (normal != null) {
+                report.ok = true;
+                report.salvaged = false;
+                report.mode = "normal";
+                report.presentation = normal;
+                report.recoveredSlides = normal.slides.Count;
+                return report;
+            }
+            if (reader.error.Length > 0) {
+                report.warnings.Add("standard pptx open failed: " + reader.error);
+            }
+        } catch (Exception ex) {
+            report.warnings.Add("standard pptx open threw: " + ex.Message);
+        }
+
+        // Tier 2: Salvage <a:t> XML text fragments into a recovery slide
+        string rawText = Encoding.GetString(rawBytes);
+        List<string> fragments = ExtractTagTexts(rawText, "<a:t", "</a:t>");
+        if (fragments.Count > 0) {
+            Presentation pres = new Presentation();
+            Slide s = pres.AddSlide();
+            s.AddTextBox(457200, 365760, 8229600, 685800, "已抢救恢复内容");
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0; i < fragments.Count; i++) {
+                if (i > 0) { sb.Append("\n"); }
+                sb.Append(fragments[i]);
+            }
+            s.AddTextBox(457200, 1188720, 8229600, 3566160, sb.ToString());
+            report.ok = true;
+            report.salvaged = true;
+            report.mode = "xml_slide_salvage";
+            report.presentation = pres;
+            report.recoveredSlides = pres.slides.Count;
+            report.warnings.Add("recovered " + fragments.Count.ToString() + " text fragments from damaged presentation XML");
+            return report;
+        }
+
+        // Tier 3: Plain-text fallback from damaged/non-ZIP container
+        List<string> lines = ExtractPrintableLines(rawBytes);
+        if (lines.Count > 0) {
+            Presentation pres = new Presentation();
+            Slide s = pres.AddSlide();
+            s.AddTextBox(457200, 365760, 8229600, 685800, "已抢救恢复文本");
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0; i < lines.Count; i++) {
+                if (i > 0) { sb.Append("\n"); }
+                sb.Append(lines[i]);
+            }
+            s.AddTextBox(457200, 1188720, 8229600, 3566160, sb.ToString());
+            report.ok = true;
+            report.salvaged = true;
+            report.mode = "raw_text_salvage";
+            report.presentation = pres;
+            report.recoveredSlides = pres.slides.Count;
+            report.warnings.Add("archive structure unreadable; salvaged " + lines.Count.ToString() + " readable text lines");
+            return report;
+        }
+
+        report.ok = false;
+        report.mode = "unrecoverable";
+        report.warnings.Add("no readable presentation XML or text found");
         return report;
     }
 }
