@@ -20,6 +20,7 @@ STRICT_NULL_CLEAN_MODULES = (
     "app/ZanOffice/OfficeLogger.zan",
     "app/ZanOffice/OfficeI18n.zan",
     "app/ZanOffice/OfficeWinShell.zan",
+    "packages/Zan.Office.UI/src/Office.UI/UiI18n.zan",
 )
 
 # Non-regressing ceiling for legacy E3108 count inside ZanOffice/** until upstream packages finish migrating.
