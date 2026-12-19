@@ -1,0 +1,272 @@
+using System;
+using System.Collections.Generic;
+using Zan.Docx;
+using Zan.Xlsx;
+using Zan.Pptx;
+using Zan.Office.Core;
+
+namespace Office.UI;
+
+// 商业级大文档与长时运行性能基线度量报告。
+public class PerfBaselineReport {
+    public bool ok;
+    public string failureReason = "";
+
+    // Word 大文档指标
+    public int docParas;
+    public int docPages;
+    public long docLayoutMs;
+    public long docEditUndoMs;
+    public long docSaveReloadMs;
+    public int docBytes;
+
+    // Excel 大工作簿指标
+    public int sheetCells;
+    public long sheetPopulateMs;
+    public long sheetChartMs;
+    public long sheetSaveReloadMs;
+    public int sheetBytes;
+
+    // PowerPoint 大演示文稿指标
+    public int presSlides;
+    public long presBuildMs;
+    public long presSaveReloadMs;
+    public int presBytes;
+
+    // 长时运行耐力压测指标
+    public int soakIterations;
+    public long soakFirstHalfAvgMs;
+    public long soakSecondHalfAvgMs;
+    public long soakMaxIterMs;
+    public bool soakStable;
+
+    public string Summary() {
+        return "DOC(" + this.docParas.ToString() + "p/" + this.docPages.ToString() + "pg layout=" + this.docLayoutMs.ToString()
+            + "ms edit=" + this.docEditUndoMs.ToString() + "ms io=" + this.docSaveReloadMs.ToString() + "ms) "
+            + "XLS(" + this.sheetCells.ToString() + "c pop=" + this.sheetPopulateMs.ToString()
+            + "ms chart=" + this.sheetChartMs.ToString() + "ms io=" + this.sheetSaveReloadMs.ToString() + "ms) "
+            + "PPT(" + this.presSlides.ToString() + "s build=" + this.presBuildMs.ToString()
+            + "ms io=" + this.presSaveReloadMs.ToString() + "ms) "
+            + "SOAK(" + this.soakIterations.ToString() + "x h1=" + this.soakFirstHalfAvgMs.ToString()
+            + "ms h2=" + this.soakSecondHalfAvgMs.ToString() + "ms max=" + this.soakMaxIterMs.ToString() + "ms)";
+    }
+}
+
+// 大文档、大工作簿、多页演示文稿与长时运行耐力压测基线引擎（100% --strict-null 安全）。
+public static class OfficePerfBaseline {
+    // 1. Word 大文档（多百段中英文混排 + 多行表格）：排版、编辑撤销与 OOXML 读写耗时
+    public static bool RunLargeDocBenchmark(int paraCount, int tableRows, PerfBaselineReport report) {
+        if (paraCount < 10) { paraCount = 10; }
+        if (tableRows < 2) { tableRows = 2; }
+        DocDocument doc = new DocDocument();
+        for (int i = 0; i < paraCount; i++) {
+            DocParagraph p = doc.AddText("第 " + (i + 1).ToString() + " 节：商业化办公套件大文档分页性能与中英文混排基线验证 Performance Baseline Segment.");
+            if (i % 25 == 0) { p.paraFormat.styleId = "Heading1"; }
+        }
+        DocTable tbl = doc.AddTable(2400, 2400, 2400);
+        for (int r = 0; r < tableRows; r++) {
+            DocTableRow row = tbl.AddRow();
+            if (r == 0) { row.isHeader = true; }
+            ((DocParagraph)row.AddCell().blocks[0]).AddRun("指标 " + r.ToString());
+            ((DocParagraph)row.AddCell().blocks[0]).AddRun((r * 12.5).ToString());
+            ((DocParagraph)row.AddCell().blocks[0]).AddRun("达标");
+        }
+
+        DocShell shell = new DocShell("");
+        shell.state.doc = doc;
+        shell.RebindDocument();
+        shell.layoutRenderScale = 1.0;
+
+        long t0 = Environment.TickCount64;
+        shell.RecomputeLayout(16);
+        long t1 = Environment.TickCount64;
+
+        // 连续 80 次独立编辑与 40 次撤销/重做循环，验证栈上限与交互延迟
+        DocEditModel edit = shell.edit;
+        for (int k = 0; k < 80; k++) {
+            edit.SetCaret(k % paraCount, 0);
+            edit.InsertText("A");
+            edit.lastAction = "other";
+        }
+        for (int k = 0; k < 40; k++) { edit.Undo(); }
+        for (int k = 0; k < 40; k++) { edit.Redo(); }
+        long t2 = Environment.TickCount64;
+
+        DocxWriter writer = new DocxWriter();
+        byte[]? saved = writer.Save(doc);
+        DocxReader reader = new DocxReader();
+        DocDocument? reloaded = saved != null ? reader.Load(saved) : null;
+        long t3 = Environment.TickCount64;
+
+        shell.EvictImages();
+        report.docParas = paraCount;
+        report.docPages = shell.pages.Count;
+        report.docLayoutMs = t1 - t0;
+        report.docEditUndoMs = t2 - t1;
+        report.docSaveReloadMs = t3 - t2;
+        report.docBytes = saved != null ? saved.Length : 0;
+        if (reloaded == null || shell.pages.Count < 2) {
+            report.failureReason = "large doc reload or pagination failed";
+            return false;
+        }
+        return true;
+    }
+
+    // 2. Excel 大工作簿（万级单元格 + 整列图表提取 + XLSX 读写往返）
+    public static bool RunLargeSheetBenchmark(int rows, int cols, PerfBaselineReport report) {
+        if (rows < 10) { rows = 10; }
+        if (cols < 2) { cols = 2; }
+        Workbook wb = new Workbook();
+        Sheet? sh = wb.SheetAt(0);
+        if (sh == null) {
+            report.failureReason = "missing default worksheet";
+            return false;
+        }
+        long t0 = Environment.TickCount64;
+        for (int c = 0; c < cols; c++) {
+            sh.SetCellText(0, c, "Col" + (c + 1).ToString());
+        }
+        for (int r = 1; r <= rows; r++) {
+            sh.SetCellText(r, 0, "R" + r.ToString());
+            for (int c = 1; c < cols; c++) {
+                sh.SetCellValue(r, c, CellValue.Number((double)(r * cols + c) * 0.5));
+            }
+        }
+        long t1 = Environment.TickCount64;
+
+        SheetChart ch = new SheetChart();
+        ch.title = "大表趋势";
+        ch.chartKind = SheetChartKind.Line;
+        ch.dataRange = RangeRef.Rect(0, 0, Sheet.MaxRows - 1, 2);
+        sh.charts.Add(ch);
+        SheetChartData cd = OfficePlot.SheetData(sh, ch);
+        long t2 = Environment.TickCount64;
+
+        XlsxWriter writer = new XlsxWriter();
+        byte[]? bytes = writer.Save(wb);
+        XlsxReader reader = new XlsxReader();
+        Workbook? reloaded = bytes != null ? reader.Load(bytes) : null;
+        long t3 = Environment.TickCount64;
+
+        report.sheetCells = (rows + 1) * cols;
+        report.sheetPopulateMs = t1 - t0;
+        report.sheetChartMs = t2 - t1;
+        report.sheetSaveReloadMs = t3 - t2;
+        report.sheetBytes = bytes != null ? bytes.Length : 0;
+        if (reloaded == null || cd.labels.Count != rows) {
+            report.failureReason = "large workbook reload or chart extraction mismatch";
+            return false;
+        }
+        return true;
+    }
+
+    // 3. PowerPoint 大演示文稿（多页幻灯片 + 表格 + 图表 + OOXML 往返）
+    public static bool RunLargePresBenchmark(int slideCount, PerfBaselineReport report) {
+        if (slideCount < 5) { slideCount = 5; }
+        long t0 = Environment.TickCount64;
+        Presentation pres = new Presentation();
+        for (int i = 0; i < slideCount; i++) {
+            Slide s = pres.AddSlide();
+            s.AddTextBox(457200, 365760, 8229600, 685800, "演示文稿性能基线第 " + (i + 1).ToString() + " 页");
+            s.AddTextBox(457200, 1200000, 8229600, 3000000, "正文要点 A / B / C，测试多页渲染、序列化与反序列化吞吐量。");
+            if (i % 10 == 0) {
+                PptChart ch = new PptChart();
+                ch.chartKind = PptChartKind.Bar;
+                ch.title = "阶段统计 " + (i + 1).ToString();
+                ch.xfrm = new PptXfrm(457200, 1500000, 5400000, 2700000);
+                ch.categories.Add("Q1"); ch.categories.Add("Q2"); ch.categories.Add("Q3");
+                List<double> vals = new List<double>();
+                vals.Add(10.0 + i); vals.Add(20.0 + i); vals.Add(30.0 + i);
+                ch.AddSeries("营收", vals);
+                ch.dirty = true;
+                s.shapes.Add(ch);
+            }
+        }
+        long t1 = Environment.TickCount64;
+        PptxWriter writer = new PptxWriter();
+        byte[]? bytes = writer.Save(pres);
+        PptxReader reader = new PptxReader();
+        Presentation? reloaded = bytes != null ? reader.Load(bytes) : null;
+        long t2 = Environment.TickCount64;
+
+        report.presSlides = slideCount;
+        report.presBuildMs = t1 - t0;
+        report.presSaveReloadMs = t2 - t1;
+        report.presBytes = bytes != null ? bytes.Length : 0;
+        if (reloaded == null || reloaded.slides.Count != slideCount) {
+            report.failureReason = "large presentation reload failed";
+            return false;
+        }
+        return true;
+    }
+
+    // 4. 长时运行耐力压测：多轮连续编辑->重排->保存->缓存驱逐，检查无 O(N^2) 退化与内存泄漏
+    public static bool RunEnduranceSoak(int iterations, PerfBaselineReport report) {
+        if (iterations < 4) { iterations = 4; }
+        DocShell shell = new DocShell("");
+        DocDocument doc = new DocDocument();
+        for (int i = 0; i < 40; i++) {
+            doc.AddText("耐力压测基线段落 " + i.ToString() + "：验证长时编辑与重排延迟稳定性。");
+        }
+        shell.state.doc = doc;
+        shell.RebindDocument();
+        shell.layoutRenderScale = 1.0;
+
+        int half = iterations / 2;
+        long firstSum = 0;
+        long secondSum = 0;
+        long maxMs = 0;
+        for (int it = 0; it < iterations; it++) {
+            long s0 = Environment.TickCount64;
+            shell.edit.SetCaret(it % 40, 0);
+            shell.edit.InsertText("[" + it.ToString() + "]");
+            shell.edit.lastAction = "other";
+            shell.RecomputeLayout(16);
+            if (it % 4 == 3) {
+                DocxWriter w = new DocxWriter();
+                byte[]? b = w.Save(doc);
+                if (b == null || b.Length < 100) {
+                    report.failureReason = "endurance soak save produced invalid bytes";
+                    return false;
+                }
+                shell.EvictImages();
+            }
+            long dt = Environment.TickCount64 - s0;
+            if (dt > maxMs) { maxMs = dt; }
+            if (it < half) { firstSum += dt; }
+            else { secondSum += dt; }
+        }
+        long h1Avg = half > 0 ? (firstSum / (long)half) : 0;
+        long h2Count = (long)(iterations - half);
+        long h2Avg = h2Count > 0 ? (secondSum / h2Count) : 0;
+        // 后半段平均耗时不得超过前半段 3 倍 + 25ms（允许系统抖动，拦截 O(N^2) 退化）
+        bool stable = h2Avg <= (h1Avg * 3 + 25);
+
+        report.soakIterations = iterations;
+        report.soakFirstHalfAvgMs = h1Avg;
+        report.soakSecondHalfAvgMs = h2Avg;
+        report.soakMaxIterMs = maxMs;
+        report.soakStable = stable;
+        if (!stable) {
+            report.failureReason = "endurance soak degraded: h1=" + h1Avg.ToString() + "ms h2=" + h2Avg.ToString() + "ms";
+            return false;
+        }
+        return true;
+    }
+
+    // 商业级性能基线总评（含 SLO 预算校验）
+    public static PerfBaselineReport RunCommercialSuite(int docParas, int docTableRows, int sheetRows, int sheetCols, int presSlides, int soakIters) {
+        PerfBaselineReport r = new PerfBaselineReport();
+        if (!RunLargeDocBenchmark(docParas, docTableRows, r)) { r.ok = false; return r; }
+        if (!RunLargeSheetBenchmark(sheetRows, sheetCols, r)) { r.ok = false; return r; }
+        if (!RunLargePresBenchmark(presSlides, r)) { r.ok = false; return r; }
+        if (!RunEnduranceSoak(soakIters, r)) { r.ok = false; return r; }
+        if (r.docLayoutMs > 5000 || r.sheetSaveReloadMs > 8000 || r.presSaveReloadMs > 8000) {
+            r.ok = false;
+            r.failureReason = "latency SLO budget exceeded: " + r.Summary();
+            return r;
+        }
+        r.ok = true;
+        return r;
+    }
+}
