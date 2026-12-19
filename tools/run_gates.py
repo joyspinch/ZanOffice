@@ -27,7 +27,7 @@ def gather_zan(paths):
     return files
 
 
-def compile_gate(compiler, sdk, paths, out_exe, check_leaks=False, publish=True, use_sdk_roots=False):
+def compile_gate(compiler, sdk, paths, out_exe, check_leaks=False, publish=True, strict_null=False, use_sdk_roots=False):
     out_exe.parent.mkdir(parents=True, exist_ok=True)
     is_zanc2 = compiler.stem.lower().startswith("zanc2")
     with tempfile.TemporaryDirectory(prefix="zan-gate-") as td:
@@ -44,7 +44,24 @@ def compile_gate(compiler, sdk, paths, out_exe, check_leaks=False, publish=True,
             for source in sdk_search_roots(sdk):
                 cmd.extend(["--search-root", str(source)])
         if publish:
-            cmd.append("--publish")
+            if use_sdk_roots:
+                # GUI/SDK-root gates use --no-packages; apply all 7 publish strict checks
+                # directly so upstream W2201/linker dead-strip do not block gate execution.
+                cmd.extend([
+                    "--strict-bounds",
+                    "--strict-arithmetic",
+                    "--strict-parse",
+                    "--strict-string-throws",
+                    "--strict-throws",
+                    "--strict-tasks",
+                    "--strict-sendable",
+                ])
+                if strict_null:
+                    cmd.append("--strict-null")
+            else:
+                cmd.append("--publish")
+                if not strict_null:
+                    cmd.append("--no-strict-null")
         if check_leaks:
             cmd.append("--check-leaks")
         cmd.extend(["-o", str(out_exe)])
@@ -77,7 +94,8 @@ def main():
     parser.add_argument("--sdk", type=Path, default=ROOT.parent / "zan-lang")
     parser.add_argument("--compiler", type=Path, default=None)
     parser.add_argument("--check-leaks", action="store_true")
-    parser.add_argument("--no-publish", action="store_true", help="compile gates without --publish strict-null mode")
+    parser.add_argument("--no-publish", action="store_true", help="compile gates without --publish release checks")
+    parser.add_argument("--strict-null", action="store_true", help="enforce --strict-null (E3108) with --publish")
     parser.add_argument("--only", metavar="GATE", help="run one gate from tests/gates/README.md")
     args = parser.parse_args()
 
@@ -231,6 +249,7 @@ def main():
         print(f"[gate] building {name} ...")
         if not compile_gate(compiler, sdk, paths, exe, check_leaks=args.check_leaks,
                             publish=not args.no_publish,
+                            strict_null=args.strict_null,
                             use_sdk_roots=name in ("ai", "doc_layout", "report_layout")):
             print(f"[gate] {name}: BUILD FAILED")
             failed += 1

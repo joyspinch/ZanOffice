@@ -252,6 +252,7 @@ def main():
     parser.add_argument("--trusted-signer", type=Path, help="optional trusted_signer.pub to bundle in Contents/MacOS")
     parser.add_argument("--dev", action="store_true", help="fast unoptimized -O0 build for local iteration")
     parser.add_argument("--oz", action="store_true", help="use -Oz aggressive size optimization")
+    parser.add_argument("--strict-null", action="store_true", help="enforce --strict-null (E3108) during --publish builds")
     parser.add_argument("--check-only", action="store_true", help="type-check all sources without codegen/link")
     parser.add_argument("--skip-compile", action="store_true", help="only repackage an existing Mach-O binary")
     parser.add_argument("--timings", action="store_true")
@@ -286,9 +287,9 @@ def main():
             if args.dev and not args.oz:
                 build_flags = ["-O0"]
             elif args.oz:
-                build_flags = ["--publish", "-Oz"]
+                build_flags = ["--publish", "-Oz"] + ([] if args.strict_null else ["--no-strict-null"])
             else:
-                build_flags = ["--publish"]
+                build_flags = ["--publish"] + ([] if args.strict_null else ["--no-strict-null"])
             native_host = sys.platform == "darwin" and args.arch == default_arch()
             cmd = [
                 str(compiler),

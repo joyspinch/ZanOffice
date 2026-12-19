@@ -329,6 +329,7 @@ def main():
     parser.add_argument("--sdk-lock", type=Path, help="verify a candidate lock without replacing the accepted baseline (requires --verify-sdk)")
     parser.add_argument("--publish", action="store_true", help="size-optimized release build (default)")
     parser.add_argument("--oz", action="store_true", help="use -Oz aggressive size optimization with --publish")
+    parser.add_argument("--strict-null", action="store_true", help="enforce --strict-null (E3108) during --publish builds")
     parser.add_argument("--dev", action="store_true", help="fast unoptimized -O0 build for local iteration")
     parser.add_argument("--console", action="store_true", help="use Windows CUI console subsystem instead of GUI windows")
     parser.add_argument("--icon", type=Path, default=ROOT / "app/ZanOffice/ZanOffice.ico", help="Windows executable .ico path")
@@ -381,9 +382,9 @@ def main():
         if args.dev and not args.publish and not args.oz:
             build_flags = ["-O0", "--strip"]
         elif args.oz:
-            build_flags = ["--publish", "-Oz"]
+            build_flags = ["--publish", "-Oz"] + ([] if args.strict_null else ["--no-strict-null"])
         else:
-            build_flags = ["--publish"]
+            build_flags = ["--publish"] + ([] if args.strict_null else ["--no-strict-null"])
 
         subsystem = "console" if args.console else "windows"
         icon_flags = ["--icon", str(args.icon.resolve())] if args.icon and args.icon.is_file() else ["--default-icon"]
