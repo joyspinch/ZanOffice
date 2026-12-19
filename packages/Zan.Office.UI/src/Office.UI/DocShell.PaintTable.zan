@@ -1,0 +1,1352 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Text;
+using Zan.Xml;
+using Zan.Office.Core;
+using Zan.Office.Core.Commands;
+using Zan.Docx;
+using Zan.Office.Format;
+using Zan.Office.Pdf;
+using Zan.TextLayout;
+using Zan.Xlsx;
+using Zan.Gui;
+using Zan.Gui.Widget;
+using Zan.Gui.Backend;
+
+namespace Office.UI;
+
+public partial class DocShell {
+    private bool PlaceCellPointer(int px, int py, bool extend, bool sameCellOnly) {
+        if (this.edit == null || this.tableRows == null || this.tableRows.Count == 0) { return false; }
+        if (px < this.pageX || px >= this.pageX + this.pageW) { return false; }
+        int font = this.layoutFont > 0 ? this.layoutFont : DocShell.BASE_FONT;
+        double fitScale = this.EffectiveFitScale(font);
+        int mL = Units.RoundHalfUp(this.marginLNat * fitScale);
+        int mT = Units.RoundHalfUp(this.marginTNat * fitScale);
+        int count = this.pages.Count > 0 ? this.pages.Count : 1;
+        for (int p = 0; p < count; p = p + 1) {
+            int py0 = this.PageTopY(p);
+            if (py < py0 || py >= py0 + this.pageH) { continue; }
+            int boxX = this.pageX + mL;
+            int boxY = py0 + mT;
+            for (int ri = 0; ri < this.tableRows.Count; ri = ri + 1) {
+                DocScreenTableRow srow = this.tableRows[ri];
+                if (srow.pageIndex != p) { continue; }
+                int ry = boxY + Units.RoundHalfUp(srow.y);
+                int rh = Units.RoundHalfUp(srow.rowH);
+                if (py < ry || py >= ry + rh) { continue; }
+                for (int ci = 0; ci < srow.cells.Count; ci = ci + 1) {
+                    DocScreenTableCell sc = srow.cells[ci];
+                    int cx = boxX + Units.RoundHalfUp(sc.x);
+                    int cw = Units.RoundHalfUp(sc.w);
+                    if (px >= cx && px < cx + cw) {
+                        DocScreenTableRow targetRow = srow;
+                        DocScreenTableCell targetCell = sc;
+                        int targetRy = ry;
+                        if (sc.suppressMerged) {
+                            for (int back = ri - 1; back >= 0; back = back - 1) {
+                                DocScreenTableRow br = this.tableRows[back];
+                                if (br.pageIndex != p || br.blockIdx != srow.blockIdx) { break; }
+                                bool foundRoot = false;
+                                for (int bci = 0; bci < br.cells.Count; bci = bci + 1) {
+                                    DocScreenTableCell bc = br.cells[bci];
+                                    if (bc.colIdx == sc.colIdx) {
+                                        if (!bc.suppressMerged) {
+                                            targetRow = br;
+                                            targetCell = bc;
+                                            targetRy = boxY + Units.RoundHalfUp(br.y);
+                                            foundRoot = true;
+                                        }
+                                        break;
+                                    }
+                                }
+                                if (foundRoot) { break; }
+                            }
+                        }
+                        int targetPi = 0;
+                        int targetCp = 0;
+                        int tDrawH = targetCell.spanH > 0.0
+                            ? (Units.RoundHalfUp(targetRow.y + targetCell.spanH) - Units.RoundHalfUp(targetRow.y))
+                            : Units.RoundHalfUp(targetRow.rowH);
+                        double cellOrigin = targetCell.ContentTop(tDrawH);
+                        bool matched = false;
+                        int lastPi = -1;
+                        int lastCp = 0;
+                        for (int pi = 0; pi < targetCell.paraLines.Count; pi = pi + 1) {
+                            if (!targetCell.VisibleParagraph(pi)) { continue; }
+                            List<LayoutLine> plines = targetCell.paraLines[pi];
+                            DocScreenParaInfo pInfo = targetCell.paraInfos[pi];
+                            double pyOff = cellOrigin + targetCell.paraOffsets[pi];
+                            double adv = targetCell.paraLineAdvs[pi];
+                            int cFont = pInfo.fontPx > 0 ? pInfo.fontPx : font;
+                            if (plines.Count == 0) {
+                                int lineTop = targetRy + Units.RoundHalfUp(pyOff);
+                                int lineBot = targetRy + Units.RoundHalfUp(pyOff + adv);
+                                lastPi = pi;
+                                lastCp = 0;
+                                if (py >= lineTop && py < lineBot) {
+                                    targetPi = pi;
+                                    targetCp = 0;
+                                    matched = true;
+                                    break;
+                                }
+                                continue;
+                            }
+                            int first = targetCell.FirstLine(pi);
+                            int limit = targetCell.LineLimit(pi);
+                            pyOff += first * adv;
+                            for (int li = first; li < limit; li = li + 1) {
+                                LayoutLine ln = plines[li];
+                                if (pInfo.mixed != null) { adv = pInfo.MixedLine(ln).advance * fitScale * 4.0 / 3.0; }
+                                int lineTop = targetRy + Units.RoundHalfUp(pyOff);
+                                int lineBot = targetRy + Units.RoundHalfUp(pyOff + adv);
+                                double relX = px - (cx + targetCell.padX + ln.startX);
+                                int lineStartCp = DocEditModel.ByteToCp(pInfo.layoutText, ln.byteStart);
+                                int lineCp = relX > 0.0 ? DocShell.HitCpInText(ln.text, cFont, relX) : 0;
+                                if (pInfo.mixed != null) {
+                                    lineCp = DocCaretMap.InlineCp(pInfo.MixedLine(ln).caretXs, relX * 0.75 / fitScale);
+                                }
+                                int modelCp = DocShell.LayoutCpToModelCp(pInfo.layoutText, lineStartCp + lineCp);
+                                lastPi = pi;
+                                lastCp = modelCp;
+                                if (py < lineBot) {
+                                    targetPi = pi;
+                                    targetCp = modelCp;
+                                    matched = true;
+                                    break;
+                                }
+                                pyOff = pyOff + adv;
+                            }
+                            if (matched) { break; }
+                        }
+                        if (!matched && lastPi < 0 && targetCell.fragment) { return false; }
+                        if (!matched && targetCell.paraInfos.Count > 0) {
+                            targetPi = lastPi;
+                            targetCp = lastCp;
+                        }
+                        bool same = this.edit.inTable && this.edit.tblBlockIdx == targetRow.blockIdx
+                            && this.edit.tblRow == targetRow.rowIdx && this.edit.tblCol == targetCell.colIdx;
+                        if (sameCellOnly && !same) { return false; }
+                        if (extend && same) { this.edit.MoveToTextPosition(targetPi, targetCp, true); }
+                        else { this.edit.EnterTableCellAt(targetRow.blockIdx, targetRow.rowIdx, targetCell.colIdx, targetPi, targetCp); }
+                        this.view.GoToPage(p);
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    // 布局空间码点下标（含 <w:br/> 注入的 '\n'）→ 编辑模型码点下标（不含 '\n'）。
+    static int LayoutCpToModelCp(string layoutText, int layoutCp) {
+        if (layoutText == null || layoutText.Length == 0 || layoutCp <= 0) { return 0; }
+        int i = 0;
+        int seen = 0;
+        int modelCp = 0;
+        int[] cp = new int[1];
+        while (i < layoutText.Length && seen < layoutCp) {
+            int used = Encoding.DecodeCodePoint(layoutText, i, cp);
+            if (used <= 0) { break; }
+            if (cp[0] != 10) { modelCp = modelCp + 1; }
+            seen = seen + 1;
+            i = i + used;
+        }
+        return modelCp;
+    }
+
+    static int HitCpInText(string s, int fontPx, double targetX) {
+        if (s == null || s.Length == 0 || targetX <= 0.0) { return 0; }
+        double acc = 0.0;
+        int cpIdx = 0;
+        int i = 0;
+        int[] cp = new int[1];
+        while (i < s.Length) {
+            int used = Encoding.DecodeCodePoint(s, i, cp);
+            if (used <= 0) { break; }
+            string ch = s.Substring(i, used);
+            double adv = Canvas.MeasureText(ch, fontPx);
+            if (targetX < acc + adv * 0.5) { return cpIdx; }
+            acc = acc + adv;
+            cpIdx = cpIdx + 1;
+            i = i + used;
+        }
+        return cpIdx;
+    }
+
+    // 绘制第 pageIdx 页上的 DocTable 行（网格边框 + 单元格内段落混排 + 活动格高亮光标）。
+    void PaintTablesOnPage(Canvas c, int pageIdx, int py, int mL, int mT, double fitScale) {
+        this.PaintTablesOnPageEx(c, pageIdx, py, mL, mT, fitScale, false);
+    }
+
+    void PaintTablesOnPageEx(Canvas c, int pageIdx, int py, int mL, int mT, double fitScale, bool printMode) {
+        if (this.tableRows == null || this.tableRows.Count == 0) { return; }
+        this.PaintTableRows(c, this.tableRows, pageIdx, this.pageX + mL, py + mT, fitScale, printMode, 0, 0, this.tableRows.Count);
+    }
+
+    private void PaintTableRows(Canvas c, List<DocScreenTableRow> rows, int pageIdx, int boxX, int boxY,
+        double fitScale, bool printMode, int depth, int firstRow, int endRow) {
+        App app = printMode ? null : this.App;
+        bool focused = !printMode && app != null && this.IsFocused(app);
+        for (int ri = firstRow; ri < endRow; ri = ri + 1) {
+            DocScreenTableRow srow = rows[ri];
+            if (srow.pageIndex != pageIdx) { continue; }
+            int ry = boxY + Units.RoundHalfUp(srow.y);
+            int rh = Units.RoundHalfUp(srow.rowH);
+            if (depth > 0 && ry > c.Height()) { break; }
+            if (rh < 1) { rh = 1; }
+            int activeCx = 0;
+            int activeCw = 0;
+            bool hasActiveInRow = false;
+            for (int ci = 0; ci < srow.cells.Count; ci = ci + 1) {
+                DocScreenTableCell sc = srow.cells[ci];
+                // 续页首行的合并根在上一页，只补绘续格底纹与边框，不重复根文字。
+                if (sc.suppressMerged && !(depth > 0 && ri == firstRow && firstRow > 0)) { continue; }
+                int cx = boxX + Units.RoundHalfUp(sc.x);
+                int cw = Units.RoundHalfUp(sc.w);
+                if (cw < 1) { cw = 1; }
+                int drawH = sc.spanH > 0.0 ? (Units.RoundHalfUp(srow.y + sc.spanH) - Units.RoundHalfUp(srow.y)) : rh;
+                if (depth > 0 && (sc.suppressMerged || sc.spanH > 0.0)) {
+                    // 只绘制当前片段内的合并高度，续页首格接管本页剩余底纹和侧边。
+                    int last = ri;
+                    while (last + 1 < endRow && ci < rows[last].cells.Count && rows[last].cells[ci].mergeBelow &&
+                        ci < rows[last + 1].cells.Count && rows[last + 1].cells[ci].suppressMerged &&
+                        rows[last + 1].cells[ci].gridEnd == sc.gridEnd) { last++; }
+                    drawH = Units.RoundHalfUp(rows[last].y + rows[last].rowH) - Units.RoundHalfUp(srow.y);
+                }
+                if (drawH < 1) { drawH = 1; }
+                bool isActiveCell = depth == 0 && !printMode && this.edit != null && this.edit.inTable
+                    && this.edit.tblBlockIdx == srow.blockIdx
+                    && this.edit.tblRow == srow.rowIdx
+                    && this.edit.tblCol == sc.colIdx;
+                if (!sc.shading.IsNone()) {
+                    c.FillRect(cx, ry, cw, drawH, sc.shading.value);
+                }
+                if (isActiveCell) {
+                    if (sc.shading.IsNone()) { c.FillRect(cx + 1, ry + 1, cw - 2, drawH - 2, 0xFFEFF6FF); }
+                    activeCx = cx;
+                    activeCw = cw;
+                    hasActiveInRow = true;
+                }
+                if (sc.hasTopB && (!printMode || !sc.guideEdges)) { c.DrawLine(cx, ry, cx + cw, ry, sc.topCol, sc.topPx); }
+                if (sc.hasBotB && (!printMode || !sc.guideEdges)) { c.DrawLine(cx, ry + drawH, cx + cw, ry + drawH, sc.botCol, sc.botPx); }
+                if (sc.hasLeftB && (!printMode || !sc.guideEdges)) { c.DrawLine(cx, ry, cx, ry + drawH, sc.leftCol, sc.leftPx); }
+                if (sc.hasRightB && (!printMode || !sc.guideEdges)) { c.DrawLine(cx + cw, ry, cx + cw, ry + drawH, sc.rightCol, sc.rightPx); }
+                    if (cw > 2 && drawH > 2) {
+                        int clipH = drawH - 2;
+                        if (sc.fragment) {
+                            if (sc.flowEnd == sc.flowStart) { continue; }
+                            clipH = Math.Min(clipH, Units.RoundHalfUp(sc.padY + sc.flowHeight) - 1);
+                            if (clipH <= 0) { continue; }
+                        }
+                        c.PushClip(cx + 1, ry + 1, cw - 2, clipH);
+                        int cellTextX = cx + Units.RoundHalfUp(sc.padX);
+                        double cellOrigin = sc.ContentTop(drawH);
+                        bool caretDrawn = false;
+                        int[] csp = new int[1]; int[] csc = new int[1]; int[] cep = new int[1]; int[] cec = new int[1];
+                        bool hasCellSel = isActiveCell && this.edit != null && !this.edit.CellSelEmpty();
+                        if (hasCellSel) { this.edit.NormCellSel(csp, csc, cep, cec); }
+                        DocTableCell activeCell = isActiveCell && this.edit != null ? this.edit.ActiveCell() : null;
+                        for (int pi = 0; pi < sc.paraLines.Count; pi = pi + 1) {
+                            if (!sc.VisibleParagraph(pi)) { continue; }
+                            List<LayoutLine> plines = sc.paraLines[pi];
+                            DocScreenParaInfo pInfo = sc.paraInfos[pi];
+                            DocParagraph cellPara = activeCell != null ? this.edit.CellParaAt(activeCell, pi) : null;
+                            double pyOff = cellOrigin + sc.paraOffsets[pi];
+                            double adv = sc.paraLineAdvs[pi];
+                            int asc = pInfo.cellAscent > 0 ? pInfo.cellAscent : Canvas.FontAscent(pInfo.fontPx);
+                            if (pInfo.baselinePx > 0.0) { pyOff += pInfo.baselinePx - asc; }
+                            int caretFont = pInfo.fontPx > 0 ? pInfo.fontPx : this.layoutFont;
+                            int caretH = Canvas.FontHeight(caretFont);
+                            if (caretH < 12) { caretH = 12; }
+                            bool caretInPara = isActiveCell && !hasCellSel && focused && pi == this.edit.tblPara;
+                            int caretLayoutCp = caretInPara
+                                ? (cellPara != null ? DocEditModel.LayoutCpOfPara(cellPara, this.edit.tblCp) : this.edit.tblCp)
+                                : 0;
+                            int caretByte = caretInPara ? DocCp.CpToByte(pInfo.layoutText, caretLayoutCp) : 0;
+                            int selStartL = (hasCellSel && pi == csp[0])
+                                ? (cellPara != null ? DocEditModel.LayoutCpOfPara(cellPara, csc[0]) : csc[0])
+                                : 0;
+                            int selEndL = (hasCellSel && pi == cep[0])
+                                ? (cellPara != null ? DocEditModel.LayoutCpOfPara(cellPara, cec[0]) : cec[0])
+                                : 0;
+                            if (plines.Count == 0) {
+                                if (caretInPara && !caretDrawn) {
+                                    int caretX = cellTextX;
+                                    if (caretX > cx + cw - 3) { caretX = cx + cw - 3; }
+                                    int caretY = ry + Units.RoundHalfUp(pyOff);
+                                    c.DrawLine(caretX, caretY, caretX, caretY + caretH, this.colCaret, 1);
+                                    caretDrawn = true;
+                                }
+                                continue;
+                            }
+                            int firstLine = sc.FirstLine(pi);
+                            int lineLimit = sc.LineLimit(pi);
+                            pyOff += firstLine * adv;
+                            for (int li = firstLine; li < lineLimit; li = li + 1) {
+                                LayoutLine ln = plines[li];
+                                if (pInfo.mixed != null) {
+                                    DocInlineLine rowLine = pInfo.MixedLine(ln);
+                                    pyOff = cellOrigin + sc.paraOffsets[pi] + (rowLine.top + rowLine.height) * fitScale * 4.0 / 3.0 - asc;
+                                }
+                                if (hasCellSel && pi >= csp[0] && pi <= cep[0]) {
+                                    int lCp0 = DocEditModel.ByteToCp(pInfo.layoutText, ln.byteStart);
+                                    int lCp1 = DocEditModel.ByteToCp(pInfo.layoutText, ln.byteEnd);
+                                    int s0 = (pi == csp[0] && selStartL > lCp0) ? selStartL : lCp0;
+                                    int s1 = (pi == cep[0] && selEndL < lCp1) ? selEndL : lCp1;
+                                    if (s1 > s0) {
+                                        int sb0 = DocCp.CpToByte(pInfo.layoutText, s0);
+                                        int sb1 = DocCp.CpToByte(pInfo.layoutText, s1);
+                                        double sx0 = DocShell.LineByteRangeX(ln, pInfo, fitScale, caretFont, sb0);
+                                        double sx1 = DocShell.LineByteRangeX(ln, pInfo, fitScale, caretFont, sb1);
+                                        int rx0 = cellTextX + Units.RoundHalfUp(sx0);
+                                        int rw0 = Units.RoundHalfUp(sx1 - sx0);
+                                        if (rw0 < 1) { rw0 = 1; }
+                                        c.FillRect(rx0, ry + Units.RoundHalfUp(pyOff), rw0, caretH, this.colSelection);
+                                    }
+                                }
+                                double savedBase = ln.baselineY;
+                                ln.baselineY = pyOff + asc;
+                                if (ln.text != null && ln.text != "") {
+                                    int totPgT = (this.state != null && this.state.pageCount > 0) ? this.state.pageCount
+                                        : ((this.pages != null && this.pages.Count > 0) ? this.pages.Count : 1);
+                                    this.DrawRichLayoutLine(c, cellTextX, ry, ln,
+                                        pInfo, fitScale, pInfo.fontPx, pageIdx + 1, totPgT);
+                                }
+                                ln.baselineY = savedBase;
+                            if (caretInPara && !caretDrawn) {
+                                bool onThisLine = (li == plines.Count - 1)
+                                    ? (caretByte >= ln.byteStart)
+                                    : (caretByte >= ln.byteStart && caretByte < plines[li + 1].byteStart);
+                                if (onThisLine) {
+                                    double cxOff = DocShell.LineByteRangeX(ln, pInfo, fitScale, caretFont, caretByte);
+                                    int caretX = cellTextX + Units.RoundHalfUp(cxOff);
+                                    if (caretX > cx + cw - 3) { caretX = cx + cw - 3; }
+                                    int caretY = ry + Units.RoundHalfUp(pyOff);
+                                    c.DrawLine(caretX, caretY, caretX, caretY + caretH, this.colCaret, 1);
+                                    caretDrawn = true;
+                                }
+                            }
+                            pyOff = pyOff + adv;
+                        }
+                    }
+                    if (sc.nestedIds != null && depth < 4) {
+                        int originY = ry + Units.RoundHalfUp(cellOrigin);
+                        c.PushClip(cx + 1, ry + Units.RoundHalfUp(sc.padY), cw - 2,
+                            Math.Max(1, drawH - Units.RoundHalfUp(sc.padY + sc.padBottom)));
+                        if (sc.fragment) {
+                            for (int j = sc.flowStart; j < sc.flowEnd; j++) {
+                                DocCellBreak point = sc.breaks[j];
+                                if (point.rowEnd == 0) { continue; }
+                                int first = sc.FirstChildRow(j);
+                                j = sc.LastBreakInBlock(j);
+                                this.PaintTableRows(c, this.nestedTables[point.nestedId], 0, cellTextX, originY,
+                                    fitScale, printMode, depth + 1, first, sc.breaks[j].rowEnd);
+                            }
+                        } else {
+                            for (int j = 0; j < sc.nestedIds.Count; j++) {
+                                List<DocScreenTableRow> child = this.nestedTables[sc.nestedIds[j]];
+                                this.PaintTableRows(c, child, 0, cellTextX, originY, fitScale, printMode, depth + 1, 0, child.Count);
+                            }
+                        }
+                        c.PopClip();
+                    }
+                    if (sc.cellImages != null && sc.cellImages.Count > 0) {
+                        int imgBaseY = ry + Units.RoundHalfUp(cellOrigin);
+                        for (int imi = 0; imi < sc.cellImages.Count; imi = imi + 1) {
+                            DocScreenImage cimg = sc.cellImages[imi];
+                            if (cimg.memKey == null || cimg.memKey == "") { continue; }
+                            cimg.Draw(c, cellTextX, imgBaseY);
+                        }
+                    }
+                    if (isActiveCell && focused && !hasCellSel && !caretDrawn && !sc.fragment) {
+                        int caretFont = sc.paraInfos.Count > 0 && sc.paraInfos[0].fontPx > 0
+                            ? sc.paraInfos[0].fontPx : this.layoutFont;
+                        int caretH = Canvas.FontHeight(caretFont);
+                        if (caretH < 12) { caretH = 12; }
+                        int caretX = cellTextX;
+                        if (caretX > cx + cw - 3) { caretX = cx + cw - 3; }
+                        int caretY = ry + Units.RoundHalfUp(cellOrigin);
+                        c.DrawLine(caretX, caretY, caretX, caretY + caretH, this.colCaret, 1);
+                    }
+                    c.PopClip();
+                }
+            }
+            if (hasActiveInRow) {
+                int cellBorder = app != null && app.theme != null
+                    ? UiTheme.SkinAccentInk(app.theme.primary, this.colPageBg, UiTheme.AppWord)
+                    : UiTheme.AccentWord;
+                c.DrawRect(activeCx, ry, activeCw, rh, cellBorder, 2);
+            }
+        }
+    }
+
+    public static string SizeLabel(int half) {
+        return (half / 2).ToString() + (half % 2 == 1 ? ".5 pt" : " pt");
+    }
+
+    public static string StyleDisplayTitle(string styleId, string rawName) {
+        if (styleId == "Title") { return "主标题"; }
+        if (styleId == "Subtitle") { return "副标题"; }
+        if (styleId == "Normal") { return "正文"; }
+        if (styleId == "Heading1") { return "标题 1"; }
+        if (styleId == "Heading2") { return "标题 2"; }
+        if (styleId == "Heading3") { return "标题 3"; }
+        if (styleId == "Quote") { return "引用"; }
+        if (styleId == "Callout") { return "提示框"; }
+        if (styleId == "Code") { return "代码块"; }
+        if (rawName != null && rawName != "") { return rawName; }
+        return styleId;
+    }
+
+    // 绘制右侧交互面板：三页签（[样式] [目录] [审阅]）+ 对应内容与点击命中几何。
+    void PaintStylePane(App app, Canvas c, Theme t, int sx, int sfont) {
+        bool isDark = UiTheme.IsDark(t.bgPrimary);
+        int accentSolid = UiTheme.SkinPrimary(t.primary, UiTheme.AppWord);
+        int onAccent = UiTheme.ContrastOn(accentSolid, t.textInverse);
+        int accentText = UiTheme.SkinAccentInk(t.primary, t.bgPrimary, UiTheme.AppWord);
+        int selFill = UiTheme.SkinSelectionFill(t.primary, t.bgPrimary, UiTheme.AppWord);
+        int errCol = t.error != 0 ? t.error : 0xFFD13438;
+        int okCol = t.success != 0 ? t.success : (isDark ? 0xFF4ADE80 : 0xFF15803D);
+        int hdrY = this.bodyY - this.rulerH;
+        int paneH = this.bodyH + this.rulerH;
+        c.FillRect(sx, hdrY, this.sideW, paneH, t.bgPrimary);
+        c.DrawLine(sx, hdrY, sx, hdrY + paneH, t.divider, 1);
+
+        int padX = app.Scale(12);
+        int curY = hdrY + app.Scale(8);
+        int badgeFont = app.Scale(11);
+        if (badgeFont < 8) { badgeFont = 8; }
+        int subFont = app.Scale(12);
+        if (subFont < 9) { subFont = 9; }
+
+        // 顶部 3 页签：[样式] [目录] [审阅]。
+        this.sideTabY = curY;
+        this.sideTabH = app.Scale(26);
+        int tabGap = app.Scale(4);
+        int tabW = (this.sideW - padX * 2 - tabGap * 2) / 3;
+        if (tabW < 24) { tabW = 24; }
+        string[] tabNames = new string[] { "样式", "目录", "审阅" };
+        for (int ti = 0; ti < 3; ti = ti + 1) {
+            int tx = sx + padX + ti * (tabW + tabGap);
+            bool act = this.sideTab == ti;
+            c.DrawTextCentered(tx, curY, tabW, this.sideTabH, tabNames[ti],
+                act ? accentText : t.textSecondary, app.Scale(14));
+            if (act) {
+                c.FillRect(tx + app.Scale(10), curY + this.sideTabH + app.Scale(5), tabW - app.Scale(20), app.Scale(3), accentText);
+            }
+        }
+        curY = curY + this.sideTabH + app.Scale(8);
+        c.DrawLine(sx + padX, curY, sx + this.sideW - padX, curY, t.divider, 1);
+        curY = curY + app.Scale(8);
+
+        this.sideExtraYs = new List<int>();
+        this.sideExtraKinds = new List<string>();
+        this.sideExtraArgs = new List<int>();
+        this.styleItemIds = new List<string>();
+        this.styleItemTitles = new List<string>();
+        this.styleItemYs = new List<int>();
+        this.sideFmtY = 0;
+        this.sideAlignY = 0;
+        this.sideSizeY = 0;
+        this.sideTblY = 0;
+        this.sideTbl2Y = 0;
+        this.sideTbl3Y = 0;
+        this.sideTbl4Y = 0;
+        this.sideImgY = 0;
+        this.sideImg2Y = 0;
+
+        if (this.sideTab == 1) {
+            // 目录大纲页签。
+            int btnH = app.Scale(28);
+            int btnW = this.sideW - padX * 2;
+            c.SurfaceRoundRect(sx + padX, curY, btnW, btnH, app.Scale(5),
+                accentSolid, accentSolid, 1);
+            c.DrawTextCentered(sx + padX, curY, btnW, btnH, "插入目录到正文", onAccent, subFont);
+            this.sideExtraYs.Add(curY);
+            this.sideExtraKinds.Add("insert_toc");
+            this.sideExtraArgs.Add(0);
+            curY = curY + btnH + app.Scale(10);
+
+            c.DrawText(sx + padX, curY, "文档大纲（点击跳转）", t.textSecondary, subFont);
+            curY = curY + app.Scale(20);
+            List<DocTocEntry> entries = (this.state != null && this.state.doc != null)
+                ? this.state.doc.BuildTocEntries() : new List<DocTocEntry>();
+            if (entries.Count == 0) {
+                this.sideMaxScrollY = 0;
+                this.sideScrollY = 0;
+                c.DrawText(sx + padX, curY, "暂无标题样式段落", t.textTertiary, subFont);
+                return;
+            }
+            int listTop = curY;
+            int listH = (hdrY + paneH - app.Scale(6)) - listTop;
+            if (listH < 0) { listH = 0; }
+            this.sideListY = listTop;
+            this.sideListH = listH;
+            int itemH = app.Scale(26);
+            int stepH = itemH + app.Scale(4);
+            int totalListH = entries.Count * stepH;
+            this.sideMaxScrollY = totalListH - listH;
+            if (this.sideMaxScrollY < 0) { this.sideMaxScrollY = 0; }
+            if (this.sideScrollY < 0) { this.sideScrollY = 0; }
+            if (this.sideScrollY > this.sideMaxScrollY) { this.sideScrollY = this.sideMaxScrollY; }
+
+            int sbGap = this.sideMaxScrollY > 0 ? app.Scale(10) : 0;
+            c.PushClip(sx + 1, listTop, this.sideW - 2, listH);
+            int iy = listTop - this.sideScrollY;
+            for (int i = 0; i < entries.Count; i = i + 1) {
+                if (iy + itemH >= listTop && iy < listTop + listH) {
+                    DocTocEntry te = entries[i];
+                    int ind = (te.level - 1) * app.Scale(10);
+                    int ix = sx + padX + ind;
+                    int iw = btnW - sbGap - ind;
+                    if (iw < 30) { iw = 30; }
+                    bool curHit = this.edit != null && this.edit.caretPara == te.paraIndex;
+                    c.SurfaceRoundRect(ix, iy, iw, itemH, app.Scale(4),
+                        curHit ? selFill : t.bgPrimary, curHit ? accentText : t.borderSecondary, 1);
+                    c.PushClip(ix + app.Scale(6), iy, iw - app.Scale(12), itemH);
+                    c.DrawText(ix + app.Scale(6), Canvas.CenterTextY(iy, itemH, subFont),
+                        "H" + te.level.ToString() + " " + te.title,
+                        curHit ? accentText : t.textPrimary, subFont);
+                    c.PopClip();
+                    this.sideExtraYs.Add(iy);
+                    this.sideExtraKinds.Add("toc_jump");
+                    this.sideExtraArgs.Add(te.paraIndex);
+                }
+                iy = iy + stepH;
+            }
+            if (this.sideMaxScrollY > 0 && listH > 20) {
+                int sbW = app.Scale(6);
+                if (sbW < 5) { sbW = 5; }
+                int sbX = sx + this.sideW - sbW - 3;
+                int thumbH = (listH * listH) / (totalListH > 0 ? totalListH : 1);
+                if (thumbH < app.Scale(22)) { thumbH = app.Scale(22); }
+                if (thumbH > listH) { thumbH = listH; }
+                int thumbY = listTop + (this.sideScrollY * (listH - thumbH)) / this.sideMaxScrollY;
+                c.FillRoundRect(sbX, listTop + 2, sbW, listH - 4, sbW / 2, isDark ? 0x1EFFFFFF : 0x16000000);
+                c.FillRoundRect(sbX, thumbY, sbW, thumbH, sbW / 2, isDark ? 0x55FFFFFF : 0x50000000);
+            }
+            c.PopClip();
+            return;
+        }
+
+        if (this.sideTab == 2) {
+            // 审阅页签（修订模式 / 批注流 / 逐条修订接受拒绝）。
+            bool trk = this.state != null && this.state.doc != null && this.state.doc.trackChanges;
+            int btnH = app.Scale(28);
+            int btnW = this.sideW - padX * 2;
+            c.SurfaceRoundRect(sx + padX, curY, btnW, btnH, app.Scale(5),
+                trk ? accentSolid : t.bgPrimary, trk ? accentSolid : t.borderSecondary, 1);
+            c.DrawTextCentered(sx + padX, curY, btnW, btnH,
+                trk ? "修订模式：开启（点击关闭）" : "修订模式：关闭（点击开启）",
+                trk ? onAccent : t.textPrimary, subFont);
+            this.sideExtraYs.Add(curY);
+            this.sideExtraKinds.Add("toggle_track");
+            this.sideExtraArgs.Add(0);
+            curY = curY + btnH + app.Scale(6);
+
+            c.SurfaceRoundRect(sx + padX, curY, btnW, btnH, app.Scale(5),
+                t.bgPrimary, t.borderSecondary, 1);
+            c.DrawTextCentered(sx + padX, curY, btnW, btnH, "+ 新建批注", t.textPrimary, subFont);
+            this.sideExtraYs.Add(curY);
+            this.sideExtraKinds.Add("add_comment");
+            this.sideExtraArgs.Add(0);
+            curY = curY + btnH + app.Scale(6);
+
+            int halfW = (btnW - app.Scale(6)) / 2;
+            int revCnt = (this.state != null && this.state.doc != null && this.state.doc.revisions != null)
+                ? this.state.doc.revisions.Count : 0;
+            c.SurfaceRoundRect(sx + padX, curY, halfW, btnH, app.Scale(5),
+                revCnt > 0 ? selFill : t.bgPrimary, revCnt > 0 ? accentText : t.borderSecondary, 1);
+            c.DrawTextCentered(sx + padX, curY, halfW, btnH,
+                "全部接受(" + revCnt.ToString() + ")", revCnt > 0 ? accentText : t.textTertiary, subFont);
+            this.sideExtraYs.Add(curY);
+            this.sideExtraKinds.Add("accept_revs");
+            this.sideExtraArgs.Add(0);
+
+            int errFill = UiTheme.WithAlpha(errCol, isDark ? 48 : 30);
+            c.SurfaceRoundRect(sx + padX + halfW + app.Scale(6), curY, halfW, btnH, app.Scale(5),
+                revCnt > 0 ? errFill : t.bgPrimary, revCnt > 0 ? errCol : t.borderSecondary, 1);
+            c.DrawTextCentered(sx + padX + halfW + app.Scale(6), curY, halfW, btnH,
+                "全部拒绝", revCnt > 0 ? errCol : t.textTertiary, subFont);
+            this.sideExtraYs.Add(curY);
+            this.sideExtraKinds.Add("reject_revs");
+            this.sideExtraArgs.Add(0);
+            curY = curY + btnH + app.Scale(6);
+
+            // 审阅流过滤胶囊：[全部] [批注] [修订]。
+            int fH = app.Scale(22);
+            int fGap = app.Scale(4);
+            int fW = (btnW - fGap * 2) / 3;
+            string[] fNames = new string[] { "全部", "批注", "修订" };
+            for (int fi = 0; fi < 3; fi = fi + 1) {
+                int fx = sx + padX + fi * (fW + fGap);
+                bool fAct = this.reviewFilter == fi;
+                c.SurfaceRoundRect(fx, curY, fW, fH, app.Scale(4),
+                    fAct ? selFill : t.bgPrimary, fAct ? accentText : t.borderSecondary, 1);
+                c.DrawTextCentered(fx, curY, fW, fH, fNames[fi],
+                    fAct ? accentText : t.textSecondary, badgeFont);
+            }
+            this.sideExtraYs.Add(curY);
+            this.sideExtraKinds.Add("rev_filter");
+            this.sideExtraArgs.Add(0);
+            curY = curY + fH + app.Scale(8);
+
+            int cmtCnt = (this.state != null && this.state.doc != null && this.state.doc.comments != null)
+                ? this.state.doc.comments.Count : 0;
+            int fnCnt = (this.state != null && this.state.doc != null && this.state.doc.footnotes != null)
+                ? this.state.doc.footnotes.Count : 0;
+            int enCnt = (this.state != null && this.state.doc != null && this.state.doc.endnotes != null)
+                ? this.state.doc.endnotes.Count : 0;
+            int listTop = curY;
+            int listH = (hdrY + paneH - app.Scale(6)) - listTop;
+            if (listH < 0) { listH = 0; }
+            this.sideListY = listTop;
+            this.sideListH = listH;
+
+            int cardH = app.Scale(54);
+            int fnCardH = app.Scale(38);
+            int rH = app.Scale(36);
+            bool showCmts = this.reviewFilter == 0 || this.reviewFilter == 1;
+            bool showRevs = this.reviewFilter == 0 || this.reviewFilter == 2;
+            int totalListH = 0;
+            if (showCmts) {
+                totalListH = totalListH + app.Scale(18) + cmtCnt * (cardH + app.Scale(5));
+                if (fnCnt > 0) {
+                    totalListH = totalListH + app.Scale(22) + fnCnt * (fnCardH + app.Scale(5));
+                }
+                if (enCnt > 0) {
+                    totalListH = totalListH + app.Scale(22) + enCnt * (fnCardH + app.Scale(5));
+                }
+            }
+            if (showRevs) {
+                totalListH = totalListH + app.Scale(22) + revCnt * (rH + app.Scale(5));
+            }
+            this.sideMaxScrollY = totalListH - listH;
+            if (this.sideMaxScrollY < 0) { this.sideMaxScrollY = 0; }
+            if (this.sideScrollY < 0) { this.sideScrollY = 0; }
+            if (this.sideScrollY > this.sideMaxScrollY) { this.sideScrollY = this.sideMaxScrollY; }
+
+            int sbGap = this.sideMaxScrollY > 0 ? app.Scale(10) : 0;
+            int itemW = btnW - sbGap;
+            c.PushClip(sx + 1, listTop, this.sideW - 2, listH);
+            int iy = listTop - this.sideScrollY;
+            if (showCmts) {
+                if (iy + app.Scale(18) >= listTop && iy < listTop + listH) {
+                    c.DrawText(sx + padX, iy, "批注流 (" + cmtCnt.ToString() + ")", t.textSecondary, subFont);
+                }
+                iy = iy + app.Scale(18);
+                if (this.state != null && this.state.doc != null && this.state.doc.comments != null) {
+                    for (int i = 0; i < this.state.doc.comments.Count; i = i + 1) {
+                        if (iy + cardH >= listTop && iy < listTop + listH) {
+                            DocComment cm = this.state.doc.comments[i];
+                            int cardBg = cm.resolved ? UiTheme.WithAlpha(t.bgPrimary, 200) : t.bgPrimary;
+                            c.SurfaceRoundRect(sx + padX, iy, itemW, cardH, app.Scale(5),
+                                cardBg, t.borderSecondary, 1);
+                            int textW = itemW - app.Scale(68);
+                            if (textW < app.Scale(40)) { textW = app.Scale(40); }
+                            c.PushClip(sx + padX + app.Scale(6), iy, textW, cardH);
+                            string meta = cm.author + " · P" + (cm.paraIndex + 1).ToString();
+                            if (cm.resolved) { meta = meta + " [已解决]"; }
+                            c.DrawText(sx + padX + app.Scale(6), iy + app.Scale(5),
+                                meta, cm.resolved ? t.textTertiary : accentText, badgeFont);
+                            c.DrawText(sx + padX + app.Scale(6), iy + app.Scale(24),
+                                cm.text, cm.resolved ? t.textTertiary : t.textPrimary, subFont);
+                            c.PopClip();
+                            int btnSz = app.Scale(18);
+                            int resX = sx + padX + itemW - app.Scale(60);
+                            int repX = sx + padX + itemW - app.Scale(40);
+                            int delX = sx + padX + itemW - app.Scale(20);
+                            c.DrawGlyphIn(cm.resolved ? "refresh" : "check", resX, iy + app.Scale(5), btnSz, btnSz,
+                                app.Scale(11), cm.resolved ? t.textSecondary : okCol);
+                            c.DrawGlyphIn("undo", repX, iy + app.Scale(5), btnSz, btnSz,
+                                app.Scale(11), accentText);
+                            c.DrawGlyphIn("close", delX, iy + app.Scale(5), btnSz, btnSz,
+                                app.Scale(11), errCol);
+                            this.sideExtraYs.Add(iy);
+                            this.sideExtraKinds.Add("cmt_item");
+                            this.sideExtraArgs.Add(cm.id);
+                        }
+                        iy = iy + cardH + app.Scale(5);
+                    }
+                }
+                if (fnCnt > 0) {
+                    if (iy + app.Scale(20) >= listTop && iy < listTop + listH) {
+                        c.DrawText(sx + padX, iy + app.Scale(2), "脚注列表 (" + fnCnt.ToString() + ")", t.textSecondary, subFont);
+                    }
+                    iy = iy + app.Scale(20);
+                    for (int i = 0; i < this.state.doc.footnotes.Count; i = i + 1) {
+                        if (iy + fnCardH >= listTop && iy < listTop + listH) {
+                            DocFootnote fn = this.state.doc.footnotes[i];
+                            c.SurfaceRoundRect(sx + padX, iy, itemW, fnCardH, app.Scale(5),
+                                t.bgPrimary, t.borderSecondary, 1);
+                            c.PushClip(sx + padX + app.Scale(6), iy, itemW - app.Scale(30), fnCardH);
+                            c.DrawText(sx + padX + app.Scale(6), iy + app.Scale(4),
+                                "脚注 [" + fn.id.ToString() + "] · P" + (fn.paraIndex + 1).ToString(), accentText, badgeFont);
+                            c.DrawText(sx + padX + app.Scale(6), iy + app.Scale(19),
+                                fn.text, t.textPrimary, subFont);
+                            c.PopClip();
+                            c.DrawGlyphIn("close", sx + padX + itemW - app.Scale(22), iy + app.Scale(6),
+                                app.Scale(18), app.Scale(18), app.Scale(11), errCol);
+                            this.sideExtraYs.Add(iy);
+                            this.sideExtraKinds.Add("fn_item");
+                            this.sideExtraArgs.Add(fn.id);
+                        }
+                        iy = iy + fnCardH + app.Scale(5);
+                    }
+                }
+                if (enCnt > 0) {
+                    if (iy + app.Scale(20) >= listTop && iy < listTop + listH) {
+                        c.DrawText(sx + padX, iy + app.Scale(2), "尾注列表 (" + enCnt.ToString() + ")", t.textSecondary, subFont);
+                    }
+                    iy = iy + app.Scale(20);
+                    for (int i = 0; i < this.state.doc.endnotes.Count; i = i + 1) {
+                        if (iy + fnCardH >= listTop && iy < listTop + listH) {
+                            DocEndnote en = this.state.doc.endnotes[i];
+                            c.SurfaceRoundRect(sx + padX, iy, itemW, fnCardH, app.Scale(5),
+                                t.bgPrimary, t.borderSecondary, 1);
+                            c.PushClip(sx + padX + app.Scale(6), iy, itemW - app.Scale(30), fnCardH);
+                            c.DrawText(sx + padX + app.Scale(6), iy + app.Scale(4),
+                                "尾注 [E" + en.id.ToString() + "] · P" + (en.paraIndex + 1).ToString(), accentText, badgeFont);
+                            c.DrawText(sx + padX + app.Scale(6), iy + app.Scale(19),
+                                en.text, t.textPrimary, subFont);
+                            c.PopClip();
+                            c.DrawGlyphIn("close", sx + padX + itemW - app.Scale(22), iy + app.Scale(6),
+                                app.Scale(18), app.Scale(18), app.Scale(11), errCol);
+                            this.sideExtraYs.Add(iy);
+                            this.sideExtraKinds.Add("en_item");
+                            this.sideExtraArgs.Add(en.id);
+                        }
+                        iy = iy + fnCardH + app.Scale(5);
+                    }
+                }
+            }
+            if (showRevs) {
+                if (iy + app.Scale(20) >= listTop && iy < listTop + listH) {
+                    c.DrawText(sx + padX, iy + app.Scale(2), "待审阅修订 (" + revCnt.ToString() + ")", t.textSecondary, subFont);
+                }
+                iy = iy + app.Scale(20);
+                if (revCnt > 0 && this.state != null && this.state.doc != null && this.state.doc.revisions != null) {
+                    for (int i = 0; i < this.state.doc.revisions.Count; i = i + 1) {
+                        if (iy + rH >= listTop && iy < listTop + listH) {
+                            DocRevision rv = this.state.doc.revisions[i];
+                            string tag = rv.kind == "del" ? "- " : "+ ";
+                            c.SurfaceRoundRect(sx + padX, iy, itemW, rH, app.Scale(4),
+                                t.bgPrimary, t.borderSecondary, 1);
+                            int revTextW = itemW - app.Scale(48);
+                            if (revTextW < app.Scale(36)) { revTextW = app.Scale(36); }
+                            c.PushClip(sx + padX + app.Scale(6), iy, revTextW, rH);
+                            c.DrawText(sx + padX + app.Scale(6), iy + app.Scale(4),
+                                tag + rv.text, rv.kind == "del" ? errCol : okCol, badgeFont);
+                            c.DrawText(sx + padX + app.Scale(6), iy + app.Scale(19),
+                                rv.author + " · P" + (rv.paraIndex + 1).ToString(), t.textTertiary, badgeFont);
+                            c.PopClip();
+                            int btnSz = app.Scale(18);
+                            int accX = sx + padX + itemW - app.Scale(40);
+                            int rejX = sx + padX + itemW - app.Scale(20);
+                            c.DrawGlyphIn("check", accX, iy + app.Scale(8), btnSz, btnSz, app.Scale(11), okCol);
+                            c.DrawGlyphIn("close", rejX, iy + app.Scale(8), btnSz, btnSz, app.Scale(11), errCol);
+                            this.sideExtraYs.Add(iy);
+                            this.sideExtraKinds.Add("rev_item");
+                            this.sideExtraArgs.Add(rv.id);
+                        }
+                        iy = iy + rH + app.Scale(5);
+                    }
+                }
+            }
+            if (this.sideMaxScrollY > 0 && listH > 20) {
+                int sbW = app.Scale(6);
+                if (sbW < 5) { sbW = 5; }
+                int sbX = sx + this.sideW - sbW - 3;
+                int thumbH = (listH * listH) / (totalListH > 0 ? totalListH : 1);
+                if (thumbH < app.Scale(22)) { thumbH = app.Scale(22); }
+                if (thumbH > listH) { thumbH = listH; }
+                int thumbY = listTop + (this.sideScrollY * (listH - thumbH)) / this.sideMaxScrollY;
+                c.FillRoundRect(sbX, listTop + 2, sbW, listH - 4, sbW / 2, isDark ? 0x1EFFFFFF : 0x16000000);
+                c.FillRoundRect(sbX, thumbY, sbW, thumbH, sbW / 2, isDark ? 0x55FFFFFF : 0x50000000);
+            }
+            c.PopClip();
+            return;
+        }
+        string curStyle = this.edit != null ? this.edit.CurrentParaStyleId() : "Normal";
+        int titleFont = app.Scale(13);
+        c.DrawText(sx + padX, curY, "当前样式", t.textSecondary, titleFont);
+        string curTitle = UiText.Ellipsize(DocShell.StyleDisplayTitle(curStyle, ""), this.sideW - padX * 2 - app.Scale(68), titleFont);
+        c.DrawTextBold(sx + this.sideW - padX - Canvas.MeasureText(curTitle, titleFont), curY, curTitle, accentText, titleFont);
+        curY = curY + app.Scale(24);
+
+        // 快捷字符格式按钮：[B] [I] [U]。
+        DocRunFormat cf = null;
+        if (this.edit != null) {
+            cf = this.edit.EffectiveInputFormat();
+        }
+        bool isBold = cf != null && cf.bold == DocTriState.On;
+        bool isItalic = cf != null && cf.italic == DocTriState.On;
+        bool isUnder = cf != null && cf.underline != null
+            && cf.underline != "" && cf.underline != "none";
+
+        this.sideBtnGap = app.Scale(6);
+        this.sideBtnW = (this.sideW - padX * 2 - this.sideBtnGap * 2) / 3;
+        if (this.sideBtnW < 20) { this.sideBtnW = 20; }
+        this.sideFmtH = app.Scale(28);
+        this.sideFmtY = curY;
+        this.PaintSideIconBtn(app, c, t, sx + padX, curY, this.sideBtnW, this.sideFmtH,
+            "bold", "加粗", isBold, sfont);
+        this.PaintSideIconBtn(app, c, t, sx + padX + this.sideBtnW + this.sideBtnGap, curY,
+            this.sideBtnW, this.sideFmtH, "italic", "斜体", isItalic, sfont);
+        this.PaintSideIconBtn(app, c, t, sx + padX + (this.sideBtnW + this.sideBtnGap) * 2, curY,
+            this.sideBtnW, this.sideFmtH, "underline", "下划线", isUnder, sfont);
+        curY = curY + this.sideFmtH + app.Scale(8);
+
+        // 快捷段落对齐按钮：[左] [中] [右]。
+        string curJc = "";
+        if (this.edit != null) {
+            DocParagraph cp = this.edit.inTable ? this.edit.ActiveCellPara() : this.edit.ParaAt(this.edit.caretPara);
+            if (cp != null && this.state != null && this.state.doc != null) {
+                DocParaFormat epf = DocStyles.EffectivePara(this.state.doc.styles,
+                    cp.paraFormat.styleId, cp.paraFormat);
+                curJc = epf.jc;
+            }
+        }
+        bool isLeft = curJc == "" || curJc == "left" || curJc == "start";
+        bool isCenter = curJc == "center";
+        bool isRight = curJc == "right" || curJc == "end";
+        this.sideAlignH = app.Scale(28);
+        this.sideAlignY = curY;
+        this.PaintSideIconBtn(app, c, t, sx + padX, curY, this.sideBtnW, this.sideAlignH,
+            "align_left", "左", isLeft, sfont);
+        this.PaintSideIconBtn(app, c, t, sx + padX + this.sideBtnW + this.sideBtnGap, curY,
+            this.sideBtnW, this.sideAlignH, "align_center", "中", isCenter, sfont);
+        this.PaintSideIconBtn(app, c, t, sx + padX + (this.sideBtnW + this.sideBtnGap) * 2, curY,
+            this.sideBtnW, this.sideAlignH, "align_right", "右", isRight, sfont);
+        curY = curY + this.sideAlignH + app.Scale(10);
+
+        if (this.edit != null && this.edit.inTable) {
+            this.sideTblH = app.Scale(26);
+            int qGap = app.Scale(4);
+            int groupW = this.sideW - padX * 2;
+            c.FillRect(sx + padX, curY, groupW, 1, t.divider);
+            curY += app.Scale(9);
+            c.DrawTextBold(sx + padX, curY, "表格布局", t.textPrimary, titleFont);
+            string coord = "第 " + (this.edit.tblRow + 1).ToString() + " 行 · 第 " + (this.edit.ActiveGridColumn() + 1).ToString() + " 列";
+            c.DrawText(sx + this.sideW - padX - Canvas.MeasureText(coord, subFont), curY, coord, t.textSecondary, subFont);
+            curY += app.Scale(24);
+            this.sideSizeY = curY;
+            int half = (groupW - qGap) / 2;
+            for (int n = 0; n < 2; n++) {
+                int xx = sx + padX + n * (half + qGap);
+                c.FillRoundRect(xx, curY, half, this.sideTblH, app.Scale(4), this.AllowTableSize() ? selFill : t.bgSecondary);
+                c.DrawTextCentered(xx, curY, half, this.sideTblH, n == 0 ? "表格尺寸…" : "均分列宽", this.AllowTableSize() ? accentText : t.textSecondary, subFont);
+            }
+            curY += this.sideTblH + app.Scale(6);
+            this.sideTblY = curY;
+            int qW = (this.sideW - padX * 2 - qGap * 3) / 4;
+            string[] tLbls = new string[] { "插入行", "删除行", "插入列", "删除列" };
+            for (int ti = 0; ti < 4; ti = ti + 1) {
+                int bx2 = sx + padX + ti * (qW + qGap);
+                c.SurfaceRoundRect(bx2, curY, qW, this.sideTblH, app.Scale(4),
+                    t.bgPrimary, t.borderSecondary, 1);
+                c.DrawTextCentered(bx2, curY, qW, this.sideTblH, tLbls[ti], t.textPrimary, subFont);
+            }
+            curY = curY + this.sideTblH + app.Scale(6);
+            this.sideTbl2Y = curY;
+            int q2W = (this.sideW - padX * 2 - qGap * 2) / 3;
+            string[] t2Lbls = new string[] { "向右合并", "向下合并", "拆分" };
+            for (int ti = 0; ti < 3; ti = ti + 1) {
+                int bx2 = sx + padX + ti * (q2W + qGap);
+                c.SurfaceRoundRect(bx2, curY, q2W, this.sideTblH, app.Scale(4),
+                    t.bgPrimary, t.borderSecondary, 1);
+                c.DrawTextCentered(bx2, curY, q2W, this.sideTblH, t2Lbls[ti], t.textPrimary, subFont);
+            }
+            curY = curY + this.sideTblH + app.Scale(6);
+            this.sideTbl3Y = curY;
+            int q3W = (this.sideW - padX * 2 - qGap) / 2;
+            string[] t3Lbls = new string[] {
+                "对齐  " + this.edit.ActiveCellVAlignLabel(),
+                "底纹  " + this.edit.ActiveCellShadingLabel()
+            };
+            for (int ti = 0; ti < 2; ti = ti + 1) {
+                int bx2 = sx + padX + ti * (q3W + qGap);
+                c.SurfaceRoundRect(bx2, curY, q3W, this.sideTblH, app.Scale(4),
+                    t.bgPrimary, t.borderSecondary, 1);
+                c.DrawTextCentered(bx2, curY, q3W, this.sideTblH, t3Lbls[ti], t.textPrimary, subFont);
+            }
+            curY = curY + this.sideTblH + app.Scale(6);
+            this.sideTbl4Y = curY;
+            int q4W = (this.sideW - padX * 2 - qGap * 2) / 3;
+            string[] t4Lbls = new string[] { "商务蓝", "三线表", "网格" };
+            for (int ti = 0; ti < 3; ti = ti + 1) {
+                int bx2 = sx + padX + ti * (q4W + qGap);
+                c.SurfaceRoundRect(bx2, curY, q4W, this.sideTblH, app.Scale(4),
+                    t.bgPrimary, t.borderSecondary, 1);
+                c.DrawTextCentered(bx2, curY, q4W, this.sideTblH, t4Lbls[ti], t.textPrimary, subFont);
+            }
+            curY = curY + this.sideTblH + app.Scale(10);
+        }
+
+        DocRun imgRun = this.edit != null ? this.edit.CaretParaImageRun() : null;
+        if (imgRun != null) {
+            c.DrawText(sx + padX, curY, "图片文字环绕", t.textSecondary, badgeFont);
+            curY = curY + app.Scale(16);
+            this.sideImgY = curY;
+            this.sideImgH = app.Scale(24);
+            int iGap = app.Scale(4);
+            int iW = (this.sideW - padX * 2 - iGap * 3) / 4;
+            string wm = imgRun.imgWrapMode == null ? "" : imgRun.imgWrapMode;
+            string[] wLbls = new string[] { "嵌入", "四周", "紧密", "上下" };
+            string[] wKeys = new string[] { "inline", "square", "tight", "topAndBottom" };
+            for (int wi = 0; wi < 4; wi = wi + 1) {
+                int bx2 = sx + padX + wi * (iW + iGap);
+                bool act = (wi == 0 && (wm == "" || wm == "inline")) || wm == wKeys[wi];
+                c.SurfaceRoundRect(bx2, curY, iW, this.sideImgH, app.Scale(4),
+                    act ? accentSolid : selFill, act ? accentSolid : accentText, 1);
+                c.DrawTextCentered(bx2, curY, iW, this.sideImgH, wLbls[wi],
+                    act ? onAccent : accentText, badgeFont);
+            }
+            curY = curY + this.sideImgH + app.Scale(5);
+            this.sideImg2Y = curY;
+            int i2Gap = app.Scale(3);
+            int i2W = (this.sideW - padX * 2 - i2Gap * 4) / 5;
+            string ha = imgRun.imgHAlign == null ? "" : imgRun.imgHAlign;
+            string[] w2Lbls = new string[] { "衬底", "浮顶", "左", "中", "右" };
+            bool[] w2Act = new bool[] {
+                wm == "behindText", wm == "inFrontOfText",
+                ha == "left", ha == "center", ha == "right"
+            };
+            for (int wi = 0; wi < 5; wi = wi + 1) {
+                int bx2 = sx + padX + wi * (i2W + i2Gap);
+                c.SurfaceRoundRect(bx2, curY, i2W, this.sideImgH, app.Scale(4),
+                    w2Act[wi] ? accentSolid : selFill, w2Act[wi] ? accentSolid : accentText, 1);
+                c.DrawTextCentered(bx2, curY, i2W, this.sideImgH, w2Lbls[wi],
+                    w2Act[wi] ? onAccent : accentText, badgeFont);
+            }
+            curY = curY + this.sideImgH + app.Scale(10);
+        }
+
+        c.DrawLine(sx + padX, curY, sx + this.sideW - padX, curY, t.divider, 1);
+        curY = curY + app.Scale(10);
+        c.DrawText(sx + padX, curY, "段落样式", t.textSecondary, titleFont);
+        curY = curY + app.Scale(20);
+
+        // 收集内建核心样式 + 文档 styles.xml 自定义段落样式（去重）。
+        string[] builtinIds = new string[] {
+            "Title", "Subtitle", "Normal", "Heading1", "Heading2", "Heading3", "Quote", "Callout", "Code"
+        };
+        for (int i = 0; i < builtinIds.Length; i = i + 1) {
+            string bid = builtinIds[i];
+            this.styleItemIds.Add(bid);
+            this.styleItemTitles.Add(DocShell.StyleDisplayTitle(bid, ""));
+        }
+        if (this.state != null && this.state.doc != null && this.state.doc.styles != null) {
+            List<DocStyle> all = this.state.doc.styles.items;
+            for (int i = 0; i < all.Count; i = i + 1) {
+                DocStyle ds = all[i];
+                if (ds.kind != DocStyleKind.Paragraph) { continue; }
+                bool seen = false;
+                for (int j = 0; j < this.styleItemIds.Count; j = j + 1) {
+                    if (this.styleItemIds[j] == ds.styleId) { seen = true; break; }
+                }
+                if (!seen) {
+                    this.styleItemIds.Add(ds.styleId);
+                    this.styleItemTitles.Add(DocShell.StyleDisplayTitle(ds.styleId, ds.name));
+                }
+            }
+        }
+
+        this.sideStyleH = app.Scale(37);
+        int gapY = app.Scale(2);
+        int listTop = curY;
+        int listH = (hdrY + paneH - app.Scale(6)) - listTop;
+        if (listH < 0) { listH = 0; }
+        this.sideListY = listTop;
+        this.sideListH = listH;
+        int totalListH = this.styleItemIds.Count > 0
+            ? (this.styleItemIds.Count * (this.sideStyleH + gapY) - gapY) : 0;
+        this.sideMaxScrollY = totalListH - listH;
+        if (this.sideMaxScrollY < 0) { this.sideMaxScrollY = 0; }
+        if (this.sideScrollY < 0) { this.sideScrollY = 0; }
+        if (this.sideScrollY > this.sideMaxScrollY) { this.sideScrollY = this.sideMaxScrollY; }
+        int sbGap = this.sideMaxScrollY > 0 ? app.Scale(10) : 0;
+        int cardW = this.sideW - padX * 2 - sbGap;
+        c.PushClip(sx + 1, listTop, this.sideW - 2, listH);
+        int iy = listTop - this.sideScrollY;
+        for (int i = 0; i < this.styleItemIds.Count; i = i + 1) {
+            string sid = this.styleItemIds[i];
+            string title = this.styleItemTitles[i];
+            bool active = sid == curStyle;
+            this.styleItemYs.Add(iy);
+            if (iy + this.sideStyleH >= listTop && iy < listTop + listH) {
+                if (active) {
+                    c.FillRoundRect(sx + padX, iy, cardW, this.sideStyleH, app.Scale(3), selFill);
+                    c.FillRect(sx + padX, iy + app.Scale(4), app.Scale(3), this.sideStyleH - app.Scale(8), accentText);
+                }
+                int pts = sid == "Title" ? 22 : (sid == "Heading1" ? 18 : (sid == "Heading2" ? 16 : 14));
+                bool bold = sid == "Title" || sid.StartsWith("Heading");
+                DocStyleTable styles = this.state.doc.styles;
+                if (styles != null && styles.GetById(sid) != null) {
+                    DocRunFormat fmt = DocStyles.EffectiveRun(styles, sid, null);
+                    if (fmt.szHalf > 0) { pts = Math.Max(13, Math.Min(22, (fmt.szHalf * 2 + 1) / 3)); }
+                    bold = fmt.bold == DocTriState.On;
+                }
+                int fontSize = app.Scale(pts);
+                int titleX = sx + padX + app.Scale(12);
+                int ty = Canvas.CenterTextY(iy, this.sideStyleH, fontSize);
+                int ink = active ? accentText : (sid == "Subtitle" || sid == "Quote" ? t.textSecondary : t.textPrimary);
+                string preview = UiText.Ellipsize(title, cardW - app.Scale(26), fontSize);
+                if (bold) { c.DrawTextBold(titleX, ty, preview, ink, fontSize); }
+                else { c.DrawText(titleX, ty, preview, ink, fontSize); }
+            }
+            iy = iy + this.sideStyleH + gapY;
+        }
+        if (this.sideMaxScrollY > 0 && listH > 20) {
+            int sbW = app.Scale(6);
+            if (sbW < 5) { sbW = 5; }
+            int sbX = sx + this.sideW - sbW - 3;
+            int thumbH = (listH * listH) / (totalListH > 0 ? totalListH : 1);
+            if (thumbH < app.Scale(22)) { thumbH = app.Scale(22); }
+            if (thumbH > listH) { thumbH = listH; }
+            int thumbY = listTop + (this.sideScrollY * (listH - thumbH)) / this.sideMaxScrollY;
+            c.FillRoundRect(sbX, listTop + 2, sbW, listH - 4, sbW / 2, isDark ? 0x1EFFFFFF : 0x16000000);
+            c.FillRoundRect(sbX, thumbY, sbW, thumbH, sbW / 2, isDark ? 0x55FFFFFF : 0x50000000);
+        }
+        c.PopClip();
+    }
+
+    void PaintSideIconBtn(App app, Canvas c, Theme t, int x, int y, int w, int h,
+        string iconName, string label, bool active, int font) {
+        int bg = active ? UiTheme.SkinSelectionFill(t.primary, t.bgPrimary, UiTheme.AppWord) : t.bgSecondary;
+        int ink = active ? UiTheme.SkinAccentInk(t.primary, t.bgPrimary, UiTheme.AppWord) : t.textPrimary;
+        c.FillRoundRect(x, y, w, h, app.Scale(3), bg);
+        int isz = app.Scale(14);
+        int ix = x + app.Scale(6);
+        int iy = y + (h - isz) / 2;
+        int accentWord = UiTheme.SkinAccentInk(t.primary, t.bgPrimary, UiTheme.AppWord);
+        OfficeIcons.Draw(c, iconName, ix, iy, isz, ink, accentWord, bg);
+        int lblFont = app.Scale(12);
+        if (lblFont < 9) { lblFont = 9; }
+        c.DrawText(ix + isz + app.Scale(4), Canvas.CenterTextY(y, h, lblFont),
+            label, ink, lblFont);
+    }
+
+    bool HandleStylePaneClick(int x, int y) {
+        App app = this.App;
+        int padX = app != null ? app.Scale(12) : 12;
+        int sx = this.bx + this.bodyW;
+        int x0 = sx + padX;
+        int btnW = this.sideW - padX * 2;
+        // 顶部 3 页签切换。
+        if (y >= this.sideTabY && y < this.sideTabY + this.sideTabH) {
+            int tabGap = app != null ? app.Scale(4) : 4;
+            int tabW = (btnW - tabGap * 2) / 3;
+            for (int ti = 0; ti < 3; ti = ti + 1) {
+                int tx = x0 + ti * (tabW + tabGap);
+                if (x >= tx && x < tx + tabW) {
+                    if (this.sideTab != ti) {
+                        this.sideTab = ti;
+                        this.sideScrollY = 0;
+                        this.sideMaxScrollY = 0;
+                    }
+                    return true;
+                }
+            }
+        }
+        // 目录 / 审阅动态按钮与列表命中。
+        if (this.sideTab == 1 || this.sideTab == 2) {
+            int sbGapHit = this.sideMaxScrollY > 0 ? (app != null ? app.Scale(10) : 10) : 0;
+            int itemW = btnW - sbGapHit;
+            if (x >= x0 && x < x0 + btnW) {
+                for (int i = 0; i < this.sideExtraYs.Count; i = i + 1) {
+                    int iy = this.sideExtraYs[i];
+                    string kind = this.sideExtraKinds[i];
+                    int arg = this.sideExtraArgs[i];
+                    int ih = 28;
+                    if (kind == "cmt_item") { ih = app != null ? app.Scale(54) : 54; }
+                    else if (kind == "fn_item" || kind == "en_item") { ih = app != null ? app.Scale(38) : 38; }
+                    else if (kind == "rev_item") { ih = app != null ? app.Scale(36) : 36; }
+                    else if (kind == "rev_filter") { ih = app != null ? app.Scale(22) : 22; }
+                    else { ih = app != null ? app.Scale(28) : 28; }
+                    if (y >= iy && y < iy + ih) {
+                        if (kind == "insert_toc") {
+                            this.RunCommand(DocCmd.RefToc);
+                            return true;
+                        }
+                        if (kind == "toc_jump" || kind == "rev_jump") {
+                            if (this.edit != null) {
+                                this.edit.ExitTableCell();
+                                this.edit.SetCaret(arg, 0);
+                                this.edit.hasSelection = false;
+                                this.EnsureCaretVisible();
+                            }
+                            return true;
+                        }
+                        if (kind == "toggle_track") {
+                            this.RunCommand(DocCmd.ReviewTrack);
+                            return true;
+                        }
+                        if (kind == "add_comment") {
+                            this.RunCommand(DocCmd.ReviewComment);
+                            return true;
+                        }
+                        if (kind == "accept_revs") {
+                            int gap = app != null ? app.Scale(6) : 6;
+                            int halfW = (btnW - gap) / 2;
+                            if (x < x0 + halfW) {
+                                this.RunCommand(DocCmd.ReviewAcceptAll);
+                                return true;
+                            }
+                        }
+                        if (kind == "reject_revs") {
+                            int gap = app != null ? app.Scale(6) : 6;
+                            int halfW = (btnW - gap) / 2;
+                            if (x >= x0 + halfW + gap && x < x0 + halfW + gap + halfW) {
+                                this.RunCommand(DocCmd.ReviewRejectAll);
+                                return true;
+                            }
+                        }
+                        if (kind == "rev_filter") {
+                            int fGap = app != null ? app.Scale(4) : 4;
+                            int fW = (btnW - fGap * 2) / 3;
+                            for (int fi = 0; fi < 3; fi = fi + 1) {
+                                int fx = x0 + fi * (fW + fGap);
+                                if (x >= fx && x < fx + fW) {
+                                    this.reviewFilter = fi;
+                                    this.sideScrollY = 0;
+                                    return true;
+                                }
+                            }
+                            return false;
+                        }
+                        if (kind == "cmt_item") {
+                            int s22 = app != null ? app.Scale(22) : 22;
+                            int s42 = app != null ? app.Scale(42) : 42;
+                            int s62 = app != null ? app.Scale(62) : 62;
+                            if (x >= x0 + itemW - s22) {
+                                if (this.edit != null && this.edit.DeleteComment(arg)) {
+                                    this.statusText = "已删除批注 #" + arg.ToString();
+                                    this.AfterEdit();
+                                }
+                            } else if (x >= x0 + itemW - s42) {
+                                this.ShowReplyCommentDialog(arg);
+                            } else if (x >= x0 + itemW - s62) {
+                                if (this.edit != null && this.edit.ToggleCommentResolved(arg)) {
+                                    this.statusText = "已更新批注 #" + arg.ToString() + " 状态";
+                                    this.AfterEdit();
+                                }
+                            } else if (this.state != null && this.state.doc != null && this.edit != null) {
+                                for (int ci = 0; ci < this.state.doc.comments.Count; ci = ci + 1) {
+                                    if (this.state.doc.comments[ci].id == arg) {
+                                        this.edit.ExitTableCell();
+                                        this.edit.SetCaret(this.state.doc.comments[ci].paraIndex, 0);
+                                        this.edit.hasSelection = false;
+                                        this.EnsureCaretVisible();
+                                        break;
+                                    }
+                                }
+                            }
+                            return true;
+                        }
+                        if (kind == "rev_item") {
+                            int s22 = app != null ? app.Scale(22) : 22;
+                            int s42 = app != null ? app.Scale(42) : 42;
+                            if (x >= x0 + itemW - s22) {
+                                this.RejectSingleRev(arg);
+                            } else if (x >= x0 + itemW - s42) {
+                                this.AcceptSingleRev(arg);
+                            } else if (this.state != null && this.state.doc != null && this.edit != null) {
+                                for (int ri = 0; ri < this.state.doc.revisions.Count; ri = ri + 1) {
+                                    if (this.state.doc.revisions[ri].id == arg) {
+                                        this.edit.ExitTableCell();
+                                        this.edit.SetCaret(this.state.doc.revisions[ri].paraIndex, 0);
+                                        this.edit.hasSelection = false;
+                                        this.EnsureCaretVisible();
+                                        break;
+                                    }
+                                }
+                            }
+                            return true;
+                        }
+                        if (kind == "fn_item") {
+                            int delX = x0 + itemW - (app != null ? app.Scale(26) : 26);
+                            if (x >= delX) {
+                                if (this.edit != null && this.edit.DeleteFootnote(arg)) {
+                                    this.statusText = "已删除脚注 [" + arg.ToString() + "]";
+                                    this.AfterEdit();
+                                }
+                            } else if (this.state != null && this.state.doc != null && this.edit != null) {
+                                for (int fi = 0; fi < this.state.doc.footnotes.Count; fi = fi + 1) {
+                                    if (this.state.doc.footnotes[fi].id == arg) {
+                                        this.edit.ExitTableCell();
+                                        this.edit.SetCaret(this.state.doc.footnotes[fi].paraIndex, 0);
+                                        this.edit.hasSelection = false;
+                                        this.EnsureCaretVisible();
+                                        break;
+                                    }
+                                }
+                            }
+                            return true;
+                        }
+                        if (kind == "en_item") {
+                            int delX = x0 + itemW - (app != null ? app.Scale(26) : 26);
+                            if (x >= delX) {
+                                if (this.edit != null && this.edit.DeleteEndnote(arg)) {
+                                    this.statusText = "已删除尾注 [E" + arg.ToString() + "]";
+                                    this.AfterEdit();
+                                }
+                            } else if (this.state != null && this.state.doc != null && this.edit != null) {
+                                for (int ei = 0; ei < this.state.doc.endnotes.Count; ei = ei + 1) {
+                                    if (this.state.doc.endnotes[ei].id == arg) {
+                                        this.edit.ExitTableCell();
+                                        this.edit.SetCaret(this.state.doc.endnotes[ei].paraIndex, 0);
+                                        this.edit.hasSelection = false;
+                                        this.EnsureCaretVisible();
+                                        break;
+                                    }
+                                }
+                            }
+                            return true;
+                        }
+                    }
+                }
+            }
+            return false;
+        }
+
+        int step = this.sideBtnW + this.sideBtnGap;
+        if (this.sideFmtY > 0 && y >= this.sideFmtY && y < this.sideFmtY + this.sideFmtH) {
+            if (x >= x0 && x < x0 + this.sideBtnW) {
+                this.RunCommand(DocCmd.FormatBold);
+                return true;
+            }
+            if (x >= x0 + step && x < x0 + step + this.sideBtnW) {
+                this.RunCommand(DocCmd.FormatItalic);
+                return true;
+            }
+            if (x >= x0 + step * 2 && x < x0 + step * 2 + this.sideBtnW) {
+                this.RunCommand(DocCmd.FormatUnderline);
+                return true;
+            }
+        }
+        if (this.sideAlignY > 0 && y >= this.sideAlignY && y < this.sideAlignY + this.sideAlignH) {
+            if (x >= x0 && x < x0 + this.sideBtnW) {
+                this.RunCommand(DocCmd.AlignLeft);
+                return true;
+            }
+            if (x >= x0 + step && x < x0 + step + this.sideBtnW) {
+                this.RunCommand(DocCmd.AlignCenter);
+                return true;
+            }
+            if (x >= x0 + step * 2 && x < x0 + step * 2 + this.sideBtnW) {
+                this.RunCommand(DocCmd.AlignRight);
+                return true;
+            }
+        }
+        if (this.sideSizeY > 0 && y >= this.sideSizeY && y < this.sideSizeY + this.sideTblH) {
+            int gap = app != null ? app.Scale(4) : 4;
+            int half = (btnW - gap) / 2;
+            if (x >= x0 && x < x0 + half) { this.RunCommand(DocCmd.TableSize); return true; }
+            if (x >= x0 + half + gap && x < x0 + 2 * half + gap) { this.RunCommand(DocCmd.TableDistribute); return true; }
+        }
+        if (this.sideTblY > 0 && y >= this.sideTblY && y < this.sideTblY + this.sideTblH) {
+            int qGap = app != null ? app.Scale(4) : 4;
+            int qW = (btnW - qGap * 3) / 4;
+            string[] cmds = new string[] {
+                DocCmd.TableAddRow, DocCmd.TableDelRow, DocCmd.TableAddCol, DocCmd.TableDelCol
+            };
+            for (int ti = 0; ti < 4; ti = ti + 1) {
+                int bx2 = x0 + ti * (qW + qGap);
+                if (x >= bx2 && x < bx2 + qW) {
+                    this.RunCommand(cmds[ti]);
+                    return true;
+                }
+            }
+        }
+        if (this.sideTbl2Y > 0 && y >= this.sideTbl2Y && y < this.sideTbl2Y + this.sideTblH) {
+            int qGap = app != null ? app.Scale(4) : 4;
+            int q2W = (btnW - qGap * 2) / 3;
+            string[] cmds2 = new string[] {
+                DocCmd.TableMergeRight, DocCmd.TableMergeDown, DocCmd.TableSplitCell
+            };
+            for (int ti = 0; ti < 3; ti = ti + 1) {
+                int bx2 = x0 + ti * (q2W + qGap);
+                if (x >= bx2 && x < bx2 + q2W) {
+                    this.RunCommand(cmds2[ti]);
+                    return true;
+                }
+            }
+        }
+        if (this.sideTbl3Y > 0 && y >= this.sideTbl3Y && y < this.sideTbl3Y + this.sideTblH) {
+            int qGap = app != null ? app.Scale(4) : 4;
+            int q3W = (btnW - qGap) / 2;
+            if (x >= x0 && x < x0 + q3W) {
+                this.RunCommand(DocCmd.TableCellVAlign);
+                return true;
+            }
+            if (x >= x0 + q3W + qGap && x < x0 + q3W * 2 + qGap) {
+                this.RunCommand(DocCmd.TableCellShading);
+                return true;
+            }
+        }
+        if (this.sideTbl4Y > 0 && y >= this.sideTbl4Y && y < this.sideTbl4Y + this.sideTblH) {
+            int qGap = app != null ? app.Scale(4) : 4;
+            int q4W = (btnW - qGap * 2) / 3;
+            string[] cmds4 = new string[] { "doc.table.style.0", "doc.table.style.1", "doc.table.style.2" };
+            for (int ti = 0; ti < 3; ti = ti + 1) {
+                int bx2 = x0 + ti * (q4W + qGap);
+                if (x >= bx2 && x < bx2 + q4W) {
+                    this.RunCommand(cmds4[ti]);
+                    return true;
+                }
+            }
+        }
+        if (this.sideImgY > 0 && y >= this.sideImgY && y < this.sideImgY + this.sideImgH) {
+            int iGap = app != null ? app.Scale(4) : 4;
+            int iW = (btnW - iGap * 3) / 4;
+            string[] wKeys = new string[] { "inline", "square", "tight", "topAndBottom" };
+            for (int wi = 0; wi < 4; wi = wi + 1) {
+                int bx2 = x0 + wi * (iW + iGap);
+                if (x >= bx2 && x < bx2 + iW) {
+                    if (this.edit != null && this.edit.SetCaretImageWrap(wKeys[wi], null)) {
+                        this.statusText = "已更新图片环绕方式";
+                        this.AfterEdit();
+                    }
+                    return true;
+                }
+            }
+        }
+        if (this.sideImg2Y > 0 && y >= this.sideImg2Y && y < this.sideImg2Y + this.sideImgH) {
+            int i2Gap = app != null ? app.Scale(3) : 3;
+            int i2W = (btnW - i2Gap * 4) / 5;
+            for (int wi = 0; wi < 5; wi = wi + 1) {
+                int bx2 = x0 + wi * (i2W + i2Gap);
+                if (x >= bx2 && x < bx2 + i2W) {
+                    if (this.edit != null) {
+                        bool ok = false;
+                        if (wi == 0) { ok = this.edit.SetCaretImageWrap("behindText", null); }
+                        else if (wi == 1) { ok = this.edit.SetCaretImageWrap("inFrontOfText", null); }
+                        else if (wi == 2) { ok = this.edit.SetCaretImageWrap(null, "left"); }
+                        else if (wi == 3) { ok = this.edit.SetCaretImageWrap(null, "center"); }
+                        else if (wi == 4) { ok = this.edit.SetCaretImageWrap(null, "right"); }
+                        if (ok) {
+                            this.statusText = wi < 2 ? "已更新图片层次环绕" : "已更新图片水平对齐";
+                            this.AfterEdit();
+                        }
+                    }
+                    return true;
+                }
+            }
+        }
+        if (x >= x0 && x < x0 + btnW && y >= this.sideListY && y < this.sideListY + this.sideListH) {
+            for (int i = 0; i < this.styleItemYs.Count && i < this.styleItemIds.Count; i = i + 1) {
+                int cy = this.styleItemYs[i];
+                if (y >= cy && y < cy + this.sideStyleH) {
+                    this.ApplyStyleAction(this.styleItemIds[i]);
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+}

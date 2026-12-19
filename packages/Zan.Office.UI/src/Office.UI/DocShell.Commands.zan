@@ -1,0 +1,1767 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Text;
+using Zan.Xml;
+using Zan.Office.Core;
+using Zan.Office.Core.Commands;
+using Zan.Docx;
+using Zan.Office.Format;
+using Zan.Office.Pdf;
+using Zan.TextLayout;
+using Zan.Xlsx;
+using Zan.Gui;
+using Zan.Gui.Widget;
+using Zan.Gui.Backend;
+
+namespace Office.UI;
+
+public partial class DocShell {
+    // ---- W12f：翻页 / 滚动同步 / 浮层互斥 ----
+
+    public void HidePanels() {
+        this.selectionBar.visible = false;
+        this.filePanel.visible = false;
+        this.findPanel.visible = false;
+        this.pagePanel.visible = false;
+        this.tablePanel.visible = false;
+        this.sizePanel.visible = false;
+        this.paraPanel.visible = false;
+        this.hfPanel.visible = false;
+        this.wmPanel.visible = false;
+        this.chartPanel.visible = false;
+        this.eqPanel.visible = false;
+        this.colsPanel.visible = false;
+        this.commentPanel.visible = false;
+        this.footnotePanel.visible = false;
+        this.spellPanel.visible = false;
+    }
+
+    public void OnOverlayClosed() {
+        App app = this.App;
+        if (app != null) {
+            this.Focus(app);
+            app.RequestRedraw();
+        }
+    }
+
+    // 按当前滚动位置同步最可见页为 currentPage。
+    public void SyncCurrentPageFromScroll() {
+        int count = this.pages.Count > 0 ? this.pages.Count : 1;
+        if (count <= 1 || this.pageH <= 0) {
+            this.view.GoToPage(0);
+            return;
+        }
+        int midY = this.bodyY + this.bodyH / 2;
+        int bestP = 0;
+        int bestDist = 1000000000;
+        for (int p = 0; p < count; p = p + 1) {
+            int py = this.PageTopY(p);
+            int pMid = py + this.pageH / 2;
+            int d = pMid - midY;
+            if (d < 0) { d = 0 - d; }
+            if (d < bestDist) {
+                bestDist = d;
+                bestP = p;
+            }
+        }
+        this.view.GoToPage(bestP);
+        if (bestP >= 0 && bestP < this.pages.Count) {
+            this.pageLines = this.pages[bestP].lines;
+        }
+    }
+
+    // 跳转到指定页（更新滚动与光标到该页首行）。
+    public bool GoToPage(int pageIndex) {
+        bool moved = this.view.GoToPage(pageIndex);
+        this.ScrollToPage(this.view.currentPage);
+        int p = this.view.currentPage;
+        if (this.edit != null) {
+            int firstLine = this.caretMap.FirstLineOfPage(p);
+            if (firstLine >= 0) {
+                LayoutLine ln = this.caretMap.lines[firstLine];
+                int lcp = this.caretMap.CpOfByteInPara(ln.paragraphIndex, ln.byteStart);
+                int mcp = this.edit.ModelCpOf(ln.paragraphIndex, lcp);
+                this.edit.SetCaret(ln.paragraphIndex, mcp);
+                this.edit.hasSelection = false;
+            }
+        }
+        this.statusText = "第 " + (p + 1).ToString() + " / "
+            + this.view.pageCount.ToString() + " 页";
+        return moved;
+    }
+
+    public bool FlipPage(int delta) {
+        return this.GoToPage(this.view.currentPage + delta);
+    }
+
+    // 把指定页滚入视口顶部（不改光标——由调用方或按钮各自决定）。
+    public void ScrollToPage(int pageIndex) {
+        int p = pageIndex;
+        if (p < 0) { p = 0; }
+        int count = this.pages.Count > 0 ? this.pages.Count : 1;
+        if (p >= count) { p = count - 1; }
+        if (p >= 0 && p < this.pages.Count) {
+            this.pageLines = this.pages[p].lines;
+        }
+        if (this.maxScrollY > 0) {
+            int sy = p * (this.pageH + this.pageGap);
+            if (sy < 0) { sy = 0; }
+            if (sy > this.maxScrollY) { sy = this.maxScrollY; }
+            this.view.scrollY = sy;
+        }
+    }
+
+    // 确保光标所在页和行处于可视区（先按最新页数刷新滚动边界，避免新增页时读到旧 maxScrollY）。
+    public void EnsureCaretVisible() {
+        if (this.edit == null) { return; }
+        if (this.bodyH > 0 && this.pageH > 0) {
+            int pad = this.pageGap;
+            int cnt = this.pages.Count > 0 ? this.pages.Count : 1;
+            int totalStackH = cnt * this.pageH + (cnt - 1) * this.pageGap;
+            int totalContentH = totalStackH + pad * 2;
+            if (totalContentH <= this.bodyH) {
+                this.maxScrollY = 0;
+                this.view.scrollY = 0;
+                this.stackTopY = this.bodyY + (this.bodyH - totalStackH) / 2;
+            } else {
+                this.maxScrollY = totalContentH - this.bodyH;
+                if (this.view.scrollY > this.maxScrollY) { this.view.scrollY = this.maxScrollY; }
+                this.stackTopY = this.bodyY + pad - this.view.scrollY;
+            }
+        }
+        if (this.edit.inTable && this.tableRows != null) {
+            for (int ri = 0; ri < this.tableRows.Count; ri = ri + 1) {
+                DocScreenTableRow srow = this.tableRows[ri];
+                if (srow.blockIdx == this.edit.tblBlockIdx && srow.rowIdx == this.edit.tblRow) {
+                    int pg = srow.pageIndex;
+                    if (pg >= 0 && pg < this.view.pageCount) {
+                        this.view.GoToPage(pg);
+                        if (pg < this.pages.Count) { this.pageLines = this.pages[pg].lines; }
+                    }
+                    if (this.maxScrollY > 0 && this.bodyH > 0) {
+                        int font = this.layoutFont > 0 ? this.layoutFont : DocShell.BASE_FONT;
+                        double fitScale = this.EffectiveFitScale(font);
+                        int mT = Units.RoundHalfUp(this.marginTNat * fitScale);
+                        int rowTop = this.PageTopY(pg) + mT + Units.RoundHalfUp(srow.y);
+                        int rowBot = rowTop + Units.RoundHalfUp(srow.rowH);
+                        int pad = 12;
+                        if (rowTop < this.bodyY + pad) {
+                            this.view.scrollY = this.view.scrollY - (this.bodyY + pad - rowTop);
+                        } else if (rowBot > this.bodyY + this.bodyH - pad) {
+                            this.view.scrollY = this.view.scrollY + (rowBot - (this.bodyY + this.bodyH - pad));
+                        }
+                        if (this.view.scrollY < 0) { this.view.scrollY = 0; }
+                        if (this.view.scrollY > this.maxScrollY) { this.view.scrollY = this.maxScrollY; }
+                    }
+                    return;
+                }
+            }
+            return;
+        }
+        if (this.caretMap.LineCount() == 0) { return; }
+        int para = this.edit.caretPara;
+        int lcp = this.edit.LayoutCpOf(para, this.edit.caretCp);
+        int line = this.caretMap.LineOfCaret(para, lcp);
+        if (line < 0) { return; }
+        LayoutLine ln = this.caretMap.lines[line];
+        int pg = ln.pageIndex;
+        if (pg >= 0 && pg < this.view.pageCount) {
+            this.view.GoToPage(pg);
+            if (pg < this.pages.Count) { this.pageLines = this.pages[pg].lines; }
+        }
+        if (this.maxScrollY <= 0 || this.bodyH <= 0) { return; }
+        int font = this.layoutFont > 0 ? this.layoutFont : DocShell.BASE_FONT;
+        double fitScale = this.EffectiveFitScale(font);
+        int mT = Units.RoundHalfUp(this.marginTNat * fitScale);
+        int ascent = Units.RoundHalfUp(this.caretMap.AscentOf(para));
+        int lineTop = this.PageTopY(pg) + mT + Units.RoundHalfUp(ln.baselineY) - ascent;
+        int lineBot = lineTop + Units.RoundHalfUp(this.caretMap.AscentOf(para)
+            + this.caretMap.DescentOf(para));
+        // 图表的锚点是零长度段落，光标行可见并不意味着实际图表可见。
+        DocParagraph current = this.edit.ParaAt(para);
+        if (current != null && this.pageImages != null) {
+            for (int i = 0; i < current.runs.Count; i++) {
+                DocRun run = current.runs[i];
+                string mem = "";
+                if (!OfficeChartData.IsPreview(run) || !this.ridMemKeys.TryGetValue(run.imageRid, out mem)) { continue; }
+                for (int j = 0; j < this.pageImages.Count; j++) {
+                    DocScreenImage img = this.pageImages[j];
+                    if (img.memKey != mem) { continue; }
+                    int top = this.PageTopY(img.pageIndex) + mT + img.y;
+                    if (top + img.h > this.bodyY + this.bodyH - 24 || top < this.bodyY + 24) {
+                        int offset = Math.Max(20, (this.bodyH - img.h) / 2);
+                        this.view.scrollY = Math.Max(0, Math.Min(this.maxScrollY, this.view.scrollY + top - this.bodyY - offset));
+                    }
+                    return;
+                }
+            }
+        }
+        int pad = 12;
+        if (lineTop < this.bodyY + pad) {
+            this.view.scrollY = this.view.scrollY - (this.bodyY + pad - lineTop);
+        } else if (lineBot > this.bodyY + this.bodyH - pad) {
+            this.view.scrollY = this.view.scrollY + (lineBot - (this.bodyY + this.bodyH - pad));
+        }
+        if (this.view.scrollY < 0) { this.view.scrollY = 0; }
+        if (this.view.scrollY > this.maxScrollY) { this.view.scrollY = this.maxScrollY; }
+    }
+
+    // ---- W12f：查找替换 / 页面设置交互入口 ----
+
+    public void ShowFindDialog(bool focusReplace) {
+        this.HidePanels();
+        if (this.edit != null && !this.edit.SelEmpty()) {
+            string sel = this.edit.SelectedText();
+            if (sel != "" && sel.IndexOf("\n") < 0) {
+                this.findPanel.searchInput.SetText(sel);
+            }
+        }
+        this.findPanel.Open(focusReplace);
+        App app = this.App;
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+    public void FindNextAction() {
+        string q = this.findPanel.searchInput.GetText();
+        if (q == null || q == "") {
+            this.statusText = "请输入查找内容";
+            return;
+        }
+        if (this.edit != null && this.edit.FindNext(q, this.findPanel.matchCase)) {
+            this.EnsureCaretVisible();
+            this.statusText = "已定位匹配项";
+        } else {
+            this.statusText = "未找到 \"" + q + "\"";
+        }
+        App app = this.App;
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+    public void ReplaceOneAction() {
+        string q = this.findPanel.searchInput.GetText();
+        string rep = this.findPanel.replaceInput.GetText();
+        if (q == null || q == "") {
+            this.statusText = "请输入查找内容";
+            return;
+        }
+        if (this.edit == null) { return; }
+        if (!this.CheckDocEditAllowed()) {
+            App appBlk = this.App;
+            if (appBlk != null) { appBlk.RequestRedraw(); }
+            return;
+        }
+        int rc = this.edit.ReplaceOne(q, rep, this.findPanel.matchCase);
+        if (rc == 2) {
+            this.AfterEdit();
+            this.statusText = "已替换当前项";
+        } else if (rc == 1) {
+            this.EnsureCaretVisible();
+            this.statusText = "已选中匹配项（再次点击替换）";
+        } else {
+            this.statusText = "未找到 \"" + q + "\"";
+        }
+        App app = this.App;
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+    public void ReplaceAllAction() {
+        string q = this.findPanel.searchInput.GetText();
+        string rep = this.findPanel.replaceInput.GetText();
+        if (q == null || q == "") {
+            this.statusText = "请输入查找内容";
+            return;
+        }
+        if (this.edit == null) { return; }
+        if (this.collab != null && this.collab.enabled) {
+            if (!this.collab.HasEditBit()) {
+                string rsn = "只读协作者禁止替换文档内容";
+                this.statusText = rsn;
+                this.collab.NotifyBlocked(rsn);
+                App appBlk = this.App;
+                if (appBlk != null) { appBlk.RequestRedraw(); }
+                return;
+            }
+            if (this.state != null && this.state.doc != null) {
+                int pIdx = 0;
+                for (int bi = 0; bi < this.state.doc.blocks.Count; bi = bi + 1) {
+                    if (this.state.doc.blocks[bi] is DocParagraph) {
+                        string rsn = "";
+                        if (!this.collab.CanEditDocPara(pIdx, out rsn)) {
+                            this.statusText = rsn;
+                            this.collab.NotifyBlocked(rsn);
+                            App appBlk = this.App;
+                            if (appBlk != null) { appBlk.RequestRedraw(); }
+                            return;
+                        }
+                        pIdx = pIdx + 1;
+                    }
+                }
+            }
+        }
+        int n = this.edit.ReplaceAll(q, rep, this.findPanel.matchCase);
+        if (n > 0) {
+            this.AfterEdit();
+            this.statusText = "已全部替换 " + n.ToString() + " 处";
+        } else {
+            this.statusText = "未找到 \"" + q + "\"";
+        }
+        App app = this.App;
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+    public void ShowPageSetupDialog() {
+        this.HidePanels();
+        if (this.state != null && this.state.doc != null) {
+            this.pagePanel.OpenFrom(this.state.doc.page);
+        }
+        App app = this.App;
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+    bool CheckDocStructuralAllowed() {
+        if (this.collab == null || !this.collab.enabled) { return true; }
+        string permErr = "";
+        if (!this.collab.CanStructuralEdit(out permErr)) {
+            this.statusText = permErr;
+            this.collab.NotifyBlocked(permErr);
+            App appS = this.App;
+            if (appS != null) { appS.RequestRedraw(); }
+            return false;
+        }
+        return true;
+    }
+
+    public bool ApplyPageSetup(int pageW, int pageH, string orient,
+        int mTop, int mBottom, int mLeft, int mRight) {
+        if (this.edit == null) { return false; }
+        if (!this.CheckDocStructuralAllowed()) { return false; }
+        if (!this.edit.ApplyPageSetup(pageW, pageH, orient,
+            mTop, mBottom, mLeft, mRight)) {
+            return false;
+        }
+        this.RecomputeLayout(this.layoutFont);
+        this.EnsureCaretVisible();
+        this.statusText = "已更新页面设置";
+        App app = this.App;
+        if (app != null) { app.RequestRedraw(); }
+        return true;
+    }
+
+    // ---- P1：插表 / 样式面板 / 页码开关动作 ----
+
+    public void ShowTableDialog() {
+        this.HidePanels();
+        this.tablePanel.OpenDefault();
+        App app = this.App;
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+    public void InsertTableAction(int rows, int cols) {
+        if (this.edit == null) { return; }
+        if (!this.CheckDocStructuralAllowed()) { return; }
+        if (this.edit.InsertTable(rows, cols)) {
+            this.RecomputeLayout(this.layoutFont);
+            this.EnsureCaretVisible();
+            this.statusText = "已插入 " + rows.ToString() + "×" + cols.ToString() + " 表格";
+        } else {
+            this.statusText = "插入表格失败（行列范围 1..20 × 1..12）";
+        }
+        App app = this.App;
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+    public void ApplyStyleAction(string styleId) {
+        if (this.edit == null) { return; }
+        if (!this.CheckDocEditAllowed()) {
+            App appD = this.App;
+            if (appD != null) { appD.RequestRedraw(); }
+            return;
+        }
+        if (this.edit.ApplyParaStyle(styleId)) {
+            this.RecomputeLayout(this.layoutFont);
+            this.EnsureCaretVisible();
+            this.statusText = "已应用样式：" + DocShell.StyleDisplayTitle(styleId, "");
+        }
+        App app = this.App;
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+    public void FocusStylePane() {
+        this.HidePanels();
+        this.paneHidden = this.sideW > 0;
+        this.paneRequested = !this.paneHidden;
+        this.statusText = this.paneHidden ? "已收起侧栏" : "已展开侧栏";
+        App app = this.App;
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+    public void TogglePageNumbers() {
+        if (!this.CheckDocStructuralAllowed()) { return; }
+        this.showPageNumbers = !this.showPageNumbers;
+        this.statusText = this.showPageNumbers ? "已显示页脚页码" : "已隐藏页脚页码";
+        App app = this.App;
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+    public void ShowParaSetupDialog() {
+        this.HidePanels();
+        DocParaFormat pf = null;
+        if (this.edit != null && this.state != null && this.state.doc != null) {
+            DocParagraph cp = this.edit.ParaAt(this.edit.caretPara);
+            if (cp != null) {
+                pf = DocStyles.EffectivePara(this.state.doc.styles, cp.paraFormat.styleId, cp.paraFormat);
+            }
+        }
+        this.paraPanel.OpenFrom(pf);
+        App app = this.App;
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+    public void ApplyParaSetupAction(int before, int after, int line, string lineRule,
+        int indLeft, int indRight, int firstLine, int hanging) {
+        if (this.edit == null) { return; }
+        if (!this.CheckDocEditAllowed()) {
+            App appD = this.App;
+            if (appD != null) { appD.RequestRedraw(); }
+            return;
+        }
+        if (this.edit.ApplyParaFormat(before, after, line, lineRule,
+            indLeft, indRight, firstLine, hanging)) {
+            this.statusText = "已更新段落格式";
+            this.AfterEdit();
+        }
+    }
+
+    public void ShowHeaderFooterDialog() {
+        this.HidePanels();
+        DocDocument d = (this.state != null) ? this.state.doc : null;
+        string hdr = d != null ? d.headerText : "";
+        string ftr = d != null ? d.footerText : "";
+        string hdrF = d != null ? d.headerFirstText : "";
+        string ftrF = d != null ? d.footerFirstText : "";
+        string hdrE = d != null ? d.headerEvenText : "";
+        string ftrE = d != null ? d.footerEvenText : "";
+        bool dFirst = d != null && d.page != null && d.page.differentFirstPage;
+        bool eOdd = d != null && d.page != null && d.page.evenAndOddHeaders;
+        this.hfPanel.OpenFromEx(hdr, ftr, hdrF, ftrF, hdrE, ftrE, dFirst, eOdd);
+        App app = this.App;
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+    public void ApplyHeaderFooterAction(string hdr, string ftr) {
+        if (this.edit == null) { return; }
+        if (!this.CheckDocStructuralAllowed()) { return; }
+        if (this.edit.SetHeaderFooter(hdr, ftr)) {
+            this.statusText = "已更新页眉和页脚";
+            this.AfterEdit();
+        }
+    }
+
+    public void ApplyHeaderFooterActionEx(string hdr, string ftr, string hdrFirst, string ftrFirst,
+        string hdrEven, string ftrEven, bool diffFirst, bool evenOdd) {
+        if (this.edit == null) { return; }
+        if (!this.CheckDocStructuralAllowed()) { return; }
+        if (this.edit.SetHeaderFooterEx(hdr, ftr, hdrFirst, ftrFirst, hdrEven, ftrEven, diffFirst, evenOdd)) {
+            this.statusText = "已更新页眉和页脚（含首页/奇偶页设置）";
+            this.AfterEdit();
+        }
+    }
+
+    public void RefreshChartImages() {
+        this.EvictImages();
+        this.SyncDocImages();
+    }
+
+    bool OpenChartAt(int x, int y) {
+        if (this.pageImages == null || this.pageImages.Count == 0 || y < this.bodyY || y >= this.bodyY + this.bodyH) { return false; }
+        double scale = this.EffectiveFitScale(this.layoutFont);
+        int left = this.pageX + Units.RoundHalfUp(this.marginLNat * scale);
+        int top = Units.RoundHalfUp(this.marginTNat * scale);
+        for (int i = 0; i < this.pageImages.Count; i++) {
+            DocScreenImage img = this.pageImages[i];
+            if (x < left + img.x || x >= left + img.x + img.w) { continue; }
+            int iy = this.PageTopY(img.pageIndex) + top + img.y;
+            if (y < iy + img.cropTop || y >= iy + img.h || !img.memKey.Contains(":#chart:")) { continue; }
+            this.ShowChartDialog(false, img.memKey);
+            return true;
+        }
+        return false;
+    }
+
+    public void ShowChartDialog(bool insert, string key) {
+        if (this.edit == null || this.state == null) { return; }
+        if (this.collab != null && this.collab.enabled) { this.statusText = "协同会话暂不支持修改图表，请在本地副本中编辑"; return; }
+        if (this.state.doc.trackChanges) { this.statusText = "暂不支持图表修订，请先关闭修订模式"; return; }
+        if (insert && this.edit.inTable) { this.statusText = "请将光标移至正文段落后插入图表"; return; }
+        DocChartEdit item = null;
+        int para = this.edit.caretPara;
+        int found = 0;
+        string rid = "";
+        int pos = -1;
+        for (int i = 0; i < this.state.doc.blocks.Count; i++) {
+            DocParagraph p = this.state.doc.blocks[i] as DocParagraph;
+            if (p == null) { continue; }
+            pos++;
+            for (int j = 0; j < p.runs.Count; j++) {
+                DocRun run = p.runs[j];
+                if (!OfficeChartData.IsPreview(run)) { continue; }
+                found++;
+                string mem = "";
+                if (key != "" && (!this.ridMemKeys.TryGetValue(run.imageRid, out mem) || mem != key)) { continue; }
+                if (rid == "" || pos == this.edit.caretPara) { rid = OfficeChartData.PreviewRelation(run); para = pos; }
+            }
+        }
+        try {
+            if (insert) {
+                if (found >= 100) { this.statusText = "每份文档最多插入 100 张图表"; return; }
+                item = DocChartEdit.Allocate(this.state.package, this.edit.chartEdits);
+            } else {
+                if (rid == "") { this.statusText = "正文中没有可编辑的内嵌图表"; return; }
+                item = DocChartEdit.Find(this.edit.chartEdits, rid);
+                if (item == null) { item = DocChartEdit.Open(this.state.package, rid); }
+            }
+        } catch (Exception ex) { item = null; }
+        if (item == null) {
+            this.statusText = insert ? "无法分配图表部件" : "此图表仅供预览，请用 Word 编辑以保留原工作簿和样式";
+            return;
+        }
+        this.HidePanels();
+        App app = this.App;
+        if (app != null) {
+            this.ribbon.ClearHover();
+            this.chartPanel.UseApp(app);
+            this.chartPanel.titleInput.UseApp(app);
+            this.chartPanel.catsInput.UseApp(app);
+            this.chartPanel.valsInput.UseApp(app);
+        }
+        if (!this.chartPanel.Begin(this.edit, item, insert, para)) { this.statusText = "无法读取图表数据"; }
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+    public void ShowEquationDialog() {
+        this.HidePanels();
+        App app = this.App;
+        if (app != null) {
+            this.eqPanel.UseApp(app);
+            this.eqPanel.exprInput.UseApp(app);
+        }
+        this.eqPanel.OpenEmpty();
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+    public void InsertEquationAction(string expr) {
+        if (this.edit == null) { return; }
+        if (this.edit.InsertEquation(expr)) {
+            this.statusText = "已插入 OMML 数学公式";
+            this.AfterEdit();
+        }
+    }
+
+    public void ShowWatermarkDialog() {
+        this.HidePanels();
+        App app = this.App;
+        if (app != null) {
+            this.wmPanel.UseApp(app);
+            this.wmPanel.textInput.UseApp(app);
+        }
+        string txt = (this.state != null && this.state.doc != null) ? this.state.doc.watermarkText : "";
+        string col = (this.state != null && this.state.doc != null) ? this.state.doc.watermarkColor : "D1D5DB";
+        bool diag = (this.state != null && this.state.doc != null) ? this.state.doc.watermarkDiagonal : true;
+        this.wmPanel.OpenFrom(txt, col, diag);
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+    public void ApplyWatermarkAction(string txt, string colHex, bool diag) {
+        if (this.edit == null) { return; }
+        if (!this.CheckDocStructuralAllowed()) { return; }
+        if (this.edit.SetWatermark(txt, colHex, diag)) {
+            string trimmed = txt == null ? "" : txt.Trim();
+            this.statusText = trimmed.Length > 0 ? ("已设置页面水印：" + trimmed) : "已清除页面水印";
+            this.AfterEdit();
+        }
+    }
+
+    public void ShowColumnsDialog() {
+        this.HidePanels();
+        App app = this.App;
+        if (app != null) {
+            this.colsPanel.UseApp(app);
+            this.colsPanel.spaceInput.UseApp(app);
+        }
+        DocPageSetup pg = (this.state != null && this.state.doc != null) ? this.state.doc.page : null;
+        this.colsPanel.OpenFrom(pg);
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+    public bool ApplyColumnsAction(int colNum, int colSpaceTwips, bool colSep) {
+        if (this.edit == null) { return false; }
+        if (!this.CheckDocStructuralAllowed()) { return false; }
+        if (!this.edit.SetColumns(colNum, colSpaceTwips, colSep)) { return false; }
+        this.statusText = colNum <= 1 ? "已恢复单栏排版"
+            : ("已设置 " + colNum.ToString() + " 栏排版" + (colSep ? "（含分隔线）" : ""));
+        this.AfterEdit();
+        return true;
+    }
+
+    static int ParseWatermarkArgb(string hex6) {
+        int rgb = 0xD1D5DB;
+        if (hex6 != null && hex6.Length == 6) {
+            int acc = 0;
+            bool ok = true;
+            for (int i = 0; i < 6; i = i + 1) {
+                int ch = hex6[i];
+                int d = -1;
+                if (ch >= 48 && ch <= 57) { d = ch - 48; }
+                else if (ch >= 65 && ch <= 70) { d = ch - 55; }
+                else if (ch >= 97 && ch <= 102) { d = ch - 87; }
+                if (d < 0) { ok = false; break; }
+                acc = (acc << 4) | d;
+            }
+            if (ok) { rgb = acc; }
+        }
+        return (0x99 << 24) | (rgb & 0xFFFFFF);
+    }
+
+    void PaintWatermarkOnPage(App app, Canvas c, int py, double fitScale) {
+        if (this.state == null || this.state.doc == null) { return; }
+        string wm = this.state.doc.watermarkText;
+        if (wm == null || wm == "") { return; }
+        if (this.pageW < 24 || this.pageH < 24) { return; }
+        int wmFont = Units.RoundHalfUp(52.0 * fitScale);
+        if (wmFont < 12) { wmFont = 12; }
+        int tw = Canvas.MeasureText(wm, wmFont);
+        int maxSpan = this.state.doc.watermarkDiagonal
+            ? Units.RoundHalfUp(this.pageW * 0.90)
+            : Units.RoundHalfUp(this.pageW * 0.80);
+        if (tw > maxSpan && tw > 0) {
+            wmFont = (wmFont * maxSpan) / tw;
+            if (wmFont < 10) { wmFont = 10; }
+            tw = Canvas.MeasureText(wm, wmFont);
+        }
+        int th = Canvas.FontHeight(wmFont);
+        int col = DocShell.ParseWatermarkArgb(this.state.doc.watermarkColor);
+        int cx = this.pageX + this.pageW / 2;
+        int cy = py + this.pageH / 2;
+        c.PushClip(this.pageX + 2, py + 2, this.pageW - 4, this.pageH - 4);
+        if (this.state.doc.watermarkDiagonal) {
+            int rot = 0 - 35;
+            double rad = (double)rot * 3.141592653589793 / 180.0;
+            double cs = Math.Cos(rad);
+            double sn = Math.Sin(rad);
+            double dx = 0.0 - (double)tw * 0.5;
+            double dy = 0.0 - (double)th * 0.5;
+            int ax = cx + (int)(cs * dx - sn * dy);
+            int ay = cy + (int)(sn * dx + cs * dy);
+            c.DrawTextRot(ax, ay, wm, col, wmFont, rot);
+        } else {
+            c.DrawText(cx - tw / 2, cy - th / 2, wm, col, wmFont);
+        }
+        c.PopClip();
+    }
+
+    public void ShowCommentDialog() {
+        this.HidePanels();
+        this.commentPanel.OpenEmpty();
+        App app = this.App;
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+    public void ShowReplyCommentDialog(int commentId) {
+        this.HidePanels();
+        this.commentPanel.OpenReply(commentId);
+        App app = this.App;
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+    public void AddCommentAction(string text) {
+        if (this.edit == null) { return; }
+        int targetPara = this.edit.caretPara;
+        DocComment cm = this.edit.AddComment("审阅者", text);
+        if (cm != null) {
+            if (this.collab != null && this.collab.enabled) {
+                string escAuthor = DocShell.EscapeJsonStr(cm.author == null ? "审阅者" : cm.author);
+                string escText = DocShell.EscapeJsonStr(cm.text == null ? "" : cm.text);
+                this.collab.RecordLocalOp("docx.add_comment", "", "", "",
+                    "{\"paraIndex\":" + targetPara.ToString()
+                    + ",\"author\":\"" + escAuthor + "\",\"text\":\"" + escText + "\"}");
+            }
+            this.paneRequested = true;
+            this.paneHidden = false;
+            this.sideTab = 2;
+            this.statusText = "已添加批注 #" + cm.id.ToString();
+            this.AfterEdit();
+        }
+    }
+
+    public void ReplyCommentAction(int commentId, string text) {
+        if (this.edit == null) { return; }
+        if (this.edit.ReplyComment(commentId, "审阅者", text)) {
+            this.paneRequested = true;
+            this.paneHidden = false;
+            this.sideTab = 2;
+            this.statusText = "已回复批注 #" + commentId.ToString();
+            this.AfterEdit();
+        }
+    }
+
+    public void AcceptSingleRev(int revId) {
+        if (this.edit == null) { return; }
+        if (this.edit.AcceptRevision(revId)) {
+            this.statusText = "已接受修订 #" + revId.ToString();
+            this.AfterEdit();
+        }
+    }
+
+    public void RejectSingleRev(int revId) {
+        if (this.edit == null) { return; }
+        if (this.edit.RejectRevision(revId)) {
+            this.statusText = "已拒绝修订 #" + revId.ToString();
+            this.AfterEdit();
+        }
+    }
+
+    public void ShowFootnoteDialog() {
+        this.HidePanels();
+        this.footnotePanel.OpenEmpty();
+        App app = this.App;
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+    public void ShowEndnoteDialog() {
+        this.HidePanels();
+        this.footnotePanel.OpenEndnote();
+        App app = this.App;
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+    public void AddFootnoteAction(string text) {
+        if (this.edit == null) { return; }
+        DocFootnote fn = this.edit.AddFootnote(text);
+        if (fn != null) {
+            this.paneRequested = true;
+            this.paneHidden = false;
+            this.sideTab = 2;
+            this.statusText = "已插入脚注 [" + fn.id.ToString() + "]";
+            this.AfterEdit();
+        }
+    }
+
+    public void AddEndnoteAction(string text) {
+        if (this.edit == null) { return; }
+        DocEndnote en = this.edit.AddEndnote(text);
+        if (en != null) {
+            this.paneRequested = true;
+            this.paneHidden = false;
+            this.sideTab = 2;
+            this.statusText = "已插入尾注 [E" + en.id.ToString() + "]";
+            this.AfterEdit();
+        }
+    }
+
+    public void ShowSpellDialog() {
+        this.HidePanels();
+        if (this.spellDirty && this.spellChecker != null && this.state != null && this.state.doc != null) {
+            this.spellIssues = this.spellChecker.ScanDocument(this.state.doc);
+            this.lastSpellScanMs = Environment.TickCount64;
+            this.spellDirty = false;
+        }
+        int sp = this.edit != null ? this.edit.caretPara : 0;
+        int sc = this.edit != null ? this.edit.caretCp : 0;
+        this.spellPanel.OpenScan(sp, sc);
+        if (this.spellPanel.curIssue == null) {
+            this.statusText = "拼写检查完成，未发现问题";
+        } else {
+            this.statusText = "拼写检查：发现 \"" + this.spellPanel.curIssue.word + "\"";
+        }
+        App app = this.App;
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+    public bool HitHyperlinkAt(int px, int py, out string url, out string anchor) {
+        url = "";
+        anchor = "";
+        if (px < this.pageX || px >= this.pageX + this.pageW) { return false; }
+        int font = this.layoutFont > 0 ? this.layoutFont : DocShell.BASE_FONT;
+        double fitScale = this.EffectiveFitScale(font);
+        int mL = Units.RoundHalfUp(this.marginLNat * fitScale);
+        int mT = Units.RoundHalfUp(this.marginTNat * fitScale);
+        int count = this.pages.Count > 0 ? this.pages.Count : 1;
+        for (int p = 0; p < count; p = p + 1) {
+            int py0 = this.PageTopY(p);
+            if (py < py0 || py >= py0 + this.pageH) { continue; }
+            int boxX = this.pageX + mL;
+            int boxY = py0 + mT;
+            if (this.tableRows != null) {
+                for (int ri = 0; ri < this.tableRows.Count; ri = ri + 1) {
+                    DocScreenTableRow srow = this.tableRows[ri];
+                    if (srow.pageIndex != p) { continue; }
+                    int ry = boxY + Units.RoundHalfUp(srow.y);
+                    int rh = Units.RoundHalfUp(srow.rowH);
+                    if (py < ry) { continue; }
+                    for (int ci = 0; ci < srow.cells.Count; ci = ci + 1) {
+                        DocScreenTableCell sc = srow.cells[ci];
+                        if (sc.suppressMerged) { continue; }
+                        int drawH = sc.spanH > 0.0 ? (Units.RoundHalfUp(srow.y + sc.spanH) - Units.RoundHalfUp(srow.y)) : rh;
+                        if (py >= ry + drawH) { continue; }
+                        int cx = boxX + Units.RoundHalfUp(sc.x);
+                        int cw = Units.RoundHalfUp(sc.w);
+                        if (px < cx || px >= cx + cw) { continue; }
+                        double cellOrigin = sc.ContentTop(drawH);
+                        int cellTextX = cx + Units.RoundHalfUp(sc.padX);
+                        for (int pi = 0; pi < sc.paraLines.Count; pi = pi + 1) {
+                            if (!sc.VisibleParagraph(pi)) { continue; }
+                            List<LayoutLine> plines = sc.paraLines[pi];
+                            DocScreenParaInfo pInfo = sc.paraInfos[pi];
+                            double pyOff = cellOrigin + sc.paraOffsets[pi];
+                            double adv = sc.paraLineAdvs[pi];
+                            int cFont = pInfo.fontPx > 0 ? pInfo.fontPx : font;
+                            if (plines.Count == 0) { continue; }
+                            int first = sc.FirstLine(pi);
+                            int limit = sc.LineLimit(pi);
+                            pyOff += first * adv;
+                            for (int li = first; li < limit; li = li + 1) {
+                                LayoutLine ln = plines[li];
+                                if (pInfo.mixed != null) { adv = pInfo.MixedLine(ln).advance * fitScale * 4.0 / 3.0; }
+                                int lineTop = ry + Units.RoundHalfUp(pyOff);
+                                int lineBot = ry + Units.RoundHalfUp(pyOff + adv);
+                                if (py >= lineTop && py < lineBot) {
+                                    double relX = px - (cellTextX + ln.startX);
+                                    int lCp = relX > 0.0 ? DocShell.HitCpInText(ln.text, cFont, relX) : 0;
+                                    if (pInfo.mixed != null) { lCp = DocCaretMap.InlineCp(pInfo.MixedLine(ln).caretXs, relX * 0.75 / fitScale); }
+                                    int bOff = ln.byteStart + DocCp.CpToByte(ln.text, lCp);
+                                    for (int si = 0; si < pInfo.spans.Count; si = si + 1) {
+                                        DocScreenSpan sp = pInfo.spans[si];
+                                        if (sp.isHyperlink && bOff >= sp.byteStart && bOff <= sp.byteEnd) {
+                                            url = sp.hyperlinkUrl;
+                                            anchor = sp.hyperlinkAnchor;
+                                            return true;
+                                        }
+                                    }
+                                    return false;
+                                }
+                                pyOff = pyOff + adv;
+                            }
+                        }
+                        return false;
+                    }
+                }
+            }
+            if (this.caretMap.LineCount() > 0 && this.paraInfos != null) {
+                int[] hit = this.caretMap.HitTestOnPage(p, px - boxX, py - boxY);
+                if (hit[0] >= 0 && hit[0] < this.paraInfos.Count) {
+                    DocScreenParaInfo info = this.paraInfos[hit[0]];
+                    int bOff = DocCp.CpToByte(info.layoutText, hit[1]);
+                    for (int si = 0; si < info.spans.Count; si = si + 1) {
+                        DocScreenSpan sp = info.spans[si];
+                        if (sp.isHyperlink && bOff >= sp.byteStart && bOff <= sp.byteEnd) {
+                            url = sp.hyperlinkUrl;
+                            anchor = sp.hyperlinkAnchor;
+                            return true;
+                        }
+                    }
+                }
+            }
+            return false;
+        }
+        return false;
+    }
+
+    public bool ActivateHyperlink(string url, string anchor) {
+        if (url != null && url != "" && !url.StartsWith("#")) {
+            bool ok = Process.OpenUrl(url);
+            this.statusText = ok ? ("已打开链接: " + url) : ("无法打开链接: " + url);
+            return ok;
+        }
+        string target = anchor != null && anchor != "" ? anchor
+            : (url != null && url.StartsWith("#") ? url.Substring(1) : "");
+        if (target == "" || this.state == null || this.state.doc == null || this.edit == null) {
+            return false;
+        }
+        int pIdx = 0;
+        for (int bi = 0; bi < this.state.doc.blocks.Count; bi = bi + 1) {
+            DocBlock blk = this.state.doc.blocks[bi];
+            if (blk is DocParagraph) {
+                DocParagraph dp = (DocParagraph)blk;
+                if (dp.bookmarkName == target || dp.tocBookmark == target) {
+                    this.edit.ExitTableCell();
+                    this.edit.SetCaret(pIdx, 0);
+                    this.edit.hasSelection = false;
+                    this.EnsureCaretVisible();
+                    this.statusText = "已跳转到书签: " + target;
+                    return true;
+                }
+                pIdx = pIdx + 1;
+            }
+        }
+        this.statusText = "未找到内部锚点: #" + target;
+        return false;
+    }
+
+    public void SelectSpellIssue(DocSpellIssue issue) {
+        if (this.edit == null || issue == null) { return; }
+        if (issue.inTable) {
+            this.edit.EnterTableCellAt(issue.tblBlockIdx, issue.tblRow, issue.tblCol, issue.tblPara, issue.cpStart);
+            this.edit.SetCellSelection(issue.tblPara, issue.cpStart, issue.tblPara, issue.cpStart + issue.cpLen);
+            if (this.tableRows != null) {
+                for (int i = 0; i < this.tableRows.Count; i = i + 1) {
+                    if (this.tableRows[i].blockIdx == issue.tblBlockIdx && this.tableRows[i].rowIdx == issue.tblRow) {
+                        this.view.GoToPage(this.tableRows[i].pageIndex);
+                        break;
+                    }
+                }
+            }
+        } else {
+            this.edit.ExitTableCell();
+            this.edit.SetSelection(issue.paraIndex, issue.cpStart, issue.paraIndex, issue.cpStart + issue.cpLen);
+            this.EnsureCaretVisible();
+        }
+        App app = this.App;
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+    public bool ReplaceSpellAction(DocSpellIssue issue, string replacement) {
+        if (this.edit == null || issue == null) { return false; }
+        if (!this.CheckDocEditAllowed()) { return false; }
+        bool ok = this.edit.ReplaceSpellIssue(issue, replacement);
+        if (ok) {
+            this.statusText = "已替换 \"" + issue.word + "\" → \"" + (replacement == null ? "" : replacement) + "\"";
+            this.AfterEdit();
+        }
+        return ok;
+    }
+
+    // ---- 命令分发（壳层 Gui 胶水，语义全在 DocCommander）----
+
+    // 菜单/工具栏统一入口：headless 分发 + 状态栏反馈 + 换档/退出胶水
+    // + 浮层路由（overlay=1/2 查找替换，4/5 文件选择器，7 页面设置，11/12 翻页，14..17 Wave2）。
+    public void RunCommand(string id) {
+        this.textClicks = 0;
+        this.selectionBar.visible = false;
+        if (id == DocCmd.TableSize || id == DocCmd.TableDistribute || id == DocCmd.TableEqualRows) {
+            this.ClearTableEdge();
+            if (!this.AllowTableSize()) { this.statusText = "修订和协同期间无法调整表格尺寸"; }
+            else if (this.edit.ActiveCell() == null) { this.statusText = "请先点击表格中的单元格"; }
+            else if (id == DocCmd.TableEqualRows) { this.statusText = this.EqualizeRows(); }
+            else if (id == DocCmd.TableSize) {
+                this.HidePanels();
+                this.sizePanel.Open(this.edit);
+            } else {
+                DocTable t = this.edit.ActiveTable();
+                if (t == null || !DocEditModel.CanSizeGrid(t) || t.grid.Count < 2) { this.statusText = "均分列宽需要完整的多列网格"; }
+                else if (this.edit.DistributeTableColumns()) {
+                    this.RecomputeLayout(this.layoutFont);
+                    this.statusText = "已均分整表列宽";
+                } else { this.statusText = "各列已等宽"; }
+            }
+            if (this.App != null) { this.App.RequestRedraw(); }
+            return;
+        }
+        if (this.collab != null && this.collab.enabled) {
+            string permErr = "";
+            if (id == ShellCmd.FileExportPdf || id == ShellCmd.FilePrint
+                || id == ShellCmd.FileSave || id == ShellCmd.FileSaveAs) {
+                if (!this.collab.CanExport(out permErr)) {
+                    this.statusText = permErr;
+                    this.collab.NotifyBlocked(permErr);
+                    App appE = this.App;
+                    if (appE != null) { appE.RequestRedraw(); }
+                    return;
+                }
+            } else if (id.StartsWith("doc.table.")
+                || id == DocCmd.LayoutPageBreak || id == DocCmd.InsertTable
+                || id == DocCmd.LayoutMargin || id == DocCmd.LayoutPageSetup || id == DocCmd.EditHeaderFooter
+                || id == DocCmd.LayoutWatermark || id == DocCmd.LayoutColumns
+                || id == DocCmd.InsertPageNum) {
+                if (!this.collab.CanStructuralEdit(out permErr)) {
+                    this.statusText = permErr;
+                    this.collab.NotifyBlocked(permErr);
+                    App appS = this.App;
+                    if (appS != null) { appS.RequestRedraw(); }
+                    return;
+                }
+            } else if (id == ShellCmd.EditCut || id == ShellCmd.EditPaste
+                || id == ShellCmd.EditUndo || id == ShellCmd.EditRedo
+                || id == DocCmd.FormatBold || id == DocCmd.FormatItalic || id == DocCmd.FormatUnderline || id == DocCmd.FormatStrike
+                || id.StartsWith(DocCmd.FormatFontName + ":") || id.StartsWith(DocCmd.FormatFontSize + ":")
+                || id.StartsWith(DocCmd.FormatFontColor + ":") || id.StartsWith(DocCmd.FormatHighlight + ":")
+                || id == DocCmd.FormatClear || id.StartsWith(DocCmd.ApplyStyle + ":")
+                || id == DocCmd.HomeStyle || id == DocCmd.ParaSetup
+                || id == DocCmd.AlignLeft || id == DocCmd.AlignCenter || id == DocCmd.AlignRight || id == DocCmd.AlignJustify
+                || id == DocCmd.ListBullet || id == DocCmd.ListNumber
+                || id == DocCmd.IndentInc || id == DocCmd.IndentDec
+                || id.StartsWith(DocCmd.ParaSpacing + ":")
+                || id == DocCmd.InsertPicture || id == DocCmd.RefToc || id == DocCmd.RefUpdateToc || id == DocCmd.RefFootnote || id == DocCmd.RefEndnote
+                || id == DocCmd.LayoutColumnBreak || id == DocCmd.InsertFieldPage
+                || id == DocCmd.InsertFieldNumPages || id == DocCmd.InsertFieldDate
+                || id == DocCmd.ReviewTrack || id == DocCmd.ReviewAcceptAll || id == DocCmd.ReviewRejectAll) {
+                if (!this.CheckDocEditAllowed()) {
+                    App appD = this.App;
+                    if (appD != null) { appD.RequestRedraw(); }
+                    return;
+                }
+                if (id == ShellCmd.EditUndo || id == ShellCmd.EditRedo) {
+                    this.collab.RecordLocalOp(id == ShellCmd.EditUndo ? "__collab.undo" : "__collab.redo", "", "", "", "{}");
+                    this.statusText = id == ShellCmd.EditUndo ? "已发起协同撤销" : "已发起协同重做";
+                    App appCu = this.App;
+                    if (appCu != null) { appCu.RequestRedraw(); }
+                    return;
+                }
+            }
+        }
+        if (id == DocCmd.RefToc || id == DocCmd.RefUpdateToc) {
+            CmdResult tocR = this.RunRealPaginatedToc();
+            if (tocR.status != null && tocR.status != "") { this.statusText = tocR.status; }
+            App appToc = this.App;
+            if (appToc != null) { appToc.RequestRedraw(); }
+            return;
+        }
+        if (id == ShellCmd.EditPaste) {
+            this.commands.clipboardHtmlIn = this.ReadClipboardHtml();
+            this.commands.clipboardIn = this.ReadClipboard();
+        }
+        List<DocChartEdit> beforeCharts = this.edit == null ? null : this.edit.chartEdits;
+        CmdResult r = this.commands.Run(this.state, id);
+        if (!r.handled) { return; }
+        if (r.changed && this.collab != null && this.collab.enabled && this.edit != null && !this.edit.inTable) {
+            string alignJc = "";
+            if (id == DocCmd.AlignLeft) { alignJc = "left"; }
+            else if (id == DocCmd.AlignCenter) { alignJc = "center"; }
+            else if (id == DocCmd.AlignRight) { alignJc = "right"; }
+            else if (id == DocCmd.AlignJustify) { alignJc = "both"; }
+            if (alignJc != "") {
+                int p0 = this.edit.caretPara;
+                int p1 = p0;
+                if (this.edit.hasSelection) {
+                    int ap = this.edit.anchorPara;
+                    p0 = ap < p0 ? ap : p0;
+                    p1 = ap > p1 ? ap : p1;
+                }
+                for (int pi = p0; pi <= p1; pi = pi + 1) {
+                    this.collab.RecordLocalOp("docx.set_align", pi.ToString(), "", "",
+                        "{\"jc\":\"" + alignJc + "\"}");
+                }
+            }
+        }
+        if (r.clipboardOut != null && r.clipboardOut != "") {
+            this.WriteClipboardWithHtml(r.clipboardOut, r.clipboardHtmlOut);
+        }
+        if (r.status != null && r.status != "") { this.statusText = r.status; }
+        if (r.rebindNew) {
+            this.view.GoToPage(0);
+            this.view.scrollX = 0;
+            this.view.scrollY = 0;
+            this.RebindDocument();
+        }
+        if (r.changed) {
+            if (this.edit != null && beforeCharts != this.edit.chartEdits) { this.RefreshChartImages(); }
+            this.RecomputeLayout(this.layoutFont);
+            this.EnsureCaretVisible();
+        }
+        if (r.exit) {
+            this.pendingExit = true;
+            if (!this.embeddedHost) {
+                App appExit = this.App;
+                if (appExit != null) { appExit.RequestClose(); }
+            }
+        }
+        if (r.overlay == 1) { this.ShowFindDialog(false); }
+        else if (r.overlay == 2) { this.ShowFindDialog(true); }
+        else if (r.overlay == 4) { this.ShowFilePicker(false); }
+        else if (r.overlay == 5) { this.ShowFilePicker(true); }
+        else if (r.overlay == 7) { this.ShowPageSetupDialog(); }
+        else if (r.overlay == 8) { this.ShowTableDialog(); }
+        else if (r.overlay == 9) { this.FocusStylePane(); }
+        else if (r.overlay == 10) { this.TogglePageNumbers(); }
+        else if (r.overlay == 11 || r.overlay == 12) {
+            this.ScrollToPage(this.view.currentPage);
+        }
+        else if (r.overlay == 13) { this.ShowExportPdfPicker(); }
+        else if (r.overlay == 14) { this.ShowPicturePicker(); }
+        else if (r.overlay == 15) { this.ShowParaSetupDialog(); }
+        else if (r.overlay == 16) { this.ShowHeaderFooterDialog(); }
+        else if (r.overlay == 17) { this.ShowCommentDialog(); }
+        else if (r.overlay == 18) { this.ShowFootnoteDialog(); }
+        else if (r.overlay == 19) { this.ShowSpellDialog(); }
+        else if (r.overlay == 20) { this.ShowWatermarkDialog(); }
+        else if (r.overlay == 21) { this.ShowColumnsDialog(); }
+        else if (r.overlay == 22) { this.ShowEndnoteDialog(); }
+        else if (r.overlay == 23) {
+            if (this.embeddedHost) { this.pendingTabCmd = 4; }
+            else { this.PrintDocumentDialog(); }
+        }
+        else if (r.overlay == 24) { this.ShowEquationDialog(); }
+        else if (r.overlay == 25 || r.overlay == 26) { this.ShowChartDialog(r.overlay == 25, ""); }
+        App app = this.App;
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+    int PageOfPara(int paraIdx) {
+        if (this.pages == null) { return 1; }
+        for (int p = 0; p < this.pages.Count; p = p + 1) {
+            List<LayoutLine> lines = this.pages[p].lines;
+            for (int i = 0; i < lines.Count; i = i + 1) {
+                if (lines[i].paragraphIndex == paraIdx) { return p + 1; }
+            }
+        }
+        return 1;
+    }
+
+    List<DocTocEntry> BuildPaginatedTocEntries() {
+        List<DocTocEntry> entries = new List<DocTocEntry>();
+        if (this.state == null || this.state.doc == null) { return entries; }
+        int paraIdx = 0;
+        for (int i = 0; i < this.state.doc.blocks.Count; i = i + 1) {
+            DocBlock blk = this.state.doc.blocks[i];
+            if (!(blk is DocParagraph)) { continue; }
+            DocParagraph p = (DocParagraph)blk;
+            if (p.tocRole == 0) {
+                string sid = p.paraFormat.styleId;
+                int lvl = 0;
+                if (sid == "Heading1") { lvl = 1; }
+                else if (sid == "Heading2") { lvl = 2; }
+                else if (sid == "Heading3") { lvl = 3; }
+                if (lvl > 0) {
+                    string txt = DocText.ParaText(p);
+                    if (txt != null && txt != "") {
+                        string bm = (p.bookmarkName != null && p.bookmarkName != "")
+                            ? p.bookmarkName : ("_Toc" + (1000 + paraIdx).ToString());
+                        int pg = this.PageOfPara(paraIdx);
+                        entries.Add(new DocTocEntry(paraIdx, lvl, txt, pg, bm));
+                    }
+                }
+            }
+            paraIdx = paraIdx + 1;
+        }
+        return entries;
+    }
+
+    public CmdResult RunRealPaginatedToc() {
+        if (this.edit == null || this.state == null || this.state.doc == null) {
+            return CmdResult.Of(false, "没有可编辑的文档");
+        }
+        if (this.pages == null || this.pages.Count == 0) {
+            this.RecomputeLayout(this.layoutFont);
+        }
+        List<DocTocEntry> entries = this.BuildPaginatedTocEntries();
+        if (entries.Count == 0) {
+            return CmdResult.Of(false, "文档中暂无标题样式段落（Heading 1~3），无法生成目录");
+        }
+        int n = this.edit.InsertTocBlock(entries);
+        this.RecomputeLayout(this.layoutFont);
+        List<DocTocEntry> entries2 = this.BuildPaginatedTocEntries();
+        if (entries2.Count > 0) {
+            this.edit.UpdateTocEntriesInPlace(entries2);
+            this.RecomputeLayout(this.layoutFont);
+        }
+        this.EnsureCaretVisible();
+        this.AfterEdit();
+        CmdResult r = CmdResult.Of(true, "已更新目录（" + n.ToString() + " 项，已同步真实页码）");
+        r.changed = true;
+        return r;
+    }
+
+    // 读剪贴板（系统剪贴板优先；无平台壳时退回窗体内缓冲）。
+    public string ReadClipboard() {
+        try {
+            string s = Clipboard.GetText();
+            if (s != null && s != "") {
+                this.clipBuffer = s;
+                return s;
+            }
+        } catch (Exception ex) {
+            this.clipError = ex.Message;
+        }
+        return this.clipBuffer;
+    }
+
+    public string ReadClipboardHtml() {
+        try {
+            return ClipboardWin32.GetHtml();
+        } catch (Exception ex) {
+            this.clipError = ex.Message;
+        }
+        return "";
+    }
+
+    // 写剪贴板（系统双格式剪贴板 + 窗体内缓冲）。
+    public void WriteClipboardWithHtml(string s, string html) {
+        this.clipBuffer = s == null ? "" : s;
+        try {
+            if (html != null && html != "") {
+                ClipboardWin32.SetTextAndHtml(this.clipBuffer, html);
+            } else {
+                Clipboard.SetText(this.clipBuffer);
+            }
+        } catch (Exception ex) {
+            this.clipError = ex.Message;
+        }
+    }
+
+    // 写剪贴板（系统剪贴板 + 窗体内缓冲）。
+    public void WriteClipboard(string s) {
+        this.clipBuffer = s == null ? "" : s;
+        try {
+            Clipboard.SetText(this.clipBuffer);
+        } catch (Exception ex) {
+            this.clipError = ex.Message;
+        }
+    }
+
+    // ---- W8：文件选择器（打开/另存为统一浮层）----
+
+    // 打开浮层：docx 过滤；默认目录 = 当前文档所在目录（新建/无路径 = 工作
+    // 目录）；保存模式种子名 = 当前文件名或 untitled.docx。
+    public void ShowFilePicker(bool saveMode) {
+        this.HidePanels();
+        this.pickPictureMode = false;
+        string seedDir = FilePickerModel.DefaultDirFor(this.state.filePath);
+        string seedName = "";
+        if (saveMode) {
+            seedName = this.state.filePath == null || this.state.filePath == ""
+                ? "untitled.docx" : Path.GetFileName(this.state.filePath);
+        }
+        this.filePanel.OpenFor(saveMode ? 1 : 0, "docx;md;markdown;rtf;txt", seedDir, seedName,
+            saveMode ? "另存为" : "打开");
+        App app = this.App;
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+    // 桌面 PDF 使用打印布局给出的子表行边界。只替换导出视图的容器，保留编辑文档、撤销栈和 DOCX 原结构。
+    // PDF 视图中续页片段需要自己的空合并根。只复制其行壳，原始 DOCX 保留整条合并链。
+    private static DocTableRow FragmentStart(DocTable table, int index) {
+        DocTableRow src = table.rows[index];
+        DocTableRow row = new DocTableRow();
+        row.height = src.height; row.heightRule = src.heightRule;
+        row.isHeader = src.isHeader; row.cantSplit = src.cantSplit;
+        int col = 0;
+        for (int i = 0; i < src.cells.Count; i++) {
+            DocTableCell cell = src.cells[i];
+            if (cell.vMerge == DocVMerge.Continue && HasVMergeContinueBelow(table, index, col)) {
+                DocTableCell copy = row.AddCell();
+                copy.blocks.Clear(); copy.width = cell.width; copy.span = cell.span; copy.vMerge = DocVMerge.Restart;
+                copy.borders = cell.borders; copy.shading = cell.shading; copy.CopyMargins(cell);
+            } else { row.cells.Add(cell); }
+            col += Math.Max(1, cell.span);
+        }
+        return row;
+    }
+
+    // 仅为跨页段落构造打印视图，源 run、选区和撤销记录保留完整段落。
+    private static DocParagraph TextFragment(DocParagraph original, DocScreenTableCell part, int pi) {
+        int first = part.FirstLine(pi);
+        int end = part.LineLimit(pi);
+        List<LayoutLine> lines = part.paraLines[pi];
+        if (first == 0 && end == lines.Count) { return original; }
+        DocScreenParaInfo info = part.paraInfos[pi];
+        DocParagraph result = new DocParagraph();
+        result.paraFormat = original.paraFormat.Clone();
+        if (first > 0) {
+            result.paraFormat.before = 0; result.paraFormat.beforeSpecified = true;
+            result.paraFormat.firstLine = 0; result.paraFormat.hanging = 0;
+        }
+        if (end < lines.Count) { result.paraFormat.after = 0; result.paraFormat.afterSpecified = true; }
+        int lo = 0; int hi = info.spans.Count;
+        int begin = lines[first].byteStart;
+        while (lo < hi) {
+            int mid = (lo + hi) / 2;
+            if (info.spans[mid].byteEnd <= begin) { lo = mid + 1; }
+            else { hi = mid; }
+        }
+        for (int i = first; i < end; i++) {
+            LayoutLine line = lines[i];
+            if (i > first) { result.AddRun("").brType = DocBreakKind.Line; }
+            while (lo < info.spans.Count) {
+                DocScreenSpan sp = info.spans[lo];
+                if (sp.byteStart >= line.byteEnd) { break; }
+                int a = Math.Max(line.byteStart, sp.byteStart);
+                int b = Math.Min(line.byteEnd, sp.byteEnd);
+                if (b > a) {
+                    DocRun run = result.AddRunWith(info.layoutText.Substring(a, b - a), sp.fmt);
+                    run.hyperlinkUrl = sp.hyperlinkUrl; run.hyperlinkAnchor = sp.hyperlinkAnchor;
+                }
+                if (sp.byteEnd > line.byteEnd) { break; }
+                lo++;
+            }
+        }
+        return result;
+    }
+
+    private static void NestedFragment(DocTable dest, DocTableRow original, DocScreenTableRow slice) {
+        DocTableRow row = dest.AddRow();
+        for (int ci = 0; ci < original.cells.Count; ci++) {
+            DocTableCell src = original.cells[ci];
+            DocTableCell cell = row.AddCell();
+            cell.blocks.Clear();
+            cell.width = src.width; cell.span = src.span;
+            cell.shading = src.shading; cell.borders = src.borders; cell.CopyMargins(src);
+            DocScreenTableCell part = slice.cells[ci];
+            for (int i = part.flowStart; i < part.flowEnd; i++) {
+                DocCellBreak point = part.breaks[i];
+                DocBlock block = src.blocks[point.blockIdx];
+                if (point.paragraph >= 0) {
+                    cell.blocks.Add(TextFragment((DocParagraph)block, part, point.paragraph));
+                    i = part.LastBreakInBlock(i);
+                    continue;
+                }
+                if (point.rowEnd == 0) { cell.blocks.Add(block); continue; }
+                int start = part.FirstChildRow(i);
+                i = part.LastBreakInBlock(i);
+                DocTable child = (DocTable)block;
+                DocTable fragment = DocEditModel.TableShell(child);
+                int end = part.breaks[i].rowEnd;
+                for (int r = start; r < end; r++) {
+                    if (r == start && start > 0 && r + 1 < end) { fragment.rows.Add(FragmentStart(child, r)); }
+                    else { fragment.rows.Add(child.rows[r]); }
+                }
+                cell.blocks.Add(fragment);
+            }
+        }
+    }
+
+    public DocDocument PdfView() {
+        DocDocument doc = this.state.doc;
+        if (this.nestedTables.Count == 0) {
+            bool split = false;
+            for (int i = 0; i < this.tableRows.Count; i++) {
+                if (this.tableRows[i].fragment) { split = true; break; }
+            }
+            if (!split) { return doc; }
+        }
+        int font = this.layoutFont;
+        double scale = this.layoutRenderScale;
+        try {
+            this.UseLayoutScale(48, 48.0 / DocShell.BASE_FONT);
+            DocDocument view = new DocDocument();
+            view.page = doc.page; view.styles = doc.styles; view.images = doc.images; view.numbering = doc.numbering;
+            view.headerFooterModified = doc.headerFooterModified;
+            view.headerText = doc.headerText; view.footerText = doc.footerText;
+            view.headerFirstText = doc.headerFirstText; view.footerFirstText = doc.footerFirstText;
+            view.headerEvenText = doc.headerEvenText; view.footerEvenText = doc.footerEvenText;
+            view.watermarkText = doc.watermarkText; view.watermarkColor = doc.watermarkColor;
+            view.watermarkDiagonal = doc.watermarkDiagonal;
+            view.comments = doc.comments; view.revisions = doc.revisions; view.footnotes = doc.footnotes; view.endnotes = doc.endnotes;
+            int cursor = 0;
+            for (int b = 0; b < doc.blocks.Count; b++) {
+                DocTable table = doc.blocks[b] as DocTable;
+                if (table == null) { view.blocks.Add(doc.blocks[b]); continue; }
+                DocTable result = DocEditModel.TableShell(table);
+                for (int r = 0; r < table.rows.Count; r++) {
+                    DocTableRow row = table.rows[r];
+                    while (cursor < this.tableRows.Count && (this.tableRows[cursor].blockIdx < b ||
+                        (this.tableRows[cursor].blockIdx == b && this.tableRows[cursor].rowIdx < r))) { cursor++; }
+                    bool split = false;
+                    while (cursor < this.tableRows.Count && this.tableRows[cursor].blockIdx == b && this.tableRows[cursor].rowIdx <= r) {
+                        DocScreenTableRow slice = this.tableRows[cursor];
+                        cursor++;
+                        // 跨页重复的表头由 PDF 引擎绘制，不再写入视图。
+                        if (slice.rowIdx != r || !slice.fragment) { continue; }
+                        NestedFragment(result, row, slice);
+                        split = true;
+                    }
+                    if (!split) { result.rows.Add(row); }
+                }
+                view.blocks.Add(result);
+            }
+            return view;
+        } finally { this.UseLayoutScale(font, scale); }
+    }
+
+    public CmdResult ExportDocumentPdf(string path) {
+        DocDocState output = new DocDocState();
+        output.doc = this.PdfView();
+        output.bands = this.state.bands;
+        return this.commands.ExportPdfToPath(output, path);
+    }
+
+    public void ShowExportPdfPicker() {
+        this.HidePanels();
+        this.pickPictureMode = false;
+        string seedDir = FilePickerModel.DefaultDirFor(this.state.filePath);
+        string seedName = FilePickerModel.PdfSeedName(this.state.filePath, "untitled");
+        this.filePanel.OpenFor(2, "pdf", seedDir, seedName, "导出 PDF");
+        App app = this.App;
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+    public void ShowPicturePicker() {
+        this.HidePanels();
+        this.pickPictureMode = true;
+        string seedDir = FilePickerModel.DefaultDirFor(this.state.filePath);
+        this.filePanel.OpenFor(0, "png;jpg;jpeg;bmp;gif;webp", seedDir, "", "插入图片");
+        App app = this.App;
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+    // 选择器确认（relay）：打开 = LoadFile 重载渲染（失败留开 + 错误行）；
+    // 保存 = SaveToPath 用户选路径（成功切 filePath）；导出 = ExportPdfToPath；插图 = InsertPicture。
+    public void OnFilePicked(string path) {
+        FilePickerModel m = this.filePanel.model;
+        if (this.pickPictureMode) {
+            try {
+                long imgSz = File.GetSize64(path);
+                byte[] data = imgSz > 33554432L ? null : File.ReadAllBytes(path);
+                if (imgSz > 33554432L) {
+                    m.lastError = "图片体积超过 32 MB 上限";
+                } else if (data == null || data.Length == 0) {
+                    m.lastError = "图片文件为空";
+                } else {
+                    string probeKey = "mem:doc:probe";
+                    int pw = Canvas.ImageLoadMem(probeKey, data, data.Length);
+                    int ph = pw > 0 ? Canvas.ImageHeight(probeKey) : 0;
+                    Canvas.EvictImage(probeKey);
+                    if (pw <= 0 || ph <= 0) {
+                        m.lastError = "不支持的图片格式或文件损坏";
+                    } else {
+                        string ext = Path.GetExtension(path);
+                        if (ext == null || ext == "") { ext = ".png"; }
+                        string cleanExt = (ext.StartsWith(".") ? ext.Substring(1) : ext).ToLower();
+                        if (cleanExt == "" || cleanExt == "xml" || cleanExt == "rels") { cleanExt = "png"; }
+                        double cxD = (double)pw * 9525.0;
+                        double cyD = (double)ph * 9525.0;
+                        int contentTw = (this.state != null && this.state.doc != null && this.state.doc.page != null)
+                            ? this.state.doc.page.ContentWidth() : 8306;
+                        double maxEmuD = (double)contentTw * 635.0 * 0.9;
+                        if (cxD > maxEmuD && maxEmuD > 0.0) {
+                            cyD = cyD * maxEmuD / cxD;
+                            cxD = maxEmuD;
+                        }
+                        if (cxD > 2000000000.0) { cxD = 2000000000.0; }
+                        if (cyD > 2000000000.0) { cyD = 2000000000.0; }
+                        int cxEmu = cxD >= 1.0 ? (int)cxD : 9525;
+                        int cyEmu = cyD >= 1.0 ? (int)cyD : 9525;
+                        int seq = (this.state != null && this.state.doc != null && this.state.doc.images != null)
+                            ? (this.state.doc.images.Count + 1) : 1;
+                        string rid = "rIdImg" + seq.ToString();
+                        string partName = "word/media/image" + seq.ToString() + "." + cleanExt;
+                        while (this.ridMemKeys.ContainsKey(rid)
+                            || (this.state != null && this.state.doc != null && this.state.doc.FindImageByRid(rid) != null)
+                            || (this.state != null && this.state.package != null && this.state.package.HasPart(partName))
+                            || this.HasImagePartName(partName)) {
+                            seq = seq + 1;
+                            rid = "rIdImg" + seq.ToString();
+                            partName = "word/media/image" + seq.ToString() + "." + cleanExt;
+                        }
+                        if (this.edit != null && this.edit.InsertPicture(rid, partName, cleanExt, data, cxEmu, cyEmu)) {
+                            this.SyncDocImages();
+                            this.filePanel.visible = false;
+                            this.pickPictureMode = false;
+                            this.statusText = "已插入图片 " + Path.GetFileName(path);
+                            this.AfterEdit();
+                            return;
+                        } else {
+                            m.lastError = "插入图片失败";
+                        }
+                    }
+                }
+            } catch (Exception ex) {
+                m.lastError = "读取图片失败: " + ex.Message;
+            }
+            App appPic = this.App;
+            if (appPic != null) { appPic.RequestRedraw(); }
+            return;
+        }
+        if (m.mode == 2) {
+            CmdResult r = this.ExportDocumentPdf(path);
+            if (r.ok) {
+                this.filePanel.visible = false;
+                this.OnOverlayClosed();
+            } else {
+                m.lastError = r.status;
+            }
+            this.statusText = r.status;
+        } else if (m.mode == 1) {
+            CmdResult r = this.commands.SaveToPath(this.state, path);
+            if (r.ok) {
+                if (this.edit != null) { this.edit.dirty = false; }
+                this.filePanel.visible = false;
+            } else {
+                m.lastError = r.status;
+            }
+            this.statusText = r.status;
+        } else {
+            this.LoadFile(path);
+            if (this.state.loadOk) {
+                this.filePanel.visible = false;
+            } else if (this.state.passwordRequired && this.onPasswordRequired != null) {
+                this.filePanel.visible = false;
+                this.onPasswordRequired(path);
+            } else {
+                m.lastError = this.statusText;
+            }
+        }
+        App app = this.App;
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+    bool HasImagePartName(string partName) {
+        if (this.state == null || this.state.doc == null || this.state.doc.images == null) { return false; }
+        for (int i = 0; i < this.state.doc.images.Count; i = i + 1) {
+            if (this.state.doc.images[i].partName == partName) { return true; }
+        }
+        return false;
+    }
+
+    // 选择器取消/关闭（relay）。
+    public void OnFilePickerClosed() {
+        this.pickPictureMode = false;
+        this.OnOverlayClosed();
+    }
+
+    // ---- Wave 10C：离屏逐页光栅化与系统打印 ----
+
+    public bool IsPrintLandscape() {
+        if (this.state == null || this.state.doc == null || this.state.doc.page == null) {
+            return false;
+        }
+        return this.state.doc.page.pageW > this.state.doc.page.pageH;
+    }
+
+    // 打印的像素密度与屏幕缩放独立，即使舍入到同一字号也要切换精确比例。
+    private void UseLayoutScale(int font, double scale) {
+        if (this.layoutFont == font && this.layoutRenderScale == scale) { return; }
+        this.layoutRenderScale = scale;
+        this.RecomputeLayout(font);
+    }
+
+    public void BeginPrintSession(int printFontPx) {
+        int font = printFontPx >= 8 ? printFontPx : 24;
+        if (!this.inPrintSession) {
+            this.printSavedFont = this.layoutFont > 0 ? this.layoutFont : DocShell.BASE_FONT;
+            this.printSavedScale = this.layoutRenderScale;
+            this.printSavedPageX = this.pageX;
+            this.printSavedPageW = this.pageW;
+            this.printSavedPageH = this.pageH;
+            this.printSavedSuppress = this.suppressSpellPrint;
+            this.inPrintSession = true;
+        }
+        this.suppressSpellPrint = true;
+        this.UseLayoutScale(font, font / (double)DocShell.BASE_FONT);
+        this.SyncDocImages();
+    }
+
+    public void EndPrintSession() {
+        if (!this.inPrintSession) { return; }
+        this.inPrintSession = false;
+        this.suppressSpellPrint = this.printSavedSuppress;
+        this.pageX = this.printSavedPageX;
+        this.pageW = this.printSavedPageW;
+        this.pageH = this.printSavedPageH;
+        this.UseLayoutScale(this.printSavedFont, this.printSavedScale);
+    }
+
+    public int GetPrintPageCount(int printFontPx) {
+        int font = printFontPx >= 8 ? printFontPx : 24;
+        int savedFont = this.layoutFont > 0 ? this.layoutFont : DocShell.BASE_FONT;
+        double savedScale = this.layoutRenderScale;
+        try {
+            this.UseLayoutScale(font, font / (double)DocShell.BASE_FONT);
+            int cnt = this.pages != null ? this.pages.Count : 0;
+            return cnt > 0 ? cnt : 1;
+        } finally {
+            if (!this.inPrintSession) { this.UseLayoutScale(savedFont, savedScale); }
+        }
+    }
+
+    public Canvas RenderPrintPage(int pageIndex, int printFontPx, out bool landscape) {
+        int font = printFontPx >= 8 ? printFontPx : 24;
+        bool ownSession = !this.inPrintSession;
+        landscape = this.IsPrintLandscape();
+        try {
+            double fitScale = font / (double)DocShell.BASE_FONT;
+            if (ownSession) { this.BeginPrintSession(font); }
+            else { this.UseLayoutScale(font, fitScale); }
+            int pw = Units.RoundHalfUp(this.pageWNat * fitScale);
+            int ph = Units.RoundHalfUp(this.pageHNat * fitScale);
+            if (pw < 1) { pw = 1; }
+            if (ph < 1) { ph = 1; }
+            landscape = pw > ph;
+            int mL = Units.RoundHalfUp(this.marginLNat * fitScale);
+            int mR = Units.RoundHalfUp(this.marginRNat * fitScale);
+            int mT = Units.RoundHalfUp(this.marginTNat * fitScale);
+            int mB = Units.RoundHalfUp(this.marginBNat * fitScale);
+
+            Canvas c = new Canvas(pw, ph);
+            c.Clear(0xFFFFFFFF);
+            this.pageX = 0;
+            this.pageW = pw;
+            this.pageH = ph;
+            this.PaintWatermarkOnPage(null, c, 0, fitScale);
+
+            int clipX = mL - 2;
+            int clipY = mT - 2;
+            int clipW = pw - mL - mR + 4;
+            int clipH = ph - mT - mB + 4;
+            if (clipW < 1) { clipW = 1; }
+            if (clipH < 1) { clipH = 1; }
+            c.PushClip(clipX, clipY, clipW, clipH);
+            this.PaintParaBoxesOnPage(c, pageIndex, mL, mT, fitScale);
+            this.PaintImagesOnPage(c, pageIndex, 0, mL, mT, true);
+            this.PaintTablesOnPageEx(c, pageIndex, 0, mL, mT, fitScale, true);
+
+            int count = (this.pages != null && this.pages.Count > 0) ? this.pages.Count : 1;
+            int totalPages = (this.state != null && this.state.pageCount > 0) ? this.state.pageCount : count;
+            if (this.pages != null && pageIndex >= 0 && pageIndex < this.pages.Count) {
+                List<LayoutLine> lines = this.pages[pageIndex].lines;
+                int lastMarkedPara = (lines.Count > 0 && DocShell.ParaStartedBeforePage(this.pages, pageIndex, lines[0].paragraphIndex))
+                    ? lines[0].paragraphIndex : (0 - 1);
+                int cCount = this.caretMap.colCount > 1 ? this.caretMap.colCount : 1;
+                double cW = cCount > 1 && this.caretMap.colWidth > 0.0
+                    ? this.caretMap.colWidth : (pw - mL - mR);
+                double cGap = cCount > 1 ? this.caretMap.colGap : 0.0;
+                double cStep = cW + cGap;
+                if (cCount > 1 && this.state != null && this.state.doc != null
+                    && this.state.doc.page != null && this.state.doc.page.colSep) {
+                    int maxColSeen = 0;
+                    double maxBotY = 0.0;
+                    for (int li = 0; li < lines.Count; li = li + 1) {
+                        LayoutLine cln = lines[li];
+                        if (cln.columnIndex > maxColSeen) { maxColSeen = cln.columnIndex; }
+                        double bot = cln.baselineY + this.caretMap.DescentOf(cln.paragraphIndex);
+                        if (bot > maxBotY) { maxBotY = bot; }
+                    }
+                    if (this.tableRows != null) {
+                        for (int ri = 0; ri < this.tableRows.Count; ri = ri + 1) {
+                            DocScreenTableRow srow = this.tableRows[ri];
+                            if (srow.pageIndex != pageIndex) { continue; }
+                            double bot = srow.y + srow.rowH;
+                            if (bot > maxBotY) { maxBotY = bot; }
+                            if (srow.cells.Count > 0 && cStep > 0.0) {
+                                int tcCol = (int)((srow.cells[0].x + cGap * 0.5) / cStep);
+                                if (tcCol > maxColSeen) { maxColSeen = tcCol; }
+                            }
+                        }
+                    }
+                    if (maxColSeen >= 1 && maxBotY > 2.0) {
+                        int seps = maxColSeen < cCount ? maxColSeen : (cCount - 1);
+                        int sepBot = mT + Units.RoundHalfUp(maxBotY);
+                        if (sepBot > ph - mB) { sepBot = ph - mB; }
+                        for (int k = 0; k < seps; k = k + 1) {
+                            int sepX = mL + Units.RoundHalfUp(k * cStep + cW + cGap * 0.5);
+                            c.DrawLine(sepX, mT, sepX, sepBot, 0xFFB4B8C0, 1);
+                        }
+                    }
+                }
+                for (int i = 0; i < lines.Count; i = i + 1) {
+                    LayoutLine ln = lines[i];
+                    int colX = mL + (cCount > 1 ? Units.RoundHalfUp(ln.columnIndex * cStep) : 0);
+                    DocScreenParaInfo pInfo = null;
+                    if (ln.paragraphIndex >= 0 && ln.paragraphIndex < this.paraInfos.Count) {
+                        pInfo = this.paraInfos[ln.paragraphIndex];
+                    }
+                    if (pInfo != null && pInfo.listMarker != "" && ln.paragraphIndex != lastMarkedPara) {
+                        lastMarkedPara = ln.paragraphIndex;
+                        int mFont = pInfo.fontPx > 0 ? pInfo.fontPx : font;
+                        int mAsc = Canvas.FontAscent(mFont);
+                        int mwPx = Units.RoundHalfUp(Canvas.MeasureText(pInfo.listMarker, mFont));
+                        int gapPx = Units.RoundHalfUp(6.0 * fitScale);
+                        int mx = colX + Units.RoundHalfUp(pInfo.style.leftIndent) - mwPx - gapPx;
+                        if (mx < colX) { mx = colX; }
+                        int my = mT + Units.RoundHalfUp(ln.baselineY) - mAsc;
+                        c.DrawText(mx, my, pInfo.listMarker, UiTheme.AccentWord, mFont);
+                    }
+                    if (ln.text != null && ln.text != "") {
+                        this.DrawRichLayoutLine(c, mL, mT, ln, pInfo, fitScale, font, pageIndex + 1, totalPages);
+                    }
+                }
+            }
+            this.PaintImagesOnPage(c, pageIndex, 0, mL, mT, false);
+            this.PaintShapesOnPage(c, pageIndex, 0, mL, mT, fitScale);
+            c.PopClip();
+
+            int fnUsedH = 0;
+            if (this.state != null && this.state.doc != null
+                && this.state.doc.footnotes != null && this.state.doc.footnotes.Count > 0) {
+                int minPara = 2147483647;
+                int maxPara = 0 - 1;
+                if (this.pages != null && pageIndex >= 0 && pageIndex < this.pages.Count) {
+                    List<LayoutLine> pLines = this.pages[pageIndex].lines;
+                    for (int li = 0; li < pLines.Count; li = li + 1) {
+                        int pi2 = pLines[li].paragraphIndex;
+                        if (pi2 >= 0) {
+                            if (pi2 < minPara) { minPara = pi2; }
+                            if (pi2 > maxPara) { maxPara = pi2; }
+                        }
+                    }
+                }
+                List<DocFootnote> pageFns = new List<DocFootnote>();
+                for (int fi = 0; fi < this.state.doc.footnotes.Count; fi = fi + 1) {
+                    DocFootnote fn = this.state.doc.footnotes[fi];
+                    bool onPage = (fn.paraIndex >= minPara && fn.paraIndex <= maxPara);
+                    bool orphanLast = (pageIndex == count - 1) && (fn.paraIndex < 0 || fn.paraIndex > maxPara);
+                    if (onPage || orphanLast) { pageFns.Add(fn); }
+                }
+                if (pageFns.Count > 0) {
+                    int fnFont = Units.RoundHalfUp(10.0 * fitScale);
+                    if (fnFont < 8) { fnFont = 8; }
+                    int fnStep = Units.RoundHalfUp(14.0 * fitScale);
+                    int fnTop = ph - mB + Units.RoundHalfUp(6.0 * fitScale);
+                    int fnLimit = ph - Units.RoundHalfUp(26.0 * fitScale);
+                    if (fnTop + fnStep <= fnLimit) {
+                        int sepW = (pw - mL - mR) / 3;
+                        int sepMax = Units.RoundHalfUp(160.0 * fitScale);
+                        if (sepW > sepMax) { sepW = sepMax; }
+                        c.DrawLine(mL, fnTop, mL + sepW, fnTop, 0xFF9CA3AF, 1);
+                        int fy = fnTop + Units.RoundHalfUp(4.0 * fitScale);
+                        int maxW = pw - mL - mR;
+                        c.PushClip(mL, fnTop, maxW, fnLimit - fnTop);
+                        for (int fi = 0; fi < pageFns.Count && fy + fnStep <= fnLimit; fi = fi + 1) {
+                            DocFootnote fn = pageFns[fi];
+                            string fLine = "[" + fn.id.ToString() + "] " + (fn.text == null ? "" : fn.text);
+                            c.DrawText(mL, fy, fLine, 0xFF4B5563, fnFont);
+                            fy = fy + fnStep;
+                        }
+                        c.PopClip();
+                        fnUsedH = fy - fnTop + Units.RoundHalfUp(2.0 * fitScale);
+                    }
+                }
+            }
+            if (pageIndex == count - 1 && this.state != null && this.state.doc != null
+                && this.state.doc.endnotes != null && this.state.doc.endnotes.Count > 0) {
+                int enFont = Units.RoundHalfUp(10.0 * fitScale);
+                if (enFont < 8) { enFont = 8; }
+                int enStep = Units.RoundHalfUp(14.0 * fitScale);
+                int enTop = ph - mB + Units.RoundHalfUp(6.0 * fitScale) + fnUsedH;
+                int enLimit = ph - Units.RoundHalfUp(26.0 * fitScale);
+                if (enTop + enStep <= enLimit) {
+                    int sepW = (pw - mL - mR) / 3;
+                    int sepMax = Units.RoundHalfUp(160.0 * fitScale);
+                    if (sepW > sepMax) { sepW = sepMax; }
+                    c.DrawLine(mL, enTop, mL + sepW, enTop, 0xFF7C3AED, 1);
+                    int ey = enTop + Units.RoundHalfUp(4.0 * fitScale);
+                    int maxW = pw - mL - mR;
+                    c.PushClip(mL, enTop, maxW, enLimit - enTop);
+                    for (int ei = 0; ei < this.state.doc.endnotes.Count && ey + enStep <= enLimit; ei = ei + 1) {
+                        DocEndnote en = this.state.doc.endnotes[ei];
+                        string eLine = "[尾注" + en.id.ToString() + "] " + (en.text == null ? "" : en.text);
+                        c.DrawText(mL, ey, eLine, 0xFF5B21B6, enFont);
+                        ey = ey + enStep;
+                    }
+                    c.PopClip();
+                }
+            }
+
+            int hintFont = Units.RoundHalfUp(11.0 * fitScale);
+            if (hintFont < 9) { hintFont = 9; }
+            this.PaintHeaderFooterOnPage(c, pageIndex, totalPages, 0, 0, pw, ph,
+                mL, mR, mT, mB, fitScale, hintFont);
+            return c;
+        } finally {
+            if (ownSession) { this.EndPrintSession(); }
+        }
+    }
+
+    public void PrintDocumentDialog() {
+        App app = this.App;
+        nint hwnd = (app != null && app.window != null) ? app.window.GetHandle() : 0;
+        string title = (this.state != null && this.state.filePath != null && this.state.filePath != "")
+            ? System.IO.Path.GetFileName(this.state.filePath) : "Zan Office 文字文档";
+        PrintJobResult res = OfficePrint.PrintDocShell(this, title, hwnd);
+        this.statusText = res.ok
+            ? ("已发送打印：" + res.pageCount.ToString() + " 页"
+                + (res.printerName != "" ? ("（" + res.printerName + "）") : ""))
+            : res.error;
+        if (app != null) { app.RequestRedraw(); }
+    }
+}

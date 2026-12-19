@@ -1,0 +1,956 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using Zan.Json;
+using System.Text;
+using Zan.Xml;
+using Zan.Office.Core;
+using Zan.Office.Core.Commands;
+using Zan.Office.Format;
+using Zan.Office.Pdf;
+using Zan.Pptx;
+using Zan.TextLayout;
+using Zan.Gui;
+using Zan.Gui.Charts;
+using Zan.Gui.Graphics.Vector;
+using Zan.Gui.Widget;
+using Zan.Gui.Backend;
+
+namespace Office.UI;
+
+public partial class PresShell {
+    // ---- 命令分发（壳层 Gui 胶水，语义全在 PresCommander）----
+
+    // 菜单/工具栏统一入口：headless 分发 + 状态栏反馈 + 换档/退出胶水
+    // + W8 文件选择器浮层（overlay=4 打开 / 5 另存为）。
+    public void RunCommand(string id) {
+        if (this.collab != null && this.collab.enabled) {
+            if (id == PresCmd.Arrange + ":distribute_h" || id == PresCmd.Arrange + ":distribute_v" || id.StartsWith(PresCmd.Arrange + ":match_")) {
+                this.statusText = "协同会话暂不支持批量分布或匹配尺寸";
+                this.Redraw();
+                return;
+            }
+            string permErr = "";
+            if (id == ShellCmd.FileExportPdf || id == ShellCmd.FilePrint
+                || id == ShellCmd.FileSave || id == ShellCmd.FileSaveAs
+                || id == PresCmd.ExportNotesPdf || id == PresCmd.ExportNotesText
+                || id == PresCmd.ExportSlidesPng) {
+                if (!this.collab.CanExport(out permErr)) {
+                    this.statusText = permErr;
+                    this.collab.NotifyBlocked(permErr);
+                    this.Redraw();
+                    return;
+                }
+            } else if (id == PresCmd.NewSlide || id == PresCmd.DupSlide || id == PresCmd.DelSlide) {
+                if (!this.collab.CanStructuralEdit(out permErr)) {
+                    this.statusText = permErr;
+                    this.collab.NotifyBlocked(permErr);
+                    this.Redraw();
+                    return;
+                }
+            } else if (id == PresCmd.TextBox || id == PresCmd.Shape || id == PresCmd.DuplicateShape
+                || id == PresCmd.InsertPicture || id == PresCmd.InsertTable
+                || id == PresCmd.InsertChart || id.StartsWith(PresCmd.InsertChart + ":")
+                || id == PresCmd.EditChart || id == PresCmd.EditTableCell
+                || id == PresCmd.ApplyLayout || id.StartsWith(PresCmd.ApplyLayout + ":")
+                || id == PresCmd.DesignTheme || id == PresCmd.DesignPageSetup
+                || id.StartsWith(PresCmd.TransEffect)
+                || id == PresCmd.TransSound || id.StartsWith(PresCmd.TransSound + ":")
+                || id.StartsWith(PresCmd.AnimEffect)
+                || id.StartsWith(PresCmd.AnimTrigger)
+                || id == PresCmd.FormatBold || id == PresCmd.FormatItalic || id == PresCmd.FormatUnderline
+                || id == PresCmd.FormatFontInc || id == PresCmd.FormatFontDec
+                || id.StartsWith(PresCmd.FormatFontSize + ":") || id.StartsWith(PresCmd.FormatFontName + ":")
+                || id == PresCmd.FormatColor || id.StartsWith(PresCmd.FormatColor + ":")
+                || id == PresCmd.AlignLeft || id == PresCmd.AlignCenter || id == PresCmd.AlignRight
+                || id == PresCmd.BulletChar || id == PresCmd.BulletNumber
+                || id == PresCmd.ShapeFill || id.StartsWith(PresCmd.ShapeFill + ":")
+                || id == PresCmd.ShapeLine || id.StartsWith(PresCmd.ShapeLine + ":")
+                || id.StartsWith(PresCmd.Arrange + ":")
+                || id == ShellCmd.EditCut || id == ShellCmd.EditPaste
+                || id == ShellCmd.EditUndo || id == ShellCmd.EditRedo) {
+                if (!this.CheckPresSelectionAllowed()) {
+                    this.Redraw();
+                    return;
+                }
+                if (id == ShellCmd.EditUndo || id == ShellCmd.EditRedo) {
+                    this.collab.RecordLocalOp(id == ShellCmd.EditUndo ? "__collab.undo" : "__collab.redo", "", "", "", "{}");
+                    this.statusText = id == ShellCmd.EditUndo ? "已发起协同撤销" : "已发起协同重做";
+                    this.Redraw();
+                    return;
+                }
+            }
+        }
+        if (id == ShellCmd.EditPaste && this.edit != null && this.edit.textMode) {
+            string txt = "";
+            try {
+                txt = Zan.Gui.Backend.Clipboard.GetText();
+            } catch (Exception) {
+                txt = "";
+            }
+            if ((txt == null || txt == "") && this.clipBuffer != "") {
+                txt = this.clipBuffer;
+            }
+            this.commands.clipboardIn = txt != null ? txt : "";
+        }
+        bool wasShow = this.view.showMode;
+        int preSlideIdx = this.edit != null ? this.edit.slideIndex : 0;
+        PptShape preSelSp = this.edit != null ? this.edit.SelectedShape() : null;
+        int preSelSpId = preSelSp != null ? preSelSp.id : 0;
+        CmdResult r = this.commands.Run(this.state, id);
+        if (!r.handled) { return; }
+        if (r.clipboardOut != null && r.clipboardOut != "") {
+            this.clipBuffer = r.clipboardOut;
+            try {
+                Zan.Gui.Backend.Clipboard.SetText(r.clipboardOut);
+            } catch (Exception) {
+            }
+        }
+        if (r.status != null && r.status != "") { this.statusText = r.status; }
+        if (r.rebindNew) { this.RebindDocument(); }
+        if (r.changed && this.edit != null) {
+            this.EmitPresCollabAfterCommand(id, preSlideIdx, preSelSpId);
+            this.RefreshViews();
+            this.InvalidateThumbs();
+        }
+        // W13b：缩放命令 → 重算画布几何（形状与字号随幻灯片像素宽同比例变）。
+        if (id == PresCmd.ViewZoomIn || id == PresCmd.ViewZoomOut
+            || id == PresCmd.ViewZoomFit) {
+            this.UpdateZoomGeometry();
+            this.RefreshViews();
+        }
+        // W13b：进入放映 → 关浮层、记进入时刻、启动演讲计时器与首张动画步数、渲染当前放映页。
+        if (!wasShow && this.view.showMode) {
+            this.CloseOverlaysExcept(0 - 1);
+            long nowMs = BackendWindow.GetTickMs();
+            this.showEnterMs = nowMs;
+            this.view.StartClock(nowMs);
+            if (this.edit != null) {
+                Slide stSl = this.edit.SlideAt(this.view.showIndex);
+                this.view.SyncSlideAnims(stSl, false);
+                if (stSl != null && stSl.transitionSound != null && stSl.transitionSound != "") {
+                    this.view.lastPlayedSound = stSl.transitionSound;
+                }
+            }
+            this.RefreshViews();
+        }
+        // 保存成功清脏标记（另存为待选择器确认后清）。
+        if (r.ok && id == ShellCmd.FileSave && this.edit != null) {
+            this.edit.dirty = false;
+        }
+        // W12b：新文本框插入后直接进文本编辑态——把键盘焦点交给画布。
+        if (id == PresCmd.TextBox && this.edit != null && this.edit.textMode) {
+            App appFocus = this.App;
+            if (appFocus != null) { this.Focus(appFocus); }
+        }
+        if (r.exit) {
+            this.pendingExit = true;
+            if (!this.embeddedHost) {
+                App appExit = this.App;
+                if (appExit != null) { appExit.RequestClose(); }
+            }
+        }
+        if (r.overlay == 1) { this.ShowFindReplace(false); }
+        else if (r.overlay == 2) { this.ShowFindReplace(true); }
+        else if (r.overlay == 4) { this.ShowFilePicker(false); }
+        else if (r.overlay == 5) { this.ShowFilePicker(true); }
+        else if (r.overlay == 6) { this.ShowShowSetup(); }
+        else if (r.overlay == 7) { this.ShowThemePanel(); }
+        else if (r.overlay == 8) { this.ShowPageSetup(); }
+        else if (r.overlay == 9) { this.ShowInsertTable(); }
+        else if (r.overlay == 13) { this.ShowExportPdfPicker(); }
+        else if (r.overlay == 14) { this.ShowPicturePicker(); }
+        else if (r.overlay == 15) { this.ShowZoomPanel(); }
+        else if (r.overlay == 16) { this.ShowInsertChart(); }
+        else if (r.overlay == 17) { this.ShowTransSoundPanel(); }
+        else if (r.overlay == 18) { this.ShowLayoutPanel(); }
+        else if (r.overlay == 19) { this.ShowEditChart(); }
+        else if (r.overlay == 20) { this.ShowEditTablePanel(this.edit != null ? this.edit.selShape : (0 - 1)); }
+        else if (r.overlay == 23) {
+            if (this.embeddedHost) { this.pendingTabCmd = 4; }
+            else { this.PrintDocumentDialog(); }
+        }
+        else if (r.overlay == 24) { this.ShowExportNotesPicker(1); }
+        else if (r.overlay == 25) { this.ShowExportNotesPicker(2); }
+        else if (r.overlay == 26) { this.ShowExportNotesPicker(3); }
+        App app = this.App;
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+    // ---- W13b：放映（换页/计时/放映方式浮层）----
+
+    // 放映前进（优先推进当前页元素动画步数；已播完再换下一页）。
+    public bool AdvanceShow() {
+        PresViewModel v = this.view;
+        if (!v.showMode) { return false; }
+        long nowMs = BackendWindow.GetTickMs();
+        Slide curSl = this.edit != null ? this.edit.SlideAt(v.showIndex) : null;
+        if (v.TryAdvanceAnimStep(curSl, nowMs)) {
+            this.showEnterMs = nowMs;
+            this.Redraw();
+            App appA = this.App;
+            if (appA != null) { appA.RequestAnimationFrame(16); }
+            return true;
+        }
+        int fromIdx = v.showIndex;
+        bool moved = v.ShowNext();
+        if (moved && !v.showEnd && this.edit != null) {
+            Slide target = this.edit.SlideAt(v.showIndex);
+            v.SyncSlideAnims(target, false);
+            if (target != null) {
+                if (target.transitionKind != null && target.transitionKind != "") {
+                    v.StartTransition(fromIdx, target.transitionKind, target.transitionMs, nowMs);
+                }
+                if (target.transitionSound != null && target.transitionSound != "") {
+                    v.lastPlayedSound = target.transitionSound;
+                }
+            }
+        }
+        this.showEnterMs = nowMs;
+        this.RefreshViews();
+        this.Redraw();
+        return moved;
+    }
+
+    // 放映后退（优先回退当前页动画步数；在步 0 则回到上一页末步）。
+    public bool StepPrevShow() {
+        PresViewModel v = this.view;
+        if (!v.showMode) { return false; }
+        Slide curSl = this.edit != null ? this.edit.SlideAt(v.showIndex) : null;
+        if (v.TryPrevAnimStep(curSl)) {
+            this.showEnterMs = BackendWindow.GetTickMs();
+            this.Redraw();
+            return true;
+        }
+        int fromIdx = v.showIndex;
+        bool moved = v.ShowPrev();
+        if (moved && !v.showEnd && this.edit != null) {
+            Slide target = this.edit.SlideAt(v.showIndex);
+            v.SyncSlideAnims(target, true);
+            if (target != null && target.transitionKind != null && target.transitionKind != "") {
+                v.StartTransition(fromIdx, target.transitionKind, target.transitionMs, BackendWindow.GetTickMs());
+            }
+        }
+        this.showEnterMs = BackendWindow.GetTickMs();
+        this.RefreshViews();
+        this.Redraw();
+        return moved;
+    }
+
+    // 定时换片：到点自动换页。Gui 无 Timer 类——用动画帧当定时器
+    // （RequestAnimationFrame 到期会触发一帧；本层在帧里比对单调钟）。
+    void TickShowTimer(App app) {
+        PresViewModel v = this.view;
+        if (!v.showMode || !v.showTimed || v.showEnd || v.showCurtain != 0) { return; }
+        long now = BackendWindow.GetTickMs();
+        long elapsed = now - this.showEnterMs;
+        if (elapsed < 0) { elapsed = 0; }
+        long interval = (long)v.showIntervalMs;
+        if (interval < 1000) { interval = 1000; }
+        if (elapsed >= interval) {
+            this.AdvanceShow();
+            return;
+        }
+        long remain = interval - elapsed;
+        if (remain > 60000) { remain = 60000; }
+        app.RequestAnimationFrame((int)remain);
+    }
+
+    // 设置放映方式浮层（overlay=6）。
+    public void ShowShowSetup() {
+        this.showPanel.OpenFrom(this.view);
+        App app = this.App;
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+    // 放映方式写回视图模型（浮层确认）。
+    public void ApplyShowSetup(bool rangeAll, bool timed, int intervalSec,
+        bool loop, bool clickAdvance) {
+        PresViewModel v = this.view;
+        v.showRangeAll = rangeAll;
+        v.showTimed = timed;
+        v.SetIntervalMs(intervalSec * 1000);
+        v.showLoop = loop;
+        v.showClickAdvance = clickAdvance;
+        this.statusText = "放映方式已更新";
+    }
+
+    // ---- Phase 2：主题/页面设置/插表/查找替换浮层胶水 ----
+
+    void CloseOverlaysExcept(int keep) {
+        if (keep != 1) { this.findPanel.visible = false; }
+        if (keep != 4) { this.filePanel.visible = false; }
+        if (keep != 6) { this.showPanel.visible = false; }
+        if (keep != 7) { this.themePanel.visible = false; }
+        if (keep != 8) { this.pageSetupPanel.visible = false; }
+        if (keep != 9) { this.tablePanel.visible = false; }
+        if (keep != 15) { this.zoomPanel.visible = false; }
+        if (keep != 16) { this.chartPanel.visible = false; }
+        if (keep != 17) { this.soundPanel.visible = false; }
+        if (keep != 18) { this.layoutPanel.visible = false; }
+        if (keep != 20) { this.tableEditPanel.visible = false; }
+    }
+
+    public void ShowLayoutPanel() {
+        this.CloseOverlaysExcept(18);
+        this.layoutPanel.Open();
+        this.Redraw();
+    }
+
+    public void ApplyLayoutAction(string kind) {
+        this.RunCommand(PresCmd.ApplyLayout + ":" + (kind == null ? "" : kind));
+    }
+
+    void FocusDialogInput(Input inp, bool selectAll) {
+        if (inp == null) { return; }
+        App app = this.App;
+        if (app != null && inp.liveApp == null) { inp.liveApp = app; }
+        inp.Focus();
+        if (selectAll) { inp.SelectAll(); }
+    }
+
+    public void ShowEditChart() {
+        if (this.edit == null) { return; }
+        int sel = this.edit.selShape;
+        PptChart ch = this.edit.SelectedShape() as PptChart;
+        if (ch == null) { return; }
+        this.CloseOverlaysExcept(16);
+        this.chartPanel.OpenForEdit(sel, ch);
+        this.FocusDialogInput(this.chartPanel.titleInput, true);
+        this.Redraw();
+    }
+
+    public void UpdateChartAction(int shapeIdx, int chartKind, string title, List<string> cats, List<double> vals) {
+        if (this.edit == null) { return; }
+        if (this.edit.UpdateChartAt(shapeIdx, chartKind, title, cats, vals)) {
+            this.RefreshViews();
+            this.InvalidateThumbs();
+            this.statusText = "已更新图表：" + title;
+            this.Redraw();
+        }
+    }
+
+    public void UpdateMultiChartAction(int shapeIdx, int chartKind, string title, List<string> cats, List<PptChartSeries> serList) {
+        if (this.edit == null) { return; }
+        if (this.edit.UpdateChartSeriesAt(shapeIdx, chartKind, title, cats, serList)) {
+            this.RefreshViews();
+            this.InvalidateThumbs();
+            this.statusText = "已更新" + PptChartKind.Label(chartKind) + "：" + title;
+            this.Redraw();
+        }
+    }
+
+    public void ShowEditTablePanel(int shapeIdx) {
+        if (this.edit == null || !this.edit.IsTableShape(shapeIdx)) { return; }
+        this.CloseOverlaysExcept(20);
+        this.tableEditPanel.OpenFor(shapeIdx);
+        this.FocusDialogInput(this.tableEditPanel.cellInput, true);
+        this.Redraw();
+    }
+
+    public void ShowEditTablePanelAt(int shapeIdx, int r, int c) {
+        if (this.edit == null || !this.edit.IsTableShape(shapeIdx)) { return; }
+        this.CloseOverlaysExcept(20);
+        this.tableEditPanel.OpenForAt(shapeIdx, r, c);
+        this.FocusDialogInput(this.tableEditPanel.cellInput, true);
+        this.Redraw();
+    }
+
+    public bool TableEditSetCellAction(int shapeIdx, int r, int c, string text) {
+        if (this.edit == null) { return false; }
+        if (this.edit.SetTableCellText(shapeIdx, r, c, text)) {
+            this.RefreshViews();
+            this.InvalidateThumbs();
+            this.statusText = "已更新表格单元格 (" + (r + 1).ToString() + ", " + (c + 1).ToString() + ")";
+            this.Redraw();
+            return true;
+        }
+        return false;
+    }
+
+    public bool TableEditAddRowAction(int shapeIdx) {
+        if (this.edit == null) { return false; }
+        if (this.edit.AddTableRow(shapeIdx)) {
+            this.RefreshViews();
+            this.InvalidateThumbs();
+            this.statusText = "已添加表格行";
+            this.Redraw();
+            return true;
+        }
+        return false;
+    }
+
+    public bool TableEditDelRowAction(int shapeIdx, int targetRow) {
+        if (this.edit == null) { return false; }
+        if (this.edit.DeleteTableRow(shapeIdx, targetRow)) {
+            this.RefreshViews();
+            this.InvalidateThumbs();
+            this.statusText = "已删除表格行";
+            this.Redraw();
+            return true;
+        }
+        return false;
+    }
+
+    public bool TableEditAddColAction(int shapeIdx) {
+        if (this.edit == null) { return false; }
+        if (this.edit.AddTableCol(shapeIdx)) {
+            this.RefreshViews();
+            this.InvalidateThumbs();
+            this.statusText = "已添加表格列";
+            this.Redraw();
+            return true;
+        }
+        return false;
+    }
+
+    public bool TableEditDelColAction(int shapeIdx, int targetCol) {
+        if (this.edit == null) { return false; }
+        if (this.edit.DeleteTableCol(shapeIdx, targetCol)) {
+            this.RefreshViews();
+            this.InvalidateThumbs();
+            this.statusText = "已删除表格列";
+            this.Redraw();
+            return true;
+        }
+        return false;
+    }
+
+    public bool TableEditMergeRightAction(int shapeIdx, int r, int c) {
+        if (this.edit == null) { return false; }
+        if (this.edit.MergeTableCellRight(shapeIdx, r, c)) {
+            this.RefreshViews();
+            this.InvalidateThumbs();
+            this.statusText = "已向右合并单元格";
+            this.Redraw();
+            return true;
+        }
+        return false;
+    }
+
+    public bool TableEditMergeDownAction(int shapeIdx, int r, int c) {
+        if (this.edit == null) { return false; }
+        if (this.edit.MergeTableCellDown(shapeIdx, r, c)) {
+            this.RefreshViews();
+            this.InvalidateThumbs();
+            this.statusText = "已向下合并单元格";
+            this.Redraw();
+            return true;
+        }
+        return false;
+    }
+
+    public bool TableEditUnmergeAction(int shapeIdx, int r, int c) {
+        if (this.edit == null) { return false; }
+        if (this.edit.UnmergeTableCell(shapeIdx, r, c)) {
+            this.RefreshViews();
+            this.InvalidateThumbs();
+            this.statusText = "已拆分合并单元格";
+            this.Redraw();
+            return true;
+        }
+        return false;
+    }
+
+    public bool TableEditAlignAction(int shapeIdx, int r, int c, string algn) {
+        if (this.edit == null) { return false; }
+        if (this.edit.SetTableCellAlign(shapeIdx, r, c, algn)) {
+            this.RefreshViews();
+            this.InvalidateThumbs();
+            this.statusText = "已设置单元格对齐";
+            this.Redraw();
+            return true;
+        }
+        return false;
+    }
+
+    public void ShowZoomPanel() {
+        this.CloseOverlaysExcept(15);
+        this.zoomPanel.OpenFrom(this.view);
+        this.FocusDialogInput(this.zoomPanel.pctInput, true);
+        this.Redraw();
+    }
+
+    public void ApplyZoomFit() {
+        this.view.ZoomFit();
+        this.UpdateZoomGeometry();
+        this.RefreshViews();
+        this.statusText = "缩放 适应窗口";
+        this.Redraw();
+    }
+
+    public void ApplyZoomPct(int pct) {
+        this.view.SetZoom(pct);
+        this.UpdateZoomGeometry();
+        this.RefreshViews();
+        this.statusText = "缩放 " + this.view.ZoomLabel();
+        this.Redraw();
+    }
+
+    public void ShowInsertChart() {
+        this.CloseOverlaysExcept(16);
+        this.chartPanel.OpenDefault();
+        this.FocusDialogInput(this.chartPanel.titleInput, true);
+        this.Redraw();
+    }
+
+    public void InsertChartAction(int chartKind, string title, List<string> cats, List<double> vals) {
+        List<PptChartSeries> sers = new List<PptChartSeries>();
+        if (vals != null) { sers.Add(new PptChartSeries("系列 1", vals)); }
+        this.InsertMultiChartAction(chartKind, title, cats, sers);
+    }
+
+    public void InsertMultiChartAction(int chartKind, string title, List<string> cats, List<PptChartSeries> serList) {
+        if (this.edit == null || this.state.pres == null) { return; }
+        int sw = this.state.pres.slideW;
+        int sh = this.state.pres.slideH;
+        int cw = sw * 52 / 100;
+        int ch = sh * 50 / 100;
+        int cx = (sw - cw) / 2;
+        int cy = (sh - ch) / 2;
+        int at = this.edit.AddMultiSeriesChart(chartKind, title, cats, serList, cx, cy, cw, ch);
+        if (at >= 0) {
+            this.RefreshViews();
+            this.InvalidateThumbs();
+            this.statusText = "已插入" + PptChartKind.Label(chartKind) + "：" + title;
+            this.Redraw();
+        }
+    }
+
+    public void ShowTransSoundPanel() {
+        this.CloseOverlaysExcept(17);
+        this.soundPanel.OpenFrom(this.edit);
+        this.Redraw();
+    }
+
+    public void ApplyTransSound(string sound) {
+        if (this.edit == null) { return; }
+        this.edit.SetActiveSlideTransitionSound(sound);
+        string msg = (sound == null || sound == "") ? "已清除切换声音" : ("已设置切换声音：" + sound);
+        this.statusText = msg;
+        this.Redraw();
+    }
+
+    public void ShowThemePanel() {
+        this.CloseOverlaysExcept(7);
+        this.themePanel.OpenFrom(this.view);
+        this.Redraw();
+    }
+
+    static void PutThemeColor(Presentation p, string key, int val) {
+        if (p.themeColors.ContainsKey(key)) { p.themeColors[key] = val; }
+        else { p.themeColors.Add(key, val); }
+    }
+
+    public void ApplyTheme(int themeId) {
+        this.view.SetTheme(themeId);
+        PresThemeSpec spec = this.view.ActiveTheme();
+        if (this.state != null && this.state.pres != null && spec != null) {
+            Presentation p = this.state.pres;
+            PresShell.PutThemeColor(p, "bg1", spec.pageBg);
+            PresShell.PutThemeColor(p, "lt1", spec.pageBg);
+            PresShell.PutThemeColor(p, "tx1", spec.ink);
+            PresShell.PutThemeColor(p, "dk1", spec.ink);
+            PresShell.PutThemeColor(p, "bg2", spec.headerFill);
+            PresShell.PutThemeColor(p, "lt2", spec.headerInk);
+            PresShell.PutThemeColor(p, "tx2", spec.ink);
+            PresShell.PutThemeColor(p, "dk2", spec.ink);
+            PresShell.PutThemeColor(p, "accent1", spec.accent);
+            p.themeDirty = true;
+        }
+        this.RefreshViews();
+        this.InvalidateThumbs();
+        this.statusText = "已应用主题：" + this.view.ActiveTheme().name;
+        this.Redraw();
+    }
+
+    public void ShowPageSetup() {
+        this.CloseOverlaysExcept(8);
+        this.pageSetupPanel.OpenFrom(this.state.pres);
+        this.Redraw();
+    }
+
+    public void ApplyPageSetup(int wEmu, int hEmu) {
+        if (this.edit != null) {
+            this.edit.SetPageSize(wEmu, hEmu);
+        } else if (this.state.pres != null) {
+            this.state.pres.slideW = wEmu;
+            this.state.pres.slideH = hEmu;
+        }
+        this.UpdateZoomGeometry();
+        this.RefreshViews();
+        this.InvalidateThumbs();
+        string ratio = (wEmu >= hEmu ? wEmu : hEmu) / (double)(wEmu >= hEmu ? hEmu : wEmu) > 1.55
+            ? "16:9" : "4:3";
+        this.statusText = "页面设置已更新（" + ratio + "）";
+        this.Redraw();
+    }
+
+    public void ShowInsertTable() {
+        this.CloseOverlaysExcept(9);
+        this.tablePanel.OpenDefault();
+        this.FocusDialogInput(this.tablePanel.rowsInput, true);
+        this.Redraw();
+    }
+
+    public void InsertTableAction(int rows, int cols) {
+        if (this.edit == null || this.state.pres == null) { return; }
+        int sw = this.state.pres.slideW;
+        int sh = this.state.pres.slideH;
+        int tw = sw * 70 / 100;
+        int th = sh * 45 / 100;
+        int tx = (sw - tw) / 2;
+        int ty = (sh - th) / 2;
+        int at = this.edit.AddTable(rows, cols, tx, ty, tw, th);
+        if (at >= 0) {
+            this.RefreshViews();
+            this.InvalidateThumbs();
+            this.statusText = "已插入 " + rows.ToString() + "×" + cols.ToString() + " 表格";
+            this.Redraw();
+        }
+    }
+
+    public void ShowFindReplace(bool focusReplace) {
+        this.CloseOverlaysExcept(1);
+        this.findPanel.Open(focusReplace);
+        this.FocusDialogInput(focusReplace ? this.findPanel.replaceInput : this.findPanel.searchInput, true);
+        this.Redraw();
+    }
+
+    public void FindNextAction() {
+        if (this.edit == null) { return; }
+        string q = this.findPanel.searchInput.GetText();
+        if (q == null || q == "") {
+            this.statusText = "请输入查找文本";
+            this.Redraw();
+            return;
+        }
+        int si;
+        int shi;
+        int pi;
+        int cp;
+        if (this.edit.FindNext(q, this.findPanel.matchCase, out si, out shi, out pi, out cp)) {
+            this.RefreshViews();
+            if (this.edit.IsTableShape(shi) && this.edit.lastFindTblRow >= 0) {
+                this.ShowEditTablePanelAt(shi, this.edit.lastFindTblRow, this.edit.lastFindTblCol);
+                this.statusText = "已定位到第 " + (si + 1).ToString() + " 页 · 表格 ("
+                    + (this.edit.lastFindTblRow + 1).ToString() + ", "
+                    + (this.edit.lastFindTblCol + 1).ToString() + ")";
+            } else {
+                this.tableEditPanel.visible = false;
+                this.statusText = "已定位到第 " + (si + 1).ToString() + " 页 · 形状 " + (shi + 1).ToString();
+            }
+        } else {
+            this.statusText = "未找到 \"" + q + "\"";
+        }
+        this.Redraw();
+    }
+
+    public void ReplaceAllAction() {
+        if (this.edit == null) { return; }
+        string q = this.findPanel.searchInput.GetText();
+        string rep = this.findPanel.replaceInput.GetText();
+        if (q == null || q == "") {
+            this.statusText = "请输入查找文本";
+            this.Redraw();
+            return;
+        }
+        if (this.collab != null && this.collab.enabled) {
+            if (!this.collab.HasEditBit()) {
+                string rsn = "只读协作者禁止替换演示文稿内容";
+                this.statusText = rsn;
+                this.collab.NotifyBlocked(rsn);
+                this.Redraw();
+                return;
+            }
+            if (this.state != null && this.state.pres != null) {
+                for (int si = 0; si < this.state.pres.slides.Count; si = si + 1) {
+                    Slide sl = this.state.pres.slides[si];
+                    if (sl == null || sl.shapes == null) { continue; }
+                    for (int ji = 0; ji < sl.shapes.Count; ji = ji + 1) {
+                        PptShape sh = sl.shapes[ji];
+                        if (sh == null) { continue; }
+                        string rsn = "";
+                        if (!this.collab.CanEditPresShape(si, sh.id, out rsn)) {
+                            this.statusText = rsn;
+                            this.collab.NotifyBlocked(rsn);
+                            this.Redraw();
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+        int n = this.edit.ReplaceAll(q, rep, this.findPanel.matchCase);
+        this.RefreshViews();
+        this.InvalidateThumbs();
+        this.statusText = n > 0 ? ("已替换 " + n.ToString() + " 处") : ("未找到 \"" + q + "\"");
+        this.Redraw();
+    }
+
+    // ---- W8：文件选择器（打开/另存为统一浮层）----
+
+    // 打开浮层：pptx 过滤；默认目录 = 当前文档所在目录（新建/无路径 = 工作
+    // 目录）；保存模式种子名 = 当前文件名或 untitled.pptx。
+    public void ShowFilePicker(bool saveMode) {
+        this.pickPictureMode = false;
+        string seedDir = FilePickerModel.DefaultDirFor(this.state.filePath);
+        string seedName = "";
+        if (saveMode) {
+            seedName = this.state.filePath == null || this.state.filePath == ""
+                ? "untitled.pptx" : Path.GetFileName(this.state.filePath);
+        }
+        this.filePanel.OpenFor(saveMode ? 1 : 0, "pptx", seedDir, seedName,
+            saveMode ? "另存为" : "打开");
+        this.FocusDialogInput(this.filePanel.nameInput, true);
+        App app = this.App;
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+    public void ShowExportPdfPicker() {
+        this.pickPictureMode = false;
+        this.exportKind = 0;
+        this.showPanel.visible = false;
+        string seedDir = FilePickerModel.DefaultDirFor(this.state.filePath);
+        string seedName = FilePickerModel.PdfSeedName(this.state.filePath, "untitled");
+        this.filePanel.OpenFor(2, "pdf", seedDir, seedName, "导出 PDF");
+        this.FocusDialogInput(this.filePanel.nameInput, true);
+        App app = this.App;
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+    public void ShowExportNotesPicker(int kind) {
+        if (this.collab != null && this.collab.enabled) {
+            string permErr = "";
+            if (!this.collab.CanExport(out permErr)) {
+                this.statusText = permErr;
+                this.collab.NotifyBlocked(permErr);
+                this.Redraw();
+                return;
+            }
+        }
+        this.pickPictureMode = false;
+        this.exportKind = kind;
+        this.showPanel.visible = false;
+        string seedDir = FilePickerModel.DefaultDirFor(this.state.filePath);
+        string basePdf = FilePickerModel.PdfSeedName(this.state.filePath, "untitled");
+        string stem = basePdf.EndsWith(".pdf") ? basePdf.Substring(0, basePdf.Length - 4) : basePdf;
+        if (kind == 2) {
+            this.filePanel.OpenFor(2, "txt", seedDir, stem + "_备注.txt", "导出演讲者备注 (.txt)");
+        } else if (kind == 3) {
+            this.filePanel.OpenFor(2, "png", seedDir, stem + "_slide.png", "导出逐页图片 (.png)");
+        } else {
+            this.filePanel.OpenFor(2, "pdf", seedDir, stem + "_备注讲义.pdf", "导出备注讲义 PDF");
+        }
+        this.FocusDialogInput(this.filePanel.nameInput, true);
+        App app = this.App;
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+    public void ShowPicturePicker() {
+        this.pickPictureMode = true;
+        string seedDir = FilePickerModel.DefaultDirFor(this.state.filePath);
+        this.filePanel.OpenFor(0, "png;jpg;jpeg;bmp;gif;webp", seedDir, "", "插入图片");
+        this.FocusDialogInput(this.filePanel.nameInput, true);
+        App app = this.App;
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+    // 选择器确认（relay）：打开 = LoadFile 重载渲染（失败留开 + 错误行）；
+    // 保存 = SaveToPath 用户选路径（成功切 filePath）；导出 = ExportPdfToPath；插图 = AddPictureBytes。
+    public void OnFilePicked(string path) {
+        FilePickerModel m = this.filePanel.model;
+        if (this.pickPictureMode) {
+            try {
+                byte[] data = File.ReadAllBytes(path);
+                if (data == null || data.Length == 0) {
+                    m.lastError = "图片文件为空";
+                } else {
+                    string probeKey = "mem:ppt:probe";
+                    int pw = Canvas.ImageLoadMem(probeKey, data, data.Length);
+                    int ph = pw > 0 ? Canvas.ImageHeight(probeKey) : 0;
+                    Canvas.EvictImage(probeKey);
+                    if (pw <= 0 || ph <= 0) {
+                        m.lastError = "不支持的图片格式或文件损坏";
+                    } else {
+                        string ext = Path.GetExtension(path);
+                        int idx = this.edit != null ? this.edit.AddPictureBytes(ext, data, pw, ph) : (0 - 1);
+                        if (idx >= 0) {
+                            this.SyncPresImages();
+                            this.RefreshViews();
+                            this.InvalidateThumbs();
+                            this.filePanel.visible = false;
+                            this.pickPictureMode = false;
+                            this.statusText = "已插入图片 " + Path.GetFileName(path);
+                        } else {
+                            m.lastError = "插入图片失败";
+                        }
+                    }
+                }
+            } catch (Exception ex) {
+                m.lastError = "读取图片失败: " + ex.Message;
+            }
+            App appPic = this.App;
+            if (appPic != null) { appPic.RequestRedraw(); }
+            return;
+        }
+        if (m.mode == 2) {
+            if (this.collab != null && this.collab.enabled) {
+                string permErr = "";
+                if (!this.collab.CanExport(out permErr)) {
+                    m.lastError = permErr;
+                    this.statusText = permErr;
+                    this.collab.NotifyBlocked(permErr);
+                    App appDeny = this.App;
+                    if (appDeny != null) { appDeny.RequestRedraw(); }
+                    return;
+                }
+            }
+            CmdResult r;
+            if (this.exportKind == 1) {
+                r = this.commands.ExportNotesPdfToPath(this.state, path);
+            } else if (this.exportKind == 2) {
+                r = this.commands.ExportNotesTextToPath(this.state, path);
+            } else if (this.exportKind == 3) {
+                r = this.ExportSlidesPngToPath(path, 1920);
+            } else {
+                r = this.commands.ExportPdfToPath(this.state, path);
+            }
+            if (r.ok) {
+                this.filePanel.visible = false;
+            } else {
+                m.lastError = r.status;
+            }
+            this.statusText = r.status;
+        } else if (m.mode == 1) {
+            CmdResult r = this.commands.SaveToPath(this.state, path);
+            if (r.ok) {
+                this.filePanel.visible = false;
+                if (this.edit != null) { this.edit.dirty = false; }
+            } else {
+                m.lastError = r.status;
+            }
+            this.statusText = r.status;
+        } else {
+            this.LoadFile(path);
+            if (this.state.loadOk) {
+                this.filePanel.visible = false;
+            } else {
+                m.lastError = this.statusText;
+            }
+        }
+        App app = this.App;
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+    // 选择器取消/关闭（relay）。
+    public void OnFilePickerClosed() {
+        this.pickPictureMode = false;
+        App app = this.App;
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+    // ---- Wave 10C：离屏逐页光栅化与系统打印 ----
+
+    public bool IsPrintLandscape() {
+        Presentation p = this.state != null ? this.state.pres : null;
+        return p == null || p.slideW >= p.slideH;
+    }
+
+    public int GetPrintPageCount() {
+        Presentation p = this.state != null ? this.state.pres : null;
+        int n = p != null ? p.slides.Count : 0;
+        return n > 0 ? n : 1;
+    }
+
+    public Canvas RenderPrintPage(int slideIndex, int longEdgePx, out bool landscape) {
+        Presentation p = this.state != null ? this.state.pres : null;
+        int edge = longEdgePx >= 320 ? longEdgePx : 1600;
+        long sw = (p != null && p.slideW > 0) ? p.slideW : 12192000;
+        long sh = (p != null && p.slideH > 0) ? p.slideH : 6858000;
+        int pw = edge;
+        int ph = edge;
+        if (sw >= sh) {
+            pw = edge;
+            ph = (int)(((double)edge * (double)sh) / (double)sw + 0.5);
+            if (ph < 1) { ph = 1; }
+            landscape = true;
+        } else {
+            ph = edge;
+            pw = (int)(((double)edge * (double)sw) / (double)sh + 0.5);
+            if (pw < 1) { pw = 1; }
+            landscape = false;
+        }
+        this.SyncPresImages();
+        Canvas c = new Canvas(pw, ph);
+        c.Clear(0xFFFFFFFF);
+        PresThemeSpec pth = this.view != null ? this.view.ActiveTheme() : null;
+        int defBg = pth != null ? pth.pageBg : 0xFFFFFFFF;
+        Slide sl = (p != null && slideIndex >= 0 && slideIndex < p.slides.Count) ? p.slides[slideIndex] : null;
+        int slideBg = (p != null && sl != null) ? PresEditModel.SlideBgArgb(p, sl, defBg) : defBg;
+        c.FillRect(0, 0, pw, ph, slideBg);
+        if (p != null && sl != null) {
+            List<PresShapeView> sviews = this.SlideViews(sl, 0, 0, pw, ph, 8);
+            for (int i = 0; i < sviews.Count; i = i + 1) {
+                this.PaintShape(c, sviews[i], 2, 0, 0, pth);
+            }
+        }
+        return c;
+    }
+
+    // 导出演示文稿为逐页 PNG 图片（多页自动追加 _01.png/_02.png 后缀，每页导出后立刻 Destroy 离屏画布）。
+    public CmdResult ExportSlidesPngToPath(string basePath, int longEdgePx) {
+        Presentation p = this.state != null ? this.state.pres : null;
+        if (p == null || p.slides == null || p.slides.Count == 0) {
+            return CmdResult.Of(false, "无幻灯片可导出");
+        }
+        if (basePath == null || basePath == "") {
+            return CmdResult.Of(false, "导出路径为空");
+        }
+        int total = p.slides.Count;
+        string stem = basePath;
+        if (stem.EndsWith(".png") || stem.EndsWith(".PNG")) {
+            stem = stem.Substring(0, stem.Length - 4);
+        }
+        int edge = longEdgePx >= 320 ? longEdgePx : 1920;
+        int written = 0;
+        for (int i = 0; i < total; i = i + 1) {
+            bool land = true;
+            Canvas page = this.RenderPrintPage(i, edge, out land);
+            if (page == null) {
+                return CmdResult.Of(false, "渲染第 " + (i + 1).ToString() + " 页失败");
+            }
+            byte[] png = null;
+            try {
+                png = OfficePngEncoder.EncodeCanvas(page);
+            } finally {
+                page.Destroy();
+            }
+            if (png == null || png.Length == 0) {
+                return CmdResult.Of(false, "编码第 " + (i + 1).ToString() + " 页 PNG 失败");
+            }
+            string num = (i + 1) < 10 ? ("0" + (i + 1).ToString()) : (i + 1).ToString();
+            string outFile = total == 1 ? (stem + ".png") : (stem + "_" + num + ".png");
+            try {
+                File.WriteAllBytes(outFile, png);
+                written = written + 1;
+            } catch (Exception ex) {
+                return CmdResult.Of(false, "写入 PNG 失败：" + ex.Message);
+            }
+        }
+        return CmdResult.Of(true, "已导出 " + written.ToString() + " 页 PNG 图片（" + stem + "）");
+    }
+
+    public void PrintDocumentDialog() {
+        App app = this.App;
+        nint hwnd = (app != null && app.window != null) ? app.window.GetHandle() : 0;
+        string title = (this.state != null && this.state.filePath != null && this.state.filePath != "")
+            ? System.IO.Path.GetFileName(this.state.filePath) : "Zan Office 演示文稿";
+        PrintJobResult res = OfficePrint.PrintPresShell(this, title, hwnd);
+        this.statusText = res.ok
+            ? ("已发送打印：" + res.pageCount.ToString() + " 页"
+                + (res.printerName != "" ? ("（" + res.printerName + "）") : ""))
+            : res.error;
+        if (app != null) { app.RequestRedraw(); }
+    }
+}

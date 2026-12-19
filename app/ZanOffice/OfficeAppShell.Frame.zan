@@ -1,0 +1,803 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Text;
+using Zan.Office.Core;
+using Zan.Bitable.Core;
+using Office.Bitable.UI;
+using Zan.Docx;
+using Zan.Xlsx.Formula;
+using Zan.Office.Pdf;
+using Zan.Pptx;
+using Office.UI;
+using Zan.Office.Workflow;
+using Office.Workflow.UI;
+using Zan.Xlsx;
+using Zan.Gui;
+using Zan.Gui.Backend;
+using Zan.Gui.Widget;
+
+namespace Office.App;
+
+public partial class OfficeAppShell {
+    // ---- 每帧驱动 ----
+
+    public void Frame(App app) {
+        this.UseApp(app);
+        OfficeCloudBridge.PollUi(this);
+        if (!this.themeApplied) {
+            this.ApplyConfiguredSkin(app);
+        }
+        int top = app.ContentTop();
+        int W = app.canvas.Width();
+        int H = app.canvas.Height();
+        int cssW = app.CssViewportWidth();
+        int cssH = app.CssViewportHeight();
+        if (!app.window.IsMaximized() && cssW >= 640 && cssH >= 420
+            && (cssW != this.lastObservedWinW || cssH != this.lastObservedWinH)) {
+            this.lastObservedWinW = cssW;
+            this.lastObservedWinH = cssH;
+            this.settings.SetWindowSize(cssW, cssH);
+        }
+        this.tabStripH = app.Scale(this.tabStripBase);
+        string wt = this.WindowTitle();
+        if (wt != this.lastWindowTitle) {
+            this.lastWindowTitle = wt;
+            app.window.SetTitle(wt);
+        }
+        this.bx = 0;
+        this.by = top;
+        this.bw = W;
+        this.bh = H - top;
+        if (this.bh < 0) { this.bh = 0; }
+
+        // 崩溃恢复影子快照（每 10 秒非破坏性同步未保存修改，不覆盖用户原文件）+ 自动保存检查 + 拖放打开。
+        this.HandleDroppedFiles(app);
+        this.TickRecoverySnapshot();
+        this.TickAutoSave();
+        // 同步所有标签页路径/脏标记（捕捉子壳内部 打开/另存为 产生的路径变化进 MRU）。
+        this.SyncAllTabs(app);
+
+        OfficeTabHost active = this.ActiveHost();
+        if (this.collab != null) {
+            this.collab.uiApp = app;
+            if (active != null && active.kind != OfficeTabItem.KindStart) {
+                this.collab.SyncActiveHost(active);
+            }
+            this.collab.PollBackgroundHosts(this.hosts, active);
+        }
+        bool showFs = active != null && active.IsPresentationShowMode();
+        int contentTop = showFs ? top : (top + this.tabStripH);
+
+        // 同步原生标题栏状态区（文档数 / 未保存提示）。
+        int docCnt = this.tabBar.TabCount() - 1;
+        string docInfo = docCnt > 0 ? (docCnt.ToString() + " 个打开文档") : "工作台";
+        bool actDirty = active != null && active.kind != OfficeTabItem.KindStart && active.IsDirty();
+        app.SetChromeStatus(docInfo, actDirty ? "未保存" : "");
+
+        // 绘制系统皮肤背景（渐变/柔光斑或纯色底），供开始页与半透明玻璃皮肤透出。
+        app.RenderBackground(0, top, W, H - top, 0);
+
+        this.ComputeLayout(app, top, W, H);
+        this.MeasureTree(app);
+        this.RenderTree(app);
+
+        // 活动文档壳帧驱动（必须在 RenderTree 之后画在内容区；但设置弹窗画在最上层）。
+        if (active != null && active.kind != OfficeTabItem.KindStart) {
+            active.Frame(app, contentTop);
+        }
+        if (this.startFilePanel.visible) {
+            this.startFilePanel.EnsureScale(app);
+            int fpx = (W - this.startFilePanel.pw) / 2;
+            if (fpx < 0) { fpx = 0; }
+            this.startFilePanel.Render(app, fpx, top + this.tabStripH + app.Scale(40));
+        }
+
+        // 顶部文档标签栏（非全屏放映时绘制）、标签右键菜单及 Office 弹窗。
+        if (!showFs) {
+            this.PaintTabStrip(app, top, W);
+        }
+        if (this.tabCtxOpen) {
+            this.PaintTabContextMenu(app, W, H);
+        }
+        if (this.tabBar.settingsOpen) {
+            this.PaintSettingsModal(app, W, H);
+        }
+        if (this.helpModalOpen) {
+            this.PaintHelpModal(app, W, H);
+        }
+        if (this.unsavedModalOpen) {
+            this.PaintUnsavedModal(app, W, H);
+        }
+        if (this.recoveryModalOpen) {
+            this.PaintRecoveryModal(app, W, H);
+        }
+        if (this.pwProtectModalOpen) {
+            this.PaintPwProtectModal(app, W, H);
+            if (this.pwProtectNeedFocus) {
+                this.pwProtectNeedFocus = false;
+                this.pwProtectInput1.Focus();
+            }
+        }
+        if (this.pwUnlockModalOpen) {
+            this.PaintPwUnlockModal(app, W, H);
+            if (this.pwUnlockNeedFocus) {
+                this.pwUnlockNeedFocus = false;
+                this.pwUnlockInput.Focus();
+            }
+        }
+        if (this.macroModalOpen) {
+            this.PaintMacroModal(app, W, H);
+            if (this.macroNeedFocus) {
+                this.macroNeedFocus = false;
+                this.macroInput.Focus();
+            }
+        }
+        if (this.printPreviewOpen) {
+            this.PaintPrintPreviewModal(app, W, H);
+        }
+        if (this.collabPopoverOpen) {
+            this.PaintCollabPopover(app, top, W, H);
+        }
+        if (this.aiPanel.open) { this.aiPanel.Render(app, W, H); }
+        if (this.cmdPalette != null && this.cmdPalette.open) {
+            this.cmdPalette.Render(app, W, H);
+        }
+        if (this.shellToast != null && this.shellToast.IsActive()) {
+            this.shellToast.Render(app, 0, top + this.tabStripH + app.Scale(10), W);
+        }
+
+        // 框架级浮层（OverlayHost：RichMenu、DataTable 筛选/下拉/汇总弹层、多维表 Popover 等），
+        // 统一置于业务画布之上、原生标题栏之前，提供原生外部点击拦截与零穿透。
+        app.RunOverlays();
+
+        // 原生窗口标题栏绘制顶部条带并接管 调色板/置顶/最小化/最大化/关闭 命中。
+        app.RenderChrome(wt);
+
+    }
+
+    void TickRecoverySnapshot() {
+        long now = BackendWindow.GetTickMs();
+        long elapsed = now - this.lastRecoveryMs;
+        if (elapsed < 0L) {
+            this.lastRecoveryMs = now;
+            return;
+        }
+        if (elapsed < 10000L) { return; }
+        this.lastRecoveryMs = now;
+        for (int i = 1; i < this.hosts.Count && i < this.tabBar.TabCount(); i = i + 1) {
+            OfficeTabHost h = this.hosts[i];
+            if (h == null) { continue; }
+            if (h.IsDirty()) {
+                int sig = h.ComputeRecoverySig();
+                if (!h.hasRecoverySnapshot || sig != h.lastRecoverySig) {
+                    OfficeTabItem item = this.tabBar.TabAt(i);
+                    string tt = item != null ? item.title : "";
+                    h.SaveRecoverySnapshot(this.draftDir, tt);
+                }
+            } else if (h.hasRecoverySnapshot) {
+                h.DeleteDraftIn(this.draftDir);
+            }
+        }
+    }
+
+    void TickAutoSave() {
+        if (this.settings.autoSaveIntervalSec <= 0) { return; }
+        long now = BackendWindow.GetTickMs();
+        long elapsed = now - this.lastAutoSaveMs;
+        if (elapsed < 0L) {
+            this.lastAutoSaveMs = now;
+            return;
+        }
+        if (elapsed < (long)this.settings.autoSaveIntervalSec * 1000L) { return; }
+        this.lastAutoSaveMs = now;
+        for (int i = 1; i < this.hosts.Count; i = i + 1) {
+            this.hosts[i].AutoSaveIfNeededIn(this.draftDir);
+        }
+    }
+
+    public void SyncAllTabs(App app) {
+        bool exitRequested = false;
+        int tabCmd = 0;
+        int tabCmdIdx = 0 - 1;
+        for (int i = 1; i < this.hosts.Count && i < this.tabBar.TabCount(); i = i + 1) {
+            OfficeTabHost h = this.hosts[i];
+            h.draftDir = this.draftDir;
+            h.SyncSavedState();
+            string curPath = h.CurrentPath();
+            bool dirty = h.IsDirty();
+            if (curPath != "" && curPath != h.lastKnownPath) {
+                h.lastKnownPath = curPath;
+                h.DeleteDraftIn(this.draftDir);
+                int ak = OfficeSettings.InferAppKind(curPath);
+                if (ak >= 0) {
+                    this.settings.RecordRecent(curPath, ak);
+                    this.settings.Save(this.configPath);
+                }
+                if (h.kind == OfficeTabItem.KindTable && h.tableShell != null) {
+                    h.savedRevision = h.tableShell.doc.history.CurrentRevision;
+                }
+            } else if (curPath == "" && h.lastKnownPath != "") {
+                h.lastKnownPath = "";
+                if (h.kind == OfficeTabItem.KindTable && h.tableShell != null) {
+                    h.savedRevision = h.tableShell.doc.history.CurrentRevision;
+                }
+            }
+            this.tabBar.SyncTabMeta(i, curPath, dirty);
+            if (h.PendingExit()) { exitRequested = true; }
+            int tc = h.ConsumeTabCmd();
+            if (tc != 0 && tabCmd == 0) {
+                tabCmd = tc;
+                tabCmdIdx = i;
+            }
+        }
+        if (exitRequested) {
+            for (int i = 1; i < this.hosts.Count; i = i + 1) {
+                OfficeTabHost hh = this.hosts[i];
+                if (hh.tableShell != null) { hh.tableShell.pendingExit = false; }
+                if (hh.docShell != null) { hh.docShell.pendingExit = false; }
+                if (hh.presShell != null) { hh.presShell.pendingExit = false; }
+                if (hh.bitableShell != null) { hh.bitableShell.pendingExit = false; }
+            }
+            this.RequestExitApp(false);
+            return;
+        }
+        this.ProcessPendingSaveClose();
+        if (tabCmd == 1) {
+            OfficeTabHost dep1 = this.ActiveHost();
+            if (dep1 != null) { dep1.CloseMenus(); }
+            this.tabBar.SelectNext();
+            this.SelectTab(this.tabBar.activeIndex);
+        } else if (tabCmd == 2) {
+            OfficeTabHost dep2 = this.ActiveHost();
+            if (dep2 != null) { dep2.CloseMenus(); }
+            this.tabBar.SelectPrev();
+            this.SelectTab(this.tabBar.activeIndex);
+        } else if (tabCmd == 3 && tabCmdIdx > 0) {
+            this.TryCloseTab(tabCmdIdx);
+        } else if (tabCmd == 4 && tabCmdIdx > 0) {
+            this.PrintTab(tabCmdIdx);
+        }
+    }
+
+    static int Sc(App app, int v) {
+        return app == null ? v : app.Scale(v);
+    }
+
+    static string ClipToWidth(string s, int maxW, int fontPx) {
+        if (s == null || s == "") { return ""; }
+        if (Canvas.MeasureText(s, fontPx) <= maxW) { return s; }
+        int i = 0;
+        string best = "";
+        int[] cpBuf = new int[1];
+        while (i < s.Length) {
+            int used = Encoding.DecodeCodePoint(s, i, cpBuf);
+            if (used <= 0) { break; }
+            string cand = s.Substring(0, i + used) + "...";
+            if (Canvas.MeasureText(cand, fontPx) > maxW) { break; }
+            best = cand;
+            i = i + used;
+        }
+        return best != "" ? best : "...";
+    }
+
+    void ComputeLayout(App app, int top, int W, int H) {
+        int leftPad = OfficeAppShell.Sc(app, 8);
+        this.setBtnW = OfficeAppShell.Sc(app, 68);
+        this.setBtnX = W - this.setBtnW - OfficeAppShell.Sc(app, 10);
+        this.helpBtnW = OfficeAppShell.Sc(app, 30);
+        this.helpBtnX = this.setBtnX - this.helpBtnW - OfficeAppShell.Sc(app, 6);
+        int fontS = app != null ? app.Scale(12) : 12;
+        if (fontS < 9) { fontS = 9; }
+
+        string roleTxt = "协同";
+        if (this.collab != null && this.collab.collabEnabled) {
+            roleTxt = OfficeCollabController.RoleLabel(this.collab.activeRoleKind);
+            if (this.collab.offlineSim) {
+                roleTxt = roleTxt + "·离线";
+            }
+        }
+        this.collabRoleBtnW = Canvas.MeasureText(roleTxt + " ▾", fontS) + OfficeAppShell.Sc(app, 26);
+        if (this.collabRoleBtnW < OfficeAppShell.Sc(app, 68)) { this.collabRoleBtnW = OfficeAppShell.Sc(app, 68); }
+        this.collabRoleBtnX = this.helpBtnX - this.collabRoleBtnW - OfficeAppShell.Sc(app, 6);
+
+        OfficeTabHost actCollabHost = this.ActiveHost();
+        OfficeTabCollabRoom actRoom = (this.collab != null && this.collab.collabEnabled && actCollabHost != null && actCollabHost.kind != OfficeTabItem.KindStart)
+            ? this.collab.FindRoom(actCollabHost.tabId) : null;
+        int peerAvCnt = (actRoom != null && this.collab != null && this.collab.collabEnabled) ? actRoom.uiState.peers.Count : 0;
+        if (peerAvCnt > 3) { peerAvCnt = 3; }
+        this.collabAvatarsW = peerAvCnt > 0 ? (peerAvCnt * OfficeAppShell.Sc(app, 17) + OfficeAppShell.Sc(app, 10)) : 0;
+        this.collabAvatarsX = this.collabAvatarsW > 0
+            ? (this.collabRoleBtnX - this.collabAvatarsW - OfficeAppShell.Sc(app, 4))
+            : this.collabRoleBtnX;
+
+        if (actCollabHost != null && actCollabHost.kind != OfficeTabItem.KindStart) {
+            this.pdfBtnW = OfficeAppShell.Sc(app, 74);
+            int rightAnchor = this.collabAvatarsW > 0 ? this.collabAvatarsX : this.collabRoleBtnX;
+            this.pdfBtnX = rightAnchor - this.pdfBtnW - OfficeAppShell.Sc(app, 6);
+            this.printBtnW = OfficeAppShell.Sc(app, 48);
+            this.printBtnX = this.pdfBtnX - this.printBtnW - OfficeAppShell.Sc(app, 6);
+            if (actCollabHost.IsOoxml()) {
+                this.protectBtnW = actCollabHost.IsEncrypted()
+                    ? OfficeAppShell.Sc(app, 76) : OfficeAppShell.Sc(app, 62);
+                this.protectBtnX = this.printBtnX - this.protectBtnW - OfficeAppShell.Sc(app, 6);
+            } else {
+                this.protectBtnW = 0;
+                this.protectBtnX = 0;
+            }
+        } else {
+            this.pdfBtnW = 0;
+            this.pdfBtnX = 0;
+            this.printBtnW = 0;
+            this.printBtnX = 0;
+            this.protectBtnW = 0;
+            this.protectBtnX = 0;
+        }
+
+        int n = this.tabBar.TabCount();
+        if (this.tabRectX.Length != n) {
+            this.tabRectX = new int[n];
+            this.tabRectW = new int[n];
+            this.closeRectX = new int[n];
+            this.closeRectY = new int[n];
+            this.closeRectS = new int[n];
+        }
+        int rightBound = this.protectBtnW > 0 ? this.protectBtnX
+            : (this.printBtnW > 0 ? this.printBtnX
+            : (this.pdfBtnW > 0 ? this.pdfBtnX
+            : (this.collabAvatarsW > 0 ? this.collabAvatarsX : this.collabRoleBtnX)));
+        this.aiBtnW = OfficeAppShell.Sc(app, 62);
+        this.aiBtnX = rightBound - this.aiBtnW - OfficeAppShell.Sc(app, 6);
+        rightBound = this.aiBtnX;
+        this.reportBtnW = 0;
+        this.reportToolW = 0;
+        if (actCollabHost != null && actCollabHost.tableShell != null) {
+            this.reportBtnW = OfficeAppShell.Sc(app, 66);
+            this.reportBtnX = rightBound - 2 * (this.reportBtnW + OfficeAppShell.Sc(app, 6));
+            rightBound = this.reportBtnX;
+        }
+        if (actCollabHost != null && (actCollabHost.tableShell != null || actCollabHost.bitableShell != null || actCollabHost.reportLink != null)
+            && rightBound - leftPad > OfficeAppShell.Sc(app, 195)) {
+            this.refreshTool = actCollabHost.reportLink != null;
+            this.reportToolW = OfficeAppShell.Sc(app, 72);
+            this.reportToolX = rightBound - this.reportToolW - OfficeAppShell.Sc(app, 6);
+            rightBound = this.reportToolX;
+        }
+        this.newBtnW = OfficeAppShell.Sc(app, 26);
+        int minTw = OfficeAppShell.Sc(app, 68);
+        int maxTw = OfficeAppShell.Sc(app, 168);
+        int gapTab = OfficeAppShell.Sc(app, 3);
+        int rawAvail = rightBound - leftPad - this.newBtnW - OfficeAppShell.Sc(app, 10);
+        if (rawAvail < minTw) { rawAvail = minTw; }
+        this.tabOverflow = n * minTw > rawAvail;
+        int cs = OfficeAppShell.Sc(app, 14);
+
+        if (this.tabOverflow) {
+            this.tabScrollBtnW = OfficeAppShell.Sc(app, 22);
+            this.tabScrollLeftX = leftPad;
+            this.tabClipX = this.tabScrollLeftX + this.tabScrollBtnW + OfficeAppShell.Sc(app, 4);
+            this.tabScrollRightX = rightBound - this.newBtnW - OfficeAppShell.Sc(app, 8) - this.tabScrollBtnW;
+            this.tabClipW = this.tabScrollRightX - OfficeAppShell.Sc(app, 4) - this.tabClipX;
+            if (this.tabClipW < minTw) { this.tabClipW = minTw; }
+            this.newBtnX = this.tabScrollRightX + this.tabScrollBtnW + OfficeAppShell.Sc(app, 4);
+
+            int relX = 0;
+            for (int i = 0; i < n; i = i + 1) {
+                OfficeTabItem t = this.tabBar.TabAt(i);
+                int w = (t != null && t.pinned) ? OfficeAppShell.Sc(app, 78) : OfficeAppShell.Sc(app, 96);
+                this.tabRectW[i] = w;
+                if (i == this.tabBar.activeIndex && this.ensureActiveTabVisible) {
+                    if (relX < this.tabScrollOffset) {
+                        this.tabScrollOffset = relX;
+                    } else if (relX + w > this.tabScrollOffset + this.tabClipW) {
+                        this.tabScrollOffset = relX + w - this.tabClipW;
+                    }
+                }
+                relX = relX + w + gapTab;
+            }
+            this.ensureActiveTabVisible = false;
+            this.tabTotalW = relX > gapTab ? (relX - gapTab) : 0;
+            int maxScroll = this.tabTotalW - this.tabClipW;
+            if (maxScroll < 0) { maxScroll = 0; }
+            if (this.tabScrollOffset < 0) { this.tabScrollOffset = 0; }
+            if (this.tabScrollOffset > maxScroll) { this.tabScrollOffset = maxScroll; }
+
+            int curRel = 0;
+            for (int i = 0; i < n; i = i + 1) {
+                OfficeTabItem t = this.tabBar.TabAt(i);
+                int w = this.tabRectW[i];
+                int x = this.tabClipX + curRel - this.tabScrollOffset;
+                this.tabRectX[i] = x;
+                if (t != null && !t.pinned) {
+                    this.closeRectX[i] = x + w - cs - OfficeAppShell.Sc(app, 6);
+                    this.closeRectY[i] = top + (this.tabStripH - cs) / 2;
+                    this.closeRectS[i] = cs;
+                } else {
+                    this.closeRectS[i] = 0;
+                }
+                curRel = curRel + w + gapTab;
+            }
+        } else {
+            this.tabScrollOffset = 0;
+            this.tabScrollBtnW = 0;
+            this.tabClipX = leftPad;
+            this.tabClipW = rawAvail;
+            this.ensureActiveTabVisible = false;
+            int tw = n > 0 ? (rawAvail - (n - 1) * gapTab) / n : maxTw;
+            if (tw > maxTw) { tw = maxTw; }
+            if (tw < minTw) { tw = minTw; }
+            int x = leftPad;
+            for (int i = 0; i < n; i = i + 1) {
+                OfficeTabItem t = this.tabBar.TabAt(i);
+                int w = (t != null && t.pinned) ? OfficeAppShell.Sc(app, 78) : tw;
+                if (w > tw && n > 4) { w = tw; }
+                this.tabRectX[i] = x;
+                this.tabRectW[i] = w;
+                if (t != null && !t.pinned) {
+                    this.closeRectX[i] = x + w - cs - OfficeAppShell.Sc(app, 6);
+                    this.closeRectY[i] = top + (this.tabStripH - cs) / 2;
+                    this.closeRectS[i] = cs;
+                } else {
+                    this.closeRectS[i] = 0;
+                }
+                x = x + w + gapTab;
+            }
+            this.tabTotalW = x > leftPad ? (x - leftPad - gapTab) : 0;
+            this.newBtnX = x;
+        }
+
+        // 协同与企业权限中心浮层几何（锚在角色胶囊下方）。
+        this.cpW = OfficeAppShell.Sc(app, 404);
+        if (this.cpW > W - OfficeAppShell.Sc(app, 16)) { this.cpW = W - OfficeAppShell.Sc(app, 16); }
+        int cpPad = OfficeAppShell.Sc(app, 14);
+        int cpHdrH = OfficeAppShell.Sc(app, 38);
+        this.cpToggleH = OfficeAppShell.Sc(app, 34);
+        this.cpRoleGap = OfficeAppShell.Sc(app, 8);
+        this.cpRoleH = OfficeAppShell.Sc(app, 48);
+        this.cpRoleW = (this.cpW - cpPad * 2 - this.cpRoleGap) / 2;
+        int cpInfoH = OfficeAppShell.Sc(app, 82);
+        this.cpSimH = OfficeAppShell.Sc(app, 32);
+        int cpVerH = OfficeAppShell.Sc(app, 78);
+        int cpFootH = OfficeAppShell.Sc(app, 28);
+        this.cpH = cpHdrH + OfficeAppShell.Sc(app, 10) + this.cpToggleH
+            + OfficeAppShell.Sc(app, 26) + this.cpRoleH * 2 + this.cpRoleGap
+            + OfficeAppShell.Sc(app, 10) + cpInfoH + OfficeAppShell.Sc(app, 10)
+            + this.cpSimH + OfficeAppShell.Sc(app, 10) + cpVerH + OfficeAppShell.Sc(app, 6) + cpFootH + OfficeAppShell.Sc(app, 8);
+        this.cpX = this.collabRoleBtnX + this.collabRoleBtnW - this.cpW;
+        if (this.cpX + this.cpW > W - OfficeAppShell.Sc(app, 10)) { this.cpX = W - this.cpW - OfficeAppShell.Sc(app, 10); }
+        if (this.cpX < OfficeAppShell.Sc(app, 8)) { this.cpX = OfficeAppShell.Sc(app, 8); }
+        this.cpY = top + this.tabStripH + OfficeAppShell.Sc(app, 4);
+        this.cpToggleX = this.cpX + cpPad;
+        this.cpToggleY = this.cpY + cpHdrH + OfficeAppShell.Sc(app, 10);
+        this.cpToggleW = this.cpW - cpPad * 2;
+        this.cpRoleX = this.cpX + cpPad;
+        this.cpRoleY = this.cpToggleY + this.cpToggleH + OfficeAppShell.Sc(app, 26);
+        int cpBtnGap = OfficeAppShell.Sc(app, 8);
+        this.cpSimW = (this.cpW - cpPad * 2 - cpBtnGap) / 2;
+        this.cpOffW = this.cpW - cpPad * 2 - cpBtnGap - this.cpSimW;
+        this.cpSimX = this.cpX + cpPad;
+        this.cpOffX = this.cpSimX + this.cpSimW + cpBtnGap;
+        this.cpSimY = this.cpRoleY + this.cpRoleH * 2 + this.cpRoleGap + OfficeAppShell.Sc(app, 10) + cpInfoH + OfficeAppShell.Sc(app, 10);
+        this.cpOffY = this.cpSimY;
+        this.cpOffH = this.cpSimH;
+        int verTop = this.cpSimY + this.cpSimH + OfficeAppShell.Sc(app, 10);
+        this.cpVerSnapW = OfficeAppShell.Sc(app, 72);
+        this.cpVerSnapH = OfficeAppShell.Sc(app, 22);
+        this.cpVerSnapX = this.cpX + this.cpW - cpPad - this.cpVerSnapW;
+        this.cpVerSnapY = verTop + OfficeAppShell.Sc(app, 2);
+        this.cpVerRestW = OfficeAppShell.Sc(app, 44);
+        this.cpVerRestH = OfficeAppShell.Sc(app, 20);
+        this.cpVerRestX = this.cpX + this.cpW - cpPad - this.cpVerRestW - OfficeAppShell.Sc(app, 6);
+        this.cpVerRestY0 = verTop + OfficeAppShell.Sc(app, 28);
+        this.cpVerRestY1 = verTop + OfficeAppShell.Sc(app, 52);
+        this.cpWsW = OfficeAppShell.Sc(app, 108);
+        this.cpWsH = OfficeAppShell.Sc(app, 22);
+        this.cpWsX = this.cpX + this.cpW - cpPad - this.cpWsW;
+        this.cpWsY = verTop + cpVerH + OfficeAppShell.Sc(app, 7);
+
+        // 开始页两栏门户布局（左侧导航栏 + 右侧主工作区）。
+        int bodyTop = top + this.tabStripH;
+        this.railW = OfficeAppShell.Sc(app, 208);
+        if (W < OfficeAppShell.Sc(app, 760)) { this.railW = OfficeAppShell.Sc(app, 160); }
+        this.navH = OfficeAppShell.Sc(app, 36);
+        int ny0 = bodyTop + OfficeAppShell.Sc(app, 84);
+        for (int i = 0; i < 7; i = i + 1) {
+            this.navY[i] = ny0 + i * (this.navH + OfficeAppShell.Sc(app, 6));
+        }
+
+        int mainX = this.railW;
+        int mainW = W - mainX;
+        int padX = OfficeAppShell.Sc(app, 36);
+        int maxContentW = OfficeAppShell.Sc(app, 1080);
+        int contentW = mainW - padX * 2;
+        if (contentW > maxContentW) { contentW = maxContentW; }
+        int gap = OfficeAppShell.Sc(app, 12);
+        int cw = (contentW - gap * 4) / 5;
+        if (cw > OfficeAppShell.Sc(app, 206)) { cw = OfficeAppShell.Sc(app, 206); }
+        if (cw < 1) { cw = 1; }
+        this.cardW = cw;
+        this.cardH = OfficeAppShell.Sc(app, 140);
+        this.cardY = bodyTop + OfficeAppShell.Sc(app, 92);
+        for (int i = 0; i < 5; i = i + 1) {
+            this.cardX[i] = mainX + padX + i * (cw + gap);
+        }
+        this.openBtnW = OfficeAppShell.Sc(app, 132);
+        this.openBtnH = OfficeAppShell.Sc(app, 36);
+        this.openBtnX = mainX + padX + contentW - this.openBtnW;
+        this.openBtnY = bodyTop + OfficeAppShell.Sc(app, 26);
+
+        int tplGap = OfficeAppShell.Sc(app, 10);
+        int tplCols = (this.sampleX.Length + 1) / 2;
+        int tplTotalW = contentW;
+        this.sampleW = (tplTotalW - tplGap * (tplCols - 1)) / tplCols;
+        if (this.sampleW < 1) { this.sampleW = 1; }
+        this.sampleH = OfficeAppShell.Sc(app, 36);
+        this.sampleY = this.cardY + this.cardH + OfficeAppShell.Sc(app, 30);
+        int sx0 = mainX + padX;
+        for (int i = 0; i < this.sampleX.Length; i = i + 1) {
+            int col = i % tplCols;
+            int row = i / tplCols;
+            this.sampleX[i] = sx0 + col * (this.sampleW + tplGap);
+            this.sampleRowY[i] = this.sampleY + row * (this.sampleH + OfficeAppShell.Sc(app, 8));
+        }
+        this.recentListX = mainX + padX;
+        int statusExtra = (this.statusMessage != null && this.statusMessage != "") ? OfficeAppShell.Sc(app, 24) : 0;
+        this.recentListY = this.sampleY + this.sampleH * 2 + OfficeAppShell.Sc(app, 52) + statusExtra;
+        this.recentListW = cw * 5 + gap * 4;
+        if (this.recentListW < OfficeAppShell.Sc(app, 240)) { this.recentListW = OfficeAppShell.Sc(app, 240); }
+        this.recentRowH = OfficeAppShell.Sc(app, 38);
+
+        // 设置弹窗几何。
+        this.modalW = OfficeAppShell.Sc(app, 520);
+        if (this.modalW > W - OfficeAppShell.Sc(app, 16)) { this.modalW = W - OfficeAppShell.Sc(app, 16); }
+        this.modalH = OfficeAppShell.Sc(app, 452);
+        if (this.modalH > H - top - OfficeAppShell.Sc(app, 16)) { this.modalH = H - top - OfficeAppShell.Sc(app, 16); }
+        this.modalX = (W - this.modalW) / 2;
+        this.modalY = top + (H - top - this.modalH) / 2;
+        if (this.modalX < OfficeAppShell.Sc(app, 8)) { this.modalX = OfficeAppShell.Sc(app, 8); }
+        if (this.modalY < top + OfficeAppShell.Sc(app, 8)) { this.modalY = top + OfficeAppShell.Sc(app, 8); }
+        int col2 = this.modalX + OfficeAppShell.Sc(app, 190);
+        int rowStep = OfficeAppShell.Sc(app, 38);
+        this.stBtnH = OfficeAppShell.Sc(app, 26);
+        this.stGridY = this.modalY + OfficeAppShell.Sc(app, 52);
+        this.stGridX = col2;
+        this.stGridW = OfficeAppShell.Sc(app, 110);
+        this.stFontY = this.stGridY + rowStep;
+        this.stFontMinusX = col2;
+        this.stFontPlusX = col2 + OfficeAppShell.Sc(app, 96);
+        this.stAutoY = this.stFontY + rowStep;
+        this.stAutoX = col2;
+        this.stAutoW = OfficeAppShell.Sc(app, 110);
+        this.stClearRecentY = this.stAutoY + rowStep;
+        this.stClearRecentX = col2;
+        this.stClearRecentW = OfficeAppShell.Sc(app, 110);
+        this.stAuthorY = this.stClearRecentY + rowStep;
+        this.stCollabUserY = this.stAuthorY + rowStep;
+        this.stCollabUrlY = this.stCollabUserY + rowStep;
+        this.stUpdateUrlY = this.stCollabUrlY + rowStep;
+        this.stAppearanceY = this.stUpdateUrlY + rowStep;
+        this.stInputX = col2;
+        this.stInputW = this.modalX + this.modalW - OfficeAppShell.Sc(app, 20) - col2;
+        if (this.stInputW < OfficeAppShell.Sc(app, 140)) { this.stInputW = OfficeAppShell.Sc(app, 140); }
+        this.stInputH = OfficeAppShell.Sc(app, 28);
+        this.stFooterY = this.modalY + this.modalH - OfficeAppShell.Sc(app, 44);
+        this.stFooterW = OfficeAppShell.Sc(app, 96);
+        this.stResetX = this.modalX + OfficeAppShell.Sc(app, 20);
+        this.stSaveX = this.modalX + this.modalW - OfficeAppShell.Sc(app, 20) - this.stFooterW;
+        this.stCancelX = this.stSaveX - OfficeAppShell.Sc(app, 88);
+
+        // 帮助 / 关于 / 更新与诊断弹窗几何。
+        this.hmW = OfficeAppShell.Sc(app, 610);
+        if (this.hmW > W - OfficeAppShell.Sc(app, 16)) { this.hmW = W - OfficeAppShell.Sc(app, 16); }
+        this.hmH = OfficeAppShell.Sc(app, 496);
+        if (this.hmH > H - top - OfficeAppShell.Sc(app, 16)) { this.hmH = H - top - OfficeAppShell.Sc(app, 16); }
+        this.hmX = (W - this.hmW) / 2;
+        this.hmY = top + (H - top - this.hmH) / 2;
+        if (this.hmX < OfficeAppShell.Sc(app, 8)) { this.hmX = OfficeAppShell.Sc(app, 8); }
+        if (this.hmY < top + OfficeAppShell.Sc(app, 8)) { this.hmY = top + OfficeAppShell.Sc(app, 8); }
+        int hmHdrH = OfficeAppShell.Sc(app, 42);
+        this.hmTabH = OfficeAppShell.Sc(app, 26);
+        this.hmTabY = this.hmY + (hmHdrH - this.hmTabH) / 2;
+        this.hmTab1W = OfficeAppShell.Sc(app, 98);
+        this.hmTab0W = OfficeAppShell.Sc(app, 108);
+        this.hmTab1X = this.hmX + this.hmW - OfficeAppShell.Sc(app, 16) - this.hmTab1W;
+        this.hmTab0X = this.hmTab1X - OfficeAppShell.Sc(app, 8) - this.hmTab0W;
+
+        int hmPad = OfficeAppShell.Sc(app, 20);
+        this.hmCheckW = OfficeAppShell.Sc(app, 96);
+        this.hmCheckH = OfficeAppShell.Sc(app, 28);
+        this.hmCheckX = this.hmX + this.hmW - hmPad - OfficeAppShell.Sc(app, 14) - this.hmCheckW;
+        this.hmFeedX = this.hmX + hmPad + OfficeAppShell.Sc(app, 74);
+        this.hmFeedW = this.hmCheckX - OfficeAppShell.Sc(app, 8) - this.hmFeedX;
+        if (this.hmFeedW < OfficeAppShell.Sc(app, 120)) { this.hmFeedW = OfficeAppShell.Sc(app, 120); }
+        this.hmFeedH = OfficeAppShell.Sc(app, 28);
+        this.hmFeedY = this.hmY + hmHdrH + OfficeAppShell.Sc(app, 56);
+        this.hmCheckY = this.hmFeedY;
+        this.hmApplyW = OfficeAppShell.Sc(app, 114);
+        this.hmApplyH = OfficeAppShell.Sc(app, 26);
+        this.hmApplyX = this.hmX + this.hmW - hmPad - OfficeAppShell.Sc(app, 14) - this.hmApplyW;
+        this.hmApplyY = this.hmFeedY + OfficeAppShell.Sc(app, 36);
+
+        this.hmAssocW = OfficeAppShell.Sc(app, 118);
+        this.hmAssocH = OfficeAppShell.Sc(app, 26);
+        this.hmAssocX = this.hmX + this.hmW - hmPad - OfficeAppShell.Sc(app, 14) - this.hmAssocW;
+        this.hmAssocY = this.hmY + hmHdrH + OfficeAppShell.Sc(app, 276);
+
+        this.hmCloseW = OfficeAppShell.Sc(app, 90);
+        this.hmCloseH = OfficeAppShell.Sc(app, 30);
+        this.hmCloseX = this.hmX + this.hmW - hmPad - this.hmCloseW;
+        this.hmCloseY = this.hmY + this.hmH - OfficeAppShell.Sc(app, 44);
+        this.hmSwitchDiagX = this.hmX + hmPad;
+        this.hmSwitchDiagY = this.hmCloseY;
+        this.hmSwitchDiagW = OfficeAppShell.Sc(app, 142);
+        this.hmSwitchDiagH = this.hmCloseH;
+
+        this.hmIntegrityX = this.hmX + hmPad;
+        this.hmIntegrityY = this.hmCloseY;
+        this.hmIntegrityW = OfficeAppShell.Sc(app, 108);
+        this.hmIntegrityH = this.hmCloseH;
+        this.hmExportX = this.hmIntegrityX + this.hmIntegrityW + OfficeAppShell.Sc(app, 8);
+        this.hmExportY = this.hmCloseY;
+        this.hmExportW = OfficeAppShell.Sc(app, 118);
+        this.hmExportH = this.hmCloseH;
+
+        // 未保存确认弹窗几何。
+        this.umW = OfficeAppShell.Sc(app, 420);
+        this.umH = OfficeAppShell.Sc(app, 186);
+        this.umX = (W - this.umW) / 2;
+        this.umY = top + (H - top - this.umH) / 2;
+        if (this.umX < OfficeAppShell.Sc(app, 8)) { this.umX = OfficeAppShell.Sc(app, 8); }
+        if (this.umY < top + OfficeAppShell.Sc(app, 8)) { this.umY = top + OfficeAppShell.Sc(app, 8); }
+        this.umBtnH = OfficeAppShell.Sc(app, 30);
+        this.umBtnY = this.umY + this.umH - OfficeAppShell.Sc(app, 46);
+        int gapUm = OfficeAppShell.Sc(app, 10);
+        this.umSaveW = OfficeAppShell.Sc(app, 108);
+        this.umDiscardW = OfficeAppShell.Sc(app, 88);
+        this.umCancelW = OfficeAppShell.Sc(app, 78);
+        int rightEdgeUm = this.umX + this.umW - OfficeAppShell.Sc(app, 18);
+        this.umCancelX = rightEdgeUm - this.umCancelW;
+        this.umDiscardX = this.umCancelX - gapUm - this.umDiscardW;
+        this.umSaveX = this.umDiscardX - gapUm - this.umSaveW;
+
+        // 崩溃恢复弹窗几何（最多展示前 5 条，列表行高自适应）。
+        int recShown = (this.recoveryItems != null) ? this.recoveryItems.Count : 0;
+        if (recShown > 5) { recShown = 5; }
+        if (recShown < 1) { recShown = 1; }
+        this.rmW = OfficeAppShell.Sc(app, 540);
+        if (this.rmW > W - OfficeAppShell.Sc(app, 20)) { this.rmW = W - OfficeAppShell.Sc(app, 20); }
+        this.rmRowH = OfficeAppShell.Sc(app, 48);
+        this.rmRowGap = OfficeAppShell.Sc(app, 6);
+        int rmHdrH = OfficeAppShell.Sc(app, 40);
+        int rmIntroH = OfficeAppShell.Sc(app, 44);
+        int rmFootH = OfficeAppShell.Sc(app, 54);
+        this.rmH = rmHdrH + rmIntroH + recShown * this.rmRowH + (recShown - 1) * this.rmRowGap + rmFootH + OfficeAppShell.Sc(app, 14);
+        this.rmX = (W - this.rmW) / 2;
+        this.rmY = top + (H - top - this.rmH) / 2;
+        if (this.rmX < OfficeAppShell.Sc(app, 8)) { this.rmX = OfficeAppShell.Sc(app, 8); }
+        if (this.rmY < top + OfficeAppShell.Sc(app, 8)) { this.rmY = top + OfficeAppShell.Sc(app, 8); }
+        this.rmRowY = this.rmY + rmHdrH + rmIntroH;
+        this.rmRowBtnW = OfficeAppShell.Sc(app, 64);
+        this.rmRowBtnH = OfficeAppShell.Sc(app, 26);
+        this.rmBtnH = OfficeAppShell.Sc(app, 30);
+        this.rmBtnY = this.rmY + this.rmH - OfficeAppShell.Sc(app, 42);
+        int rmPad = OfficeAppShell.Sc(app, 18);
+        this.rmRestoreAllW = OfficeAppShell.Sc(app, 98);
+        this.rmDiscardAllW = OfficeAppShell.Sc(app, 96);
+        this.rmLaterW = OfficeAppShell.Sc(app, 78);
+        this.rmRestoreAllX = this.rmX + this.rmW - rmPad - this.rmRestoreAllW;
+        this.rmDiscardAllX = this.rmRestoreAllX - OfficeAppShell.Sc(app, 8) - this.rmDiscardAllW;
+        this.rmLaterX = this.rmX + rmPad;
+
+        // 解锁密码弹窗几何。
+        this.pwUmW = OfficeAppShell.Sc(app, 420);
+        if (this.pwUmW > W - OfficeAppShell.Sc(app, 16)) { this.pwUmW = W - OfficeAppShell.Sc(app, 16); }
+        this.pwUmH = OfficeAppShell.Sc(app, 212);
+        this.pwUmX = (W - this.pwUmW) / 2;
+        this.pwUmY = top + (H - top - this.pwUmH) / 2;
+        if (this.pwUmX < OfficeAppShell.Sc(app, 8)) { this.pwUmX = OfficeAppShell.Sc(app, 8); }
+        if (this.pwUmY < top + OfficeAppShell.Sc(app, 8)) { this.pwUmY = top + OfficeAppShell.Sc(app, 8); }
+        int pwUmPad = OfficeAppShell.Sc(app, 18);
+        this.pwUmInputX = this.pwUmX + pwUmPad;
+        this.pwUmInputW = this.pwUmW - pwUmPad * 2;
+        this.pwUmInputH = OfficeAppShell.Sc(app, 32);
+        this.pwUmInputY = this.pwUmY + OfficeAppShell.Sc(app, 96);
+        this.pwUmBtnH = OfficeAppShell.Sc(app, 30);
+        this.pwUmBtnY = this.pwUmY + this.pwUmH - OfficeAppShell.Sc(app, 44);
+        this.pwUmOkW = OfficeAppShell.Sc(app, 96);
+        this.pwUmCancelW = OfficeAppShell.Sc(app, 78);
+        this.pwUmOkX = this.pwUmX + this.pwUmW - pwUmPad - this.pwUmOkW;
+        this.pwUmCancelX = this.pwUmOkX - OfficeAppShell.Sc(app, 8) - this.pwUmCancelW;
+
+        // 文档保护加密弹窗几何。
+        this.pwPmW = OfficeAppShell.Sc(app, 444);
+        if (this.pwPmW > W - OfficeAppShell.Sc(app, 16)) { this.pwPmW = W - OfficeAppShell.Sc(app, 16); }
+        this.pwPmH = OfficeAppShell.Sc(app, 266);
+        this.pwPmX = (W - this.pwPmW) / 2;
+        this.pwPmY = top + (H - top - this.pwPmH) / 2;
+        if (this.pwPmX < OfficeAppShell.Sc(app, 8)) { this.pwPmX = OfficeAppShell.Sc(app, 8); }
+        if (this.pwPmY < top + OfficeAppShell.Sc(app, 8)) { this.pwPmY = top + OfficeAppShell.Sc(app, 8); }
+        int pwPmPad = OfficeAppShell.Sc(app, 18);
+        int pwPmLblW = OfficeAppShell.Sc(app, 92);
+        this.pwPmInX = this.pwPmX + pwPmPad + pwPmLblW;
+        this.pwPmInW = this.pwPmX + this.pwPmW - pwPmPad - this.pwPmInX;
+        this.pwPmInH = OfficeAppShell.Sc(app, 30);
+        this.pwPmIn1Y = this.pwPmY + OfficeAppShell.Sc(app, 88);
+        this.pwPmIn2Y = this.pwPmIn1Y + this.pwPmInH + OfficeAppShell.Sc(app, 12);
+        this.pwPmBtnH = OfficeAppShell.Sc(app, 30);
+        this.pwPmBtnY = this.pwPmY + this.pwPmH - OfficeAppShell.Sc(app, 44);
+        this.pwPmClearW = OfficeAppShell.Sc(app, 92);
+        this.pwPmCancelW = OfficeAppShell.Sc(app, 76);
+        this.pwPmOkW = OfficeAppShell.Sc(app, 102);
+        this.pwPmClearX = this.pwPmX + pwPmPad;
+        this.pwPmOkX = this.pwPmX + this.pwPmW - pwPmPad - this.pwPmOkW;
+        this.pwPmCancelX = this.pwPmOkX - OfficeAppShell.Sc(app, 8) - this.pwPmCancelW;
+
+        // Wave 53：宏脚本运行器弹窗几何。
+        this.mcW = OfficeAppShell.Sc(app, 580);
+        if (this.mcW > W - OfficeAppShell.Sc(app, 16)) { this.mcW = W - OfficeAppShell.Sc(app, 16); }
+        this.mcH = OfficeAppShell.Sc(app, 232);
+        this.mcX = (W - this.mcW) / 2;
+        this.mcY = top + (H - top - this.mcH) / 2;
+        if (this.mcX < OfficeAppShell.Sc(app, 8)) { this.mcX = OfficeAppShell.Sc(app, 8); }
+        if (this.mcY < top + OfficeAppShell.Sc(app, 8)) { this.mcY = top + OfficeAppShell.Sc(app, 8); }
+        int mcPad = OfficeAppShell.Sc(app, 18);
+        this.mcInX = this.mcX + mcPad;
+        this.mcInW = this.mcW - mcPad * 2;
+        this.mcInH = OfficeAppShell.Sc(app, 32);
+        this.mcInY = this.mcY + OfficeAppShell.Sc(app, 92);
+        this.mcBtnH = OfficeAppShell.Sc(app, 30);
+        this.mcBtnY = this.mcY + this.mcH - OfficeAppShell.Sc(app, 44);
+        this.mcSampleW = OfficeAppShell.Sc(app, 96);
+        this.mcCancelW = OfficeAppShell.Sc(app, 76);
+        this.mcRunW = OfficeAppShell.Sc(app, 96);
+        this.mcSampleX = this.mcX + mcPad;
+        this.mcRunX = this.mcX + this.mcW - mcPad - this.mcRunW;
+        this.mcCancelX = this.mcRunX - OfficeAppShell.Sc(app, 8) - this.mcCancelW;
+
+        // Wave 10D：打印预览浮层几何。
+        int ppMargin = OfficeAppShell.Sc(app, 28);
+        this.ppW = W - ppMargin * 2;
+        if (this.ppW > OfficeAppShell.Sc(app, 1080)) { this.ppW = OfficeAppShell.Sc(app, 1080); }
+        if (this.ppW < OfficeAppShell.Sc(app, 540)) { this.ppW = W - OfficeAppShell.Sc(app, 16); }
+        this.ppH = H - top - ppMargin * 2;
+        if (this.ppH > OfficeAppShell.Sc(app, 820)) { this.ppH = OfficeAppShell.Sc(app, 820); }
+        if (this.ppH < OfficeAppShell.Sc(app, 400)) { this.ppH = H - top - OfficeAppShell.Sc(app, 16); }
+        this.ppX = (W - this.ppW) / 2;
+        this.ppY = top + (H - top - this.ppH) / 2;
+        if (this.ppX < OfficeAppShell.Sc(app, 8)) { this.ppX = OfficeAppShell.Sc(app, 8); }
+        if (this.ppY < top + OfficeAppShell.Sc(app, 8)) { this.ppY = top + OfficeAppShell.Sc(app, 8); }
+        this.ppHdrH = OfficeAppShell.Sc(app, 48);
+        this.ppBtnH = OfficeAppShell.Sc(app, 28);
+        this.ppBtnY = this.ppY + (this.ppHdrH - this.ppBtnH) / 2;
+        int ppPad = OfficeAppShell.Sc(app, 14);
+        int ppGap = OfficeAppShell.Sc(app, 8);
+        this.ppCloseW = OfficeAppShell.Sc(app, 62);
+        this.ppPrintW = OfficeAppShell.Sc(app, 82);
+        this.ppPdfW = OfficeAppShell.Sc(app, 86);
+        this.ppRangeW = OfficeAppShell.Sc(app, 84);
+        this.ppOrientW = OfficeAppShell.Sc(app, 74);
+        this.ppNextW = OfficeAppShell.Sc(app, 62);
+        this.ppPrevW = OfficeAppShell.Sc(app, 62);
+        this.ppCloseX = this.ppX + this.ppW - ppPad - this.ppCloseW;
+        this.ppPrintX = this.ppCloseX - ppGap - this.ppPrintW;
+        this.ppPdfX = this.ppPrintX - ppGap - this.ppPdfW;
+        this.ppRangeX = this.ppPdfX - ppGap - this.ppRangeW;
+        int rightNavAnchor = this.ppRangeX;
+        if (this.ppCanOrient) {
+            this.ppOrientX = this.ppRangeX - ppGap - this.ppOrientW;
+            rightNavAnchor = this.ppOrientX;
+        } else {
+            this.ppOrientX = 0;
+        }
+        this.ppNextX = rightNavAnchor - ppGap - this.ppNextW;
+        this.ppPrevX = this.ppNextX - ppGap - this.ppPrevW;
+        this.ppStageX = this.ppX + ppPad;
+        this.ppStageY = this.ppY + this.ppHdrH + ppPad;
+        this.ppStageW = this.ppW - ppPad * 2;
+        this.ppStageH = this.ppH - this.ppHdrH - ppPad * 2;
+        if (this.ppStageW < 40) { this.ppStageW = 40; }
+        if (this.ppStageH < 40) { this.ppStageH = 40; }
+    }
+
+}

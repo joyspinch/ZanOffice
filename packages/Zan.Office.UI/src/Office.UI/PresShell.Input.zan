@@ -1,0 +1,1218 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using Zan.Json;
+using System.Text;
+using Zan.Xml;
+using Zan.Office.Core;
+using Zan.Office.Core.Commands;
+using Zan.Office.Format;
+using Zan.Office.Pdf;
+using Zan.Pptx;
+using Zan.TextLayout;
+using Zan.Gui;
+using Zan.Gui.Charts;
+using Zan.Gui.Graphics.Vector;
+using Zan.Gui.Widget;
+using Zan.Gui.Backend;
+
+namespace Office.UI;
+
+public partial class PresShell {
+    // ---- 指针（缩略图切页/画布选中/拖拽/双击文本；菜单外点击关闭）----
+
+    // 缩略图命中：页下标或 -1（几何与 Paint 同源：thumbY 起步 + gap 步进）。
+    int ThumbAt(int x, int y) {
+        if (x < this.thumbX || x >= this.thumbX + this.thumbW) { return 0 - 1; }
+        if (y < this.thumbListY || y >= this.thumbListY + this.thumbListH) { return 0 - 1; }
+        int count = this.edit == null ? 0 : (this.edit.masterView ? this.edit.MasterTargetCount() : this.edit.SlideCount());
+        int ty = this.thumbY;
+        for (int i = 0; i < count; i = i + 1) {
+            if (y >= ty && y < ty + this.thumbH) { return i; }
+            ty = ty + this.thumbH + this.thumbGap;
+        }
+        return 0 - 1;
+    }
+
+    public override void OnPointerDown(RoutedEventArgs e) {
+        if (e == null || e.handled) { return; }
+        App app = this.App;
+        bool rightClick = app != null && app.window.EventButton() == 1;
+        // W13b 放映态：单击换片（可关）；结束画面单击退出；演讲者视图按钮命中。
+        if (this.view.showMode) {
+            e.Handle();
+            if (this.view.showEnd) {
+                this.view.EndShow();
+                this.RefreshViews();
+                this.Redraw();
+                return;
+            }
+            if (this.view.presenterView && !rightClick) {
+                for (int pi = 0; pi < this.pvBtns.Count; pi = pi + 1) {
+                    PresPropBtn pb = this.pvBtns[pi];
+                    if (e.x >= pb.x && e.x < pb.x + pb.w && e.y >= pb.y && e.y < pb.y + pb.h) {
+                        if (pb.cmd == "pv_pause") {
+                            this.view.ToggleClockPause(BackendWindow.GetTickMs());
+                            this.Redraw();
+                        } else if (pb.cmd == "pv_reset") {
+                            this.view.ResetClock(BackendWindow.GetTickMs());
+                            this.Redraw();
+                        } else if (pb.cmd == "pv_black") {
+                            this.view.ToggleShowCurtain(1);
+                            this.Redraw();
+                        } else if (pb.cmd == "pv_normal") {
+                            this.view.TogglePresenterView();
+                            this.RefreshViews();
+                            this.Redraw();
+                        } else if (pb.cmd == "pv_exit") {
+                            this.view.EndShow();
+                            this.RefreshViews();
+                            this.Redraw();
+                        } else if (pb.cmd == "pv_prev") {
+                            this.StepPrevShow();
+                        } else if (pb.cmd == "pv_next") {
+                            this.AdvanceShow();
+                        }
+                        return;
+                    }
+                }
+            }
+            if (!rightClick && (this.showTool == 2 || this.showTool == 3)
+                && this.slideW > 0 && this.slideH > 0
+                && e.x >= this.slideX && e.x <= this.slideX + this.slideW
+                && e.y >= this.slideY && e.y <= this.slideY + this.slideH) {
+                int nx = ((e.x - this.slideX) * 10000) / this.slideW;
+                int ny = ((e.y - this.slideY) * 10000) / this.slideH;
+                List<int> stroke = new List<int>();
+                stroke.Add(this.showTool == 2 ? 0xFFEF4444 : 0x88FACC15);
+                stroke.Add(this.showTool == 2 ? 3 : 14);
+                stroke.Add(nx);
+                stroke.Add(ny);
+                stroke.Add(nx);
+                stroke.Add(ny);
+                List<List<int>> bucket = null;
+                if (!this.showInkStrokes.TryGetValue(this.view.showIndex, out bucket) || bucket == null) {
+                    bucket = new List<List<int>>();
+                    this.showInkStrokes[this.view.showIndex] = bucket;
+                }
+                bucket.Add(stroke);
+                this.activeInkStroke = stroke;
+                if (app != null) { app.CapturePointer(this); }
+                this.Redraw();
+                return;
+            }
+            if (!rightClick && this.showTool == 1) {
+                this.showLaserX = e.x;
+                this.showLaserY = e.y;
+                this.showLaserVisible = true;
+                this.Redraw();
+                return;
+            }
+            if (!rightClick && this.view.showClickAdvance) {
+                this.AdvanceShow();
+            }
+            return;
+        }
+        // 菜单或 Ribbon 弹层打开时点空白处 = 关弹层。
+        if (this.menuBar.model.IsOpen()) {
+            this.menuBar.model.CloseAll();
+            if (app != null) { app.RequestRedraw(); }
+            return;
+        }
+        if (this.ribbon.HasOpenPopup()) {
+            this.ribbon.ClosePopup();
+            if (app != null) { app.RequestRedraw(); }
+            return;
+        }
+        // 底部演讲者备注栏折叠切换与导出按钮命中。
+        if (!rightClick && app != null && this.notesAreaH > 0
+            && e.y >= this.notesAreaY && e.y < this.notesAreaY + app.Scale(22)) {
+            if (this.notesExpPdfW > 0 && e.x >= this.notesExpPdfX && e.x < this.notesExpPdfX + this.notesExpPdfW) {
+                e.Handle();
+                this.RunCommand(PresCmd.ExportNotesPdf);
+                return;
+            }
+            if (this.notesExpTxtW > 0 && e.x >= this.notesExpTxtX && e.x < this.notesExpTxtX + this.notesExpTxtW) {
+                e.Handle();
+                this.RunCommand(PresCmd.ExportNotesText);
+                return;
+            }
+            if (e.x >= this.notesToggleX && e.x < this.notesToggleX + this.notesToggleW) {
+                e.Handle();
+                bool exp = this.view.ToggleNotes();
+                this.statusText = exp ? "已展开演讲者备注栏" : "已收起演讲者备注栏";
+                this.Redraw();
+                return;
+            }
+        }
+        // 状态栏按钮与缩放滑轨命中。
+        if (!rightClick && e.y >= this.statusBarY && e.y < this.statusBarY + this.statusH) {
+            if (e.x >= this.playBtnX && e.x < this.playBtnX + this.playBtnW) {
+                e.Handle();
+                this.RunCommand(PresCmd.ShowBegin);
+                return;
+            }
+            int zhit = ShellZoomBar.HitTest(app, this.bx + this.bw,
+                this.statusBarY, this.statusH, e.x, e.y);
+            if (zhit == 0 - 1) {
+                e.Handle();
+                this.RunCommand(PresCmd.ViewZoomOut);
+                return;
+            }
+            if (zhit == 1) {
+                e.Handle();
+                this.RunCommand(PresCmd.ViewZoomIn);
+                return;
+            }
+            if (zhit == 2) {
+                e.Handle();
+                this.RunCommand(ShellCmd.ViewZoom);
+                return;
+            }
+        }
+        // 缩略图命中 → 切页 / 拖拽重排 / 右键菜单（母版视图下切母版/版式）；底部卡片 → 新建或关闭母版视图。
+        int at = this.ThumbAt(e.x, e.y);
+        if (at >= 0) {
+            e.Handle();
+            if (this.edit != null && this.edit.masterView) {
+                this.edit.SelectMasterTarget(at);
+                this.statusText = "已切换母版视图：" + this.edit.MasterTargetName(at);
+                this.RefreshViews();
+                this.Redraw();
+                return;
+            }
+            this.SelectSlide(at);
+            if (rightClick && app != null) {
+                List<MenuItem> items = new List<MenuItem>();
+                items.Add(MenuItem.Cmd(PresCmd.NewSlide, "新建幻灯片", true));
+                items.Add(MenuItem.Cmd(PresCmd.DupSlide, "复制幻灯片", true));
+                bool canDel = this.edit != null && this.edit.SlideCount() > 1;
+                items.Add(MenuItem.Cmd(PresCmd.DelSlide, "删除幻灯片", canDel));
+                items.Add(MenuItem.Sep());
+                items.Add(MenuItem.Cmd(PresCmd.TransEffect + ":fade", "切换：淡入淡出", true));
+                items.Add(MenuItem.Cmd(PresCmd.TransEffect + ":push", "切换：推进", true));
+                items.Add(MenuItem.Cmd(PresCmd.TransEffect + ":wipe", "切换：擦除", true));
+                items.Add(MenuItem.Cmd(PresCmd.TransEffect + ":none", "切换：无效果", true));
+                this.menuBar.OpenContextMenu(app, items, e.x, e.y);
+                return;
+            }
+            if (this.collab != null && this.collab.enabled) {
+                string rsnD = "";
+                if (!this.collab.CanStructuralEdit(out rsnD)) {
+                    this.statusText = rsnD;
+                    this.collab.NotifyBlocked(rsnD);
+                    return;
+                }
+            }
+            this.thumbDragIdx = at;
+            this.thumbDropIdx = at;
+            this.thumbDragStartY = e.y;
+            this.thumbDragging = false;
+            return;
+        }
+        if (!rightClick && this.hasAddCard && e.x >= this.thumbX && e.x < this.thumbX + this.thumbW
+            && e.y >= this.addCardY && e.y < this.addCardY + this.addCardH) {
+            e.Handle();
+            if (this.edit != null && this.edit.masterView) {
+                this.RunCommand(PresCmd.ViewNormal);
+            } else {
+                this.RunCommand(PresCmd.NewSlide);
+            }
+            return;
+        }
+        // 右侧属性检查器交互按钮命中。
+        int rx0 = this.bx + this.bw - this.rightW;
+        if (!rightClick && e.x >= rx0 && e.x < rx0 + this.rightW && e.y >= this.propListY && e.y < this.propListY + this.propListH) {
+            if (this.HandlePropPanelClick(e.x, e.y)) {
+                e.Handle();
+                return;
+            }
+        }
+        if (app != null) { this.Focus(app); }
+        if (this.edit == null) { e.Handle(); return; }
+        // 画布外（左栏空白/右栏/状态栏）：清选中。几何未布局（canvasW=0，
+// 探针直构）时不作外侧判定。
+        bool inCanvas = true;
+        if (this.canvasW > 0 && this.canvasH > 0) {
+            inCanvas = e.x >= this.canvasX && e.x < this.canvasX + this.canvasW
+                && e.y >= this.canvasY && e.y < this.canvasY + this.canvasH;
+        }
+        if (!inCanvas) {
+            this.edit.ClearSelection();
+            e.Handle();
+            this.Redraw();
+            return;
+        }
+        // 画布右键菜单
+        if (rightClick && app != null) {
+            if (this.edit.textMode) { this.edit.ExitTextMode(); }
+            int rhit = this.ShapeAt(e.x, e.y);
+            if (rhit >= 0) {
+                if (!this.edit.IsShapeSelected(rhit)) { this.edit.SelectShape(rhit); }
+                List<MenuItem> items = new List<MenuItem>();
+                items.Add(MenuItem.Cmd(ShellCmd.EditCopy, "复制", true));
+                items.Add(MenuItem.Cmd(ShellCmd.EditCut, "剪切", true));
+                items.Add(MenuItem.Cmd(PresCmd.DuplicateShape, "创建副本 (Ctrl+D)", true));
+                items.Add(MenuItem.Cmd(ShellCmd.EditPaste, "粘贴", true));
+                items.Add(MenuItem.Sep());
+                items.Add(MenuItem.Cmd("pres.z.top", "置于顶层", true));
+                items.Add(MenuItem.Cmd("pres.z.up", "上移一层", true));
+                items.Add(MenuItem.Cmd("pres.z.down", "下移一层", true));
+                items.Add(MenuItem.Cmd("pres.z.bottom", "置于底层", true));
+                items.Add(MenuItem.Sep());
+                items.Add(MenuItem.Cmd("pres.shape.delete", "删除对象", true));
+                this.menuBar.OpenContextMenu(app, items, e.x, e.y);
+            } else {
+                this.edit.ClearSelection();
+                List<MenuItem> items = new List<MenuItem>();
+                items.Add(MenuItem.Cmd(ShellCmd.EditPaste, "粘贴", true));
+                items.Add(MenuItem.Sep());
+                items.Add(MenuItem.Cmd(PresCmd.TextBox, "插入文本框", true));
+                items.Add(MenuItem.Cmd(PresCmd.Shape, "插入形状", true));
+                items.Add(MenuItem.Cmd(PresCmd.InsertPicture, "插入图片", true));
+                items.Add(MenuItem.Sep());
+                items.Add(MenuItem.Cmd(PresCmd.NewSlide, "新建幻灯片", true));
+                items.Add(MenuItem.Cmd(PresCmd.DupSlide, "复制当前幻灯片", true));
+                this.menuBar.OpenContextMenu(app, items, e.x, e.y);
+            }
+            e.Handle();
+            this.Redraw();
+            return;
+        }
+        // 文本编辑态点同一形状 = 移光标（支持表格内联切换单元格、Shift 扩选和拖拽选区）；点别处先退出文本态再按命中处理。
+        if (this.edit.textMode && this.edit.selShape >= 0) {
+            PresShapeView sv = this.ViewOfShape(this.edit.selShape);
+            if (sv != null && e.x >= sv.x && e.x < sv.x + sv.w
+                && e.y >= sv.y && e.y < sv.y + sv.h) {
+                if (this.edit.IsTableTextMode()) {
+                    int clickR = 0; int clickC = 0;
+                    if (this.TableCellAt(this.edit.selShape, e.x, e.y, out clickR, out clickC)
+                        && (clickR != this.edit.textTableRow || clickC != this.edit.textTableCol)) {
+                        this.edit.EnterTableCellTextMode(this.edit.selShape, clickR, clickC, 0, 0);
+                    }
+                }
+                this.PlaceTextCaretAt(e.x, e.y, Modifiers.HasShift(e.modifiers));
+                this.textDragSelecting = true;
+                if (app != null) { app.CapturePointer(this); }
+                e.Handle();
+                this.Redraw();
+                return;
+            }
+            this.edit.ExitTextMode();
+        }
+        if (this.edit.selShape >= 0) {
+            int hh = this.HitSelHandle(e.x, e.y);
+            if (hh == 8) {
+                PresShapeView rsv = this.ViewOfShape(this.edit.selShape);
+                if (rsv != null) {
+                    if (!this.CheckPresSelectionAllowed()) {
+                        e.Handle(); this.Redraw(); return;
+                    }
+                    this.dragArmed = this.edit.selShape;
+                    this.dragHandle = 8;
+                    this.dragMoving = false;
+                    this.dragStartPx = e.x;
+                    this.dragStartPy = e.y;
+                    this.dragRotCenterX = rsv.x + rsv.w / 2;
+                    this.dragRotCenterY = rsv.y + rsv.h / 2;
+                    e.Handle();
+                    this.Redraw();
+                    return;
+                }
+            } else if (hh >= 0 && this.edit.SelectedBox(this.dragInitBox)) {
+                if (!this.CheckPresSelectionAllowed()) {
+                    e.Handle(); this.Redraw(); return;
+                }
+                this.dragMultiIndices.Clear();
+                this.dragMultiInitBoxes.Clear();
+                if (this.edit.SelectedCount() > 1) {
+                    this.edit.CaptureSelectedBoxes(this.dragMultiIndices, this.dragMultiInitBoxes);
+                }
+                this.dragArmed = this.edit.selShape;
+                this.dragHandle = hh;
+                this.dragMoving = false;
+                this.dragStartPx = e.x;
+                this.dragStartPy = e.y;
+                this.dragAppliedX = 0;
+                this.dragAppliedY = 0;
+                e.Handle();
+                this.Redraw();
+                return;
+            }
+        }
+        int hit = this.ShapeAt(e.x, e.y);
+        if (hit >= 0) {
+            if (Modifiers.HasCtrl(e.modifiers)) {
+                this.edit.ToggleSelectShape(hit);
+                if (this.edit.IsShapeSelected(hit) && this.CheckPresSelectionAllowed()) {
+                    this.dragArmed = hit;
+                    this.dragHandle = 0 - 1;
+                    this.dragMoving = false;
+                    this.dragStartPx = e.x;
+                    this.dragStartPy = e.y;
+                    this.dragAppliedX = 0;
+                    this.dragAppliedY = 0;
+                }
+                int cnt = this.edit.SelectedCount();
+                this.statusText = cnt > 0 ? ("已选中 " + cnt.ToString() + " 个对象") : "";
+            } else {
+                this.edit.SelectShape(hit);
+                if (this.CheckPresEditShapeAllowed(hit)) {
+                    this.dragArmed = hit;
+                    this.dragHandle = 0 - 1;
+                    this.dragMoving = false;
+                    this.dragStartPx = e.x;
+                    this.dragStartPy = e.y;
+                    this.dragAppliedX = 0;
+                    this.dragAppliedY = 0;
+                    this.statusText = "已选中形状 " + (hit + 1).ToString();
+                }
+            }
+        } else {
+            this.edit.ClearSelection();
+            this.statusText = "";
+        }
+        e.Handle();
+        this.Redraw();
+    }
+
+    // 双击由 Zan.Gui 在 Click 事件上填充 e.isDoubleClick（PointerDown 永为 false）。
+    public override void OnClick(RoutedEventArgs e) {
+        if (e == null || e.handled || !e.isDoubleClick) { return; }
+        if (Modifiers.HasCtrl(e.modifiers)) { return; }
+        App app = this.App;
+        if (app != null && (this.menuBar.model.IsOpen() || this.ribbon.HasOpenPopup())) { return; }
+        if (this.edit == null || this.edit.masterView) { return; }
+        bool inCanvas = true;
+        if (this.canvasW > 0 && this.canvasH > 0) {
+            inCanvas = e.x >= this.canvasX && e.x < this.canvasX + this.canvasW
+                && e.y >= this.canvasY && e.y < this.canvasY + this.canvasH;
+        }
+        if (!inCanvas) { return; }
+        int hit = this.ShapeAt(e.x, e.y);
+        if (hit < 0) { return; }
+        this.edit.SelectShape(hit);
+        if (!this.CheckPresEditShapeAllowed(hit)) {
+            e.Handle();
+            this.Redraw();
+            return;
+        }
+        List<PptShape> curShapes = this.edit.ActiveShapeList();
+        PptChart dblChart = (curShapes != null && hit >= 0 && hit < curShapes.Count)
+            ? (curShapes[hit] as PptChart) : null;
+        if (dblChart != null) {
+            this.ShowEditChart();
+        } else if (this.edit.IsTableShape(hit)) {
+            int hitR = 0; int hitC = 0;
+            PptTable dblTbl = (curShapes != null && hit >= 0 && hit < curShapes.Count)
+                ? (curShapes[hit] as PptTable) : null;
+            if (dblTbl != null && this.TableCellAt(hit, e.x, e.y, out hitR, out hitC)) {
+                // 原生表格画布双击直接进入原位内联编辑（Tab/Shift+Tab 切格，Esc 退出）。
+                if (this.edit.EnterTableCellTextMode(hit, hitR, hitC, 0, 0)) {
+                    this.PlaceTextCaretAt(e.x, e.y);
+                    this.statusText = "表格内联编辑：第 " + (this.edit.textTableRow + 1).ToString()
+                        + " 行第 " + (this.edit.textTableCol + 1).ToString() + " 列（Tab 下一格，Esc 退出）";
+                }
+            } else if (this.TableCellAt(hit, e.x, e.y, out hitR, out hitC)) {
+                this.ShowEditTablePanelAt(hit, hitR, hitC);
+            } else {
+                this.ShowEditTablePanel(hit);
+            }
+        } else {
+            // 双击 = 进入文本编辑（光标落点按点击位置）。
+            this.edit.EnterTextMode(hit, 0, 0);
+            this.PlaceTextCaretAt(e.x, e.y);
+        }
+        e.Handle();
+        this.Redraw();
+    }
+
+    // 拖拽移动 / 缩放 / 顶部旋转 / 缩略图排序：超过 3px 阈值才起拖。
+    public override void OnPointerMove(RoutedEventArgs e) {
+        if (e == null) { return; }
+        App app = this.App;
+        if (this.view.showMode) {
+            if (this.activeInkStroke != null && this.slideW > 0 && this.slideH > 0) {
+                int nx = ((e.x - this.slideX) * 10000) / this.slideW;
+                int ny = ((e.y - this.slideY) * 10000) / this.slideH;
+                if (nx < 0) { nx = 0; } if (nx > 10000) { nx = 10000; }
+                if (ny < 0) { ny = 0; } if (ny > 10000) { ny = 10000; }
+                this.activeInkStroke.Add(nx);
+                this.activeInkStroke.Add(ny);
+                e.Handle();
+                this.Redraw();
+                return;
+            }
+            if (this.showTool == 1) {
+                this.showLaserX = e.x;
+                this.showLaserY = e.y;
+                this.showLaserVisible = (e.x >= this.slideX && e.x <= this.slideX + this.slideW
+                    && e.y >= this.slideY && e.y <= this.slideY + this.slideH);
+                e.Handle();
+                this.Redraw();
+                return;
+            }
+            return;
+        }
+        int threshold = this.Spx(3);
+        if (this.thumbDragIdx >= 0 && this.edit != null) {
+            int ady = e.y - this.thumbDragStartY;
+            if (ady < 0) { ady = 0 - ady; }
+            if (!this.thumbDragging && ady >= threshold) {
+                this.thumbDragging = true;
+                if (app != null) { app.CapturePointer(this); }
+            }
+            if (this.thumbDragging) {
+                int step = this.thumbH + this.thumbGap;
+                int cnt = this.edit.SlideCount();
+                int drop = step > 0 ? ((e.y - this.thumbY + this.thumbH / 2) / step) : this.thumbDragIdx;
+                if (drop < 0) { drop = 0; }
+                if (drop >= cnt) { drop = cnt - 1; }
+                if (drop != this.thumbDropIdx) {
+                    this.thumbDropIdx = drop;
+                    this.Redraw();
+                }
+            }
+            e.Handle();
+            return;
+        }
+        if (this.textDragSelecting && this.edit != null && this.edit.textMode) {
+            this.PlaceTextCaretAt(e.x, e.y, true);
+            this.Redraw();
+            e.Handle();
+            return;
+        }
+        if (this.dragArmed < 0 || this.edit == null) { return; }
+        int ddx = e.x - this.dragStartPx;
+        int ddy = e.y - this.dragStartPy;
+        if (!this.dragMoving) {
+            int adx = ddx < 0 ? 0 - ddx : ddx;
+            int ady = ddy < 0 ? 0 - ddy : ddy;
+            if (adx < threshold && ady < threshold) { return; }
+            this.edit.PushUndo();
+            this.dragMoving = true;
+            if (app != null) { app.CapturePointer(this); }
+        }
+        if (this.dragHandle == 8) {
+            double ang = Math.Atan2(e.y - this.dragRotCenterY, e.x - this.dragRotCenterX) * 180.0 / 3.141592653589793 + 90.0;
+            int deg = Units.RoundHalfUp(ang);
+            if (Modifiers.HasShift(e.modifiers)) {
+                deg = Units.RoundHalfUp(deg / 15.0) * 15;
+            }
+            this.edit.SetSelectedRotation(deg, false);
+            this.statusText = "旋转 " + deg.ToString() + "°";
+            this.RefreshViews();
+            this.InvalidateActiveThumb();
+            this.Redraw();
+            e.Handle();
+            return;
+        }
+        Presentation p = this.state.pres;
+        if (p == null || this.slideW <= 0) { return; }
+        double emuPerPx = p.slideW / (double)this.slideW;
+        int wantX = (int)Math.Round(ddx * emuPerPx);
+        int wantY = (int)Math.Round(ddy * emuPerPx);
+        if (this.dragHandle >= 0) {
+            int nx = this.dragInitBox[0];
+            int ny = this.dragInitBox[1];
+            int ncx = this.dragInitBox[2];
+            int ncy = this.dragInitBox[3];
+            int minSz = 91440;
+            int h = this.dragHandle;
+            if (h == 0 || h == 3 || h == 5) {
+                int rx = nx + ncx;
+                nx = nx + wantX;
+                if (rx - nx < minSz) { nx = rx - minSz; }
+                ncx = rx - nx;
+            } else if (h == 2 || h == 4 || h == 7) {
+                ncx = ncx + wantX;
+                if (ncx < minSz) { ncx = minSz; }
+            }
+            if (h == 0 || h == 1 || h == 2) {
+                int by = ny + ncy;
+                ny = ny + wantY;
+                if (by - ny < minSz) { ny = by - minSz; }
+                ncy = by - ny;
+            } else if (h == 5 || h == 6 || h == 7) {
+                ncy = ncy + wantY;
+                if (ncy < minSz) { ncy = minSz; }
+            }
+            if (this.dragMultiInitBoxes.Count > 1) {
+                this.edit.ScaleSelectedBoxes(this.dragMultiIndices, this.dragMultiInitBoxes,
+                    this.dragInitBox[0], this.dragInitBox[1], this.dragInitBox[2], this.dragInitBox[3],
+                    nx, ny, ncx, ncy);
+            } else {
+                this.edit.SetSelectedBox(nx, ny, ncx, ncy, false);
+            }
+            this.RefreshViews();
+            this.InvalidateActiveThumb();
+            this.Redraw();
+        } else {
+            this.snapGuideX = 0 - 1;
+            this.snapGuideY = 0 - 1;
+            int dx = wantX - this.dragAppliedX;
+            int dy = wantY - this.dragAppliedY;
+            if (dx != 0 || dy != 0) {
+                this.edit.MoveSelected(dx, dy);
+                this.dragAppliedX = wantX;
+                this.dragAppliedY = wantY;
+                this.dragPx = e.x;
+                this.dragPy = e.y;
+                this.RefreshViews();
+                // 对齐吸附提示线（与页面中线及其他形状边缘/中线在 5px 内自动吸附）。
+                PresShapeView mv = this.ViewOfShape(this.edit.selShape);
+                if (mv != null && this.edit.SelectedCount() == 1) {
+                    int snapTol = this.Spx(5);
+                    int snapDx = 0;
+                    int snapDy = 0;
+                    int bestX = snapTol + 1;
+                    int bestY = snapTol + 1;
+                    int mCx = mv.x + mv.w / 2;
+                    int mCy = mv.y + mv.h / 2;
+                    int slideCx = this.slideX + this.slideW / 2;
+                    int slideCy = this.slideY + this.slideH / 2;
+                    int dScx = slideCx - mCx;
+                    int adScx = dScx < 0 ? (0 - dScx) : dScx;
+                    if (adScx <= snapTol && adScx < bestX) {
+                        bestX = adScx; snapDx = dScx; this.snapGuideX = slideCx;
+                    }
+                    int dScy = slideCy - mCy;
+                    int adScy = dScy < 0 ? (0 - dScy) : dScy;
+                    if (adScy <= snapTol && adScy < bestY) {
+                        bestY = adScy; snapDy = dScy; this.snapGuideY = slideCy;
+                    }
+                    for (int vi = 0; vi < this.views.Count; vi = vi + 1) {
+                        PresShapeView ov = this.views[vi];
+                        if (ov.shapeIdx == mv.shapeIdx) { continue; }
+                        int[] mxs = new int[] { mv.x, mCx, mv.x + mv.w };
+                        int[] oxs = new int[] { ov.x, ov.x + ov.w / 2, ov.x + ov.w };
+                        for (int a = 0; a < 3; a = a + 1) {
+                            for (int b = 0; b < 3; b = b + 1) {
+                                int d = oxs[b] - mxs[a];
+                                int ad = d < 0 ? (0 - d) : d;
+                                if (ad <= snapTol && ad < bestX) {
+                                    bestX = ad; snapDx = d; this.snapGuideX = oxs[b];
+                                }
+                            }
+                        }
+                        int[] mys = new int[] { mv.y, mCy, mv.y + mv.h };
+                        int[] oys = new int[] { ov.y, ov.y + ov.h / 2, ov.y + ov.h };
+                        for (int a = 0; a < 3; a = a + 1) {
+                            for (int b = 0; b < 3; b = b + 1) {
+                                int d = oys[b] - mys[a];
+                                int ad = d < 0 ? (0 - d) : d;
+                                if (ad <= snapTol && ad < bestY) {
+                                    bestY = ad; snapDy = d; this.snapGuideY = oys[b];
+                                }
+                            }
+                        }
+                    }
+                    if (snapDx != 0 || snapDy != 0) {
+                        int sEmuX = (int)Math.Round(snapDx * emuPerPx);
+                        int sEmuY = (int)Math.Round(snapDy * emuPerPx);
+                        if (sEmuX != 0 || sEmuY != 0) {
+                            this.edit.MoveSelected(sEmuX, sEmuY);
+                            this.dragAppliedX = this.dragAppliedX + sEmuX;
+                            this.dragAppliedY = this.dragAppliedY + sEmuY;
+                            this.RefreshViews();
+                        }
+                    }
+                }
+                this.InvalidateActiveThumb();
+                this.Redraw();
+            }
+        }
+        e.Handle();
+    }
+
+    public override void OnPointerUp(RoutedEventArgs e) {
+        App app = this.App;
+        if (this.activeInkStroke != null) {
+            this.activeInkStroke = null;
+            if (app != null) { app.ReleasePointerCapture(); }
+            if (e != null) { e.Handle(); }
+            this.Redraw();
+            return;
+        }
+        if (this.textDragSelecting) {
+            this.textDragSelecting = false;
+            if (app != null) { app.ReleasePointerCapture(); }
+            if (e != null) { e.Handle(); }
+            this.Redraw();
+            return;
+        }
+        if (this.thumbDragIdx >= 0) {
+            if (this.thumbDragging && this.thumbDropIdx >= 0
+                && this.thumbDropIdx != this.thumbDragIdx && this.edit != null) {
+                bool canReorder = true;
+                if (this.collab != null && this.collab.enabled) {
+                    string rsnR = "";
+                    if (!this.collab.CanStructuralEdit(out rsnR)) {
+                        this.statusText = rsnR;
+                        this.collab.NotifyBlocked(rsnR);
+                        canReorder = false;
+                    }
+                }
+                int fromIdx = this.thumbDragIdx;
+                int toIdx = this.thumbDropIdx;
+                if (canReorder && this.edit.MoveSlide(fromIdx, toIdx)) {
+                    if (this.collab != null && this.collab.enabled) {
+                        string rPl = "{\"fromIdx\":" + fromIdx.ToString() + ",\"toIdx\":" + toIdx.ToString() + "}";
+                        this.collab.RecordLocalOp("pptx.reorder_slide", fromIdx.ToString(), "", "", rPl);
+                    }
+                    this.SyncNotesInput();
+                    this.InvalidateThumbs();
+                    this.RefreshViews();
+                    this.statusText = "已移动幻灯片至第 " + (toIdx + 1).ToString() + " 页";
+                }
+            }
+            this.thumbDragIdx = 0 - 1;
+            this.thumbDropIdx = 0 - 1;
+            this.thumbDragging = false;
+            if (app != null) { app.ReleasePointerCapture(); }
+            if (e != null) { e.Handle(); }
+            this.Redraw();
+            return;
+        }
+        if (this.dragArmed < 0) { return; }
+        bool moved = this.dragMoving;
+        int handle = this.dragHandle;
+        this.dragArmed = 0 - 1;
+        this.dragHandle = 0 - 1;
+        this.dragMoving = false;
+        this.snapGuideX = 0 - 1;
+        this.snapGuideY = 0 - 1;
+        if (app != null) { app.ReleasePointerCapture(); }
+        if (moved && this.edit != null) {
+            if (handle == 8) {
+                this.statusText = "已旋转对象至 " + this.edit.SelectedRotationDeg().ToString() + "°";
+            } else {
+                int[] box = new int[4];
+                if (this.edit.SelectedBox(box)) {
+                    this.statusText = (handle >= 0 ? "已调整对象尺寸（" : "已移动形状（")
+                        + box[0].ToString() + ", " + box[1].ToString() + " EMU）";
+                    if (this.collab != null && this.collab.enabled) {
+                        int sid = this.ShapeIdOfIndex(this.edit.selShape);
+                        if (sid > 0) {
+                            string pl = "{\"x\":" + box[0].ToString() + ",\"y\":" + box[1].ToString()
+                                + ",\"cx\":" + box[2].ToString() + ",\"cy\":" + box[3].ToString() + "}";
+                            this.collab.RecordLocalOp("pptx.move_shape", this.edit.slideIndex.ToString(),
+                                sid.ToString(), "", pl);
+                        }
+                    }
+                }
+            }
+            this.RefreshViews();
+        }
+        // 仅真实发生拖拽时消费 PointerUp；静止点击交由视觉树合成 Click/双击。
+        if (moved && e != null) { e.Handle(); }
+        this.Redraw();
+    }
+
+    // ---- 键盘（W12b：文本键入/键位/Ctrl 族）----
+
+    public override int InputFocusCapabilities() { return 3; }
+
+    public override Control FindInputFocus(App app) {
+        if (app == null) { return null; }
+        if (this.filePanel.visible && this.filePanel.nameInput.IsFocused(app)) {
+            return this.filePanel.nameInput;
+        }
+        if (this.tablePanel.visible) {
+            if (this.tablePanel.rowsInput.IsFocused(app)) { return this.tablePanel.rowsInput; }
+            if (this.tablePanel.colsInput.IsFocused(app)) { return this.tablePanel.colsInput; }
+        }
+        if (this.findPanel.visible) {
+            if (this.findPanel.searchInput.IsFocused(app)) { return this.findPanel.searchInput; }
+            if (this.findPanel.replaceInput.IsFocused(app)) { return this.findPanel.replaceInput; }
+        }
+        if (this.zoomPanel.visible && this.zoomPanel.pctInput.IsFocused(app)) {
+            return this.zoomPanel.pctInput;
+        }
+        if (this.chartPanel.visible) {
+            if (this.chartPanel.titleInput.IsFocused(app)) { return this.chartPanel.titleInput; }
+            if (this.chartPanel.catsInput.IsFocused(app)) { return this.chartPanel.catsInput; }
+            if (this.chartPanel.valsInput.IsFocused(app)) { return this.chartPanel.valsInput; }
+        }
+        if (this.tableEditPanel.visible && this.tableEditPanel.cellInput.IsFocused(app)) {
+            return this.tableEditPanel.cellInput;
+        }
+        if (this.view.notesExpanded && this.notesInput.IsFocused(app)) {
+            return this.notesInput;
+        }
+        if (this.IsFocused(app)) { return this; }
+        return null;
+    }
+
+    public override void OnKeyDown(RoutedEventArgs e) {
+        if (e == null || e.handled) { return; }
+        App app = this.App;
+        int kc = e.keyCode;
+        bool ctrl = Modifiers.HasCtrl(e.modifiers);
+        bool alt = Modifiers.HasAlt(e.modifiers);
+        bool shift = Modifiers.HasShift(e.modifiers);
+        if (this.embeddedHost && ctrl && !alt && (kc == 9 || kc == 87)) {
+            this.pendingTabCmd = kc == 87 ? 3 : (shift ? 2 : 1);
+            e.Handle();
+            if (app != null) { app.RequestRedraw(); }
+            return;
+        }
+        // W13b 放映态：键位全部归放映（Esc 退出/换页/首末页）。
+        if (this.view.showMode) {
+            this.HandleShowKey(e, kc);
+            return;
+        }
+        // F5 = 从头开始放映；Shift+F5 = 从当前开始；Alt+F5 = 演讲者视图（PPT 口径）。
+        if (kc == 116 && !ctrl && !alt) {
+            this.RunCommand(shift ? PresCmd.ShowCurrent : PresCmd.ShowBegin);
+            e.Handle();
+            return;
+        }
+        if (kc == 116 && alt && !ctrl) {
+            this.RunCommand(PresCmd.ShowPresenter);
+            e.Handle();
+            return;
+        }
+        // 菜单键盘优先（下拉打开时方向/Esc/Enter 归菜单；Alt+字母激活菜单条）。
+        if (app != null && this.menuBar.model.IsOpen()) {
+            if (this.menuBar.HandleMenuKey(app, kc)) { e.Handle(); }
+            return;
+        }
+        if (alt) {
+            if (app != null && this.menuBar.ActivateAlt(app, kc)) { e.Handle(); }
+            return;
+        }
+        if (this.edit == null) { return; }
+        if (ctrl) {
+            if (kc == 90) { this.RunCommand(ShellCmd.EditUndo); e.Handle(); }
+            else if (kc == 89) { this.RunCommand(ShellCmd.EditRedo); e.Handle(); }
+            else if (kc == 67) { this.RunCommand(ShellCmd.EditCopy); e.Handle(); }
+            else if (kc == 88) { this.RunCommand(ShellCmd.EditCut); e.Handle(); }
+            else if (kc == 86) { this.RunCommand(ShellCmd.EditPaste); e.Handle(); }
+            else if (kc == 68) { this.RunCommand(PresCmd.DuplicateShape); e.Handle(); }
+            else if (kc == 66) { this.RunCommand(PresCmd.FormatBold); e.Handle(); }
+            else if (kc == 73) { this.RunCommand(PresCmd.FormatItalic); e.Handle(); }
+            else if (kc == 85) { this.RunCommand(PresCmd.FormatUnderline); e.Handle(); }
+            else if (kc == 65) {
+                if (this.edit.textMode) {
+                    this.edit.SelectAllText();
+                    this.statusText = "已全选文本";
+                } else {
+                    this.edit.SelectAllShapes();
+                    this.statusText = "已全选 " + this.edit.SelectedCount().ToString() + " 个对象";
+                }
+                this.Redraw();
+                e.Handle();
+            }
+            else if (kc == 83) { this.RunCommand(shift ? ShellCmd.FileSaveAs : ShellCmd.FileSave); e.Handle(); }
+            else if (kc == 80) { this.RunCommand(ShellCmd.FilePrint); e.Handle(); }
+            else if (kc == 70) { this.ShowFindReplace(false); e.Handle(); }
+            else if (kc == 72) { this.ShowFindReplace(true); e.Handle(); }
+            else if (kc == 61 || kc == 187) { this.RunCommand(PresCmd.ViewZoomIn); e.Handle(); }
+            else if (kc == 45 || kc == 189) { this.RunCommand(PresCmd.ViewZoomOut); e.Handle(); }
+            else if (kc == 48) { this.RunCommand(PresCmd.ViewZoomFit); e.Handle(); }
+            return;
+        }
+        if (kc == 46) {                     // Delete：文本态前删，否则删对象
+            if (!this.CheckPresSelectionAllowed()) { e.Handle(); this.Redraw(); return; }
+            if (this.edit.textMode) {
+                bool okDelT = this.edit.DeleteForward();
+                if (okDelT) { this.EmitCollabSelectedShapeText(); }
+            } else {
+                PptShape delSp = this.edit.SelectedShape();
+                int delSpId = delSp != null ? delSp.id : 0;
+                int delSlIdx = this.edit.slideIndex;
+                bool okDelS = this.edit.DeleteSelected();
+                if (okDelS && delSpId > 0 && this.collab != null && this.collab.enabled) {
+                    this.collab.RecordLocalOp("pptx.delete_shape", delSlIdx.ToString(), delSpId.ToString(), "", "{}");
+                }
+            }
+            e.Handle();
+            this.RefreshViews();
+            this.InvalidateThumbs();
+            this.Redraw();
+            return;
+        }
+        if (kc == 8) {                      // Backspace 只在文本态有意义
+            if (this.edit.textMode) {
+                if (!this.CheckPresEditShapeAllowed(this.edit.selShape)) { e.Handle(); this.Redraw(); return; }
+                if (this.edit.Backspace()) { this.EmitCollabSelectedShapeText(); }
+                e.Handle();
+                this.RefreshViews();
+                this.InvalidateThumbs();
+                this.Redraw();
+            }
+            return;
+        }
+        if (kc == 9 && this.edit.IsTableTextMode()) { // Tab / Shift+Tab：表格内联跨单元格切换
+            this.edit.MoveTableCell(shift ? (0 - 1) : 1);
+            this.statusText = "表格内联编辑：第 " + (this.edit.textTableRow + 1).ToString()
+                + " 行第 " + (this.edit.textTableCol + 1).ToString() + " 列";
+            e.Handle();
+            this.Redraw();
+            return;
+        }
+        if (kc == 13) {                     // Enter：文本态分段
+            if (this.edit.textMode) {
+                if (!this.CheckPresEditShapeAllowed(this.edit.selShape)) { e.Handle(); this.Redraw(); return; }
+                if (this.edit.InsertParagraph()) { this.EmitCollabSelectedShapeText(); }
+                e.Handle();
+                this.RefreshViews();
+                this.InvalidateThumbs();
+                this.Redraw();
+            }
+            return;
+        }
+        if (kc == 27) {                     // Esc：先关浮层，再退文本态，再取消选中
+            if (this.layoutPanel.visible || this.tableEditPanel.visible
+                || this.chartPanel.visible || this.soundPanel.visible
+                || this.themePanel.visible || this.pageSetupPanel.visible
+                || this.tablePanel.visible || this.findPanel.visible
+                || this.zoomPanel.visible || this.showPanel.visible) {
+                this.CloseOverlaysExcept(0 - 1);
+                e.Handle();
+                this.Redraw();
+                return;
+            }
+            if (this.edit.textMode) { this.edit.ExitTextMode(); }
+            else { this.edit.ClearSelection(); }
+            e.Handle();
+            this.RefreshViews();
+            this.Redraw();
+            return;
+        }
+        if (kc == 37) {                     // Left
+            if (this.edit.textMode) { this.edit.MoveCaret(0 - 1, shift); }
+            else { this.NudgeSelected(0 - 1, 0); }
+            e.Handle();
+            this.Redraw();
+            return;
+        }
+        if (kc == 39) {                     // Right
+            if (this.edit.textMode) { this.edit.MoveCaret(1, shift); }
+            else { this.NudgeSelected(1, 0); }
+            e.Handle();
+            this.Redraw();
+            return;
+        }
+        if (kc == 38) {                     // Up：文本态跨段
+            if (this.edit.textMode) {
+                this.edit.SetTextCaret(this.edit.textPara - 1, this.edit.textCp, shift);
+                e.Handle();
+                this.Redraw();
+            } else if (this.edit.selShape >= 0) {
+                this.NudgeSelected(0, 0 - 1);
+                e.Handle();
+                this.Redraw();
+            }
+            return;
+        }
+        if (kc == 40) {                     // Down
+            if (this.edit.textMode) {
+                this.edit.SetTextCaret(this.edit.textPara + 1, this.edit.textCp, shift);
+                e.Handle();
+                this.Redraw();
+            } else if (this.edit.selShape >= 0) {
+                this.NudgeSelected(0, 1);
+                e.Handle();
+                this.Redraw();
+            }
+            return;
+        }
+        if (kc == 36) {                     // Home
+            if (this.edit.textMode) {
+                this.edit.SetTextCaret(this.edit.textPara, 0, shift);
+                e.Handle();
+                this.Redraw();
+            }
+            return;
+        }
+        if (kc == 35) {                     // End
+            if (this.edit.textMode) {
+                int p = this.edit.textPara;
+                this.edit.SetTextCaret(p, this.edit.TextParaLen(p), shift);
+                e.Handle();
+                this.Redraw();
+            }
+            return;
+        }
+    }
+
+    // 放映态键位：Esc 退出；←/↑/PageUp 上一页；→/↓/PageDown/空格 下一页；
+    // Home 首页；End 末页（PPT 口径）。
+    void HandleShowKey(RoutedEventArgs e, int kc) {
+        if (kc == 27) {
+            this.view.EndShow();
+            e.Handle();
+            this.RefreshViews();
+            this.Redraw();
+            return;
+        }
+        if (kc == 39 || kc == 40 || kc == 34 || kc == 32) {
+            this.AdvanceShow();
+            e.Handle();
+            return;
+        }
+        if (kc == 37 || kc == 38 || kc == 33) {
+            this.StepPrevShow();
+            e.Handle();
+            return;
+        }
+        if (kc == 36) {
+            int fromIdx = this.view.showIndex;
+            this.view.ShowFirst();
+            if (this.edit != null) {
+                Slide target = this.edit.SlideAt(this.view.showIndex);
+                this.view.SyncSlideAnims(target, false);
+                if (this.view.showIndex != fromIdx && target != null && target.transitionKind != null && target.transitionKind != "") {
+                    this.view.StartTransition(fromIdx, target.transitionKind, target.transitionMs, BackendWindow.GetTickMs());
+                }
+            }
+            this.showEnterMs = BackendWindow.GetTickMs();
+            this.RefreshViews();
+            this.Redraw();
+            e.Handle();
+            return;
+        }
+        if (kc == 66) {
+            this.view.ToggleShowCurtain(1);
+            this.Redraw();
+            e.Handle();
+            return;
+        }
+        if (kc == 87) {
+            this.view.ToggleShowCurtain(2);
+            this.Redraw();
+            e.Handle();
+            return;
+        }
+        if (kc == 80) {
+            this.view.TogglePresenterView();
+            this.RefreshViews();
+            this.Redraw();
+            e.Handle();
+            return;
+        }
+        // Wave 52：放映激光笔(L=76) / 画笔(K=75) / 荧光笔(H=72) / 擦除墨迹(E=69) / 排练计时(T=84)。
+        if (kc == 76) { // L
+            this.showTool = this.showTool == 1 ? 0 : 1;
+            this.showLaserVisible = (this.showTool == 1);
+            this.Redraw();
+            e.Handle();
+            return;
+        }
+        if (kc == 75) { // K (Pen)
+            this.showTool = this.showTool == 2 ? 0 : 2;
+            this.showLaserVisible = false;
+            this.Redraw();
+            e.Handle();
+            return;
+        }
+        if (kc == 72) { // H (Highlighter)
+            this.showTool = this.showTool == 3 ? 0 : 3;
+            this.showLaserVisible = false;
+            this.Redraw();
+            e.Handle();
+            return;
+        }
+        if (kc == 69) { // E (Erase current slide ink)
+            if (this.showInkStrokes != null && this.showInkStrokes.ContainsKey(this.view.showIndex)) {
+                this.showInkStrokes.Remove(this.view.showIndex);
+            }
+            this.Redraw();
+            e.Handle();
+            return;
+        }
+        if (kc == 84) { // T (Rehearsal timer HUD)
+            this.showRehearsalHud = !this.showRehearsalHud;
+            if (this.showRehearsalHud && this.showTotalStartMs <= 0L) {
+                this.showTotalStartMs = BackendWindow.GetTickMs();
+            }
+            this.Redraw();
+            e.Handle();
+            return;
+        }
+        if (kc == 35) {
+            int fromIdx = this.view.showIndex;
+            this.view.ShowLast();
+            if (this.edit != null) {
+                Slide target = this.edit.SlideAt(this.view.showIndex);
+                this.view.SyncSlideAnims(target, false);
+                if (this.view.showIndex != fromIdx && target != null && target.transitionKind != null && target.transitionKind != "") {
+                    this.view.StartTransition(fromIdx, target.transitionKind, target.transitionMs, BackendWindow.GetTickMs());
+                }
+            }
+            this.showEnterMs = BackendWindow.GetTickMs();
+            this.RefreshViews();
+            this.Redraw();
+            e.Handle();
+            return;
+        }
+    }
+
+    // 滚轮：Ctrl+滚轮 = 缩放（PPT 口径）；普通滚轮 = 滚动（仅超出画布时）；
+    // Shift+滚轮 = 横向滚动。正 delta = 上滚。
+    public override void OnWheel(RoutedEventArgs e) {
+        if (e == null || e.handled) { return; }
+        App app = this.App;
+        if (this.view.showMode) { return; }
+        if (Modifiers.HasCtrl(e.modifiers)) {
+            if (e.delta > 0) { this.view.ZoomIn(); }
+            else if (e.delta < 0) { this.view.ZoomOut(); }
+            e.Handle();
+            this.UpdateZoomGeometry();
+            this.RefreshViews();
+            this.Redraw();
+            return;
+        }
+        int step = e.delta;
+        if (step > 0 && step < 24) { step = 48; }
+        else if (step < 0 && step > 0 - 24) { step = 0 - 48; }
+        if (e.x >= this.bx && e.x < this.bx + this.leftW && e.y >= this.bodyY && e.y < this.bodyY + this.bodyH) {
+            if (this.thumbMaxScrollY > 0) {
+                this.thumbScrollY = this.thumbScrollY - step;
+                if (this.thumbScrollY < 0) { this.thumbScrollY = 0; }
+                if (this.thumbScrollY > this.thumbMaxScrollY) { this.thumbScrollY = this.thumbMaxScrollY; }
+                e.Handle();
+                this.Redraw();
+            }
+            return;
+        }
+        int rx0 = this.bx + this.bw - this.rightW;
+        if (e.x >= rx0 && e.x < rx0 + this.rightW && e.y >= this.bodyY && e.y < this.bodyY + this.bodyH) {
+            if (this.propMaxScrollY > 0) {
+                this.propScrollY = this.propScrollY - step;
+                if (this.propScrollY < 0) { this.propScrollY = 0; }
+                if (this.propScrollY > this.propMaxScrollY) { this.propScrollY = this.propMaxScrollY; }
+                e.Handle();
+                this.Redraw();
+            }
+            return;
+        }
+        if (this.view.zoomFit) { return; }    // 适应窗口时无滚动内容
+        if (Modifiers.HasShift(e.modifiers)) {
+            this.view.scrollX = this.view.scrollX + e.delta;
+        } else {
+            this.view.scrollY = this.view.scrollY + e.delta;
+        }
+        this.UpdateZoomGeometry();             // 含滚动钳制
+        this.RefreshViews();
+        e.Handle();
+        this.Redraw();
+    }
+
+    // WM_CHAR / IME 提交文本：只落文本编辑态（否则 PPT 里键入无落点）。
+    public override void OnTextInput(RoutedEventArgs e) {
+        if (e == null || e.handled || this.edit == null) { return; }
+        if (!this.edit.textMode) { return; }
+        if (!this.CheckPresEditShapeAllowed(this.edit.selShape)) {
+            e.Handle();
+            this.Redraw();
+            return;
+        }
+        if (e.keyCode < 32 || e.keyCode == 127) { return; }
+        string s = Text.CharStr(e.keyCode);
+        if (s == null || s == "") { return; }
+        if (this.edit.InsertText(s)) {
+            if (this.collab != null && this.collab.enabled) {
+                int sid = this.ShapeIdOfIndex(this.edit.selShape);
+                List<PptShape> curShapesTxt = this.edit.ActiveShapeList();
+                if (sid > 0 && curShapesTxt != null && this.edit.selShape >= 0 && this.edit.selShape < curShapesTxt.Count) {
+                    PptShape sp = curShapesTxt[this.edit.selShape];
+                    string fullTxt = "";
+                    if (sp.txBody != null) {
+                        for (int pi = 0; pi < sp.txBody.paras.Count; pi = pi + 1) {
+                            if (pi > 0) { fullTxt = fullTxt + "\n"; }
+                            fullTxt = fullTxt + sp.txBody.paras[pi].PlainText();
+                        }
+                    }
+                    JsonValue txtPl = JsonValue.NewObject();
+                    txtPl.PutStr("text", fullTxt);
+                    this.collab.RecordLocalOp("pptx.set_text", this.edit.slideIndex.ToString(),
+                        sid.ToString(), "", txtPl.ToJson());
+                }
+            }
+            e.Handle();
+            this.RefreshViews();
+            this.InvalidateActiveThumb();
+            this.Redraw();
+        }
+    }
+
+    // Wave 48：将当前选中形状文本推送至协同层（Backspace/Delete/Enter 共用）。
+    void EmitCollabSelectedShapeText() {
+        if (this.collab == null || !this.collab.enabled || this.edit == null) { return; }
+        int sid = this.ShapeIdOfIndex(this.edit.selShape);
+        PptShape sp = this.edit.SelectedShape();
+        if (sid <= 0 || sp == null) { return; }
+        string fullTxt = "";
+        if (sp.txBody != null) {
+            for (int pi = 0; pi < sp.txBody.paras.Count; pi = pi + 1) {
+                if (pi > 0) { fullTxt = fullTxt + "\n"; }
+                fullTxt = fullTxt + sp.txBody.paras[pi].PlainText();
+            }
+        }
+        JsonValue txtPl = JsonValue.NewObject();
+        txtPl.PutStr("text", fullTxt);
+        this.collab.RecordLocalOp("pptx.set_text", this.edit.slideIndex.ToString(),
+            sid.ToString(), "", txtPl.ToJson());
+    }
+
+    // Wave 48：将演示命令（增删页/增删形状/改填充）全量同步至协同层（PptxCollabDriver）。
+    void EmitPresCollabAfterCommand(string id, int preSlideIdx, int preSelSpId) {
+        if (this.collab == null || !this.collab.enabled || this.edit == null) { return; }
+        if (id == PresCmd.NewSlide) {
+            this.collab.RecordLocalOp("pptx.add_slide", "", "", "", "{}");
+            return;
+        }
+        if (id == PresCmd.DelSlide) {
+            this.collab.RecordLocalOp("pptx.delete_slide", preSlideIdx.ToString(), "", "", "{}");
+            return;
+        }
+        if (id == "pres.shape.delete") {
+            if (preSelSpId > 0) {
+                this.collab.RecordLocalOp("pptx.delete_shape", preSlideIdx.ToString(), preSelSpId.ToString(), "", "{}");
+            }
+            return;
+        }
+        if (id == PresCmd.TextBox || id == PresCmd.Shape || id.StartsWith(PresCmd.Shape + ":")
+            || id == PresCmd.DuplicateShape) {
+            PptShape sp = this.edit.SelectedShape();
+            if (sp != null && sp.id > 0) {
+                JsonValue apl = JsonValue.NewObject();
+                int x = sp.xfrm != null ? sp.xfrm.x : 1500000;
+                int y = sp.xfrm != null ? sp.xfrm.y : 1500000;
+                int cx = sp.xfrm != null ? sp.xfrm.cx : 3000000;
+                int cy = sp.xfrm != null ? sp.xfrm.cy : 1200000;
+                apl.PutInt("x", (long)x);
+                apl.PutInt("y", (long)y);
+                apl.PutInt("cx", (long)cx);
+                apl.PutInt("cy", (long)cy);
+                apl.PutStr("prst", (sp.prstGeom != null && sp.prstGeom != "") ? sp.prstGeom : "rect");
+                string txt = "";
+                if (sp.txBody != null) {
+                    for (int pi = 0; pi < sp.txBody.paras.Count; pi = pi + 1) {
+                        if (pi > 0) { txt = txt + "\n"; }
+                        txt = txt + sp.txBody.paras[pi].PlainText();
+                    }
+                }
+                apl.PutStr("text", txt);
+                this.collab.RecordLocalOp("pptx.add_shape", this.edit.slideIndex.ToString(), sp.id.ToString(), "", apl.ToJson());
+            }
+            return;
+        }
+        if (id == PresCmd.ShapeFill || id.StartsWith(PresCmd.ShapeFill + ":")) {
+            PptShape sp = this.edit.SelectedShape();
+            if (sp != null && sp.id > 0) {
+                JsonValue fpl = JsonValue.NewObject();
+                if (sp.spPrExtra != null && sp.spPrExtra != "") {
+                    fpl.PutStr("spPrExtra", sp.spPrExtra);
+                } else {
+                    fpl.PutStr("fillHex", "");
+                }
+                this.collab.RecordLocalOp("pptx.set_fill", this.edit.slideIndex.ToString(), sp.id.ToString(), "", fpl.ToJson());
+            }
+        }
+    }
+
+}

@@ -1,0 +1,1085 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using Zan.Json;
+using System.Text;
+using Zan.Xml;
+using Zan.Office.Core;
+using Zan.Office.Core.Commands;
+using Zan.Office.Format;
+using Zan.Office.Pdf;
+using Zan.Pptx;
+using Zan.TextLayout;
+using Zan.Gui;
+using Zan.Gui.Charts;
+using Zan.Gui.Graphics.Vector;
+using Zan.Gui.Widget;
+using Zan.Gui.Backend;
+
+namespace Office.UI;
+
+public partial class PresShell {
+    // ---- W12b 绘制/命中/光标（画布编辑语义）----
+
+    // 段文本行首 y（与 PaintShapeText 同源：anchor 回退 + 上边钳制）。
+    int TextTop(PresShapeView v, int unit) {
+        int pad = this.SpxByUnit(unit, 4);
+        int lineH = v.fontPx + pad;
+        int total = v.texts.Count * lineH;
+        int ty = v.y + pad;
+        if (v.anchor == "ctr") { ty = v.y + (v.h - total) / 2; }
+        else if (v.anchor == "b") { ty = v.y + v.h - pad - total; }
+        if (ty < v.y) { ty = v.y; }
+        return ty;
+    }
+
+    // 形状下标 → 当前帧视图（不可定位/已删 = null）。
+    public PresShapeView ViewOfShape(int idx) {
+        for (int i = 0; i < this.views.Count; i = i + 1) {
+            if (this.views[i].shapeIdx == idx) { return this.views[i]; }
+        }
+        return null;
+    }
+
+    // 画布命中：最上层形状（绘制逆序；框选口径，线条亦按框）。
+    public int ShapeAt(int x, int y) {
+        int i = this.views.Count - 1;
+        while (i >= 0) {
+            PresShapeView v = this.views[i];
+            if (v.shapeIdx >= 0 && x >= v.x && x < v.x + v.w && y >= v.y && y < v.y + v.h) {
+                return v.shapeIdx;
+            }
+            i = i - 1;
+        }
+        return 0 - 1;
+    }
+
+    public bool TableCellAt(int shapeIdx, int px, int py, out int outR, out int outC) {
+        outR = 0;
+        outC = 0;
+        PresShapeView v = this.ViewOfShape(shapeIdx);
+        if (v == null || !v.isTable || v.tableCells == null) { return false; }
+        for (int i = 0; i < v.tableCells.Count; i = i + 1) {
+            PresTableCellView cv = v.tableCells[i];
+            if (px >= cv.x && px < cv.x + cv.w && py >= cv.y && py < cv.y + cv.h) {
+                outR = cv.row;
+                outC = cv.col;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // 选中框 8 控制点 + 顶部旋转手柄命中测试（0..7=缩放点，8=顶部旋转手柄，-1=未命中）。
+    int HitSelHandle(int px, int py) {
+        if (this.edit == null || this.edit.selShape < 0) { return 0 - 1; }
+        PresShapeView v = this.ViewOfShape(this.edit.selShape);
+        if (v == null) { return 0 - 1; }
+        int hitHalf = this.Spx(6);
+        if (hitHalf < 5) { hitHalf = 5; }
+        int rotHx = v.x + v.w / 2;
+        int rotHy = v.y - this.Spx(22);
+        if (px >= rotHx - hitHalf - 2 && px <= rotHx + hitHalf + 2
+            && py >= rotHy - hitHalf - 2 && py <= rotHy + hitHalf + 2) {
+            return 8;
+        }
+        int idx = 0;
+        for (int i = 0; i < 3; i = i + 1) {
+            for (int j = 0; j < 3; j = j + 1) {
+                if (i == 1 && j == 1) { continue; }
+                int hx = v.x + (v.w * j) / 2;
+                int hy = v.y + (v.h * i) / 2;
+                if (px >= hx - hitHalf && px <= hx + hitHalf && py >= hy - hitHalf && py <= hy + hitHalf) {
+                    return idx;
+                }
+                idx = idx + 1;
+            }
+        }
+        return 0 - 1;
+    }
+
+    // 对齐吸附参考线。
+    void PaintSnapGuides(Canvas c, int unit) {
+        if (this.snapGuideX >= 0) {
+            c.DrawLine(this.snapGuideX, this.slideY, this.snapGuideX, this.slideY + this.slideH, 0xFFFF6D00, 1);
+        }
+        if (this.snapGuideY >= 0) {
+            c.DrawLine(this.slideX, this.snapGuideY, this.slideX + this.slideW, this.snapGuideY, 0xFFFF6D00, 1);
+        }
+    }
+
+    // 选中框（支持多选框）+ 8 控制点 + 顶部旋转手柄。
+    void PaintSelection(Canvas c, int unit, int selCol) {
+        if (this.edit == null || this.edit.selShape < 0) { return; }
+        for (int k = 0; k < this.views.Count; k = k + 1) {
+            PresShapeView sv = this.views[k];
+            if (!this.edit.IsShapeSelected(sv.shapeIdx)) { continue; }
+            int thick = sv.shapeIdx == this.edit.selShape ? 2 : 1;
+            c.DrawRect(sv.x, sv.y, sv.w, sv.h, selCol, thick);
+        }
+        PresShapeView v = this.ViewOfShape(this.edit.selShape);
+        if (v == null) { return; }
+        int hs = this.SpxByUnit(unit, 6);
+        if (hs < 4) { hs = 4; }
+        for (int i = 0; i < 3; i = i + 1) {
+            for (int j = 0; j < 3; j = j + 1) {
+                if (i == 1 && j == 1) { continue; }
+                int hx = v.x + (v.w * j) / 2 - hs / 2;
+                int hy = v.y + (v.h * i) / 2 - hs / 2;
+                c.FillRect(hx, hy, hs, hs, this.colHandle);
+                c.DrawRect(hx, hy, hs, hs, selCol, 1);
+            }
+        }
+        if (!this.edit.textMode) {
+            int rotX = v.x + v.w / 2;
+            int rotY = v.y - this.SpxByUnit(unit, 22);
+            int rs = this.SpxByUnit(unit, 8);
+            if (rs < 6) { rs = 6; }
+            c.DrawLine(rotX, v.y, rotX, rotY + rs / 2, selCol, 1);
+            c.FillRoundRect(rotX - rs / 2, rotY - rs / 2, rs, rs, rs / 2, this.colHandle);
+            c.DrawRoundRect(rotX - rs / 2, rotY - rs / 2, rs, rs, rs / 2, selCol, 1);
+        }
+    }
+
+    PresTableCellView ActiveTableCellView(PresShapeView v) {
+        if (v == null || !v.isTable || v.tableCells == null || this.edit == null || !this.edit.IsTableTextMode()) {
+            return null;
+        }
+        for (int i = 0; i < v.tableCells.Count; i = i + 1) {
+            PresTableCellView cv = v.tableCells[i];
+            if (cv.row == this.edit.textTableRow && cv.col == this.edit.textTableCol) {
+                return cv;
+            }
+        }
+        return null;
+    }
+
+    // 文本选区高亮（画在文字之上、光标之下；支持 TextLayout 多行、表格单元格内联编辑和回退段级）。
+    void PaintTextSelection(Canvas c, int unit) {
+        if (this.edit == null || !this.edit.textMode || !this.edit.hasTextSelection) { return; }
+        if (this.edit.selShape < 0) { return; }
+        PresShapeView v = this.ViewOfShape(this.edit.selShape);
+        if (v == null) { return; }
+        PresTableCellView cv = this.ActiveTableCellView(v);
+        int bx = cv != null ? cv.x : v.x;
+        int by = cv != null ? cv.y : v.y;
+        int bFontPx = cv != null ? cv.fontPx : v.fontPx;
+        List<PresTextLine> bLines = cv != null ? cv.lines : v.lines;
+        int p0;
+        int c0;
+        int p1;
+        int c1;
+        if (!this.edit.GetOrderedTextSel(out p0, out c0, out p1, out c1)) { return; }
+        int selCol = 0x552E75B6;
+        if (bLines != null && bLines.Count > 0) {
+            for (int i = 0; i < bLines.Count; i = i + 1) {
+                PresTextLine ln = bLines[i];
+                if (ln.paraIdx < p0 || ln.paraIdx > p1) { continue; }
+                string ps = this.edit.TextParaText(ln.paraIdx);
+                int plen = DocCp.CpLen(ps);
+                int startCp = ln.paraIdx == p0 ? c0 : 0;
+                int endCp = ln.paraIdx == p1 ? c1 : plen;
+                int lnStartCp = DocCp.CpLen(ps.Substring(0, ln.byteStart));
+                int lnEndCp = DocCp.CpLen(ps.Substring(0, ln.byteEnd));
+                int os = startCp > lnStartCp ? startCp : lnStartCp;
+                int oe = endCp < lnEndCp ? endCp : lnEndCp;
+                if (os >= oe) {
+                    if (ln.paraIdx >= p0 && ln.paraIdx < p1 && lnEndCp == plen) {
+                        int xEnd = bx + ln.xOff + this.MeasurePrefix(ps.Substring(ln.byteStart, ln.byteEnd - ln.byteStart), ln.fontPx);
+                        c.FillRect(xEnd, by + ln.yOff, this.SpxByUnit(unit, 4), ln.fontPx + this.SpxByUnit(unit, 2), selCol);
+                    }
+                    continue;
+                }
+                int bOs = DocCp.CpToByte(ps, os);
+                int bOe = DocCp.CpToByte(ps, oe);
+                int x1 = bx + ln.xOff + (bOs > ln.byteStart ? this.MeasurePrefix(ps.Substring(ln.byteStart, bOs - ln.byteStart), ln.fontPx) : 0);
+                int x2 = bx + ln.xOff + (bOe > ln.byteStart ? this.MeasurePrefix(ps.Substring(ln.byteStart, bOe - ln.byteStart), ln.fontPx) : 0);
+                if (x2 > x1) {
+                    c.FillRect(x1, by + ln.yOff, x2 - x1, ln.fontPx + this.SpxByUnit(unit, 2), selCol);
+                }
+            }
+            return;
+        }
+        int pad = this.SpxByUnit(unit, 4);
+        int s2 = this.SpxByUnit(unit, 2);
+        int lineH = bFontPx + pad;
+        int top = cv != null ? (by + pad) : this.TextTop(v, unit);
+        for (int p = p0; p <= p1; p = p + 1) {
+            string s = this.edit.TextParaText(p);
+            int plen = DocCp.CpLen(s);
+            int s0 = p == p0 ? c0 : 0;
+            int s1 = p == p1 ? c1 : plen;
+            int x1 = bx + pad + this.MeasurePrefix(DocCp.CpSlice(s, 0, s0), bFontPx);
+            int x2 = bx + pad + this.MeasurePrefix(DocCp.CpSlice(s, 0, s1), bFontPx);
+            int y1 = top + p * lineH;
+            if (x2 > x1) {
+                c.FillRect(x1, y1, x2 - x1, bFontPx + s2, selCol);
+            } else if (p < p1) {
+                c.FillRect(x1, y1, pad, bFontPx + s2, selCol);
+            }
+        }
+    }
+
+    // 文本光标（文本编辑态 + 持焦时画；支持 TextLayout 折行与表格单元格内联编辑；IME 组合窗跟随）。
+    void PaintTextCaret(Canvas c, int unit) {
+        if (this.edit == null || !this.edit.textMode) { return; }
+        if (this.edit.selShape < 0) { return; }
+        App app = this.App;
+        if (app == null || !this.IsFocused(app)) { return; }
+        PresShapeView v = this.ViewOfShape(this.edit.selShape);
+        if (v == null) { return; }
+        PresTableCellView cv = this.ActiveTableCellView(v);
+        int bx = cv != null ? cv.x : v.x;
+        int by = cv != null ? cv.y : v.y;
+        int bFontPx = cv != null ? cv.fontPx : v.fontPx;
+        List<PresTextLine> bLines = cv != null ? cv.lines : v.lines;
+        int para = this.edit.textPara;
+        if (para < 0 || para >= this.edit.TextParaCount()) { return; }
+        int len = this.edit.TextParaLen(para);
+        int cp = this.edit.textCp;
+        if (cp > len) { cp = len; }
+        string s = this.edit.TextParaText(para);
+        int pad = this.SpxByUnit(unit, 4);
+        int s2 = this.SpxByUnit(unit, 2);
+        int cx = bx + pad;
+        int ty = (cv != null ? (by + pad) : this.TextTop(v, unit)) + para * (bFontPx + pad);
+        int ch = bFontPx + s2;
+
+        if (bLines != null && bLines.Count > 0) {
+            int targetByte = DocCp.CpToByte(s, cp);
+            PresTextLine hitLn = null;
+            for (int i = 0; i < bLines.Count; i = i + 1) {
+                PresTextLine ln = bLines[i];
+                if (ln.paraIdx != para) { continue; }
+                if (hitLn == null) { hitLn = ln; }
+                if (targetByte >= ln.byteStart && targetByte <= ln.byteEnd) {
+                    hitLn = ln;
+                }
+            }
+            if (hitLn != null) {
+                int subLen = targetByte - hitLn.byteStart;
+                if (subLen < 0) { subLen = 0; }
+                if (hitLn.byteStart + subLen > s.Length) { subLen = s.Length - hitLn.byteStart; }
+                string pfx = subLen > 0 ? s.Substring(hitLn.byteStart, subLen) : "";
+                cx = bx + hitLn.xOff + this.MeasurePrefix(pfx, hitLn.fontPx);
+                ty = by + hitLn.yOff;
+                ch = hitLn.fontPx + s2;
+            }
+        } else {
+            string prefix = DocCp.CpSlice(s, 0, cp);
+            int adv = this.MeasurePrefix(prefix, bFontPx);
+            int lineH = bFontPx + pad;
+            ty = (cv != null ? (by + pad) : this.TextTop(v, unit)) + para * lineH;
+            cx = bx + pad + adv;
+        }
+        if (ch < 4) { ch = 4; }
+        PresThemeSpec pth = this.view.ActiveTheme();
+        int caretCol = (pth != null && pth.id == 1) ? 0xFFFFFFFF : this.colCaret;
+        c.DrawLine(cx, ty, cx, ty + ch, caretCol, 1);
+        try {
+            int preBg = (pth != null && pth.id == 1) ? 0xFF1E3A5F : 0xFFE8F1FC;
+            InputRenderCompat.DrawImePreedit(c, cx, ty, bFontPx, ch, caretCol, preBg, 0xFF3B82F6);
+        } catch (Exception ex) {
+            this.imeError = ex.Message;
+        }
+    }
+
+    int ShapeIdOfIndex(int shapeIdx) {
+        if (this.edit == null) { return 0; }
+        Slide sl = this.edit.ActiveSlide();
+        if (sl == null || shapeIdx < 0 || shapeIdx >= sl.shapes.Count) { return 0; }
+        return sl.shapes[shapeIdx].id;
+    }
+
+    bool CheckPresEditShapeAllowed(int shapeIdx) {
+        if (this.collab == null || !this.collab.enabled || this.edit == null) { return true; }
+        int sid = this.ShapeIdOfIndex(shapeIdx);
+        string rsn = "";
+        if (!this.collab.CanEditPresShape(this.edit.slideIndex, sid, out rsn)) {
+            this.statusText = rsn;
+            this.collab.NotifyBlocked(rsn);
+            return false;
+        }
+        if (sid > 0) {
+            CollabPeerBadge locker = this.collab.FindPeerEditingLock(this.edit.slideIndex.ToString(), sid.ToString());
+            if (locker != null) {
+                string lr = locker.userName + " 正在独占编辑该对象";
+                this.statusText = lr;
+                this.collab.NotifyBlocked(lr);
+                return false;
+            }
+        }
+        return true;
+    }
+
+    bool CheckPresSelectionAllowed() {
+        if (this.collab == null || !this.collab.enabled || this.edit == null) { return true; }
+        if (!this.CheckPresEditShapeAllowed(this.edit.selShape)) { return false; }
+        if (this.edit.selShapes != null) {
+            for (int i = 0; i < this.edit.selShapes.Count; i = i + 1) {
+                int sIdx = this.edit.selShapes[i];
+                if (sIdx == this.edit.selShape) { continue; }
+                if (!this.CheckPresEditShapeAllowed(sIdx)) { return false; }
+            }
+        }
+        return true;
+    }
+
+    void PaintPresCollabOverlays(App app, Canvas c, int badgeFont) {
+        if (this.collab == null || !this.collab.enabled || this.edit == null) { return; }
+        Slide sl = this.edit.ActiveSlide();
+        if (sl == null) { return; }
+        string sScope = this.edit.slideIndex.ToString();
+        for (int i = 0; i < this.views.Count; i = i + 1) {
+            PresShapeView sv = this.views[i];
+            if (sv.shapeIdx < 0 || sv.shapeIdx >= sl.shapes.Count) { continue; }
+            int sid = sl.shapes[sv.shapeIdx].id;
+            string sidStr = sid.ToString();
+            bool hasZoneLock = false;
+            for (int li = 0; li < this.collab.lockZones.Count; li = li + 1) {
+                CollabLockZone lz = this.collab.lockZones[li];
+                if (lz.scopeKind != 5) { continue; }
+                if (lz.targetScope != "" && lz.targetScope != sScope) { continue; }
+                if (lz.targetId == "" || lz.targetId == sidStr) { hasZoneLock = true; break; }
+            }
+            if (hasZoneLock) {
+                string lbl = this.collab.HasManageBit() ? "🔒 保护对象" : "🔒 已锁定";
+                CollabOverlayPainter.DrawLockOverlay(c, sv.x, sv.y, sv.w, sv.h, lbl, badgeFont);
+            }
+            for (int pi = 0; pi < this.collab.peers.Count; pi = pi + 1) {
+                CollabPeerBadge peer = this.collab.peers[pi];
+                if (!peer.isOnline) { continue; }
+                if (peer.scopeId != "" && peer.scopeId != sScope) { continue; }
+                bool match = peer.editingLockId == sidStr || peer.cursorRef == ("shape=" + sidStr);
+                if (match) {
+                    CollabOverlayPainter.DrawRemoteCellOverlay(c, sv.x, sv.y, sv.w, sv.h,
+                        peer.colorArgb, peer.userName + (peer.editingLockId == sidStr ? " 编辑中" : ""),
+                        badgeFont, peer.editingLockId == sidStr);
+                }
+            }
+        }
+    }
+
+    // 右栏属性检查器（结构化交互卡片 + 位置尺寸/旋转/填充/边框/图层/快捷插入）。
+    void PaintPropertyPanel(App app, Canvas c, Theme t, int unit, int sfont, int rx) {
+        bool isDark = UiTheme.IsDark(t.bgPrimary);
+        int accentText = UiTheme.SkinAccentInk(t.primary, t.bgPrimary, UiTheme.AppPpt);
+        int selFill = UiTheme.SkinSelectionFill(t.primary, t.bgPrimary, UiTheme.AppPpt);
+        int errCol = t.error != 0 ? t.error : 0xFFE53935;
+        int padX = app.Scale(12);
+        int tx = rx + padX;
+        int panelTop = this.bodyY + app.Scale(36);
+        int panelH = this.bodyH - app.Scale(36);
+        if (panelH < 0) { panelH = 0; }
+        this.propListY = panelTop;
+        this.propListH = panelH;
+        int sbReserve = this.propMaxScrollY > 0 ? app.Scale(8) : 0;
+        int cardW = this.rightW - padX * 2 - sbReserve;
+        int startTy = panelTop + app.Scale(6) - this.propScrollY;
+        int ty = startTy;
+        int subFont = app.Scale(12);
+        if (subFont < 9) { subFont = 9; }
+        this.propTextBtnY = 0;
+        this.propShapeBtnY = 0;
+        this.propBtnH = app.Scale(28);
+        this.propBtns.Clear();
+        if (this.edit == null) {
+            this.propMaxScrollY = 0;
+            this.propScrollY = 0;
+            c.DrawText(tx, panelTop + app.Scale(6), "（无文档）", t.textSecondary, sfont);
+            return;
+        }
+        c.PushClip(rx + 1, panelTop, this.rightW - 2, panelH);
+        int sel = this.edit.selShape;
+        if (sel < 0) {
+            // 幻灯片/母版信息卡。
+            int cardH = app.Scale(96);
+            c.SurfaceRoundRect(tx, ty, cardW, cardH, app.Scale(6), t.bgPrimary, t.borderSecondary, 1);
+            if (this.edit.masterView) {
+                c.DrawText(tx + app.Scale(10), ty + app.Scale(10), "当前母版/版式", t.textPrimary, sfont);
+                int curM = this.edit.masterTargetIdx + 1;
+                int cntM = this.edit.MasterTargetCount();
+                c.DrawText(tx + app.Scale(10), ty + app.Scale(30),
+                    this.edit.MasterTargetName(this.edit.masterTargetIdx), t.textSecondary, subFont);
+                c.DrawText(tx + app.Scale(10), ty + app.Scale(50),
+                    "项 " + curM.ToString() + " / " + cntM.ToString() + " · 形状 "
+                    + this.views.Count.ToString(), t.textSecondary, subFont);
+                c.DrawText(tx + app.Scale(10), ty + app.Scale(70),
+                    "母版视图编辑（支持撤销/保存）", accentText, subFont);
+            } else {
+                c.DrawText(tx + app.Scale(10), ty + app.Scale(10), "当前幻灯片", t.textPrimary, sfont);
+                int cur = this.edit.slideIndex + 1;
+                int cnt = this.edit.SlideCount();
+                c.DrawText(tx + app.Scale(10), ty + app.Scale(30),
+                    "第 " + cur.ToString() + " / " + cnt.ToString() + " 页 · 对象 "
+                    + this.views.Count.ToString(), t.textSecondary, subFont);
+                Presentation p = this.state.pres;
+                string ratioStr = "16:9";
+                if (p != null && p.slideW > 0 && p.slideH > 0) {
+                    int big = p.slideW >= p.slideH ? p.slideW : p.slideH;
+                    int small = p.slideW >= p.slideH ? p.slideH : p.slideW;
+                    ratioStr = (big / (double)small > 1.55 ? "16:9" : "4:3")
+                        + (p.slideW >= p.slideH ? " 横向" : " 纵向");
+                }
+                c.DrawText(tx + app.Scale(10), ty + app.Scale(50),
+                    "比例 " + ratioStr + " · 缩放 " + this.view.ZoomLabel(), t.textSecondary, subFont);
+                c.DrawText(tx + app.Scale(10), ty + app.Scale(70),
+                    "主题：" + this.view.ActiveTheme().name, accentText, subFont);
+            }
+            ty = ty + cardH + app.Scale(14);
+
+            c.DrawText(tx, ty, "快捷插入", t.textSecondary, subFont);
+            ty = ty + app.Scale(18);
+            this.propTextBtnY = ty;
+            int isz = app.Scale(15);
+            c.SurfaceRoundRect(tx, ty, cardW, this.propBtnH, app.Scale(5), t.bgPrimary, t.borderSecondary, 1);
+            OfficeIcons.Draw(c, "textbox", tx + app.Scale(10), ty + (this.propBtnH - isz) / 2, isz,
+                t.textPrimary, accentText, t.bgPrimary);
+            c.DrawText(tx + app.Scale(32), Canvas.CenterTextY(ty, this.propBtnH, sfont),
+                "插入文本框", t.textPrimary, sfont);
+            this.propBtns.Add(new PresPropBtn(tx, ty, cardW, this.propBtnH, "ins_text", 0));
+            ty = ty + this.propBtnH + app.Scale(8);
+
+            this.propShapeBtnY = ty;
+            c.SurfaceRoundRect(tx, ty, cardW, this.propBtnH, app.Scale(5), t.bgPrimary, t.borderSecondary, 1);
+            OfficeIcons.Draw(c, "shape", tx + app.Scale(10), ty + (this.propBtnH - isz) / 2, isz,
+                t.textPrimary, accentText, t.bgPrimary);
+            c.DrawText(tx + app.Scale(32), Canvas.CenterTextY(ty, this.propBtnH, sfont),
+                "插入矩形形状", t.textPrimary, sfont);
+            this.propBtns.Add(new PresPropBtn(tx, ty, cardW, this.propBtnH, "ins_shape", 0));
+            ty = ty + this.propBtnH + app.Scale(8);
+
+            c.SurfaceRoundRect(tx, ty, cardW, this.propBtnH, app.Scale(5), t.bgPrimary, t.borderSecondary, 1);
+            OfficeIcons.Draw(c, "picture", tx + app.Scale(10), ty + (this.propBtnH - isz) / 2, isz,
+                t.textPrimary, accentText, t.bgPrimary);
+            c.DrawText(tx + app.Scale(32), Canvas.CenterTextY(ty, this.propBtnH, sfont),
+                "插入图片", t.textPrimary, sfont);
+            this.propBtns.Add(new PresPropBtn(tx, ty, cardW, this.propBtnH, "ins_pic", 0));
+            ty = ty + this.propBtnH + app.Scale(8);
+
+            c.SurfaceRoundRect(tx, ty, cardW, this.propBtnH, app.Scale(5), t.bgPrimary, t.borderSecondary, 1);
+            OfficeIcons.Draw(c, "chart", tx + app.Scale(10), ty + (this.propBtnH - isz) / 2, isz,
+                t.textPrimary, accentText, t.bgPrimary);
+            c.DrawText(tx + app.Scale(32), Canvas.CenterTextY(ty, this.propBtnH, sfont),
+                "插入图表", t.textPrimary, sfont);
+            this.propBtns.Add(new PresPropBtn(tx, ty, cardW, this.propBtnH, "ins_chart", 0));
+            ty = ty + this.propBtnH + app.Scale(12);
+
+            // 幻灯片切换动画与声音快速设置卡
+            string curTrans = this.edit.ActiveSlideTransitionKind();
+            string curSound = this.edit.ActiveSlideTransitionSound();
+            string sndLabel = curSound == "" ? "声音：无" : ("声音：" + curSound);
+            int trCardH = app.Scale(86);
+            c.SurfaceRoundRect(tx, ty, cardW, trCardH, app.Scale(6), t.bgPrimary, t.borderSecondary, 1);
+            c.DrawText(tx + app.Scale(10), ty + app.Scale(8), "幻灯片切换效果", t.textSecondary, subFont);
+            string[] trLbls = new string[] { "无", "淡入", "推入", "擦除" };
+            string[] trCmds = new string[] { "tr_none", "tr_fade", "tr_push", "tr_wipe" };
+            string[] trVals = new string[] { "", "fade", "push", "wipe" };
+            int trW = (cardW - app.Scale(32)) / 4;
+            int trH = app.Scale(22);
+            int trY = ty + app.Scale(27);
+            for (int ti = 0; ti < 4; ti = ti + 1) {
+                int bx2 = tx + app.Scale(10) + ti * (trW + app.Scale(4));
+                bool activeTr = curTrans == trVals[ti];
+                c.SurfaceRoundRect(bx2, trY, trW, trH, app.Scale(3),
+                    activeTr ? selFill : t.bgSecondary, activeTr ? accentText : t.borderSecondary, 1);
+                c.DrawTextCentered(bx2, trY, trW, trH, trLbls[ti], activeTr ? accentText : t.textPrimary, subFont);
+                this.propBtns.Add(new PresPropBtn(bx2, trY, trW, trH, trCmds[ti], 0));
+            }
+            int sndY = ty + app.Scale(56);
+            int sndH = app.Scale(22);
+            c.SurfaceRoundRect(tx + app.Scale(10), sndY, cardW - app.Scale(20), sndH, app.Scale(4),
+                curSound != "" ? selFill : t.bgSecondary, curSound != "" ? accentText : t.borderSecondary, 1);
+            c.DrawTextCentered(tx + app.Scale(10), sndY, cardW - app.Scale(20), sndH, sndLabel + " (更改...)",
+                curSound != "" ? accentText : t.textPrimary, subFont);
+            this.propBtns.Add(new PresPropBtn(tx + app.Scale(10), sndY, cardW - app.Scale(20), sndH, "tr_sound", 0));
+            ty = ty + trCardH + app.Scale(10);
+
+            c.DrawText(tx, ty, "提示：按住 Ctrl 单击可多选", t.textTertiary, subFont);
+            ty = ty + app.Scale(22);
+            int totalPropH0 = ty - startTy + app.Scale(8);
+            this.propMaxScrollY = totalPropH0 - panelH;
+            if (this.propMaxScrollY < 0) { this.propMaxScrollY = 0; }
+            if (this.propScrollY < 0) { this.propScrollY = 0; }
+            if (this.propScrollY > this.propMaxScrollY) { this.propScrollY = this.propMaxScrollY; }
+            if (this.propMaxScrollY > 0 && panelH > 24) {
+                int sbW = app.Scale(6);
+                if (sbW < 5) { sbW = 5; }
+                int sbX = rx + this.rightW - sbW - 3;
+                int barH = (panelH * panelH) / (totalPropH0 > 0 ? totalPropH0 : 1);
+                if (barH < app.Scale(24)) { barH = app.Scale(24); }
+                if (barH > panelH) { barH = panelH; }
+                int barY = panelTop + (this.propScrollY * (panelH - barH)) / this.propMaxScrollY;
+                c.FillRoundRect(sbX, panelTop + 2, sbW, panelH - 4, sbW / 2, isDark ? 0x1EFFFFFF : 0x16000000);
+                c.FillRoundRect(sbX, barY, sbW, barH, sbW / 2, isDark ? 0x55FFFFFF : 0x50000000);
+            }
+            c.PopClip();
+            return;
+        }
+        PresShapeView v = this.ViewOfShape(sel);
+        string kind = "形状";
+        if (v != null) {
+            if (v.isTable) { kind = "表格"; }
+            else if (v.isChart) { kind = "图表"; }
+            else if (v.imagePath != null && v.imagePath != "") { kind = "图片"; }
+            else if (v.kind == 1) { kind = "椭圆"; }
+            else if (v.kind == 2) { kind = "线条"; }
+            else if (v.kind == 3) { kind = "圆角"; }
+            else if (v.kind == 4) { kind = "三角"; }
+            else if (v.kind == 5) { kind = "菱形"; }
+            else if (v.kind == 6) { kind = "箭头"; }
+            else if (v.kind == 7) { kind = "星形"; }
+        }
+        int selCnt = this.edit.SelectedCount();
+        string badgeTxt = selCnt > 1 ? ("已选 " + selCnt.ToString() + " 项") : (kind + " #" + (sel + 1).ToString());
+        int badgeH = app.Scale(30);
+        c.SurfaceRoundRect(tx, ty, cardW, badgeH, app.Scale(6), selFill, accentText, 1);
+        c.DrawText(tx + app.Scale(10), Canvas.CenterTextY(ty, badgeH, sfont),
+            badgeTxt, accentText, sfont);
+        int delW = app.Scale(40);
+        int dupW = app.Scale(40);
+        int actH = app.Scale(20);
+        int delX = tx + cardW - delW - app.Scale(5);
+        int dupX = delX - dupW - app.Scale(4);
+        int actY = ty + (badgeH - actH) / 2;
+        c.SurfaceRoundRect(dupX, actY, dupW, actH, app.Scale(4), t.bgPrimary, accentText, 1);
+        c.DrawTextCentered(dupX, actY, dupW, actH, "副本", accentText, subFont);
+        this.propBtns.Add(new PresPropBtn(dupX, actY, dupW, actH, "dup", 0));
+        c.SurfaceRoundRect(delX, actY, delW, actH, app.Scale(4), t.bgPrimary, errCol, 1);
+        c.DrawTextCentered(delX, actY, delW, actH, "删除", errCol, subFont);
+        this.propBtns.Add(new PresPropBtn(delX, actY, delW, actH, "del", 0));
+        ty = ty + badgeH + app.Scale(6);
+
+        if (v != null) {
+            // 1) 位置与尺寸步进调节器（X/Y/W/H）
+            int geoH = app.Scale(102);
+            c.SurfaceRoundRect(tx, ty, cardW, geoH, app.Scale(6), t.bgPrimary, t.borderSecondary, 1);
+            c.DrawText(tx + app.Scale(10), ty + app.Scale(6), "位置与尺寸", t.textSecondary, subFont);
+            int stepW = app.Scale(20);
+            int stepH = app.Scale(17);
+            int rowY0 = ty + app.Scale(23);
+            int rowStep = app.Scale(19);
+            string[] geoLbls = new string[] {
+                "X: " + v.x.ToString() + " px",
+                "Y: " + v.y.ToString() + " px",
+                "宽: " + v.w.ToString() + " px",
+                "高: " + v.h.ToString() + " px"
+            };
+            string[] minusCmds = new string[] { "x_dec", "y_dec", "w_dec", "h_dec" };
+            string[] plusCmds = new string[] { "x_inc", "y_inc", "w_inc", "h_inc" };
+            for (int r = 0; r < 4; r = r + 1) {
+                int ry = rowY0 + r * rowStep;
+                c.DrawText(tx + app.Scale(10), Canvas.CenterTextY(ry, stepH, subFont), geoLbls[r], t.textPrimary, subFont);
+                int mx = tx + cardW - app.Scale(52);
+                int px2 = tx + cardW - app.Scale(28);
+                c.SurfaceRoundRect(mx, ry, stepW, stepH, app.Scale(3), t.bgSecondary, t.borderSecondary, 1);
+                c.DrawGlyphIn("minus", mx, ry, stepW, stepH, app.Scale(11), t.textPrimary);
+                this.propBtns.Add(new PresPropBtn(mx, ry, stepW, stepH, minusCmds[r], 0));
+                c.SurfaceRoundRect(px2, ry, stepW, stepH, app.Scale(3), t.bgSecondary, t.borderSecondary, 1);
+                c.DrawGlyphIn("plus", px2, ry, stepW, stepH, app.Scale(11), t.textPrimary);
+                this.propBtns.Add(new PresPropBtn(px2, ry, stepW, stepH, plusCmds[r], 0));
+            }
+            ty = ty + geoH + app.Scale(6);
+
+            // 2) 旋转控制卡
+            int rotDeg = this.edit.SelectedRotationDeg();
+            int rotH = app.Scale(50);
+            c.SurfaceRoundRect(tx, ty, cardW, rotH, app.Scale(6), t.bgPrimary, t.borderSecondary, 1);
+            c.DrawText(tx + app.Scale(10), ty + app.Scale(6), "旋转角度: " + rotDeg.ToString() + "°", t.textSecondary, subFont);
+            int rbW = (cardW - app.Scale(32)) / 4;
+            int rbH = app.Scale(20);
+            int rbY = ty + app.Scale(24);
+            string[] rLbls = new string[] { "-15°", "0°", "+15°", "90°" };
+            int[] rArgs = new int[] { rotDeg - 15, 0, rotDeg + 15, 90 };
+            for (int r = 0; r < 4; r = r + 1) {
+                int bx2 = tx + app.Scale(10) + r * (rbW + app.Scale(4));
+                c.SurfaceRoundRect(bx2, rbY, rbW, rbH, app.Scale(3), t.bgSecondary, t.borderSecondary, 1);
+                c.DrawTextCentered(bx2, rbY, rbW, rbH, rLbls[r], t.textPrimary, subFont);
+                this.propBtns.Add(new PresPropBtn(bx2, rbY, rbW, rbH, "rot", rArgs[r]));
+            }
+            ty = ty + rotH + app.Scale(6);
+
+            // 3) 填充色卡（非图片/非图表/非原生表格时显示）；图表显示图表类型切换卡 + 编辑数据按钮
+            if (v.isChart) {
+                int ckH = app.Scale(106);
+                c.SurfaceRoundRect(tx, ty, cardW, ckH, app.Scale(6), t.bgPrimary, t.borderSecondary, 1);
+                c.DrawText(tx + app.Scale(10), ty + app.Scale(6), "图表类型 (7 类)", t.textSecondary, subFont);
+                string[] ckLbls = new string[] { "柱形", "折线", "饼图", "散点", "面积", "雷达", "组合" };
+                int ckW = (cardW - app.Scale(32)) / 4;
+                int ckBtnH = app.Scale(21);
+                int ckY1 = ty + app.Scale(24);
+                int ckY2 = ty + app.Scale(49);
+                for (int ci = 0; ci < 7; ci = ci + 1) {
+                    int row = ci < 4 ? 0 : 1;
+                    int col = ci < 4 ? ci : (ci - 4);
+                    int bx2 = tx + app.Scale(10) + col * (ckW + app.Scale(4));
+                    int by2 = row == 0 ? ckY1 : ckY2;
+                    bool activeCk = v.chartKind == ci;
+                    c.SurfaceRoundRect(bx2, by2, ckW, ckBtnH, app.Scale(3),
+                        activeCk ? selFill : t.bgSecondary, activeCk ? accentText : t.borderSecondary, 1);
+                    c.DrawTextCentered(bx2, by2, ckW, ckBtnH, ckLbls[ci],
+                        activeCk ? accentText : t.textPrimary, subFont);
+                    this.propBtns.Add(new PresPropBtn(bx2, by2, ckW, ckBtnH, "ckind", ci));
+                }
+                int edY = ty + app.Scale(76);
+                int edH = app.Scale(22);
+                c.SurfaceRoundRect(tx + app.Scale(10), edY, cardW - app.Scale(20), edH, app.Scale(4),
+                    selFill, accentText, 1);
+                c.DrawTextCentered(tx + app.Scale(10), edY, cardW - app.Scale(20), edH,
+                    "编辑数据 (多系列)...", accentText, subFont);
+                this.propBtns.Add(new PresPropBtn(tx + app.Scale(10), edY, cardW - app.Scale(20), edH, "edit_chart", 0));
+                ty = ty + ckH + app.Scale(6);
+            } else if (!v.isTable && (v.imagePath == null || v.imagePath == "")) {
+                int fillH = app.Scale(50);
+                c.SurfaceRoundRect(tx, ty, cardW, fillH, app.Scale(6), t.bgPrimary, t.borderSecondary, 1);
+                c.DrawText(tx + app.Scale(10), ty + app.Scale(6), "形状填充", t.textSecondary, subFont);
+                int nfW = app.Scale(34);
+                int swSz = app.Scale(18);
+                int swY = ty + app.Scale(25);
+                c.SurfaceRoundRect(tx + app.Scale(10), swY, nfW, swSz, app.Scale(3), t.bgSecondary, t.borderSecondary, 1);
+                c.DrawTextCentered(tx + app.Scale(10), swY, nfW, swSz, "无", t.textSecondary, subFont);
+                this.propBtns.Add(new PresPropBtn(tx + app.Scale(10), swY, nfW, swSz, "fill_none", 0));
+                int[] fillSw = new int[] { 0xFFFFFFFF, 0xFF1F2937, 0xFF2E75B6, 0xFFED7D31, 0xFF70AD47, 0xFFFFC000 };
+                int sxStart = tx + app.Scale(10) + nfW + app.Scale(6);
+                int swGap = (cardW - app.Scale(20) - nfW - app.Scale(6) - fillSw.Length * swSz) / (fillSw.Length - 1);
+                if (swGap < 2) { swGap = 2; }
+                for (int si = 0; si < fillSw.Length; si = si + 1) {
+                    int sx2 = sxStart + si * (swSz + swGap);
+                    c.FillRoundRect(sx2, swY, swSz, swSz, app.Scale(3), fillSw[si]);
+                    c.DrawRoundRect(sx2, swY, swSz, swSz, app.Scale(3),
+                        (v.fillMode == 2 && v.fillColor == fillSw[si]) ? accentText : t.borderSecondary,
+                        (v.fillMode == 2 && v.fillColor == fillSw[si]) ? 2 : 1);
+                    this.propBtns.Add(new PresPropBtn(sx2, swY, swSz, swSz, "fill", fillSw[si]));
+                }
+                ty = ty + fillH + app.Scale(6);
+            }
+
+            // 4) 边框色卡
+            int lnH = app.Scale(50);
+            c.SurfaceRoundRect(tx, ty, cardW, lnH, app.Scale(6), t.bgPrimary, t.borderSecondary, 1);
+            c.DrawText(tx + app.Scale(10), ty + app.Scale(6), "边框轮廓", t.textSecondary, subFont);
+            int nlW = app.Scale(34);
+            int swSz2 = app.Scale(18);
+            int swY2 = ty + app.Scale(25);
+            c.SurfaceRoundRect(tx + app.Scale(10), swY2, nlW, swSz2, app.Scale(3), t.bgSecondary, t.borderSecondary, 1);
+            c.DrawTextCentered(tx + app.Scale(10), swY2, nlW, swSz2, "无", t.textSecondary, subFont);
+            this.propBtns.Add(new PresPropBtn(tx + app.Scale(10), swY2, nlW, swSz2, "line_none", 0));
+            int[] lnSw = new int[] { 0xFF2E75B6, 0xFFED7D31, 0xFF333333, 0xFF9CA3AF };
+            int lxStart = tx + app.Scale(10) + nlW + app.Scale(8);
+            for (int si = 0; si < lnSw.Length; si = si + 1) {
+                int sx2 = lxStart + si * (swSz2 + app.Scale(8));
+                c.FillRoundRect(sx2, swY2, swSz2, swSz2, app.Scale(3), lnSw[si]);
+                c.DrawRoundRect(sx2, swY2, swSz2, swSz2, app.Scale(3),
+                    (v.hasLine && !v.lineNone && v.lineColor == lnSw[si]) ? accentText : t.borderSecondary,
+                    (v.hasLine && !v.lineNone && v.lineColor == lnSw[si]) ? 2 : 1);
+                this.propBtns.Add(new PresPropBtn(sx2, swY2, swSz2, swSz2, "line", lnSw[si]));
+            }
+            ty = ty + lnH + app.Scale(6);
+
+            // 5) 画布对齐
+            int alH = app.Scale(46);
+            c.SurfaceRoundRect(tx, ty, cardW, alH, app.Scale(6), t.bgPrimary, t.borderSecondary, 1);
+            c.DrawText(tx + app.Scale(10), ty + app.Scale(5), "画布对齐", t.textSecondary, subFont);
+            string[] alLbls = new string[] { "左", "中", "右", "顶", "垂", "底" };
+            string[] alCmds = new string[] { "align_l", "align_c", "align_r", "align_t", "align_m", "align_b" };
+            int alW = (cardW - app.Scale(30)) / 6;
+            int alBtnH = app.Scale(18);
+            int alY = ty + app.Scale(22);
+            for (int ai = 0; ai < 6; ai = ai + 1) {
+                int bx2 = tx + app.Scale(10) + ai * (alW + app.Scale(2));
+                c.SurfaceRoundRect(bx2, alY, alW, alBtnH, app.Scale(3), t.bgSecondary, t.borderSecondary, 1);
+                c.DrawTextCentered(bx2, alY, alW, alBtnH, alLbls[ai], t.textPrimary, subFont);
+                this.propBtns.Add(new PresPropBtn(bx2, alY, alW, alBtnH, alCmds[ai], 0));
+            }
+            ty = ty + alH + app.Scale(6);
+
+            // 6) 文本格式（非图片/非图表/非原生表格）
+            if (!v.isTable && !v.isChart && (v.imagePath == null || v.imagePath == "")) {
+                int tfH = app.Scale(72);
+                c.SurfaceRoundRect(tx, ty, cardW, tfH, app.Scale(6), t.bgPrimary, t.borderSecondary, 1);
+                c.DrawText(tx + app.Scale(10), ty + app.Scale(5),
+                    "文本格式 (" + this.edit.SelectedTextSizePt().ToString() + "pt)", t.textSecondary, subFont);
+                bool isB = this.edit.SelectedTextBold();
+                bool isI = this.edit.SelectedTextItalic();
+                bool isU = this.edit.SelectedTextUnderline();
+                string algn = this.edit.SelectedTextAlign();
+                string[] tfLbls = new string[] { "B", "I", "U", "A-", "A+", "左", "中", "右" };
+                string[] tfCmds = new string[] { "fmt_b", "fmt_i", "fmt_u", "fmt_dec", "fmt_inc", "tal_l", "tal_c", "tal_r" };
+                bool[] tfAct = new bool[] { isB, isI, isU, false, false, algn == "l", algn == "ctr", algn == "r" };
+                int tfW = (cardW - app.Scale(34)) / 8;
+                int tfBtnH = app.Scale(19);
+                int tfY = ty + app.Scale(23);
+                for (int fi = 0; fi < 8; fi = fi + 1) {
+                    int bx2 = tx + app.Scale(10) + fi * (tfW + app.Scale(2));
+                    c.SurfaceRoundRect(bx2, tfY, tfW, tfBtnH, app.Scale(3),
+                        tfAct[fi] ? selFill : t.bgSecondary, tfAct[fi] ? accentText : t.borderSecondary, 1);
+                    c.DrawTextCentered(bx2, tfY, tfW, tfBtnH, tfLbls[fi], tfAct[fi] ? accentText : t.textPrimary, subFont);
+                    this.propBtns.Add(new PresPropBtn(bx2, tfY, tfW, tfBtnH, tfCmds[fi], 0));
+                }
+                int fcY = ty + app.Scale(46);
+                c.DrawText(tx + app.Scale(10), Canvas.CenterTextY(fcY, app.Scale(18), subFont), "字色", t.textSecondary, subFont);
+                int[] fcSw = new int[] { 0xFF1F2937, 0xFFFFFFFF, 0xFF2E75B6, 0xFFD9532F, 0xFF1B8A5A };
+                int fcStart = tx + app.Scale(44);
+                for (int si = 0; si < fcSw.Length; si = si + 1) {
+                    int sx2 = fcStart + si * (app.Scale(18) + app.Scale(6));
+                    c.FillRoundRect(sx2, fcY, app.Scale(18), app.Scale(18), app.Scale(3), fcSw[si]);
+                    c.DrawRoundRect(sx2, fcY, app.Scale(18), app.Scale(18), app.Scale(3), t.borderSecondary, 1);
+                    this.propBtns.Add(new PresPropBtn(sx2, fcY, app.Scale(18), app.Scale(18), "fcol", fcSw[si]));
+                }
+                ty = ty + tfH + app.Scale(6);
+            }
+
+            if (v.isTable || v.isTableCell) {
+                int tbEdH = app.Scale(34);
+                c.SurfaceRoundRect(tx, ty, cardW, tbEdH, app.Scale(6), t.bgPrimary, t.borderSecondary, 1);
+                c.SurfaceRoundRect(tx + app.Scale(8), ty + app.Scale(6), cardW - app.Scale(16), app.Scale(22),
+                    app.Scale(4), selFill, accentText, 1);
+                c.DrawTextCentered(tx + app.Scale(8), ty + app.Scale(6), cardW - app.Scale(16), app.Scale(22),
+                    "编辑表格...", accentText, subFont);
+                this.propBtns.Add(new PresPropBtn(tx + app.Scale(8), ty + app.Scale(6),
+                    cardW - app.Scale(16), app.Scale(22), "edit_table", 0));
+                ty = ty + tbEdH + app.Scale(6);
+            }
+
+            // 6.5) 元素入场动画（Wave 11C）
+            if (!this.edit.masterView) {
+                PptAnimation curAnim = this.edit.SelectedShapeAnimation();
+                string curEf = curAnim != null ? PptAnimation.NormalizeEffect(curAnim.effect) : "none";
+                string curTr = curAnim != null ? PptAnimation.NormalizeTrigger(curAnim.trigger) : "onClick";
+                int animStepNum = this.edit.ShapeAnimStepOf(sel);
+                int anH = app.Scale(74);
+                c.SurfaceRoundRect(tx, ty, cardW, anH, app.Scale(6), t.bgPrimary, t.borderSecondary, 1);
+                c.DrawText(tx + app.Scale(10), ty + app.Scale(5), "元素动画", t.textSecondary, subFont);
+                if (animStepNum > 0) {
+                    c.DrawText(tx + cardW - app.Scale(46), ty + app.Scale(5),
+                        "第 " + animStepNum.ToString() + " 步", accentText, subFont);
+                }
+                string[] anLbls = new string[] { "无", "出现", "淡入", "飞入", "擦除", "缩放" };
+                string[] anCmds = new string[] { "anim_none", "anim_appear", "anim_fade", "anim_flyIn", "anim_wipe", "anim_zoom" };
+                string[] anVals = new string[] { "none", "appear", "fade", "flyIn", "wipe", "zoom" };
+                int anW = (cardW - app.Scale(30)) / 6;
+                int anBtnH = app.Scale(20);
+                int anY = ty + app.Scale(23);
+                for (int ai2 = 0; ai2 < 6; ai2 = ai2 + 1) {
+                    int bx2 = tx + app.Scale(10) + ai2 * (anW + app.Scale(2));
+                    bool actAn = curEf == anVals[ai2];
+                    c.SurfaceRoundRect(bx2, anY, anW, anBtnH, app.Scale(3),
+                        actAn ? selFill : t.bgSecondary, actAn ? accentText : t.borderSecondary, 1);
+                    c.DrawTextCentered(bx2, anY, anW, anBtnH, anLbls[ai2],
+                        actAn ? accentText : t.textPrimary, subFont);
+                    this.propBtns.Add(new PresPropBtn(bx2, anY, anW, anBtnH, anCmds[ai2], 0));
+                }
+                string[] trkLbls = new string[] { "单击时", "同时", "之后" };
+                string[] trkCmds = new string[] { "anim_onClick", "anim_withPrev", "anim_afterPrev" };
+                string[] trkVals = new string[] { "onClick", "withPrev", "afterPrev" };
+                int trkW = (cardW - app.Scale(28)) / 3;
+                int trkY = ty + app.Scale(48);
+                for (int ti2 = 0; ti2 < 3; ti2 = ti2 + 1) {
+                    int bx2 = tx + app.Scale(10) + ti2 * (trkW + app.Scale(4));
+                    bool actTrk = (curAnim != null) && (curTr == trkVals[ti2]);
+                    c.SurfaceRoundRect(bx2, trkY, trkW, anBtnH, app.Scale(3),
+                        actTrk ? selFill : t.bgSecondary, actTrk ? accentText : t.borderSecondary, 1);
+                    c.DrawTextCentered(bx2, trkY, trkW, anBtnH, trkLbls[ti2],
+                        actTrk ? accentText : t.textPrimary, subFont);
+                    this.propBtns.Add(new PresPropBtn(bx2, trkY, trkW, anBtnH, trkCmds[ti2], 0));
+                }
+                ty = ty + anH + app.Scale(6);
+            }
+
+            // 7) 图层顺序（4 钮一行：置底/下移/上移/置顶）
+            int zoH = app.Scale(26);
+            int qW = (cardW - app.Scale(12)) / 4;
+            string[] zLbls = new string[] { "置底", "下移", "上移", "置顶" };
+            string[] zCmds = new string[] { "z_bottom", "z_down", "z_up", "z_top" };
+            for (int zi = 0; zi < 4; zi = zi + 1) {
+                int bx2 = tx + zi * (qW + app.Scale(4));
+                c.SurfaceRoundRect(bx2, ty, qW, zoH, app.Scale(4), t.bgPrimary, t.borderSecondary, 1);
+                c.DrawTextCentered(bx2, ty, qW, zoH, zLbls[zi], t.textPrimary, subFont);
+                this.propBtns.Add(new PresPropBtn(bx2, ty, qW, zoH, zCmds[zi], 0));
+            }
+            ty = ty + zoH + app.Scale(10);
+        }
+        int totalPropH = ty - startTy + app.Scale(8);
+        this.propMaxScrollY = totalPropH - panelH;
+        if (this.propMaxScrollY < 0) { this.propMaxScrollY = 0; }
+        if (this.propScrollY < 0) { this.propScrollY = 0; }
+        if (this.propScrollY > this.propMaxScrollY) { this.propScrollY = this.propMaxScrollY; }
+        if (this.propMaxScrollY > 0 && panelH > 24) {
+            int sbW = app.Scale(6);
+            if (sbW < 5) { sbW = 5; }
+            int sbX = rx + this.rightW - sbW - 3;
+            int barH = (panelH * panelH) / (totalPropH > 0 ? totalPropH : 1);
+            if (barH < app.Scale(24)) { barH = app.Scale(24); }
+            if (barH > panelH) { barH = panelH; }
+            int barY = panelTop + (this.propScrollY * (panelH - barH)) / this.propMaxScrollY;
+            c.FillRoundRect(sbX, panelTop + 2, sbW, panelH - 4, sbW / 2, isDark ? 0x1EFFFFFF : 0x16000000);
+            c.FillRoundRect(sbX, barY, sbW, barH, sbW / 2, isDark ? 0x55FFFFFF : 0x50000000);
+        }
+        c.PopClip();
+    }
+
+    bool HandlePropPanelClick(int px, int py) {
+        if (this.edit == null) { return false; }
+        for (int i = 0; i < this.propBtns.Count; i = i + 1) {
+            PresPropBtn b = this.propBtns[i];
+            if (px < b.x || px >= b.x + b.w || py < b.y || py >= b.y + b.h) { continue; }
+            if (b.cmd == "ins_text") { this.RunCommand(PresCmd.TextBox); return true; }
+            if (b.cmd == "ins_shape") { this.RunCommand(PresCmd.Shape); return true; }
+            if (b.cmd == "ins_pic") { this.RunCommand(PresCmd.InsertPicture); return true; }
+            if (b.cmd == "ins_chart") { this.RunCommand(PresCmd.InsertChart); return true; }
+            if (b.cmd == "tr_none") { this.RunCommand(PresCmd.TransEffect + ":none"); return true; }
+            if (b.cmd == "tr_fade") { this.RunCommand(PresCmd.TransEffect + ":fade"); return true; }
+            if (b.cmd == "tr_push") { this.RunCommand(PresCmd.TransEffect + ":push"); return true; }
+            if (b.cmd == "tr_wipe") { this.RunCommand(PresCmd.TransEffect + ":wipe"); return true; }
+            if (b.cmd == "tr_sound") { this.RunCommand(PresCmd.TransSound); return true; }
+            if (b.cmd == "anim_none") { this.RunCommand(PresCmd.AnimEffect + ":none"); return true; }
+            if (b.cmd == "anim_appear") { this.RunCommand(PresCmd.AnimEffect + ":appear"); return true; }
+            if (b.cmd == "anim_fade") { this.RunCommand(PresCmd.AnimEffect + ":fade"); return true; }
+            if (b.cmd == "anim_flyIn") { this.RunCommand(PresCmd.AnimEffect + ":flyIn"); return true; }
+            if (b.cmd == "anim_wipe") { this.RunCommand(PresCmd.AnimEffect + ":wipe"); return true; }
+            if (b.cmd == "anim_zoom") { this.RunCommand(PresCmd.AnimEffect + ":zoom"); return true; }
+            if (b.cmd == "anim_onClick") { this.RunCommand(PresCmd.AnimTrigger + ":onClick"); return true; }
+            if (b.cmd == "anim_withPrev") { this.RunCommand(PresCmd.AnimTrigger + ":withPrev"); return true; }
+            if (b.cmd == "anim_afterPrev") { this.RunCommand(PresCmd.AnimTrigger + ":afterPrev"); return true; }
+            if (b.cmd == "dup") { this.RunCommand(PresCmd.DuplicateShape); return true; }
+            if (!this.CheckPresEditShapeAllowed(this.edit.selShape)) {
+                this.Redraw();
+                return true;
+            }
+            if (b.cmd == "del") {
+                if (this.edit.DeleteSelected()) {
+                    this.statusText = "已删除对象";
+                    this.RefreshViews();
+                    this.InvalidateThumbs();
+                    this.Redraw();
+                }
+                return true;
+            }
+            int stepEmu = 114300; // 12px @96dpi (12 * 9525)
+            int[] box = new int[4];
+            if (b.cmd == "x_dec" && this.edit.SelectedBox(box)) {
+                this.edit.SetSelectedBox(box[0] - stepEmu, box[1], box[2], box[3], true);
+            } else if (b.cmd == "x_inc" && this.edit.SelectedBox(box)) {
+                this.edit.SetSelectedBox(box[0] + stepEmu, box[1], box[2], box[3], true);
+            } else if (b.cmd == "y_dec" && this.edit.SelectedBox(box)) {
+                this.edit.SetSelectedBox(box[0], box[1] - stepEmu, box[2], box[3], true);
+            } else if (b.cmd == "y_inc" && this.edit.SelectedBox(box)) {
+                this.edit.SetSelectedBox(box[0], box[1] + stepEmu, box[2], box[3], true);
+            } else if (b.cmd == "w_dec" && this.edit.SelectedBox(box)) {
+                this.edit.SetSelectedBox(box[0], box[1], box[2] - stepEmu, box[3], true);
+            } else if (b.cmd == "w_inc" && this.edit.SelectedBox(box)) {
+                this.edit.SetSelectedBox(box[0], box[1], box[2] + stepEmu, box[3], true);
+            } else if (b.cmd == "h_dec" && this.edit.SelectedBox(box)) {
+                this.edit.SetSelectedBox(box[0], box[1], box[2], box[3] - stepEmu, true);
+            } else if (b.cmd == "h_inc" && this.edit.SelectedBox(box)) {
+                this.edit.SetSelectedBox(box[0], box[1], box[2], box[3] + stepEmu, true);
+            } else if (b.cmd == "rot") {
+                this.edit.SetSelectedRotation(b.arg);
+            } else if (b.cmd == "ckind") {
+                this.edit.SetSelectedChartKind(b.arg);
+            } else if (b.cmd == "edit_chart") {
+                this.RunCommand(PresCmd.EditChart);
+                return true;
+            } else if (b.cmd == "edit_table") {
+                this.RunCommand(PresCmd.EditTableCell);
+                return true;
+            } else if (b.cmd == "fill_none") {
+                this.edit.SetSelectedFillColor(0, true);
+            } else if (b.cmd == "fill") {
+                this.edit.SetSelectedFillColor(b.arg, false);
+            } else if (b.cmd == "line_none") {
+                this.edit.SetSelectedLineColor(0, 0, true);
+            } else if (b.cmd == "line") {
+                this.edit.SetSelectedLineColor(b.arg, 19050, false);
+            } else if (b.cmd == "align_l") {
+                this.edit.AlignSelectedInSlide("left");
+            } else if (b.cmd == "align_c") {
+                this.edit.AlignSelectedInSlide("center");
+            } else if (b.cmd == "align_r") {
+                this.edit.AlignSelectedInSlide("right");
+            } else if (b.cmd == "align_t") {
+                this.edit.AlignSelectedInSlide("top");
+            } else if (b.cmd == "align_m") {
+                this.edit.AlignSelectedInSlide("middle");
+            } else if (b.cmd == "align_b") {
+                this.edit.AlignSelectedInSlide("bottom");
+            } else if (b.cmd == "fmt_b") {
+                this.edit.ToggleSelectedBold();
+            } else if (b.cmd == "fmt_i") {
+                this.edit.ToggleSelectedItalic();
+            } else if (b.cmd == "fmt_u") {
+                this.edit.ToggleSelectedUnderline();
+            } else if (b.cmd == "fmt_dec") {
+                this.edit.StepSelectedFontSize(0 - 2);
+            } else if (b.cmd == "fmt_inc") {
+                this.edit.StepSelectedFontSize(2);
+            } else if (b.cmd == "tal_l") {
+                this.edit.SetSelectedParaAlign("l");
+            } else if (b.cmd == "tal_c") {
+                this.edit.SetSelectedParaAlign("ctr");
+            } else if (b.cmd == "tal_r") {
+                this.edit.SetSelectedParaAlign("r");
+            } else if (b.cmd == "fcol") {
+                this.edit.SetSelectedFontColor(b.arg);
+            } else if (b.cmd == "z_bottom") {
+                this.edit.ReorderSelectedExtreme(false);
+            } else if (b.cmd == "z_down") {
+                this.edit.ReorderSelected(0 - 1);
+            } else if (b.cmd == "z_up") {
+                this.edit.ReorderSelected(1);
+            } else if (b.cmd == "z_top") {
+                this.edit.ReorderSelectedExtreme(true);
+            }
+            this.RefreshViews();
+            this.InvalidateThumbs();
+            this.Redraw();
+            return true;
+        }
+        return false;
+    }
+
+    // 文本前缀宽度。Canvas.MeasureText 在无 Gui 驱动（无头探针/驱动缺失）时
+// 返回 -1——退回估算：ASCII 0.55 字宽、其余 1.0 字宽（光标定位不至于失效）。
+    int MeasurePrefix(string s, int fontPx) {
+        int w = Canvas.MeasureText(s, fontPx);
+        if (w >= 0) { return w; }
+        int n = 0;
+        int i = 0;
+        int[] cp = new int[1];
+        while (i < s.Length) {
+            int used = Encoding.DecodeCodePoint(s, i, cp);
+            if (used <= 0) { break; }
+            if (cp[0] < 128) { n = n + (fontPx * 55) / 100; }
+            else { n = n + fontPx; }
+            i = i + used;
+        }
+        return n;
+    }
+
+    // 点选定位文本光标：支持 TextLayout 折行行命中，回退段级按 y 命中；extend=true 保留选区锚点。
+    public bool PlaceTextCaretAt(int x, int y) {
+        return this.PlaceTextCaretAt(x, y, false);
+    }
+
+    public bool PlaceTextCaretAt(int x, int y, bool extend) {
+        if (this.edit == null || !this.edit.textMode) { return false; }
+        PresShapeView v = this.ViewOfShape(this.edit.selShape);
+        if (v == null) { return false; }
+        PresTableCellView cv = this.ActiveTableCellView(v);
+        int bx = cv != null ? cv.x : v.x;
+        int by = cv != null ? cv.y : v.y;
+        int bFontPx = cv != null ? cv.fontPx : v.fontPx;
+        List<PresTextLine> bLines = cv != null ? cv.lines : v.lines;
+        int n = this.edit.TextParaCount();
+        if (n <= 0) { return false; }
+        if (bLines != null && bLines.Count > 0) {
+            int relY = y - by;
+            PresTextLine bestLn = bLines[0];
+            int bestDy = relY - (bestLn.yOff + bestLn.fontPx / 2);
+            if (bestDy < 0) { bestDy = 0 - bestDy; }
+            for (int i = 1; i < bLines.Count; i = i + 1) {
+                PresTextLine ln = bLines[i];
+                int dy = relY - (ln.yOff + ln.fontPx / 2);
+                if (dy < 0) { dy = 0 - dy; }
+                if (dy < bestDy) { bestDy = dy; bestLn = ln; }
+            }
+            string ps = this.edit.TextParaText(bestLn.paraIdx);
+            int startCp = DocCp.CpLen(ps.Substring(0, bestLn.byteStart));
+            int endCp = DocCp.CpLen(ps.Substring(0, bestLn.byteEnd));
+            double targetX = x - (bx + bestLn.xOff);
+            int bestCp = startCp;
+            double bestDx = targetX;
+            if (bestDx < 0) { bestDx = 0 - bestDx; }
+            for (int k = startCp + 1; k <= endCp; k = k + 1) {
+                int kb = DocCp.CpToByte(ps, k);
+                int subLen = kb - bestLn.byteStart;
+                string sub = subLen > 0 ? ps.Substring(bestLn.byteStart, subLen) : "";
+                int w = this.MeasurePrefix(sub, bestLn.fontPx);
+                double d = w - targetX;
+                if (d < 0) { d = 0 - d; }
+                if (d < bestDx) { bestDx = d; bestCp = k; }
+            }
+            this.edit.SetTextCaret(bestLn.paraIdx, bestCp, extend);
+            return true;
+        }
+        int pad = this.Spx(4);
+        int lineH = bFontPx + pad;
+        int top = cv != null ? (by + pad) : this.TextTop(v, 0);
+        int para = 0;
+        if (lineH > 0) { para = (y - top) / lineH; }
+        if (para < 0) { para = 0; }
+        if (para >= n) { para = n - 1; }
+        string s = this.edit.TextParaText(para);
+        int len = this.edit.TextParaLen(para);
+        double target = x - (bx + pad);
+        int best = 0;
+        double bestD = target;
+        if (bestD < 0) { bestD = 0 - bestD; }
+        double accW = 0.0;
+        int bOff = 0;
+        int cpIdx = 0;
+        int[] cpBuf = new int[1];
+        while (bOff < s.Length && cpIdx < len) {
+            int used = Encoding.DecodeCodePoint(s, bOff, cpBuf);
+            if (used <= 0) { break; }
+            double adv = DocCanvasMetrics.CachedAdvance(bFontPx, cpBuf[0]);
+            if (adv < 0.0) { adv = cpBuf[0] < 128 ? bFontPx * 0.55 : (double)bFontPx; }
+            accW = accW + adv;
+            cpIdx = cpIdx + 1;
+            double d = accW - target;
+            if (d < 0) { d = 0 - d; }
+            if (d < bestD) { bestD = d; best = cpIdx; }
+            bOff = bOff + used;
+        }
+        this.edit.SetTextCaret(para, best, extend);
+        return true;
+    }
+
+    // 非文本态方向键微移（1 画布 px 等价 EMU；一次按键一个撤销单位）。
+    void NudgeSelected(int dirX, int dirY) {
+        if (this.edit == null || this.edit.selShape < 0) { return; }
+        if (!this.CheckPresSelectionAllowed()) {
+            this.Redraw();
+            return;
+        }
+        Presentation p = this.state.pres;
+        if (p == null || this.slideW <= 0) { return; }
+        double emuPerPx = p.slideW / (double)this.slideW;
+        int step = (int)Math.Round(emuPerPx);
+        if (step < 1) { step = 1; }
+        this.edit.PushUndo();
+        this.edit.MoveSelected(dirX * step, dirY * step);
+        if (this.collab != null && this.collab.enabled) {
+            Slide sl = this.edit.ActiveSlide();
+            if (sl != null) {
+                List<int> idxs = new List<int>();
+                idxs.Add(this.edit.selShape);
+                if (this.edit.selShapes != null) {
+                    for (int si = 0; si < this.edit.selShapes.Count; si = si + 1) {
+                        int idx = this.edit.selShapes[si];
+                        if (idx != this.edit.selShape) { idxs.Add(idx); }
+                    }
+                }
+                for (int si = 0; si < idxs.Count; si = si + 1) {
+                    int idx = idxs[si];
+                    if (idx < 0 || idx >= sl.shapes.Count) { continue; }
+                    PptShape sh = sl.shapes[idx];
+                    if (sh != null && sh.id > 0 && sh.xfrm != null) {
+                        string pl = "{\"x\":" + sh.xfrm.x.ToString() + ",\"y\":" + sh.xfrm.y.ToString()
+                            + ",\"cx\":" + sh.xfrm.cx.ToString() + ",\"cy\":" + sh.xfrm.cy.ToString() + "}";
+                        this.collab.RecordLocalOp("pptx.move_shape", this.edit.slideIndex.ToString(),
+                            sh.id.ToString(), "", pl);
+                    }
+                }
+            }
+        }
+        this.RefreshViews();
+        this.InvalidateActiveThumb();
+    }
+
+    void Redraw() {
+        App app = this.App;
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+}

@@ -1,0 +1,1635 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Text;
+using Zan.Xml;
+using Zan.Office.Core;
+using Zan.Office.Core.Commands;
+using Zan.Docx;
+using Zan.Office.Format;
+using Zan.Office.Pdf;
+using Zan.TextLayout;
+using Zan.Xlsx;
+using Zan.Gui;
+using Zan.Gui.Widget;
+using Zan.Gui.Backend;
+
+namespace Office.UI;
+
+public partial class DocShell {
+    // 基准正文字号（像素；12pt @96dpi）。
+    public const int BASE_FONT = 16;
+
+    // 对生成的纯文字表格预排，使用与打印相同的字体、样式继承、段前后距和行距。
+    // 仅适用于无分栏、无纵向合并、无内嵌对象的单段落单元格。
+    public static int PlainRowTwips(DocDocument doc, DocTable table, DocTableRow row) {
+        double height = table.RowHeightTwips(row);
+        double padding = table.RowInset(row, false);
+        DocTableInsets margins = DocTableInsets.ForTable(table, false);
+        for (int i = 0; i < row.cells.Count; i++) {
+            DocTableCell cell = row.cells[i];
+            DocParagraph para = (DocParagraph)cell.blocks[0];
+            DocTableInsets inset = margins.ForCell(cell);
+            int width = cell.width - inset.left - inset.right;
+            height = Math.Max(height, padding + PlainParagraphTwips(doc, para, width));
+        }
+        return (int)Math.Ceiling(height);
+    }
+
+    public static int PlainParagraphTwips(DocDocument doc, DocParagraph para, int width) {
+        double scale = 48.0 / DocShell.BASE_FONT;
+        double px = scale / 15.0;
+        DocScreenParaInfo info = DocShell.BuildScreenPara(doc, para, -1, px, scale);
+        DocCanvasMetrics metrics = new DocCanvasMetrics(info.fontPx, info.latinFamily,
+            info.eastAsiaFamily, info.domBold, info.domItalic);
+        List<LayoutLine> lines = CellLines(info, metrics, scale, Math.Max(6.0, width * px));
+        double text = Math.Max(1, lines.Count) * info.LineAdvance(metrics) / px;
+        return (int)Math.Ceiling(text) + Math.Max(0, info.pf.before) + Math.Max(0, info.pf.after);
+    }
+
+    // 构建单段屏幕排版信息（解析样式链、run 有效格式、段前分页面标记与支配字号）。
+    static DocScreenParaInfo BuildScreenPara(DocDocument doc, DocParagraph p,
+        int paraIdx, double pxPerTwip, double fitScale) {
+        DocParaFormat pf = DocStyles.EffectivePara(doc.styles, p.paraFormat.styleId, p.paraFormat);
+        ParagraphStyle st = new ParagraphStyle();
+        st.align = DocPipeline.AlignOfJc(pf.jc);
+        st.leftIndent = pf.indLeft * pxPerTwip;
+        st.rightIndent = pf.indRight * pxPerTwip;
+        if (pf.hanging > 0) {
+            st.firstLineIndent = 0 - pf.hanging * pxPerTwip;
+        } else {
+            st.firstLineIndent = pf.firstLine * pxPerTwip;
+        }
+        st.lineSpacing = DocParagraphSpacing.LineMultiplier(pf);
+        if (pf.pageBreakBefore == DocTriState.On) { st.pageBreakBefore = true; }
+        if (pf.keepLines == DocTriState.On) { st.keepLinesTogether = true; }
+        if (pf.keepNext == DocTriState.On) { st.keepWithNext = true; }
+        if (pf.widowControl == DocTriState.On) { st.widowControl = true; }
+        if (pf.tabStopsTwips != null && pf.tabStopsTwips.Count > 0) {
+            st.tabStops = new List<double>();
+            for (int ti = 0; ti < pf.tabStopsTwips.Count; ti = ti + 1) {
+                st.tabStops.Add(pf.tabStopsTwips[ti] * pxPerTwip);
+            }
+        }
+
+        string layoutText = DocText.ParaText(p);
+        List<DocScreenSpan> spans = new List<DocScreenSpan>();
+        List<int> pbBytes = new List<int>();
+        List<int> cbBytes = new List<int>();
+        bool pbStart = pf.pageBreakBefore == DocTriState.On;
+        bool cbStart = false;
+        int bytePos = 0;
+
+        for (int i = 0; i < p.runs.Count; i = i + 1) {
+            DocRun r = p.runs[i];
+            if (r.revType == "del") { continue; }
+            bool isLink = (r.hyperlinkUrl != null && r.hyperlinkUrl != "")
+                || (r.hyperlinkAnchor != null && r.hyperlinkAnchor != "");
+            DocRunFormat eff = DocStyles.EffectiveRun(doc.styles, pf.styleId, r.runFormat);
+            if (r.brType == DocBreakKind.Page) {
+                if (bytePos == 0) { pbStart = true; }
+                else { pbBytes.Add(bytePos); }
+            } else if (r.brType == DocBreakKind.Column) {
+                if (bytePos == 0) { cbStart = true; }
+                else { cbBytes.Add(bytePos); }
+            }
+            if (r.brType != DocBreakKind.None && bytePos > 0) {
+                bytePos = bytePos + 1;
+            }
+            string txt = r.text == null ? "" : r.text;
+            if (txt.Length > 0) {
+                for (int k = 0; k < txt.Length; k = k + 1) {
+                    if (txt[k] == 12) {
+                        if (bytePos + k == 0) { pbStart = true; }
+                        else { pbBytes.Add(bytePos + k); }
+                    }
+                }
+                DocScreenSpan sp = new DocScreenSpan(bytePos, bytePos + txt.Length, eff);
+                sp.isHyperlink = isLink;
+                sp.hyperlinkUrl = r.hyperlinkUrl == null ? "" : r.hyperlinkUrl;
+                sp.hyperlinkAnchor = r.hyperlinkAnchor == null ? "" : r.hyperlinkAnchor;
+                sp.isMath = r.isMath;
+                spans.Add(sp);
+                bytePos = bytePos + txt.Length;
+            }
+        }
+
+        DocRunFormat baseRun = DocStyles.EffectiveRun(doc.styles, pf.styleId, null);
+        double paraPt = 12.0;
+        if (baseRun.szHalf > 0) {
+            paraPt = baseRun.szHalf / 2.0;
+        }
+        if (spans.Count > 0) {
+            int firstSz = spans[0].fmt.szHalf;
+            if (firstSz > 0) {
+                bool allSame = true;
+                for (int i = 1; i < spans.Count; i = i + 1) {
+                    if (spans[i].fmt.szHalf != firstSz) { allSame = false; break; }
+                }
+                if (allSame) { paraPt = firstSz / 2.0; }
+            }
+        }
+        int paraFontPx = Units.RoundHalfUp(Units.PixelsFromPoints(paraPt) * fitScale);
+        if (paraFontPx < 6) { paraFontPx = 6; }
+
+        DocScreenParaInfo info = new DocScreenParaInfo(paraIdx, layoutText, paraFontPx);
+        info.latinFamily = baseRun.fontName != null ? baseRun.fontName : "";
+        info.eastAsiaFamily = baseRun.eastAsia != null ? baseRun.eastAsia : "";
+        info.domBold = baseRun.bold == DocTriState.On;
+        info.domItalic = baseRun.italic == DocTriState.On;
+        if (spans.Count > 0) {
+            DocRunFormat rf0 = spans[0].fmt;
+            if (rf0 != null) {
+                if (rf0.fontName != null && rf0.fontName != "") {
+                    bool sameLat = true;
+                    for (int i = 1; i < spans.Count; i = i + 1) {
+                        if (spans[i].fmt == null || spans[i].fmt.fontName != rf0.fontName) { sameLat = false; break; }
+                    }
+                    if (sameLat) { info.latinFamily = rf0.fontName; }
+                }
+                if (rf0.eastAsia != null && rf0.eastAsia != "") {
+                    bool sameEa = true;
+                    for (int i = 1; i < spans.Count; i = i + 1) {
+                        if (spans[i].fmt == null || spans[i].fmt.eastAsia != rf0.eastAsia) { sameEa = false; break; }
+                    }
+                    if (sameEa) { info.eastAsiaFamily = rf0.eastAsia; }
+                }
+            }
+        }
+        info.style = st;
+        DocLineMetrics metrics = new DocLineMetrics();
+        for (int i = 0; i < spans.Count; i++) {
+            DocScreenSpan sp = spans[i];
+            if (sp.byteEnd <= layoutText.Length) {
+                metrics.Include(sp.fmt, layoutText.Substring(sp.byteStart, sp.byteEnd - sp.byteStart), paraPt);
+            }
+        }
+        double pixels = Units.PixelsFromPoints(1.0) * fitScale;
+        info.baselinePx = metrics.Baseline(pf, 0.0) * pixels;
+        if (metrics.ascent > 0.0) {
+            info.naturalLinePx = (metrics.ascent + metrics.descent) * pixels;
+            info.lineBoxPx = info.baselinePx + metrics.descent * pixels;
+        }
+        if (pf.lineRule == "exact" && pf.line > 0) { info.lineBoxPx = pf.line / 20.0 * pixels; }
+        info.pf = pf;
+        info.spans = spans;
+        info.pageBreakBytes = pbBytes;
+        info.pageBreakBefore = pbStart;
+        info.colBreakBytes = cbBytes;
+        info.colBreakBefore = cbStart;
+        info.tocRole = p.tocRole;
+        if ((pf.lineRule == "exact" || pf.lineRule == "atLeast") && pf.line > 0) {
+            double twipToPxLocal = fitScale / 15.0;
+            info.lineAdvOverride = pf.line * twipToPxLocal;
+        }
+        return info;
+    }
+
+    public void InvalidateRemoteLayout() {
+        this.RecomputeLayout(this.layoutFont > 0 ? this.layoutFont : DocShell.BASE_FONT);
+    }
+
+    static List<TextMetricSpan> BuildScreenMetricSpans(DocScreenParaInfo info, double fitScale) {
+        if (info == null || info.spans == null || info.spans.Count == 0) { return null; }
+        bool hasDiff = false;
+        for (int i = 0; i < info.spans.Count; i = i + 1) {
+            DocRunFormat rf = info.spans[i].fmt;
+            if (rf == null) { continue; }
+            int rpx = info.fontPx;
+            if (rf.szHalf > 0) {
+                rpx = Units.RoundHalfUp(Units.PixelsFromPoints(rf.szHalf / 2.0) * fitScale);
+                if (rpx < 6) { rpx = 6; }
+            }
+            string rLat = (rf.fontName != null && rf.fontName != "") ? rf.fontName : info.latinFamily;
+            string rEa = (rf.eastAsia != null && rf.eastAsia != "") ? rf.eastAsia : info.eastAsiaFamily;
+            bool rBold = rf.bold == DocTriState.On;
+            if (rpx != info.fontPx || rLat != info.latinFamily || rEa != info.eastAsiaFamily || rBold != info.domBold || (rf.italic == DocTriState.On) != info.domItalic) {
+                hasDiff = true;
+                break;
+            }
+        }
+        if (!hasDiff) { return null; }
+        List<TextMetricSpan> outList = new List<TextMetricSpan>();
+        for (int i = 0; i < info.spans.Count; i = i + 1) {
+            DocScreenSpan sp = info.spans[i];
+            if (sp.byteEnd <= sp.byteStart) { continue; }
+            int rpx = info.fontPx;
+            string rLat = info.latinFamily;
+            string rEa = info.eastAsiaFamily;
+            bool rBold = info.domBold;
+            bool rIt = info.domItalic;
+            if (sp.fmt != null) {
+                if (sp.fmt.szHalf > 0) {
+                    rpx = Units.RoundHalfUp(Units.PixelsFromPoints(sp.fmt.szHalf / 2.0) * fitScale);
+                    if (rpx < 6) { rpx = 6; }
+                }
+                if (sp.fmt.fontName != null && sp.fmt.fontName != "") { rLat = sp.fmt.fontName; }
+                if (sp.fmt.eastAsia != null && sp.fmt.eastAsia != "") { rEa = sp.fmt.eastAsia; }
+                rBold = sp.fmt.bold == DocTriState.On;
+                rIt = sp.fmt.italic == DocTriState.On;
+            }
+            outList.Add(new TextMetricSpan(sp.byteStart, sp.byteEnd,
+                new DocCanvasMetrics(rpx, rLat, rEa, rBold, rIt)));
+        }
+        return outList.Count > 0 ? outList : null;
+    }
+
+    // 预排和打印共用同一组字宽。混排时按各字体的最大上升、下降高度留出基线空间。
+    static List<LayoutLine> CellLines(DocScreenParaInfo info, DocCanvasMetrics fm, double scale, double width) {
+        List<TextMetricSpan> spans = BuildScreenMetricSpans(info, scale);
+        if (spans == null) { return TextLayoutEngine.LayoutParagraph(info.layoutText, fm, info.style, width); }
+        if (info.pf.lineRule != "exact") {
+            int descent = 0;
+            double natural = 0.0;
+            for (int i = 0; i < spans.Count; i++) {
+                TextMetricSpan span = spans[i];
+                DocCanvasMetrics run = (DocCanvasMetrics)span.metrics;
+                string family = run.eastAsiaFamily != "" ? run.eastAsiaFamily : run.latinFamily;
+                int ascent = DocCanvasMetrics.CachedAscentStyled(run.pxFont, family, run.bold, run.italic);
+                info.cellAscent = Math.Max(info.cellAscent, ascent);
+                descent = Math.Max(descent, DocCanvasMetrics.CachedHeightStyled(run.pxFont, family, run.bold, run.italic) - ascent);
+                double h = DocCanvasMetrics.CachedHeightStyled(192, family, run.bold, run.italic) * run.pxFont / 192.0;
+                if (run.eastAsiaFamily != "" && span.byteEnd <= info.layoutText.Length &&
+                    DocParagraphSpacing.FirstEastAsianCodePoint(info.layoutText.Substring(span.byteStart, span.byteEnd - span.byteStart)) > 0) {
+                    h *= DocParagraphSpacing.EastAsianLineFactor;
+                }
+                natural = Math.Max(natural, h);
+            }
+            if (info.naturalLinePx <= 0.0) { info.naturalLinePx = Math.Max(natural, (double)(info.cellAscent + descent)); }
+        }
+        return TextLayoutEngine.LayoutParagraphSpans(info.layoutText, fm, spans, info.style, width);
+    }
+
+    static void AppendParaBox(List<DocScreenParaBox> boxes, int pageIdx, int colIdx, double colStep,
+        double colW, DocParaFormat pf, double startY, double endY, double fitScale) {
+        if (boxes == null || pf == null || endY <= startY + 0.5) { return; }
+        double padH = 6.0 * fitScale;
+        double padV = 4.0 * fitScale;
+        double leftInd = pf.indLeft > 0 ? (pf.indLeft * (fitScale / 15.0)) : 0.0;
+        double rightInd = pf.indRight > 0 ? (pf.indRight * (fitScale / 15.0)) : 0.0;
+        double bx = colIdx * colStep + leftInd - padH;
+        double minColX = colIdx * colStep;
+        if (bx < minColX) { bx = minColX; }
+        double bw = colW - leftInd - rightInd + padH * 2.0;
+        if (bx + bw > minColX + colW) { bw = minColX + colW - bx; }
+        if (bw < 12.0) { bw = 12.0; }
+        double by = startY - padV;
+        if (by < 0.0) { by = 0.0; }
+        double bh = (endY - startY) + padV * 2.0;
+        boxes.Add(new DocScreenParaBox(pageIdx, Units.RoundHalfUp(bx), Units.RoundHalfUp(by),
+            Units.RoundHalfUp(bw), Units.RoundHalfUp(bh), pf.shading, pf.borders));
+    }
+
+    static bool ParaStartedBeforePage(List<LayoutPage> pages, int pageIdx, int paraIdx) {
+        if (pages == null || pageIdx <= 0 || paraIdx < 0) { return false; }
+        for (int pi = pageIdx - 1; pi >= 0; pi = pi - 1) {
+            List<LayoutLine> prevLines = pages[pi].lines;
+            if (prevLines != null && prevLines.Count > 0) {
+                return prevLines[prevLines.Count - 1].paragraphIndex == paraIdx;
+            }
+        }
+        return false;
+    }
+
+    double EffectiveFitScale(int font) {
+        if (this.layoutRenderScale > 0.0) { return this.layoutRenderScale; }
+        return (font > 0 ? font : DocShell.BASE_FONT) / (double)DocShell.BASE_FONT;
+    }
+
+    private DocInlineWrap MixedRows(DocDocument doc, DocParagraph p, DocScreenParaInfo info, double width,
+        double height, double scale, List<LayoutLine> lines, bool cell) {
+        if (doc.images.Count == 0 || (cell && info.layoutText == "" && info.pf.lineRule != "exact")) { return null; }
+        DocInlineWrap wrap = DocInlineWrap.Build(doc, p, info.pf, width / scale, height / scale, cell);
+        if (wrap == null || (cell && wrap.height * scale > height)) { return null; }
+        if (wrap.rows[0].segment.text != info.layoutText || wrap.rows[0].segment.spans.Count != info.spans.Count) { return null; }
+        for (int i = 0; i < wrap.rows.Count; i++) {
+            DocInlineLine line = wrap.rows[i];
+            for (int j = 0; j < line.assets.Count; j++) {
+                if (!this.ridMemKeys.ContainsKey(line.assets[j].rId)) { return null; }
+            }
+        }
+        lines.Clear();
+        for (int i = 0; i < wrap.rows.Count; i++) { lines.Add(wrap.rows[i].ScreenLine(i, scale)); }
+        info.mixed = wrap;
+        return wrap;
+    }
+
+    public void RecomputeLayout(int fontPx) {
+        this.ribbonGrid = null;
+        DocDocument doc = this.state.doc;
+        DocPageSetup page = doc.page;
+        double fitScale = this.EffectiveFitScale(fontPx);
+        double pxPerTwip = fitScale / 15.0;
+        double twipToPx = fitScale / 15.0;
+        this.pageWNat = page.pageW / 15.0;
+        this.pageHNat = page.pageH / 15.0;
+        this.marginLNat = page.marginLeft / 15.0;
+        this.marginRNat = page.marginRight / 15.0;
+        double bodyTop = 0.0; double bodyBottom = 0.0;
+        this.state.bands.Body(doc, out bodyTop, out bodyBottom);
+        this.marginTNat = bodyTop * 4.0 / 3.0;
+        this.marginBNat = bodyBottom * 4.0 / 3.0;
+        double boxW = (this.pageWNat - this.marginLNat - this.marginRNat) * fitScale;
+        double boxH = (this.pageHNat - this.marginTNat - this.marginBNat) * fitScale;
+        if (boxW <= 0) { boxW = 1; }
+        if (boxH <= 0) { boxH = 1; }
+        int colCount = page.ColumnCount();
+        double colGapPx = colCount > 1 ? page.ColumnGapTwips() * twipToPx : 0.0;
+        double colW = colCount > 1 ? (boxW - (colCount - 1) * colGapPx) / colCount : boxW;
+        if (colW < 24.0 * fitScale) {
+            colCount = 1;
+            colGapPx = 0.0;
+            colW = boxW;
+        }
+        double colStep = colW + colGapPx;
+
+        this.state.charCount = DocShell.CountDocChars(doc);
+        this.state.firstPara = DocPipeline.FirstParagraph(doc);
+        if (this.spellChecker != null) {
+            long nowMs = Environment.TickCount64;
+            if (this.fastTypingLayout && this.lastSpellScanMs > 0L && (nowMs - this.lastSpellScanMs) < 800L) {
+                this.spellDirty = true;
+            } else {
+                this.spellIssues = this.spellChecker.ScanDocument(doc);
+                this.lastSpellScanMs = nowMs;
+                this.spellDirty = false;
+            }
+        } else {
+            this.spellIssues = new List<DocSpellIssue>();
+            this.spellDirty = false;
+        }
+        this.layoutFont = fontPx;
+        this.pages = new List<LayoutPage>();
+        this.pageLines = new List<LayoutLine>();
+        this.paraInfos = new List<DocScreenParaInfo>();
+        this.nestedTables.Clear();
+        this.tableRows = new List<DocScreenTableRow>();
+        this.pageImages = new List<DocScreenImage>();
+        this.pageShapes = new List<DocScreenShape>();
+        this.paraBoxes = new List<DocScreenParaBox>();
+        this.pageFnReserve = new List<double>();
+        this.pageFnReserve.Add(0.0);
+        this.endnotePageIndex = 0 - 1;
+
+        Dictionary<int, int> fnCountByPara = new Dictionary<int, int>();
+        if (doc.footnotes != null) {
+            for (int fci = 0; fci < doc.footnotes.Count; fci = fci + 1) {
+                int fpi = doc.footnotes[fci].paraIndex;
+                int prevFc = 0;
+                fnCountByPara.TryGetValue(fpi, out prevFc);
+                fnCountByPara[fpi] = prevFc + 1;
+            }
+        }
+        double fnLineH = 14.0 * fitScale;
+        double fnHeaderH = 10.0 * fitScale;
+
+        int curPageIdx = 0;
+        int curCol = 0;
+        LayoutPage curPage = new LayoutPage(0);
+        this.pages.Add(curPage);
+        double curY = 0.0;
+        int paraIdx = 0;
+        Dictionary<int, int[]> listCounters = new Dictionary<int, int[]>();
+
+        List<LayoutLine> allLines = new List<LayoutLine>();
+        List<string> caretTexts = new List<string>();
+        List<double> caretSpacing = new List<double>();
+        List<int> caretFontPxs = new List<int>();
+
+        double previousAfter = 0.0;
+        int blockCount = doc.BlockCount();
+        for (int bi = 0; bi < blockCount; bi = bi + 1) {
+            DocBlock blk = doc.BlockAt(bi);
+            if (blk is DocParagraph) {
+                DocParagraph p = (DocParagraph)blk;
+                DocScreenParaInfo info = DocShell.BuildScreenPara(doc, p, paraIdx,
+                    pxPerTwip, fitScale);
+                if (info.pf.numId > 0) {
+                    int ilvl = info.pf.ilvl > 0 ? info.pf.ilvl : 0;
+                    if (ilvl > 8) { ilvl = 8; }
+                    DocNumberingDef def = doc.FindNumbering(info.pf.numId);
+                    info.listMarker = DocNumberingDef.AdvanceAndFormat(listCounters, def, info.pf.numId, ilvl);
+                    if (info.pf.indLeft == 0) {
+                        DocNumberingLevel nl = def != null ? def.GetLevel(ilvl) : null;
+                        double lvlInd = (nl != null && nl.indLeft > 0)
+                            ? (nl.indLeft * twipToPx)
+                            : ((ilvl + 1) * 24.0 * fitScale);
+                        double mw = info.listMarker != "" ? Canvas.MeasureText(info.listMarker, info.fontPx) + 8.0 * fitScale : 0.0;
+                        if (mw > lvlInd) { lvlInd = mw; }
+                        info.listExtraLeft = lvlInd;
+                        info.style.leftIndent = info.style.leftIndent + info.listExtraLeft;
+                    }
+                }
+                DocCanvasMetrics fm = new DocCanvasMetrics(info.fontPx, info.latinFamily,
+                    info.eastAsiaFamily, info.domBold, info.domItalic);
+                // 检查段落是否含四周/紧密环绕浮动图片：在段落行排版前先收缩可用行宽并记录图片几何。
+                DocRun wrapSideRun = null;
+                string wrapSideKey = "";
+                int wrapSideW = 0;
+                int wrapSideH = 0;
+                bool wrapSideRight = false;
+                double wrapLayoutW = colW;
+                double wrapShiftX = 0.0;
+                for (int ri = 0; ri < p.runs.Count; ri = ri + 1) {
+                    DocRun drw = p.runs[ri];
+                    if (drw.imageRid == null || drw.imageRid == "") { continue; }
+                    if (drw.imgWrapMode != "square" && drw.imgWrapMode != "tight") { continue; }
+                    string wkey = "";
+                    if (!this.ridMemKeys.TryGetValue(drw.imageRid, out wkey)) { continue; }
+                    int nw = Canvas.ImageWidth(wkey);
+                    int nh = Canvas.ImageHeight(wkey);
+                    int cxE = 0;
+                    int cyE = 0;
+                    double dw = nw > 0 ? nw * fitScale : 120.0 * fitScale;
+                    double dh = nh > 0 ? nh * fitScale : 90.0 * fitScale;
+                    if (drw.imgCxEmu > 0 && drw.imgCyEmu > 0) {
+                        dw = (drw.imgCxEmu / 9525.0) * fitScale;
+                        dh = (drw.imgCyEmu / 9525.0) * fitScale;
+                    } else if (DocShell.ParseDrawingExtent(drw.rawXml, out cxE, out cyE)) {
+                        dw = (cxE / 9525.0) * fitScale;
+                        dh = (cyE / 9525.0) * fitScale;
+                    }
+                    if (dw > colW && dw > 1.0) {
+                        double sc = colW / dw;
+                        dw = colW;
+                        dh = dh * sc;
+                    }
+                    if (dh > boxH && dh > 1.0) {
+                        double sc = boxH / dh;
+                        dh = boxH;
+                        dw = dw * sc;
+                    }
+                    int iw = Units.RoundHalfUp(dw);
+                    int ih = Units.RoundHalfUp(dh);
+                    if (iw < 4) { iw = 4; }
+                    if (ih < 4) { ih = 4; }
+                    if (drw.imgHAlign != "center" && iw < colW * 0.72) {
+                        wrapSideRun = drw;
+                        wrapSideKey = wkey;
+                        wrapSideW = iw;
+                        wrapSideH = ih;
+                        wrapSideRight = drw.imgHAlign == "right";
+                        double gapPx = 8.0 * fitScale;
+                        wrapLayoutW = colW - iw - gapPx;
+                        if (wrapLayoutW < 24.0 * fitScale) { wrapLayoutW = 24.0 * fitScale; }
+                        if (!wrapSideRight) { wrapShiftX = iw + gapPx; }
+                    }
+                    break;
+                }
+                List<TextMetricSpan> metricSpans = DocShell.BuildScreenMetricSpans(info, fitScale);
+                List<LayoutLine> plines = metricSpans != null
+                    ? TextLayoutEngine.LayoutParagraphSpans(info.layoutText, fm, metricSpans, info.style, wrapLayoutW)
+                    : TextLayoutEngine.LayoutParagraph(info.layoutText, fm, info.style, wrapLayoutW);
+                double beforePx = info.pf.before > 0 ? info.pf.before * twipToPx : 0.0;
+                double afterPx = info.pf.after > 0 ? info.pf.after * twipToPx : 0.0;
+                if (info.pageBreakBefore && (curPage.lines.Count > 0 || curY > 0.5 || curCol > 0)) {
+                    curPageIdx = curPageIdx + 1;
+                    curCol = 0;
+                    curPage = new LayoutPage(curPageIdx);
+                    this.pages.Add(curPage);
+                    curY = 0.0;
+                } else if (info.colBreakBefore && (curY > 0.5 || curCol > 0)) {
+                    if (curCol + 1 < colCount) {
+                        curCol = curCol + 1;
+                        curY = 0.0;
+                    } else {
+                        curPageIdx = curPageIdx + 1;
+                        curCol = 0;
+                        curPage = new LayoutPage(curPageIdx);
+                        this.pages.Add(curPage);
+                        curY = 0.0;
+                    }
+                }
+                // 上段的段后距已经计入位置，相邻间距取较大值。
+                if (curY > 0.5 || bi == 0) { curY += DocParagraphSpacing.ExtraBefore(beforePx, previousAfter); }
+                previousAfter = afterPx;
+                if (wrapSideRun != null && curY + wrapSideH > boxH && curY > 0.5) {
+                    if (curCol + 1 < colCount) {
+                        curCol = curCol + 1;
+                        curY = 0.0;
+                    } else {
+                        curPageIdx = curPageIdx + 1;
+                        curCol = 0;
+                        curPage = new LayoutPage(curPageIdx);
+                        this.pages.Add(curPage);
+                        curY = 0.0;
+                    }
+                }
+                int paraStartPage = curPageIdx;
+                int paraStartCol = curCol;
+                double paraStartY = curY;
+                double baseAsc = fm.Ascent();
+                double baseDesc = fm.Descent();
+                double lineAdv = info.LineAdvance(fm);
+                if (info.lineBoxPx > 0.0) {
+                    baseAsc = info.baselinePx;
+                    baseDesc = info.lineBoxPx - baseAsc;
+                }
+                double pxPt = fitScale * 4.0 / 3.0;
+                DocInlineLine imageLine = null;
+                DocInlineWrap mixed = this.MixedRows(doc, p, info, colW, boxH, pxPt, plines, false);
+                if (mixed != null) { imageLine = mixed.rows[0]; }
+                else if (plines.Count == 1 && doc.images.Count > 0 && info.layoutText == "") {
+                    imageLine = DocInlineLine.Measure(doc, p, info.pf, colW / pxPt, boxH / pxPt);
+                    if (imageLine != null) {
+                        for (int j = 0; j < imageLine.assets.Count; j++) {
+                            if (!this.ridMemKeys.ContainsKey(imageLine.assets[j].rId)) { imageLine = null; break; }
+                        }
+                    }
+                }
+                if (imageLine != null) {
+                    baseAsc = imageLine.height * pxPt;
+                    baseDesc = imageLine.textDescent * pxPt;
+                    lineAdv = imageLine.advance * pxPt;
+                }
+                // 执行 keepLinesTogether / keepWithNext / widowControl 屏幕分页约束（与 PDF 导出对齐）
+                int plc = plines.Count;
+                int screenWidowPull = 0 - 1;
+                if (mixed == null && plc > 0 && (curPage.lines.Count > 0 || curY > 0.5) && lineAdv > 0.0) {
+                    double remH = boxH - curY;
+                    double paraNeedH = (double)(plc - 1) * lineAdv + baseAsc + baseDesc;
+                    double fullPageNeedH = paraNeedH;
+                    bool pushParaToNext = false;
+                    if (info.style.keepLinesTogether && paraNeedH > remH && fullPageNeedH <= boxH) {
+                        pushParaToNext = true;
+                    }
+                    double together = paraNeedH + lineAdv;
+                    if (imageLine != null) { together = lineAdv + afterPx + imageLine.markHeight * pxPt; }
+                    if (!pushParaToNext && info.style.keepWithNext && together > remH && together <= boxH) {
+                        pushParaToNext = true;
+                    }
+                    int remFitLines = 0;
+                    double pyProbe = curY;
+                    while (pyProbe + baseAsc + baseDesc <= boxH && remFitLines < plc + 2) {
+                        remFitLines = remFitLines + 1;
+                        pyProbe = pyProbe + lineAdv;
+                    }
+                    if (!pushParaToNext && info.style.widowControl && plc >= 3 && remFitLines == 1 && boxH >= lineAdv * 2.0) {
+                        pushParaToNext = true;
+                    }
+                    if (pushParaToNext) {
+                        if (curCol + 1 < colCount) {
+                            curCol = curCol + 1;
+                            curY = 0.0;
+                        } else {
+                            curPageIdx = curPageIdx + 1;
+                            curCol = 0;
+                            curPage = new LayoutPage(curPageIdx);
+                            this.pages.Add(curPage);
+                            curY = 0.0;
+                        }
+                        paraStartPage = curPageIdx;
+                        paraStartCol = curCol;
+                        paraStartY = curY;
+                    } else if (info.style.widowControl && plc >= 4 && remFitLines == plc - 1 && boxH >= lineAdv * 2.0) {
+                        screenWidowPull = plc - 2;
+                    }
+                }
+                int pbIdx = 0;
+                int cbIdx = 0;
+                bool hasParaDecor = info.pf != null && (!info.pf.shading.IsNone()
+                    || (info.pf.borders != null && info.pf.borders.AnySet()));
+                int boxPage = curPageIdx;
+                int boxCol = curCol;
+                double boxStartY = curY;
+                double boxEndY = curY;
+                bool boxActive = false;
+                for (int li = 0; li < plines.Count; li = li + 1) {
+                    LayoutLine ln = plines[li];
+                    if (mixed != null) {
+                        imageLine = mixed.rows[li];
+                        baseAsc = imageLine.height * pxPt;
+                        baseDesc = imageLine.textDescent * pxPt;
+                        lineAdv = imageLine.advance * pxPt;
+                    }
+                    bool midBreak = false;
+                    bool midColBreak = false;
+                    if (li > 0) {
+                        while (pbIdx < info.pageBreakBytes.Count && info.pageBreakBytes[pbIdx] <= ln.byteStart) {
+                            midBreak = true;
+                            pbIdx = pbIdx + 1;
+                        }
+                        while (cbIdx < info.colBreakBytes.Count && info.colBreakBytes[cbIdx] <= ln.byteStart) {
+                            midColBreak = true;
+                            cbIdx = cbIdx + 1;
+                        }
+                    }
+                    int lineMaxPx = info.fontPx;
+                    for (int si = 0; si < info.spans.Count; si = si + 1) {
+                        DocScreenSpan sp = info.spans[si];
+                        if (sp.byteEnd <= ln.byteStart || sp.byteStart >= ln.byteEnd) { continue; }
+                        if (sp.fmt.szHalf > 0) {
+                            int rpx = Units.RoundHalfUp(
+                                Units.PixelsFromPoints(sp.fmt.szHalf / 2.0) * fitScale);
+                            if (rpx > lineMaxPx) { lineMaxPx = rpx; }
+                        }
+                    }
+                    bool larger = imageLine == null && info.lineBoxPx <= 0.0 && lineMaxPx > info.fontPx;
+                    double lineAsc = larger ? Canvas.FontAscent(lineMaxPx) : baseAsc;
+                    double lineDesc = larger ? (Canvas.FontHeight(lineMaxPx) - lineAsc) : baseDesc;
+                    double needed = mixed == null ? lineAsc + lineDesc : mixed.Required(li, boxH / pxPt) * pxPt;
+                    if ((midBreak || (screenWidowPull >= 0 && li == screenWidowPull)) && (curY > 0.5 || curCol > 0)) {
+                        if (hasParaDecor && boxActive) {
+                            DocShell.AppendParaBox(this.paraBoxes, boxPage, boxCol, colStep, colW, info.pf, boxStartY, boxEndY, fitScale);
+                            boxActive = false;
+                        }
+                        curPageIdx = curPageIdx + 1;
+                        curCol = 0;
+                        curPage = new LayoutPage(curPageIdx);
+                        this.pages.Add(curPage);
+                        curY = 0.0;
+                    } else if (midColBreak && (curY > 0.5 || curCol > 0)) {
+                        if (hasParaDecor && boxActive) {
+                            DocShell.AppendParaBox(this.paraBoxes, boxPage, boxCol, colStep, colW, info.pf, boxStartY, boxEndY, fitScale);
+                            boxActive = false;
+                        }
+                        if (curCol + 1 < colCount) {
+                            curCol = curCol + 1;
+                            curY = 0.0;
+                        } else {
+                            curPageIdx = curPageIdx + 1;
+                            curCol = 0;
+                            curPage = new LayoutPage(curPageIdx);
+                            this.pages.Add(curPage);
+                            curY = 0.0;
+                        }
+                    } else if (curY + needed > (boxH + 0.001 - (curPageIdx < this.pageFnReserve.Count ? this.pageFnReserve[curPageIdx] : 0.0)) && curY > 0.5) {
+                        if (hasParaDecor && boxActive) {
+                            DocShell.AppendParaBox(this.paraBoxes, boxPage, boxCol, colStep, colW, info.pf, boxStartY, boxEndY, fitScale);
+                            boxActive = false;
+                        }
+                        if (curCol + 1 < colCount) {
+                            curCol = curCol + 1;
+                            curY = 0.0;
+                        } else {
+                            curPageIdx = curPageIdx + 1;
+                            curCol = 0;
+                            curPage = new LayoutPage(curPageIdx);
+                            this.pages.Add(curPage);
+                            this.pageFnReserve.Add(0.0);
+                            curY = 0.0;
+                        }
+                    }
+                    if (li == 0) {
+                        int pFnCnt = 0;
+                        if (fnCountByPara.TryGetValue(paraIdx, out pFnCnt) && pFnCnt > 0) {
+                            while (this.pageFnReserve.Count <= curPageIdx) { this.pageFnReserve.Add(0.0); }
+                            double addRes = this.pageFnReserve[curPageIdx] <= 0.1
+                                ? (fnHeaderH + pFnCnt * fnLineH)
+                                : (pFnCnt * fnLineH);
+                            double newRes = this.pageFnReserve[curPageIdx] + addRes;
+                            if (newRes > boxH * 0.45) { newRes = boxH * 0.45; }
+                            this.pageFnReserve[curPageIdx] = newRes;
+                        }
+                    }
+                    ln.pageIndex = curPageIdx;
+                    ln.columnIndex = curCol;
+                    ln.paragraphIndex = paraIdx;
+                    double lineWrapShift = 0.0;
+                    if (wrapSideRun != null && curPageIdx == paraStartPage && curCol == paraStartCol
+                        && curY < paraStartY + wrapSideH) {
+                        lineWrapShift = wrapShiftX;
+                    }
+                    ln.startX = ln.startX + curCol * colStep + lineWrapShift;
+                    ln.baselineY = curY + lineAsc;
+                    if (imageLine != null) {
+                        // 在分页、分栏和脚注留白生效后才落图，保留同一行的光标锚点。
+                        ln.startX = curCol * colStep + imageLine.left * pxPt;
+                        for (int j = 0; j < imageLine.assets.Count; j++) {
+                            double x = curCol * colStep + imageLine.xs[j] * pxPt;
+                            int bottom = Units.RoundHalfUp(curY + (imageLine.ys[j] + imageLine.heights[j]) * pxPt);
+                            int ix = Units.RoundHalfUp(x);
+                            x += imageLine.widths[j] * pxPt;
+                            int iw = Math.Max(1, Units.RoundHalfUp(x) - ix);
+                            int ih = Math.Max(1, Units.RoundHalfUp(imageLine.heights[j] * pxPt));
+                            DocScreenImage placed = new DocScreenImage(curPageIdx, ix, bottom - ih, iw, ih,
+                                this.ridMemKeys[imageLine.assets[j].rId]);
+                            if (imageLine.exact) { placed.cropTop = Math.Max(0, Units.RoundHalfUp(curY) - placed.y); }
+                            this.pageImages.Add(placed);
+                        }
+                    }
+                    if (hasParaDecor) {
+                        if (!boxActive) {
+                            boxPage = curPageIdx;
+                            boxCol = curCol;
+                            boxStartY = curY;
+                            boxActive = true;
+                        }
+                        boxEndY = curY + lineAsc + lineDesc;
+                    }
+                    curPage.lines.Add(ln);
+                    allLines.Add(ln);
+                    double extraH = info.pf.lineRule == "exact" || info.naturalLinePx > 0.0 ? 0.0 : (lineAsc + lineDesc) - (baseAsc + baseDesc);
+                    curY = curY + lineAdv + (extraH > 0.0 ? extraH : 0.0);
+                }
+                if (hasParaDecor && boxActive) {
+                    DocShell.AppendParaBox(this.paraBoxes, boxPage, boxCol, colStep, colW, info.pf, boxStartY, boxEndY, fitScale);
+                }
+                if (wrapSideRun != null) {
+                    double sideX = paraStartCol * colStep + (wrapSideRight ? (colW - wrapSideW) : 0.0);
+                    if (sideX < paraStartCol * colStep) { sideX = paraStartCol * colStep; }
+                    this.pageImages.Add(new DocScreenImage(paraStartPage,
+                        Units.RoundHalfUp(sideX), Units.RoundHalfUp(paraStartY),
+                        wrapSideW, wrapSideH, wrapSideKey));
+                    if (curPageIdx == paraStartPage && curCol == paraStartCol) {
+                        double imgBot = paraStartY + wrapSideH + 4.0 * fitScale;
+                        if (curY < imgBot) { curY = imgBot; }
+                    }
+                }
+                for (int ri = 0; imageLine == null && ri < p.runs.Count; ri = ri + 1) {
+                    DocRun dr = p.runs[ri];
+                    if (dr.IsShape()) {
+                        double sw = (dr.shapeCxEmu > 0 ? (dr.shapeCxEmu / 9525.0) : 240.0) * fitScale;
+                        double sh = (dr.shapeCyEmu > 0 ? (dr.shapeCyEmu / 9525.0) : 72.0) * fitScale;
+                        if (sw > colW && sw > 1.0) {
+                            double ssc = colW / sw;
+                            sw = colW;
+                            sh = sh * ssc;
+                        }
+                        if (sh > boxH * 0.8 && sh > 1.0) { sh = boxH * 0.8; }
+                        int siw = Units.RoundHalfUp(sw);
+                        int sih = Units.RoundHalfUp(sh);
+                        if (siw < 24) { siw = 24; }
+                        if (sih < 18) { sih = 18; }
+                        double curFnRes = curPageIdx < this.pageFnReserve.Count ? this.pageFnReserve[curPageIdx] : 0.0;
+                        if (curY + sih > boxH - curFnRes && curY > 0.5) {
+                            if (curCol + 1 < colCount) {
+                                curCol = curCol + 1;
+                                curY = 0.0;
+                            } else {
+                                curPageIdx = curPageIdx + 1;
+                                curCol = 0;
+                                curPage = new LayoutPage(curPageIdx);
+                                this.pages.Add(curPage);
+                                this.pageFnReserve.Add(0.0);
+                                curY = 0.0;
+                            }
+                        }
+                        double shpRelX = 0.0;
+                        if (info.style.align == HAlign.Center) { shpRelX = (colW - siw) * 0.5; }
+                        else if (info.style.align == HAlign.Right) { shpRelX = colW - siw; }
+                        if (shpRelX < 0.0) { shpRelX = 0.0; }
+                        int sx = Units.RoundHalfUp(curCol * colStep + shpRelX);
+                        this.pageShapes.Add(new DocScreenShape(curPageIdx, sx, Units.RoundHalfUp(curY),
+                            siw, sih, dr.shapeKind, dr.shapeText, dr.shapeFill, dr.shapeStroke));
+                        curY = curY + sih + 6.0 * fitScale;
+                        continue;
+                    }
+                    if (dr == wrapSideRun) { continue; }
+                    if (dr.imageRid == null || dr.imageRid == "") { continue; }
+                    string mkey = "";
+                    if (!this.ridMemKeys.TryGetValue(dr.imageRid, out mkey)) { continue; }
+                    int natW = Canvas.ImageWidth(mkey);
+                    int natH = Canvas.ImageHeight(mkey);
+                    int cxEmu = 0;
+                    int cyEmu = 0;
+                    double dw = natW > 0 ? natW * fitScale : 120.0 * fitScale;
+                    double dh = natH > 0 ? natH * fitScale : 90.0 * fitScale;
+                    if (dr.imgCxEmu > 0 && dr.imgCyEmu > 0) {
+                        dw = (dr.imgCxEmu / 9525.0) * fitScale;
+                        dh = (dr.imgCyEmu / 9525.0) * fitScale;
+                    } else if (DocShell.ParseDrawingExtent(dr.rawXml, out cxEmu, out cyEmu)) {
+                        dw = (cxEmu / 9525.0) * fitScale;
+                        dh = (cyEmu / 9525.0) * fitScale;
+                    }
+                    if (dw > colW && dw > 1.0) {
+                        double sc = colW / dw;
+                        dw = colW;
+                        dh = dh * sc;
+                    }
+                    if (dh > boxH && dh > 1.0) {
+                        double sc = boxH / dh;
+                        dh = boxH;
+                        dw = dw * sc;
+                    }
+                    int iw = Units.RoundHalfUp(dw);
+                    int ih = Units.RoundHalfUp(dh);
+                    if (iw < 4) { iw = 4; }
+                    if (ih < 4) { ih = 4; }
+                    if (dr.imgWrapMode == "behindText" || dr.imgWrapMode == "inFrontOfText") {
+                        double fxRel = 0.0;
+                        if (dr.imgHAlign == "center") { fxRel = (colW - iw) * 0.5; }
+                        else if (dr.imgHAlign == "right") { fxRel = colW - iw; }
+                        else if (dr.imgOffXEmu != 0) { fxRel = (dr.imgOffXEmu / 9525.0) * fitScale; }
+                        if (fxRel < 0.0) { fxRel = 0.0; }
+                        if (fxRel + iw > colW) { fxRel = colW - iw; }
+                        double fyRel = paraStartY + (dr.imgOffYEmu / 9525.0) * fitScale;
+                        if (fyRel < 0.0) { fyRel = 0.0; }
+                        if (fyRel + ih > boxH) { fyRel = boxH - ih; }
+                        if (fyRel < 0.0) { fyRel = 0.0; }
+                        DocScreenImage fImg = new DocScreenImage(paraStartPage,
+                            Units.RoundHalfUp(paraStartCol * colStep + fxRel),
+                            Units.RoundHalfUp(fyRel), iw, ih, mkey);
+                        fImg.behindText = dr.imgWrapMode == "behindText";
+                        this.pageImages.Add(fImg);
+                        continue;
+                    }
+                    if (curY + ih > boxH && curY > 0.5) {
+                        if (curCol + 1 < colCount) {
+                            curCol = curCol + 1;
+                            curY = 0.0;
+                        } else {
+                            curPageIdx = curPageIdx + 1;
+                            curCol = 0;
+                            curPage = new LayoutPage(curPageIdx);
+                            this.pages.Add(curPage);
+                            curY = 0.0;
+                        }
+                    }
+                    double imgRelX = 0.0;
+                    if (dr.imgHAlign == "center" || info.style.align == HAlign.Center) {
+                        imgRelX = (colW - iw) * 0.5;
+                    } else if (dr.imgHAlign == "right" || info.style.align == HAlign.Right) {
+                        imgRelX = colW - iw;
+                    } else if (dr.imgOffXEmu > 0) {
+                        imgRelX = (dr.imgOffXEmu / 9525.0) * fitScale;
+                        if (imgRelX + iw > colW) { imgRelX = colW - iw; }
+                    }
+                    if (imgRelX < 0.0) { imgRelX = 0.0; }
+                    int ix = Units.RoundHalfUp(curCol * colStep + imgRelX);
+                    this.pageImages.Add(new DocScreenImage(curPageIdx, ix, Units.RoundHalfUp(curY), iw, ih, mkey));
+                    curY = curY + ih + 4.0 * fitScale;
+                }
+                curY = curY + afterPx;
+                if (pbIdx < info.pageBreakBytes.Count && (curPage.lines.Count > 0 || curY > 0.5 || curCol > 0)) {
+                    curPageIdx = curPageIdx + 1;
+                    curCol = 0;
+                    curPage = new LayoutPage(curPageIdx);
+                    this.pages.Add(curPage);
+                    curY = 0.0;
+                } else if (cbIdx < info.colBreakBytes.Count && (curY > 0.5 || curCol > 0)) {
+                    if (curCol + 1 < colCount) {
+                        curCol = curCol + 1;
+                        curY = 0.0;
+                    } else {
+                        curPageIdx = curPageIdx + 1;
+                        curCol = 0;
+                        curPage = new LayoutPage(curPageIdx);
+                        this.pages.Add(curPage);
+                        curY = 0.0;
+                    }
+                }
+                this.paraInfos.Add(info);
+                caretTexts.Add(info.layoutText);
+                double caretHeight = Canvas.FontHeight(info.fontPx);
+                caretSpacing.Add(caretHeight > 0.0 ? lineAdv / caretHeight : info.style.lineSpacing);
+                caretFontPxs.Add(info.fontPx);
+                paraIdx = paraIdx + 1;
+                // 多节分节符：非 continuous 分节开启新页。
+                if (p.paraFormat != null && p.paraFormat.sectPr != null
+                    && p.paraFormat.sectPr.sectionType != "continuous"
+                    && bi + 1 < blockCount) {
+                    curPageIdx = curPageIdx + 1;
+                    curCol = 0;
+                    curPage = new LayoutPage(curPageIdx);
+                    this.pages.Add(curPage);
+                    this.pageFnReserve.Add(0.0);
+                    curY = 0.0;
+                }
+            } else if (blk is DocTable) {
+                DocTable tbl = (DocTable)blk;
+                previousAfter = 0.0;
+                curY = this.LayoutTableBlock(doc, bi, tbl, colW, colStep, colCount, boxH, twipToPx,
+                    fitScale, ref curPageIdx, ref curCol, ref curPage, curY, this.tableRows, 0);
+            }
+        }
+
+        // 尾注动态溢出分页：若末页正文 + 脚注预留放不下全部尾注，则新开尾注独立页。
+        if (doc.endnotes != null && doc.endnotes.Count > 0) {
+            while (this.pageFnReserve.Count <= curPageIdx) { this.pageFnReserve.Add(0.0); }
+            double enNeedH = fnHeaderH + doc.endnotes.Count * fnLineH + 6.0 * fitScale;
+            double lastAvail = boxH - curY - this.pageFnReserve[curPageIdx];
+            if (lastAvail < enNeedH && (curY > 0.5 || this.pageFnReserve[curPageIdx] > 0.5)) {
+                curPageIdx = curPageIdx + 1;
+                curPage = new LayoutPage(curPageIdx);
+                this.pages.Add(curPage);
+                this.pageFnReserve.Add(0.0);
+                this.endnotePageIndex = curPageIdx;
+            }
+        }
+
+        this.state.paraCount = paraIdx;
+        this.state.pageCount = this.pages.Count > 0 ? this.pages.Count : 1;
+        this.view.SetPageCount(this.state.pageCount);
+        int cpIdx = this.view.currentPage;
+        if (cpIdx < 0 || cpIdx >= this.pages.Count) { cpIdx = 0; }
+        this.pageLines = this.pages[cpIdx].lines;
+        this.caretMap.SetColumns(colCount, colW, colGapPx);
+        this.caretMap.BuildRich(allLines, caretTexts, caretSpacing, caretFontPxs, fontPx);
+        for (int i = 0; i < allLines.Count; i++) {
+            LayoutLine ln = allLines[i];
+            DocInlineLine line = this.paraInfos[ln.paragraphIndex].MixedLine(ln);
+            if (line != null) { this.caretMap.SetInlinePositions(i, line, fitScale * 4.0 / 3.0); }
+        }
+
+        // 预聚合修订 / 批注 / 脚注到 paraInfos（消除 OnPaint 逐行线性扫描 O(L*(R+C+F))）。
+        if (doc.revisions != null && doc.revisions.Count > 0) {
+            for (int rvi = 0; rvi < doc.revisions.Count; rvi = rvi + 1) {
+                DocRevision rv = doc.revisions[rvi];
+                if (rv.paraIndex < 0 || rv.paraIndex >= this.paraInfos.Count) { continue; }
+                DocScreenParaInfo pi = this.paraInfos[rv.paraIndex];
+                if (rv.kind == "del") {
+                    pi.hasRevDel = true;
+                    string pSrc = pi.layoutText == null ? "" : pi.layoutText;
+                    if (rv.text != null && rv.text != "" && pSrc.IndexOf(rv.text) < 0) {
+                        if (pi.revDelTexts == null) { pi.revDelTexts = new List<string>(); }
+                        pi.revDelTexts.Add(rv.text);
+                    }
+                } else {
+                    pi.hasRevIns = true;
+                }
+            }
+        }
+        if (doc.comments != null && doc.comments.Count > 0) {
+            for (int ci = 0; ci < doc.comments.Count; ci = ci + 1) {
+                int cpi = doc.comments[ci].paraIndex;
+                if (cpi >= 0 && cpi < this.paraInfos.Count) {
+                    this.paraInfos[cpi].hasComment = true;
+                }
+            }
+        }
+        if (doc.footnotes != null && doc.footnotes.Count > 0) {
+            for (int fi = 0; fi < doc.footnotes.Count; fi = fi + 1) {
+                DocFootnote fn = doc.footnotes[fi];
+                if (fn.paraIndex >= 0 && fn.paraIndex < this.paraInfos.Count) {
+                    DocScreenParaInfo pi = this.paraInfos[fn.paraIndex];
+                    if (pi.firstFootnoteId == 0) { pi.firstFootnoteId = fn.id; }
+                }
+            }
+        }
+        if (doc.endnotes != null && doc.endnotes.Count > 0) {
+            for (int ei = 0; ei < doc.endnotes.Count; ei = ei + 1) {
+                DocEndnote en = doc.endnotes[ei];
+                if (en.paraIndex >= 0 && en.paraIndex < this.paraInfos.Count) {
+                    DocScreenParaInfo pi = this.paraInfos[en.paraIndex];
+                    if (pi.firstEndnoteId == 0) { pi.firstEndnoteId = en.id; }
+                }
+            }
+        }
+    }
+
+    static int CountDocCharsInPara(DocParagraph p) {
+        if (p == null) { return 0; }
+        int cnt = 0;
+        for (int ri = 0; ri < p.runs.Count; ri = ri + 1) {
+            DocRun r = p.runs[ri];
+            if (r.revType == "del" || r.text == null) { continue; }
+            cnt = cnt + DocPipeline.CountChars(r.text);
+        }
+        return cnt;
+    }
+
+    static int CountDocChars(DocDocument doc) {
+        if (doc == null) { return 0; }
+        int cnt = 0;
+        for (int bi = 0; bi < doc.blocks.Count; bi = bi + 1) {
+            DocBlock b = doc.blocks[bi];
+            if (b is DocParagraph) {
+                cnt = cnt + DocShell.CountDocCharsInPara((DocParagraph)b);
+            } else if (b is DocTable) {
+                DocTable tbl = (DocTable)b;
+                for (int r = 0; r < tbl.rows.Count; r = r + 1) {
+                    DocTableRow row = tbl.rows[r];
+                    for (int c = 0; c < row.cells.Count; c = c + 1) {
+                        DocTableCell cell = row.cells[c];
+                        for (int k = 0; k < cell.blocks.Count; k = k + 1) {
+                            if (cell.blocks[k] is DocParagraph) {
+                                cnt = cnt + DocShell.CountDocCharsInPara((DocParagraph)cell.blocks[k]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return cnt;
+    }
+
+    static string Pad2(int v) {
+        return v < 10 ? ("0" + v.ToString()) : v.ToString();
+    }
+
+    static string EvalDocFieldTokens(string s, int pageNum, int totalPages) {
+        if (s == null || s.IndexOf("{") < 0) { return s; }
+        string pNum = pageNum.ToString();
+        string pTot = totalPages.ToString();
+        string r = s;
+        if (r.IndexOf("{PAGE}") >= 0) { r = r.Replace("{PAGE}", pNum); }
+        if (r.IndexOf("{PAGES}") >= 0) { r = r.Replace("{PAGES}", pTot); }
+        if (r.IndexOf("{NUMPAGES}") >= 0) { r = r.Replace("{NUMPAGES}", pTot); }
+        if (r.IndexOf("{DATE}") >= 0 || r.IndexOf("{TIME}") >= 0) {
+            DateTime now = DateTime.LocalNow();
+            if (r.IndexOf("{DATE}") >= 0) {
+                string dStr = now.year.ToString() + "-" + DocShell.Pad2(now.month) + "-" + DocShell.Pad2(now.day);
+                r = r.Replace("{DATE}", dStr);
+            }
+            if (r.IndexOf("{TIME}") >= 0) {
+                string tStr = DocShell.Pad2(now.hour) + ":" + DocShell.Pad2(now.minute);
+                r = r.Replace("{TIME}", tStr);
+            }
+        }
+        return r;
+    }
+
+    static void ResolveScreenEdge(DocBorderEdge cellE, DocBorderEdge tblE, bool hasExplicitBorders,
+        double fitScale, out bool draw, out int col, out int px) {
+        DocBorderEdge chosen = (cellE != null && cellE.IsSet()) ? cellE : tblE;
+        if (chosen != null && chosen.IsSet()) {
+            if (chosen.IsNone()) {
+                draw = false;
+                col = 0xFF888888;
+                px = 1;
+                return;
+            }
+            draw = true;
+            col = !chosen.color.IsNone() ? chosen.color.value : 0xFF333333;
+            int w = chosen.sz > 0 ? Units.RoundHalfUp((chosen.sz / 8.0) * 1.333 * fitScale) : 1;
+            px = w < 1 ? 1 : (w > 6 ? 6 : w);
+            return;
+        }
+        if (hasExplicitBorders) {
+            draw = false;
+            col = 0xFF888888;
+            px = 1;
+            return;
+        }
+        draw = true;
+        col = 0xFF888888;
+        px = 1;
+    }
+
+    static DocTableCell FindTableCellAtGridCol(DocTableRow row, int targetCol) {
+        if (row == null) { return null; }
+        int cur = 0;
+        for (int i = 0; i < row.cells.Count; i = i + 1) {
+            DocTableCell tc = row.cells[i];
+            int sp = tc.span > 1 ? tc.span : 1;
+            if (targetCol >= cur && targetCol < cur + sp) { return tc; }
+            cur = cur + sp;
+        }
+        return null;
+    }
+
+    static bool HasVMergeContinueBelow(DocTable tbl, int ri, int targetCol) {
+        if (tbl == null || ri + 1 >= tbl.rows.Count) { return false; }
+        DocTableCell nxt = DocShell.FindTableCellAtGridCol(tbl.rows[ri + 1], targetCol);
+        return nxt != null && nxt.vMerge == DocVMerge.Continue;
+    }
+
+    private static bool CanFlowRow(DocTableRow row, out bool splitText, out bool nested) {
+        splitText = false; nested = false;
+        if (row.isHeader || row.cantSplit || (row.heightRule == "exact" && row.height > 0)) { return false; }
+        bool textOnly = true;
+        for (int i = 0; i < row.cells.Count; i++) {
+            DocTableCell cell = row.cells[i];
+            if (cell.vMerge != DocVMerge.None) { return false; }
+            for (int j = 0; j < cell.blocks.Count; j++) {
+                if (cell.blocks[j] is DocTable) { nested = true; continue; }
+                DocParagraph p = cell.blocks[j] as DocParagraph;
+                if (p == null || p.tocRole != 0 || p.paraFormat.numId > 0) { textOnly = false; continue; }
+                for (int k = 0; k < p.runs.Count; k++) {
+                    DocRun run = p.runs[k];
+                    if (run.brType == DocBreakKind.Page || run.brType == DocBreakKind.Column ||
+                        (run.imageRid != null && run.imageRid != "") || run.IsShape() || run.isMath ||
+                        run.revType != "" || run.rawXml != "" || (run.text != null && run.text.Contains("{"))) {
+                        textOnly = false; break;
+                    }
+                }
+            }
+        }
+        splitText = textOnly;
+        return nested || textOnly;
+    }
+
+    // 子表占用源块位置但不占用段落序号。分页断点需同时保留两者。
+    private static void AddTextBreaks(DocScreenTableCell cell, int bi, int pi, double full, double bottom) {
+        DocScreenParaInfo info = cell.paraInfos[pi];
+        int count = cell.paraLines[pi].Count;
+        double step = cell.paraLineAdvs[pi];
+        double start = cell.paraOffsets[pi];
+        bool together = info.style.keepLinesTogether && count * step <= full;
+        if (count > 1 && step > 0.0 && !together) {
+            for (int i = 1; i < count; i++) {
+                if (info.style.widowControl && full >= step * 2.0 && (i == 1 || i == count - 1)) { continue; }
+                DocCellBreak point = new DocCellBreak(bi, 0, start + i * step);
+                point.paragraph = pi; point.lineEnd = i;
+                cell.breaks.Add(point);
+            }
+        }
+        DocCellBreak last = new DocCellBreak(bi, 0, bottom);
+        last.paragraph = pi; last.lineEnd = count;
+        cell.breaks.Add(last);
+    }
+
+    private static List<LayoutLine> FlowLines(DocDocument doc, DocParagraph p, DocScreenParaInfo info,
+        List<LayoutLine> measured, double width, double scale) {
+        if (measured.Count <= 1 || scale <= 0.0) { return measured; }
+        List<DocPdfParaSegment> segments = DocxPdfExporter.BuildSegments(doc, p, info.pf, "", "");
+        if (segments.Count != 1 || segments[0].text != info.layoutText) { return measured; }
+        List<LayoutLine> lines = DocTablePdf.TextLines(doc, info.pf, segments[0], width / scale);
+        for (int i = 0; i < lines.Count; i++) {
+            LayoutLine line = lines[i];
+            line.startX *= scale; line.width *= scale; line.naturalWidth *= scale;
+            line.spaceExtra *= scale; line.charExtra *= scale; line.baselineY *= scale;
+        }
+        return lines;
+    }
+
+    // 根标签已完整排入起始行时，可以在任意相邻的空续格之间断开。
+    // 将可断状态沿合并链向下传递，避免逐行回扫根格。
+    private static bool CanEndChildRow(List<DocScreenTableRow> rows, int index) {
+        DocScreenTableRow row = rows[index];
+        for (int k = 0; k < row.cells.Count; k++) {
+            DocScreenTableCell cell = row.cells[k];
+            if (!cell.mergeBelow) { continue; }
+            if (!cell.mergeCanFlow || index + 1 >= rows.Count) { return false; }
+            DocScreenTableRow next = rows[index + 1];
+            if (k >= next.cells.Count) { return false; }
+            DocScreenTableCell tail = next.cells[k];
+            if (!tail.suppressMerged || !tail.mergeCanFlow || tail.gridEnd != cell.gridEnd || tail.x != cell.x ||
+                tail.shading.value != cell.shading.value) { return false; }
+        }
+        return true;
+    }
+
+    private void NextTableColumn(int limit, ref int pageIndex, ref int column, ref LayoutPage page) {
+        if (column + 1 < limit) { column++; return; }
+        pageIndex++; column = 0;
+        page = new LayoutPage(pageIndex);
+        this.pages.Add(page);
+        this.pageFnReserve.Add(0.0);
+    }
+
+    private static double RepeatTableHeaders(List<DocScreenTableRow> target, List<DocScreenTableRow> built,
+        List<double> offsets, int count, int page, double x) {
+        double y = 0.0;
+        for (int hi = 0; hi < count && hi < built.Count; hi++) {
+            DocScreenTableRow src = built[hi];
+            DocScreenTableRow copy = new DocScreenTableRow(src.blockIdx, hi, page, y, src.rowH);
+            copy.gridScale = src.gridScale; copy.minH = src.minH; copy.contentH = src.contentH;
+            for (int ci = 0; ci < src.cells.Count; ci++) { copy.cells.Add(src.cells[ci].CloneAt(x - offsets[hi])); }
+            target.Add(copy);
+            y += src.rowH;
+        }
+        return y;
+    }
+
+    // 各列独立推进。跨页时短列保留格框，正文只出现一次；已消费的断点不再回扫。
+    private double LayoutFlowRow(int blockIdx, int ri, List<DocScreenTableCell> cells, double padding,
+        double boxH, double colStep, int limit, ref int pageIndex, ref int column, ref LayoutPage page,
+        double y, List<DocScreenTableRow> target, List<DocScreenTableRow> built, List<double> offsets,
+        int headerEnd, double headerH) {
+        bool fresh = y < 0.5 || (ri == headerEnd && y <= headerH + 0.001);
+        while (true) {
+            double room = boxH - this.pageFnReserve[pageIndex] - y - padding;
+            DocScreenTableRow slice = new DocScreenTableRow(blockIdx, ri, pageIndex, y, 0.0);
+            slice.fragment = true;
+            bool done = true;
+            bool advanced = false;
+            for (int ci = 0; ci < cells.Count; ci++) {
+                DocScreenTableCell src = cells[ci];
+                DocScreenTableCell part = src.CloneAt(column * colStep);
+                part.fragment = true;
+                part.flowStart = src.flowEnd;
+                List<DocCellBreak> points = src.breaks;
+                double start = part.flowStart == 0 ? 0.0 : points[part.flowStart - 1].bottom;
+                part.flowOffset = start;
+                while (part.flowEnd < points.Count) {
+                    DocCellBreak point = points[part.flowEnd];
+                    // 整页放不下的单个不可拆组只消费一次，避免无进展地换页。
+                    if (point.bottom - start > room + 0.001 &&
+                        (!fresh || part.flowEnd > part.flowStart)) { break; }
+                    part.flowEnd++;
+                }
+                if (part.flowEnd > part.flowStart) {
+                    DocCellBreak last = points[part.flowEnd - 1];
+                    part.flowHeight = last.bottom - start;
+                    slice.rowH = Math.Max(slice.rowH, padding + part.flowHeight);
+                    advanced = true;
+                }
+                src.flowEnd = part.flowEnd;
+                if (part.flowEnd < points.Count) { done = false; }
+                slice.cells.Add(part);
+            }
+            if (advanced) {
+                slice.minH = slice.rowH; slice.contentH = slice.rowH;
+                target.Add(slice);
+                y += slice.rowH;
+            }
+            if (done) { return y; }
+            this.NextTableColumn(limit, ref pageIndex, ref column, ref page);
+            y = RepeatTableHeaders(target, built, offsets, headerEnd, pageIndex, column * colStep);
+            fresh = true;
+        }
+    }
+
+    // 文档表格块布局与分页（与 DocxPdfExporter.RenderTable 同源口径）。
+    double LayoutTableBlock(DocDocument doc, int blockIdx, DocTable tbl, double boxW,
+        double colStep, int colCountLimit, double boxH,
+        double twipToPx, double fitScale,
+        ref int curPageIdx, ref int curCol, ref LayoutPage curPage, double curY,
+        List<DocScreenTableRow> target, int depth) {
+        // 显式分页符也会推进页号，直到出现脚注前可能尚未分配该页的预留槽。
+        if (depth == 0) {
+            while (this.pageFnReserve.Count <= curPageIdx) { this.pageFnReserve.Add(0.0); }
+        }
+        int colCount = tbl.ColumnCount();
+        if (colCount <= 0 && tbl.rows.Count > 0) {
+            for (int c = 0; c < tbl.rows[0].cells.Count; c = c + 1) {
+                int sp = tbl.rows[0].cells[c].span;
+                if (sp < 1) { sp = 1; }
+                if (sp > 64) { sp = 64; }
+                colCount = colCount + sp;
+                if (colCount >= 64) { colCount = 64; break; }
+            }
+        }
+        if (colCount <= 0) { return curY; }
+        if (colCount > 64) { colCount = 64; }
+
+        double[] colW = new double[colCount];
+        double totalW = 0.0;
+        for (int c = 0; c < colCount; c = c + 1) {
+            double cw = (c < tbl.grid.Count && tbl.grid[c] > 0)
+                ? tbl.grid[c] * twipToPx
+                : (boxW / colCount);
+            colW[c] = cw;
+            totalW = totalW + cw;
+        }
+        double gridScale = DocEditModel.CanSizeGrid(tbl) ? twipToPx : 0.0;
+        if (totalW > boxW && totalW > 0.0) {
+            double sc = boxW / totalW;
+            gridScale *= sc;
+            totalW = 0.0;
+            for (int c = 0; c < colCount; c = c + 1) {
+                colW[c] = colW[c] * sc;
+                totalW = totalW + colW[c];
+            }
+        }
+        double tableOffX = 0.0;
+        if (totalW < boxW) {
+            if (tbl.jc == "center") { tableOffX = (boxW - totalW) * 0.5; }
+            else if (tbl.jc == "right") { tableOffX = boxW - totalW; }
+        }
+
+        bool nestedGrid = depth > 0 || DocPageBands.HasChildTable(tbl);
+        DocTableInsets margins = DocTableInsets.ForTable(tbl, nestedGrid);
+        double gridShift = this.state.bands.TableShift(tbl, margins, nestedGrid, depth, 0) * twipToPx;
+
+        bool tblExplicitB = tbl.borders != null && tbl.borders.AnySet();
+        int rowCount = tbl.rows.Count;
+        int headerEnd = 0;
+        double headerHeight = 0.0;
+        while (headerEnd < rowCount && tbl.rows[headerEnd].isHeader) { headerEnd = headerEnd + 1; }
+        List<DocScreenTableRow> builtRows = new List<DocScreenTableRow>();
+        List<double> builtColOffs = new List<double>();
+        DocScreenTableCell[] vMergeRoots = new DocScreenTableCell[colCount];
+        double[] vMergeRemain = new double[colCount];
+        DocScreenTableCell[] lastRowCells = new DocScreenTableCell[colCount];
+
+        for (int ri = 0; ri < rowCount; ri = ri + 1) {
+            DocTableRow row = tbl.rows[ri];
+            if (ri > 0 && tbl.jc == "right" && depth == 0) {
+                gridShift = this.state.bands.TableShift(tbl, margins, nestedGrid, depth, ri) * twipToPx;
+            }
+            bool splitText = false;
+            bool nested = false;
+            bool canFlow = depth == 0 && CanFlowRow(row, out splitText, out nested);
+            double padY = tbl.RowMargin(row, false) * twipToPx;
+            double padding = padY + tbl.RowMargin(row, true) * twipToPx;
+            double headerH = ri >= headerEnd ? headerHeight : 0.0;
+            double full = boxH - padding - headerH;
+            bool fixedHeight = row.heightRule == "exact" && row.height > 0;
+            double minH = 20.0 * twipToPx;
+            double maxRowH = Math.Max(minH, tbl.RowHeightTwips(row) * twipToPx);
+            int colCursor = 0;
+            List<DocScreenTableCell> rowCells = new List<DocScreenTableCell>();
+            List<int> cellGridCols = new List<int>();
+            List<int> cellGridSpans = new List<int>();
+            List<bool> cellIsCont = new List<bool>();
+            List<bool> cellContBelow = new List<bool>();
+            List<double> cellNeededH = new List<double>();
+
+            for (int ci = 0; ci < row.cells.Count; ci = ci + 1) {
+                DocTableCell tc = row.cells[ci];
+                int gCol = colCursor;
+                int span = tc.span > 1 ? tc.span : 1;
+                double cx = tableOffX + gridShift;
+                for (int k = 0; k < colCursor && k < colCount; k = k + 1) {
+                    cx = cx + colW[k];
+                }
+                double cw = 0.0;
+                for (int k = colCursor; k < colCursor + span && k < colCount; k = k + 1) {
+                    cw = cw + colW[k];
+                }
+                if (cw <= 0.0) { cw = 24.0 * fitScale; }
+                bool isFirstCol = colCursor == 0;
+                bool isLastCol = (colCursor + span) >= colCount || ci == row.cells.Count - 1;
+                colCursor = colCursor + span;
+
+                DocTableInsets inset = margins.ForCell(tc);
+                double padX = inset.left * twipToPx;
+                DocScreenTableCell scell = new DocScreenTableCell(ci, cx, cw, padX, padY);
+                if (canFlow && nested) { scell.breaks = new List<DocCellBreak>(); }
+                scell.padBottom = padding - padY;
+                if (!tc.shading.IsNone()) { scell.shading = tc.shading; }
+                else { scell.shading = tbl.shading; }
+                scell.vAlign = tc.vAlign;
+                bool cellExplicitB = tblExplicitB || (tc.borders != null && tc.borders.AnySet());
+                scell.guideEdges = !cellExplicitB;
+                DocBorderEdge tblTop = tbl.borders != null ? (ri == 0 ? tbl.borders.top : tbl.borders.insideH) : null;
+                DocBorderEdge tblBot = tbl.borders != null ? (ri == rowCount - 1 ? tbl.borders.bottom : tbl.borders.insideH) : null;
+                DocBorderEdge tblLeft = tbl.borders != null ? (isFirstCol ? tbl.borders.left : tbl.borders.insideV) : null;
+                DocBorderEdge tblRight = tbl.borders != null ? (isLastCol ? tbl.borders.right : tbl.borders.insideV) : null;
+                DocShell.ResolveScreenEdge(tc.borders != null ? tc.borders.top : null, tblTop, cellExplicitB, fitScale, out scell.hasTopB, out scell.topCol, out scell.topPx);
+                DocShell.ResolveScreenEdge(tc.borders != null ? tc.borders.bottom : null, tblBot, cellExplicitB, fitScale, out scell.hasBotB, out scell.botCol, out scell.botPx);
+                DocShell.ResolveScreenEdge(tc.borders != null ? tc.borders.left : null, tblLeft, cellExplicitB, fitScale, out scell.hasLeftB, out scell.leftCol, out scell.leftPx);
+                DocShell.ResolveScreenEdge(tc.borders != null ? tc.borders.right : null, tblRight, cellExplicitB, fitScale, out scell.hasRightB, out scell.rightCol, out scell.rightPx);
+
+                double innerW = cw - padX - inset.right * twipToPx;
+                if (innerW < 6.0) { innerW = 6.0; }
+                // 共享横边按两侧各一半计入行高。屏幕默认辅助线不占文档高度。
+                DocBorderEdge upper = tc.borders != null && tc.borders.top.IsSet() ? tc.borders.top : tblTop;
+                DocBorderEdge lower = tc.borders != null && tc.borders.bottom.IsSet() ? tc.borders.bottom : tblBot;
+                double topInset = DocParagraphSpacing.HalfBorderTwips(upper) * twipToPx;
+                double cellH = padding + topInset;
+                double lastAfter = 0.0;
+
+                if (tc.vMerge != DocVMerge.Continue) {
+                    for (int bi = 0; bi < tc.blocks.Count; bi = bi + 1) {
+                        DocBlock cb = tc.blocks[bi];
+                        if (cb is DocTable && depth < 4) {
+                            List<DocScreenTableRow> child = new List<DocScreenTableRow>();
+                            int page = 0; int col = 0;
+                            LayoutPage local = new LayoutPage(0);
+                            double bottom = this.LayoutTableBlock(doc, -1, (DocTable)cb, innerW, 0.0, 1, boxH,
+                                twipToPx, fitScale, ref page, ref col, ref local, cellH - padding, child, depth + 1);
+                            if (child.Count > 0) {
+                                if (scell.nestedIds == null) { scell.nestedIds = new List<int>(); }
+                                scell.nestedIds.Add(this.nestedTables.Count);
+                                this.nestedTables.Add(child);
+                                cellH = padding + bottom;
+                                if (canFlow) {
+                                    for (int j = 0; j < child.Count; j++) {
+                                        DocScreenTableRow item = child[j];
+                                        if (!CanEndChildRow(child, j)) { continue; }
+                                        DocCellBreak point = new DocCellBreak(bi, j + 1, item.y + item.rowH);
+                                        point.nestedId = this.nestedTables.Count - 1;
+                                        scell.breaks.Add(point);
+                                    }
+                                }
+                                lastAfter = 0.0;
+                            }
+                            continue;
+                        }
+                        if (!(cb is DocParagraph)) { continue; }
+                        DocParagraph cp = (DocParagraph)cb;
+                        if (scell.text == "") { scell.text = DocText.ParaText(cp); }
+                        DocScreenParaInfo cinfo = DocShell.BuildScreenPara(doc, cp, 0 - 1,
+                            twipToPx, fitScale);
+                        DocCanvasMetrics cfm = new DocCanvasMetrics(cinfo.fontPx, cinfo.latinFamily,
+                            cinfo.eastAsiaFamily, cinfo.domBold, cinfo.domItalic);
+                        List<LayoutLine> clines = CellLines(cinfo, cfm, fitScale, innerW);
+                        double adv = cinfo.LineAdvance(cfm);
+                        double before = cinfo.pf.before * twipToPx;
+                        cellH += DocParagraphSpacing.ExtraBefore(before, lastAfter);
+                        double cellScale = fitScale * 4.0 / 3.0;
+                        if (splitText) { clines = FlowLines(doc, cp, cinfo, clines, innerW, cellScale); }
+                        DocInlineLine pictures = DocInlineLine.Measure(doc, cp, cinfo.pf, innerW / cellScale, (boxH - padding) / cellScale);
+                        DocInlineWrap wrapped = this.MixedRows(doc, cp, cinfo, innerW, boxH - padding, cellScale, clines, true);
+                        if (wrapped != null) { pictures = wrapped.rows[0]; }
+                        else if (pictures != null) {
+                            for (int j = 0; j < pictures.assets.Count; j++) {
+                                if (!this.ridMemKeys.ContainsKey(pictures.assets[j].rId)) { pictures = null; break; }
+                            }
+                        }
+                        if (pictures != null) {
+                            adv = pictures.advance * cellScale;
+                            cinfo.baselinePx = pictures.height * cellScale;
+                            int count = wrapped == null ? 1 : wrapped.rows.Count;
+                            for (int k = 0; k < count; k++) {
+                                DocInlineLine rowLine = wrapped == null ? pictures : wrapped.rows[k];
+                                for (int j = 0; j < rowLine.assets.Count; j++) {
+                                    double x = rowLine.xs[j] * cellScale;
+                                    double y = cellH - padding + (rowLine.top + rowLine.ys[j]) * cellScale;
+                                    int ix = Units.RoundHalfUp(x);
+                                    int iy = Units.RoundHalfUp(y);
+                                    int iw = Math.Max(1, Units.RoundHalfUp(x + rowLine.widths[j] * cellScale) - ix);
+                                    int ih = Math.Max(1, Units.RoundHalfUp(y + rowLine.heights[j] * cellScale) - iy);
+                                    DocScreenImage placed = new DocScreenImage(0, ix, iy, iw, ih, this.ridMemKeys[rowLine.assets[j].rId]);
+                                    if (rowLine.exact) {
+                                        placed.cropTop = Math.Max(0, Units.RoundHalfUp(cellH - padding + rowLine.top * cellScale) - iy);
+                                    }
+                                    scell.cellImages.Add(placed);
+                                }
+                            }
+                        }
+                        scell.paraOffsets.Add(cellH - padding);
+                        scell.paraLines.Add(clines);
+                        scell.paraInfos.Add(cinfo);
+                        scell.paraLineAdvs.Add(adv);
+                        cellH += wrapped == null ? (clines.Count > 0 ? clines.Count : 1) * adv : wrapped.height * cellScale;
+                        double maxCellImgH = boxH - padding;
+                        if (maxCellImgH < 24.0) { maxCellImgH = 24.0; }
+                        for (int rii = 0; pictures == null && rii < cp.runs.Count; rii = rii + 1) {
+                            DocRun dr = cp.runs[rii];
+                            if (dr.imageRid == null || dr.imageRid == "") { continue; }
+                            string mkey = "";
+                            if (!this.ridMemKeys.TryGetValue(dr.imageRid, out mkey)) { continue; }
+                            int natW = Canvas.ImageWidth(mkey);
+                            int natH = Canvas.ImageHeight(mkey);
+                            int cxEmu = 0;
+                            int cyEmu = 0;
+                            double dw = natW > 0 ? natW * fitScale : 96.0 * fitScale;
+                            double dh = natH > 0 ? natH * fitScale : 72.0 * fitScale;
+                            if (dr.imgCxEmu > 0 && dr.imgCyEmu > 0) {
+                                dw = (dr.imgCxEmu / 9525.0) * fitScale;
+                                dh = (dr.imgCyEmu / 9525.0) * fitScale;
+                            } else if (DocShell.ParseDrawingExtent(dr.rawXml, out cxEmu, out cyEmu)) {
+                                dw = (cxEmu / 9525.0) * fitScale;
+                                dh = (cyEmu / 9525.0) * fitScale;
+                            }
+                            if (dw > innerW && dw > 1.0) {
+                                double sc = innerW / dw;
+                                dw = innerW;
+                                dh = dh * sc;
+                            }
+                            if (dh > maxCellImgH && dh > 1.0) {
+                                double sc = maxCellImgH / dh;
+                                dh = maxCellImgH;
+                                dw = dw * sc;
+                            }
+                            int iw = Units.RoundHalfUp(dw);
+                            int ih = Units.RoundHalfUp(dh);
+                            if (iw < 4) { iw = 4; }
+                            if (ih < 4) { ih = 4; }
+                            double imgRelX = 0.0;
+                            if (cinfo.style.align == HAlign.Center) { imgRelX = (innerW - iw) * 0.5; }
+                            else if (cinfo.style.align == HAlign.Right) { imgRelX = innerW - iw; }
+                            if (imgRelX < 0.0) { imgRelX = 0.0; }
+                            int imgRelY = Units.RoundHalfUp(cellH - padding);
+                            scell.cellImages.Add(new DocScreenImage(0, Units.RoundHalfUp(imgRelX), imgRelY, iw, ih, mkey));
+                            double stepImg = ih + 4.0 * fitScale;
+                            cellH = cellH + stepImg;
+                        }
+                        lastAfter = cinfo.pf.after > 0 ? cinfo.pf.after * twipToPx : 0.0;
+                        cellH += lastAfter;
+                        if (canFlow && nested) {
+                            if (splitText) { AddTextBreaks(scell, bi, scell.paraLines.Count - 1, full, cellH - padding); }
+                            else { scell.breaks.Add(new DocCellBreak(bi, 0, cellH - padding)); }
+                        }
+                    }
+                }
+                cellH += DocParagraphSpacing.HalfBorderTwips(lower) * twipToPx;
+                if (scell.breaks != null && scell.breaks.Count > 0) { scell.breaks[scell.breaks.Count - 1].bottom = cellH - padding; }
+                scell.contentH = cellH - padding;
+                bool isCont = tc.vMerge == DocVMerge.Continue;
+                bool contBelow = DocShell.HasVMergeContinueBelow(tbl, ri, gCol);
+                scell.gridEnd = colCursor;
+                scell.mergeBelow = contBelow;
+                if (isCont) {
+                    if (gCol >= 0 && gCol < colCount && vMergeRoots[gCol] != null) {
+                        if (!contBelow && !fixedHeight) {
+                            double need = vMergeRemain[gCol] + scell.padBottom - vMergeRoots[gCol].padBottom;
+                            if (need > minH) { minH = need; }
+                            if (minH > maxRowH) { maxRowH = minH; }
+                        }
+                    }
+                } else {
+                    if (!fixedHeight && (!contBelow || tc.vMerge != DocVMerge.Restart) && cellH > minH) {
+                        minH = cellH;
+                        if (minH > maxRowH) { maxRowH = minH; }
+                    }
+                }
+                rowCells.Add(scell);
+                cellGridCols.Add(gCol);
+                cellGridSpans.Add(span);
+                cellIsCont.Add(isCont);
+                cellContBelow.Add(contBelow);
+                cellNeededH.Add(cellH);
+            }
+
+            double pageLimit = depth == 0 ? boxH - this.pageFnReserve[curPageIdx] : boxH;
+            if (canFlow && headerH + padding < boxH && minH + headerH > boxH && curY + maxRowH > pageLimit) {
+                // 普通行不保留逐行断点。只在整页装不下时为纯段落格建立分页索引。
+                if (!nested) {
+                    for (int ci = 0; ci < rowCells.Count; ci++) {
+                        DocScreenTableCell cell = rowCells[ci];
+                        cell.breaks = new List<DocCellBreak>();
+                        for (int pi = 0; pi < cell.paraLines.Count; pi++) {
+                            double bottom = cell.contentH;
+                            if (pi + 1 < cell.paraLines.Count) {
+                                bottom = cell.paraOffsets[pi] + Math.Max(1, cell.paraLines[pi].Count) * cell.paraLineAdvs[pi]
+                                    + Math.Max(0, cell.paraInfos[pi].pf.after) * twipToPx;
+                            }
+                            AddTextBreaks(cell, pi, pi, full, bottom);
+                        }
+                    }
+                }
+                curY = this.LayoutFlowRow(blockIdx, ri, rowCells, padding, boxH, colStep, colCountLimit,
+                    ref curPageIdx, ref curCol, ref curPage, curY, target, builtRows, builtColOffs, headerEnd, headerH);
+                for (int k = 0; k < colCount; k++) {
+                    vMergeRoots[k] = null; vMergeRemain[k] = 0.0; lastRowCells[k] = null;
+                }
+                continue;
+            }
+            bool pageChanged = false;
+            if (depth == 0 && curY + maxRowH > pageLimit && curY > 0.5) {
+                pageChanged = true;
+                this.NextTableColumn(colCountLimit, ref curPageIdx, ref curCol, ref curPage);
+                curY = 0.0;
+                for (int k = 0; k < colCount; k = k + 1) {
+                    if (vMergeRoots[k] != null && lastRowCells[k] != null) {
+                        vMergeRoots[k].hasBotB = lastRowCells[k].hasBotB;
+                        vMergeRoots[k].botCol = lastRowCells[k].botCol;
+                        vMergeRoots[k].botPx = lastRowCells[k].botPx;
+                    }
+                    vMergeRoots[k] = null;
+                    vMergeRemain[k] = 0.0;
+                    lastRowCells[k] = null;
+                }
+                if (headerH > 0.0 && headerH + maxRowH <= boxH - this.pageFnReserve[curPageIdx]) {
+                    curY = RepeatTableHeaders(target, builtRows, builtColOffs, headerEnd, curPageIdx, curCol * colStep);
+                }
+            }
+
+            // 结算本行 vMerge 跨行状态（合并区高度、内横线抑制与跨行外框）。
+            for (int ci = 0; ci < rowCells.Count; ci = ci + 1) {
+                DocScreenTableCell scell = rowCells[ci];
+                int gCol = cellGridCols[ci];
+                int span = cellGridSpans[ci];
+                bool isCont = cellIsCont[ci];
+                bool contBelow = cellContBelow[ci];
+                if (gCol < 0 || gCol >= colCount) { continue; }
+                for (int k = gCol; k < gCol + span && k < colCount; k = k + 1) {
+                    lastRowCells[k] = scell;
+                }
+                if (isCont && vMergeRoots[gCol] != null) {
+                    DocScreenTableCell root = vMergeRoots[gCol];
+                    root.spanH = root.spanH + maxRowH;
+                    if (!contBelow) { root.padBottom = scell.padBottom; }
+                    scell.suppressMerged = true;
+                    scell.mergeCanFlow = root.mergeCanFlow && scell.gridEnd == root.gridEnd && scell.shading.value == root.shading.value &&
+                        scell.text == "" && scell.paraInfos.Count <= 1 && scell.nestedIds == null && scell.cellImages.Count == 0;
+                    if (!contBelow) {
+                        root.hasBotB = scell.hasBotB;
+                        root.botCol = scell.botCol;
+                        root.botPx = scell.botPx;
+                        for (int k = gCol; k < gCol + span && k < colCount; k = k + 1) {
+                            vMergeRoots[k] = null;
+                            vMergeRemain[k] = 0.0;
+                        }
+                    } else {
+                        for (int k = gCol; k < gCol + span && k < colCount; k = k + 1) {
+                            vMergeRemain[k] = vMergeRemain[k] - maxRowH;
+                        }
+                    }
+                } else if (!isCont && contBelow && row.cells[ci].vMerge == DocVMerge.Restart) {
+                    scell.mergeCanFlow = scell.text != "" && scell.paraInfos.Count > 0 && scell.nestedIds == null &&
+                        scell.cellImages.Count == 0 && scell.vAlign != "center" && scell.vAlign != "bottom" &&
+                        scell.padY + scell.contentH + scell.padBottom <= maxRowH + 0.001;
+                    scell.spanH = maxRowH;
+                    scell.hasBotB = false;
+                    double rem = cellNeededH[ci] - maxRowH;
+                    if (rem < 0.0) { rem = 0.0; }
+                    for (int k = gCol; k < gCol + span && k < colCount; k = k + 1) {
+                        vMergeRoots[k] = scell;
+                        vMergeRemain[k] = rem;
+                    }
+                } else {
+                    if (isCont && pageChanged) { scell.suppressMerged = false; }
+                    for (int k = gCol; k < gCol + span && k < colCount; k = k + 1) {
+                        vMergeRoots[k] = null;
+                        vMergeRemain[k] = 0.0;
+                    }
+                }
+            }
+
+            double colOff = curCol * colStep;
+            for (int ci = 0; ci < rowCells.Count; ci = ci + 1) {
+                rowCells[ci].x = rowCells[ci].x + colOff;
+            }
+            DocScreenTableRow srow = new DocScreenTableRow(blockIdx, ri, curPageIdx, curY, maxRowH);
+            srow.cells = rowCells;
+            srow.minH = minH;
+            srow.contentH = 20.0 * twipToPx;
+            for (int k = 0; k < cellNeededH.Count; k++) {
+                if (cellNeededH[k] > srow.contentH) { srow.contentH = cellNeededH[k]; }
+            }
+            srow.gridScale = gridScale;
+            target.Add(srow);
+            if (ri < headerEnd) {
+                builtRows.Add(srow);
+                builtColOffs.Add(colOff);
+                headerHeight += maxRowH;
+            }
+            curY = curY + maxRowH;
+        }
+        return curY;
+    }
+
+    // 第 p 页屏幕顶部 Y（Frame 写入 stackTopY / pageH / pageGap 后有效）。
+    public int PageTopY(int p) {
+        return this.stackTopY + p * (this.pageH + this.pageGap);
+    }
+
+}

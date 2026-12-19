@@ -1,0 +1,1835 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Text;
+using Zan.Office.Core;
+using Zan.Bitable.Core;
+using Office.Bitable.UI;
+using Zan.Docx;
+using Zan.Xlsx.Formula;
+using Zan.Office.Pdf;
+using Zan.Pptx;
+using Office.UI;
+using Zan.Office.Workflow;
+using Office.Workflow.UI;
+using Zan.Xlsx;
+using Zan.Gui;
+using Zan.Gui.Backend;
+using Zan.Gui.Widget;
+
+namespace Office.App;
+
+public partial class OfficeAppShell {
+    // ---- 打开 / 新建 / 切换 / 关闭标签 ----
+
+    private int ReportButtonAt(int x) {
+        if (this.reportToolW > 0 && x >= this.reportToolX && x < this.reportToolX + this.reportToolW) { return this.refreshTool ? 3 : 2; }
+        if (this.reportBtnW <= 0) { return -1; }
+        if (x >= this.reportBtnX && x < this.reportBtnX + this.reportBtnW) { return 0; }
+        int right = (this.aiBtnX + this.reportBtnX) / 2;
+        if (x >= right && x < right + this.reportBtnW) { return 1; }
+        return -1;
+    }
+
+    public void GenerateReport(bool slides) {
+        OfficeTabHost source = this.ActiveHost();
+        if (source == null) { return; }
+        OfficeReport report = new OfficeReport();
+        string error = report.Read(source, null);
+        if (error != "") { this.ShowToast(error, OfficeToast.KindWarn); return; }
+        this.CreateReport(source, report, slides);
+    }
+
+    public void DesignReport() {
+        OfficeTabHost source = this.ActiveHost();
+        if (source == null) { return; }
+        OfficeReport report = new OfficeReport();
+        string error = report.Read(source, null);
+        if (error != "" && !report.canMap) { this.ShowToast(error, OfficeToast.KindWarn); return; }
+        this.aiPanel.Design(report, source, error);
+    }
+
+    public void RefreshReport() {
+        OfficeTabHost current = this.ActiveHost();
+        if (current == null || current.reportLink == null) { return; }
+        OfficeTabHost source = null;
+        for (int i = 0; i < this.hosts.Count; i++) {
+            OfficeTabHost h = this.hosts[i];
+            if (h != null && h.tabId == current.reportLink.tabId) { source = h; break; }
+        }
+        if (source == null) { this.ShowToast("来源标签已关闭，请从原表重新生成", OfficeToast.KindWarn); return; }
+        OfficeReport report = new OfficeReport();
+        string error = report.Read(source, current.reportLink);
+        if (error != "") { this.ShowToast(error, OfficeToast.KindWarn); return; }
+        this.PublishReport(source, report, current.presShell != null, current);
+    }
+
+    public void CreateReport(OfficeTabHost source, OfficeReport report, bool slides) {
+        this.PublishReport(source, report, slides, null);
+    }
+
+    private void PublishReport(OfficeTabHost source, OfficeReport report, bool slides, OfficeTabHost previous) {
+        string error = "";
+        if (!source.CanExportDocument(true, out error)) { this.ShowToast(error, OfficeToast.KindWarn); return; }
+        // 先构造完整文件模型，失败时保留原选区，不创建空标签。
+        Presentation pres = null;
+        DocxPackage package = null;
+        DocDocument doc = null;
+        bool kept = false;
+        if (slides) { pres = report.Slides(out error); }
+        else {
+            if (previous != null) { report.RestoreChart(previous.docShell); }
+            doc = report.Word(previous == null ? null : previous.docShell.state.doc, out package, out kept);
+        }
+        if (pres == null && doc == null) {
+            this.ShowToast(error == "" ? "报表图表生成失败，请检查选区" : error, OfficeToast.KindWarn);
+            return;
+        }
+        string status = "已生成独立报表 · 本次会话可刷新为新副本";
+        if (previous != null) {
+            if (slides) { kept = ReportStyles.Slides(previous.presShell.state.pres, pres); }
+            status = kept ? "已刷新为新副本，沿用匹配的文字和表格格式" : "部分格式无法匹配，新副本已重新排版";
+        }
+        if (this.NewDocumentTab(slides ? OfficeTabItem.KindPres : OfficeTabItem.KindDoc) < 0) { return; }
+        OfficeTabHost dest = this.ActiveHost();
+        if (dest == null || dest == source) { return; }
+        dest.reportLink = report.link;
+        if (slides && dest.presShell != null) {
+            dest.presShell.state.pres = pres;
+            dest.presShell.BindEditModel();
+            dest.presShell.edit.dirty = true;
+            dest.presShell.RefreshViews();
+            dest.presShell.InvalidateThumbs();
+            dest.presShell.statusText = status;
+        } else if (!slides && dest.docShell != null) {
+            dest.docShell.state.doc = doc;
+            dest.docShell.state.package = package;
+            dest.docShell.RebindDocument();
+            dest.docShell.edit.dirty = true;
+            dest.docShell.statusText = status;
+        }
+        this.ShowToast(status, OfficeToast.KindSuccess);
+    }
+
+    public int NewDocumentTab(int kind) {
+        if (kind != OfficeTabItem.KindTable && kind != OfficeTabItem.KindDoc
+            && kind != OfficeTabItem.KindPres && kind != OfficeTabItem.KindBitable
+            && kind != OfficeTabItem.KindWorkflow) {
+            return 0 - 1;
+        }
+        OfficeTabHost prev = this.ActiveHost();
+        if (prev != null) { prev.CloseMenus(); }
+        OfficeTabHost host = new OfficeTabHost(0, kind);
+        if (kind == OfficeTabItem.KindTable) {
+            EditorDoc d = new EditorDoc();
+            EditorShell sh = new EditorShell(d);
+            sh.embeddedHost = true;
+            sh.statusText = "新建表格";
+            host.tableShell = sh;
+        } else if (kind == OfficeTabItem.KindDoc) {
+            DocShell sh = new DocShell("");
+            sh.embeddedHost = true;
+            string[] defIds = new string[] { "Normal", "Title", "Subtitle", "Heading1", "Heading2", "Heading3", "Quote", "Callout", "Code" };
+            for (int si = 0; si < defIds.Length; si = si + 1) {
+                DocEditModel.EnsureBuiltinStyle(sh.state.doc.styles, defIds[si]);
+            }
+            sh.state.doc.styles.defaultRun.SetSizeHalf(this.settings.defaultFontPt * 2);
+            sh.RecomputeLayout(DocShell.BASE_FONT);
+            sh.statusText = "新建文字文档（" + this.settings.defaultFontPt.ToString() + "pt）";
+            host.docShell = sh;
+        } else if (kind == OfficeTabItem.KindPres) {
+            PresShell sh = new PresShell("");
+            sh.embeddedHost = true;
+            if (sh.edit != null) {
+                sh.edit.ApplySlideLayout("title");
+                sh.edit.dirty = false;
+                sh.RefreshViews();
+                sh.InvalidateThumbs();
+            }
+            sh.statusText = "新建演示文稿";
+            host.presShell = sh;
+        } else if (kind == OfficeTabItem.KindBitable) {
+            BitableShell sh = new BitableShell("");
+            sh.embeddedHost = true;
+            sh.statusText = "新建多维表格（含示例视图）";
+            host.bitableShell = sh;
+        } else if (kind == OfficeTabItem.KindWorkflow) {
+            WorkflowShell sh = new WorkflowShell("");
+            sh.embeddedHost = true;
+            sh.statusText = "新建办公工作流（已载入示例管线）";
+            host.workflowShell = sh;
+        }
+        host.ApplySettings(this.settings);
+        OfficeTabItem tab = this.tabBar.AddTab(kind, "", "");
+        host.tabId = tab.id;
+        this.hosts.Add(host);
+        this.ensureActiveTabVisible = true;
+        int idx = this.tabBar.activeIndex;
+        App app = this.App;
+        if (app != null) {
+            host.FocusShell(app);
+            app.RequestRedraw();
+        }
+        this.statusMessage = "";
+        return idx;
+    }
+
+    // 从商业模板中心一键创建新标签页（覆盖表格 / 文字 / 演示 / 多维表格精选模板）。
+    public int OpenTemplateTab(int templateId) {
+        List<OfficeTemplateInfo> cat = OfficeTemplates.Catalog();
+        if (templateId < 0 || templateId >= cat.Count) { return 0 - 1; }
+        OfficeTemplateInfo info = cat[templateId];
+        OfficeTabHost prev = this.ActiveHost();
+        if (prev != null) { prev.CloseMenus(); }
+        OfficeTabHost host = new OfficeTabHost(0, info.tabKind);
+        if (info.tabKind == OfficeTabItem.KindTable) {
+            EditorDoc d = new EditorDoc();
+            d.wb = OfficeTemplates.BuildWorkbook(templateId);
+            d.engine = new FormulaEngine(d.wb);
+            d.WireEngine();
+            d.engine.RebuildGraph();
+            d.engine.RecalculateAll();
+            EditorShell sh = new EditorShell(d);
+            sh.embeddedHost = true;
+            sh.statusText = "模板：" + info.title;
+            host.tableShell = sh;
+        } else if (info.tabKind == OfficeTabItem.KindDoc) {
+            DocShell sh = new DocShell("");
+            sh.embeddedHost = true;
+            sh.state.doc = OfficeTemplates.BuildDocument(templateId);
+            sh.BindEditModel();
+            sh.RecomputeLayout(DocShell.BASE_FONT);
+            sh.statusText = "模板：" + info.title;
+            host.docShell = sh;
+        } else if (info.tabKind == OfficeTabItem.KindPres) {
+            PresShell sh = new PresShell("");
+            sh.embeddedHost = true;
+            sh.state.pres = OfficeTemplates.BuildPresentation(templateId);
+            sh.BindEditModel();
+            sh.statusText = "模板：" + info.title;
+            host.presShell = sh;
+        } else if (info.tabKind == OfficeTabItem.KindBitable) {
+            BitableShell sh = new BitableShell("");
+            sh.embeddedHost = true;
+            sh.model = OfficeTemplates.BuildBitable(templateId);
+            sh.InvalidateQuery();
+            sh.statusText = "模板：" + info.title;
+            host.bitableShell = sh;
+        }
+        host.ApplySettings(this.settings);
+        OfficeTabItem tab = this.tabBar.AddTab(info.tabKind, "", info.title);
+        host.tabId = tab.id;
+        this.hosts.Add(host);
+        this.ensureActiveTabVisible = true;
+        int idx = this.tabBar.activeIndex;
+        App app = this.App;
+        if (app != null) {
+            host.FocusShell(app);
+            app.RequestRedraw();
+        }
+        this.statusMessage = "";
+        return idx;
+    }
+
+    // 打开文件到标签页（同文件已打开则直接激活既有标签；加密文档则弹出输入打开密码弹窗）。
+    public int OpenFileTab(string path) {
+        return this.OpenFileTabWithPassword(path, "", false);
+    }
+
+    public int OpenFileTabWithPassword(string path, string password, bool fromUnlockModal) {
+        if (path == null || path == "") { return 0 - 1; }
+        int existing = this.tabBar.FindByPath(path);
+        if (existing >= 0) {
+            this.SelectTab(existing);
+            return existing;
+        }
+        int appKind = OfficeSettings.InferAppKind(path);
+        if (appKind < 0) {
+            this.statusMessage = OfficeI18n.TFmt("open.unsupported", "不支持的文件格式：{0}", path);
+            OfficeLogger.Warn("open", "unsupported format: " + path);
+            return 0 - 1;
+        }
+        int tabKind = appKind == 0 ? OfficeTabItem.KindTable
+            : (appKind == 1 ? OfficeTabItem.KindDoc
+            : (appKind == 2 ? OfficeTabItem.KindPres
+            : (appKind == 3 ? OfficeTabItem.KindBitable : OfficeTabItem.KindWorkflow)));
+        OfficeTabHost prev = this.ActiveHost();
+        if (prev != null) { prev.CloseMenus(); }
+
+        OfficeTabHost host = new OfficeTabHost(0, tabKind);
+        bool ok = false;
+        bool needPw = false;
+        string err = "";
+        string pwd = password == null ? "" : password;
+        if (tabKind == OfficeTabItem.KindTable) {
+            EditorDoc d = EditorDoc.OpenFileWithPassword(path, pwd);
+            if (d.lastError == "") {
+                ok = true;
+                EditorShell sh = new EditorShell(d);
+                sh.embeddedHost = true;
+                sh.statusText = d.password != "" ? ("已解锁并打开 " + path) : ("已打开 " + path);
+                host.tableShell = sh;
+            } else {
+                needPw = d.passwordRequired;
+                err = d.lastError;
+            }
+        } else if (tabKind == OfficeTabItem.KindDoc) {
+            DocShell sh = new DocShell("");
+            sh.LoadFileWithPassword(path, pwd);
+            if (sh.state.loadOk) {
+                ok = true;
+                sh.embeddedHost = true;
+                AppPickerRelay pwRelay = new AppPickerRelay(this);
+                sh.onPasswordRequired = pwRelay.PasswordRequired;
+                if (sh.state.password != "") { sh.statusText = "已解锁并打开 " + path; }
+                host.docShell = sh;
+            } else {
+                needPw = sh.state.passwordRequired;
+                err = sh.state.loadError;
+            }
+        } else if (tabKind == OfficeTabItem.KindPres) {
+            PresShell sh = new PresShell("");
+            sh.LoadFileWithPassword(path, pwd);
+            if (sh.state.loadOk) {
+                ok = true;
+                sh.embeddedHost = true;
+                if (sh.state.password != "") { sh.statusText = "已解锁并打开 " + path; }
+                host.presShell = sh;
+            } else {
+                needPw = sh.state.passwordRequired;
+                err = sh.state.loadError;
+            }
+        } else if (tabKind == OfficeTabItem.KindBitable) {
+            string berr = "";
+            OfficeFileVersion version = new OfficeFileVersion();
+            BitableBase loaded = BitableCodec.LoadVersionedFile(path, version, out berr);
+            if (loaded != null) {
+                ok = true;
+                BitableShell sh = new BitableShell("");
+                sh.model = loaded;
+                sh.filePath = path;
+                sh.fileVersion = version;
+                sh.embeddedHost = true;
+                sh.statusText = "已打开 " + path;
+                host.bitableShell = sh;
+            } else {
+                err = berr;
+            }
+        } else if (tabKind == OfficeTabItem.KindWorkflow) {
+            WorkflowShell sh = new WorkflowShell("");
+            if (sh.LoadFromFile(path)) {
+                ok = true;
+                sh.embeddedHost = true;
+                host.workflowShell = sh;
+            } else {
+                err = sh.statusText;
+            }
+        }
+        if (!ok) {
+            if (needPw) {
+                if (fromUnlockModal) {
+                    this.pwUnlockError = err != "" ? err : "密码错误或文件已损坏，请重试";
+                    this.pwUnlockInput.SelectAll();
+                    this.pwUnlockNeedFocus = true;
+                    App appPw = this.App;
+                    if (appPw != null) { appPw.RequestRedraw(); }
+                } else {
+                    this.OpenUnlockModal(path);
+                }
+                return 0 - 1;
+            }
+            if (fromUnlockModal) {
+                this.pwUnlockError = err != "" ? err : ("打开失败：" + path);
+                this.pwUnlockInput.SelectAll();
+                this.pwUnlockNeedFocus = true;
+                App appErr = this.App;
+                if (appErr != null) { appErr.RequestRedraw(); }
+            }
+            this.statusMessage = "打开失败：" + path + "（" + err + "）";
+            OfficeLogger.Error("open", "failed path=" + path + " err=" + err);
+            return 0 - 1;
+        }
+        if (fromUnlockModal) {
+            this.pwUnlockModalOpen = false;
+            this.pwUnlockPath = "";
+            this.pwUnlockError = "";
+            this.pwUnlockNeedFocus = false;
+            this.pwUnlockInput.SetText("");
+            App appClr = this.App;
+            if (appClr != null) { appClr.CancelInputSubtree(this); }
+        }
+        OfficeTabItem tab = this.tabBar.AddTab(tabKind, path, "");
+        host.tabId = tab.id;
+        host.lastKnownPath = path;
+        host.ApplySettings(this.settings);
+        string lockHolder = "";
+        string lockUser = (this.settings != null && this.settings.defaultAuthor != "")
+            ? this.settings.defaultAuthor : OfficeI18n.DefaultUserName();
+        host.AcquireEditLockFor(path, lockUser, out lockHolder);
+        if (host.editLock == null && lockHolder != "") {
+            this.statusMessage = "注意：文件正由 " + lockHolder + " 打开，保存前请留意冲突";
+            OfficeLogger.Warn("lock", "concurrent open path=" + path + " holder=" + lockHolder);
+        }
+        this.hosts.Add(host);
+        this.ensureActiveTabVisible = true;
+        OfficeLogger.Info("open", "opened kind=" + tabKind.ToString() + " path=" + path);
+        this.settings.RecordRecent(path, appKind);
+        this.settings.Save(this.configPath);
+        this.statusMessage = "已打开 " + path;
+        App app = this.App;
+        if (app != null) {
+            host.FocusShell(app);
+            app.RequestRedraw();
+        }
+        return this.tabBar.activeIndex;
+    }
+
+    private RecoveryEntry unlockingDraft;
+
+    public void OpenUnlockModal(string path) {
+        this.unlockingDraft = null;
+        this.collabPopoverOpen = false;
+        this.tabCtxOpen = false;
+        this.helpModalOpen = false;
+        this.pwProtectModalOpen = false;
+        if (this.tabBar.settingsOpen) { this.CancelSettingsModal(); }
+        this.pwUnlockPath = path == null ? "" : path;
+        this.pwUnlockError = "";
+        this.pwUnlockInput.SetText("");
+        this.pwUnlockModalOpen = true;
+        this.pwUnlockNeedFocus = true;
+        this.pwUmHoverBtn = 0 - 1;
+        App app = this.App;
+        if (app != null) {
+            app.RequestRedraw();
+        }
+    }
+
+    public void CancelUnlockModal() {
+        if (!this.pwUnlockModalOpen) { return; }
+        App app = this.App;
+        if (app != null) { app.CancelInputSubtree(this); }
+        this.pwUnlockModalOpen = false;
+        if (this.unlockingDraft != null) {
+            this.unlockingDraft = null;
+            this.recoveryModalOpen = this.recoveryItems.Count > 0;
+        }
+        this.pwUnlockPath = "";
+        this.pwUnlockError = "";
+        this.pwUnlockNeedFocus = false;
+        this.pwUnlockInput.SetText("");
+        OfficeTabHost now = this.ActiveHost();
+        if (app != null) {
+            if (now != null && now.kind != OfficeTabItem.KindStart) { now.FocusShell(app); }
+            else { this.Focus(app); }
+            app.RequestRedraw();
+        }
+    }
+
+    public void SubmitUnlockModal() {
+        if (!this.pwUnlockModalOpen) { return; }
+        string pwd = this.pwUnlockInput.GetText();
+        if (pwd == null || pwd == "") {
+            this.pwUnlockError = "请输入文档打开密码";
+            this.pwUnlockNeedFocus = true;
+            App app = this.App;
+            if (app != null) { app.RequestRedraw(); }
+            return;
+        }
+        if (this.unlockingDraft != null) {
+            int idx = this.recoveryItems.IndexOf(this.unlockingDraft);
+            if (idx < 0) { this.CancelUnlockModal(); return; }
+            this.OpenRecoveredDraftWithPassword(idx, pwd);
+            return;
+        }
+        this.OpenFileTabWithPassword(this.pwUnlockPath, pwd, true);
+    }
+
+    public void OpenMacroModal() {
+        OfficeTabHost h = this.ActiveHost();
+        if (h == null || h.kind == OfficeTabItem.KindStart) {
+            this.statusMessage = "请先打开或新建一个文档后再运行宏脚本 (F8)";
+            App app0 = this.App;
+            if (app0 != null) { app0.RequestRedraw(); }
+            return;
+        }
+        this.collabPopoverOpen = false;
+        this.tabCtxOpen = false;
+        this.helpModalOpen = false;
+        this.pwUnlockModalOpen = false;
+        this.pwProtectModalOpen = false;
+        if (this.tabBar.settingsOpen) { this.CancelSettingsModal(); }
+        if (this.macroInput.GetText() == null || this.macroInput.GetText().Trim() == "") {
+            this.LoadSampleMacro();
+        }
+        this.macroError = "";
+        this.macroModalOpen = true;
+        this.macroNeedFocus = true;
+        this.mcHoverBtn = 0 - 1;
+        App app = this.App;
+        if (app != null) {
+            app.RequestRedraw();
+        }
+    }
+
+    public void CloseMacroModal() {
+        if (!this.macroModalOpen) { return; }
+        App app = this.App;
+        if (app != null) { app.CancelInputSubtree(this); }
+        this.macroModalOpen = false;
+        this.macroNeedFocus = false;
+        this.mcHoverBtn = 0 - 1;
+        OfficeTabHost now = this.ActiveHost();
+        if (app != null) {
+            if (now != null && now.kind != OfficeTabItem.KindStart) { now.FocusShell(app); }
+            else { this.Focus(app); }
+            app.RequestRedraw();
+        }
+    }
+
+    public void LoadSampleMacro() {
+        OfficeTabHost h = this.ActiveHost();
+        int ak = 0;
+        if (h != null) {
+            if (h.kind == OfficeTabItem.KindTable) { ak = 0; }
+            else if (h.kind == OfficeTabItem.KindDoc) { ak = 1; }
+            else if (h.kind == OfficeTabItem.KindPres) { ak = 2; }
+            else if (h.kind == OfficeTabItem.KindBitable) { ak = 3; }
+        }
+        this.macroInput.SetText(OfficeScriptEngine.OneLineSampleForKind(ak));
+        this.macroError = "";
+        this.macroOutput = "已载入示例宏，点击「运行宏」或按 Enter 执行";
+        this.macroNeedFocus = true;
+        App app = this.App;
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+    public void RunMacroModal() {
+        OfficeTabHost h = this.ActiveHost();
+        if (h == null || h.kind == OfficeTabItem.KindStart) {
+            this.macroError = "无活动文档标签页";
+            return;
+        }
+        string src = this.macroInput.GetText();
+        if (src == null || src.Trim() == "") {
+            this.macroError = "请输入脚本语句";
+            return;
+        }
+        CollabUiState collaboration = h.ActiveCollabState();
+        if (collaboration != null && collaboration.enabled) {
+            this.macroError = "协作模式下暂不支持执行宏";
+            this.macroOutput = "";
+            return;
+        }
+        OfficeScriptHost host = new OfficeScriptHost();
+        if (h.kind == OfficeTabItem.KindTable && h.tableShell != null && h.tableShell.doc != null) {
+            host.wb = h.tableShell.doc.wb;
+            host.engine = h.tableShell.doc.engine;
+            host.history = h.tableShell.doc.history;
+        } else if (h.kind == OfficeTabItem.KindDoc && h.docShell != null && h.docShell.state != null) {
+            host.doc = h.docShell.state.doc;
+            host.docEdit = h.docShell.edit;
+        } else if (h.kind == OfficeTabItem.KindPres && h.presShell != null && h.presShell.state != null) {
+            host.pres = h.presShell.state.pres;
+            host.presEdit = h.presShell.edit;
+        } else if (h.kind == OfficeTabItem.KindBitable && h.bitableShell != null) {
+            host.bitable = h.bitableShell.model;
+        }
+
+        OfficeScriptResult res = OfficeScriptEngine.Run(src, host);
+        if (res.restoredEditor && h.docShell != null) { h.docShell.RecomputeLayout(DocShell.BASE_FONT); }
+        if (!res.ok) {
+            this.macroError = res.error;
+            this.macroOutput = "";
+        } else {
+            this.macroError = "";
+            StringBuilder sb = new StringBuilder();
+            sb.Append("执行成功（");
+            sb.Append(res.stepsExecuted.ToString());
+            sb.Append(" 步）");
+            if (res.logs.Count > 0) {
+                sb.Append(" | 输出: ");
+                for (int i = 0; i < res.logs.Count; i = i + 1) {
+                    if (i > 0) { sb.Append("; "); }
+                    sb.Append(res.logs[i]);
+                }
+            }
+            this.macroOutput = sb.ToString();
+        }
+        if (res.ok && host.wb != null) {
+            h.tableShell.ActivateSheet(host.wb.IndexOfSheet(host.wb.activeSheetId));
+        }
+        if (res.mutated) {
+            string status = "宏脚本已执行";
+            if (!res.ok) {
+                status = "宏执行中断，已保留此前的改动";
+                this.macroError = status + "。" + this.macroError;
+            }
+            if (h.kind == OfficeTabItem.KindTable && h.tableShell != null && h.tableShell.doc != null) {
+                if (h.tableShell.doc.history != null && h.savedRevision == h.tableShell.doc.history.CurrentRevision) {
+                    h.savedRevision = 0L - 1L;
+                }
+                h.tableShell.model.InvalidateExtent();
+                h.tableShell.SyncFormulaBar();
+                h.tableShell.statusText = status;
+            } else if (h.kind == OfficeTabItem.KindDoc && h.docShell != null) {
+                if (h.docShell.edit != null) { h.docShell.edit.dirty = true; }
+                h.docShell.RecomputeLayout(DocShell.BASE_FONT);
+                h.docShell.statusText = status;
+            } else if (h.kind == OfficeTabItem.KindPres && h.presShell != null) {
+                if (h.presShell.edit != null) { h.presShell.edit.dirty = true; }
+                h.presShell.statusText = status;
+            } else if (h.kind == OfficeTabItem.KindBitable && h.bitableShell != null) {
+                h.bitableShell.InvalidateQuery();
+                h.bitableShell.statusText = status;
+            }
+        }
+        App app = this.App;
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+    public void OpenProtectModal() {
+        OfficeTabHost h = this.ActiveHost();
+        if (h == null || !h.IsOoxml()) { return; }
+        this.collabPopoverOpen = false;
+        this.tabCtxOpen = false;
+        this.helpModalOpen = false;
+        this.pwUnlockModalOpen = false;
+        if (this.tabBar.settingsOpen) { this.CancelSettingsModal(); }
+        string curPwd = h.DocumentPassword();
+        this.pwProtectInput1.SetText(curPwd);
+        this.pwProtectInput2.SetText(curPwd);
+        this.pwProtectError = "";
+        this.pwProtectModalOpen = true;
+        this.pwProtectNeedFocus = true;
+        this.pwPmHoverBtn = 0 - 1;
+        App app = this.App;
+        if (app != null) {
+            app.RequestRedraw();
+        }
+    }
+
+    public void CancelProtectModal() {
+        if (!this.pwProtectModalOpen) { return; }
+        App app = this.App;
+        if (app != null) { app.CancelInputSubtree(this); }
+        this.pwProtectModalOpen = false;
+        this.pwProtectError = "";
+        this.pwProtectNeedFocus = false;
+        this.pwProtectInput1.SetText("");
+        this.pwProtectInput2.SetText("");
+        OfficeTabHost now = this.ActiveHost();
+        if (app != null) {
+            if (now != null && now.kind != OfficeTabItem.KindStart) { now.FocusShell(app); }
+            else { this.Focus(app); }
+            app.RequestRedraw();
+        }
+    }
+
+    public void SubmitProtectModal() {
+        if (!this.pwProtectModalOpen) { return; }
+        OfficeTabHost h = this.ActiveHost();
+        if (h == null || !h.IsOoxml()) { this.CancelProtectModal(); return; }
+        string p1 = this.pwProtectInput1.GetText();
+        string p2 = this.pwProtectInput2.GetText();
+        if (p1 == null) { p1 = ""; }
+        if (p2 == null) { p2 = ""; }
+        if (p1 == "") {
+            this.pwProtectError = "请输入非空密码，或点击「解除密码」移除加密";
+            this.pwProtectNeedFocus = true;
+            App appE = this.App;
+            if (appE != null) { appE.RequestRedraw(); }
+            return;
+        }
+        if (p1 != p2) {
+            this.pwProtectError = "两次输入的密码不一致，请重新确认";
+            App appM = this.App;
+            if (appM != null) { appM.RequestRedraw(); }
+            return;
+        }
+        h.SetDocumentPassword(p1);
+        h.DeleteDraftIn(this.draftDir);
+        string curPath = h.CurrentPath();
+        if (curPath != "") {
+            if (h.SaveExisting(false)) {
+                this.statusMessage = "已加密并保存：" + curPath;
+            } else {
+                this.statusMessage = "密码已设置，但保存到磁盘失败";
+            }
+        } else {
+            this.statusMessage = "已设置 AES-256 加密保护，保存文档时将自动加密";
+        }
+        this.CancelProtectModal();
+    }
+
+    public void SwitchProtectFocus(PasswordFieldInput cur) {
+        if (!this.pwProtectModalOpen) { return; }
+        if (cur == this.pwProtectInput1) {
+            this.pwProtectInput2.Focus();
+        } else {
+            this.pwProtectInput1.Focus();
+        }
+    }
+
+    public void ClearProtectModal() {
+        if (!this.pwProtectModalOpen) { return; }
+        OfficeTabHost h = this.ActiveHost();
+        if (h != null && h.IsOoxml()) {
+            h.SetDocumentPassword("");
+            string curPath = h.CurrentPath();
+            if (curPath != "") {
+                if (h.SaveExisting(false)) {
+                    this.statusMessage = "已解除密码并保存：" + curPath;
+                } else {
+                    this.statusMessage = "已解除密码，保存文件时生效";
+                }
+            } else {
+                this.statusMessage = "已解除文档密码保护";
+            }
+        }
+        this.CancelProtectModal();
+    }
+
+    public void ScanRecoveryDrafts() {
+        this.recoveryItems = OfficeRecoveryStore.ScanDrafts(this.draftDir);
+        this.recoveryModalOpen = this.recoveryItems.Count > 0;
+        this.rmHoverBtn = 0 - 1;
+    }
+
+    public int OpenRecoveredDraft(int idx) {
+        return this.OpenRecoveredDraftWithPassword(idx, "");
+    }
+
+    private int OpenRecoveredDraftWithPassword(int idx, string password) {
+        if (this.recoveryItems == null || idx < 0 || idx >= this.recoveryItems.Count) { return 0 - 1; }
+        RecoveryEntry entry = this.recoveryItems[idx];
+        if (entry == null || entry.draftPath == "" || !File.Exists(entry.draftPath)) {
+            if (entry != null) { OfficeRecoveryStore.DeleteEntry(entry); }
+            this.recoveryItems.RemoveAt(idx);
+            if (this.recoveryItems.Count == 0) { this.recoveryModalOpen = false; }
+            return 0 - 1;
+        }
+        int tabKind = entry.kind;
+        OfficeTabHost prev = this.ActiveHost();
+        if (prev != null) { prev.CloseMenus(); }
+
+        OfficeTabHost host = new OfficeTabHost(0, tabKind);
+        bool ok = false;
+        bool needPassword = false;
+        string err = "";
+        string orig = entry.origPath == null ? "" : entry.origPath;
+        string recTitle = entry.DisplayName();
+        if (tabKind == OfficeTabItem.KindTable) {
+            EditorDoc d = EditorDoc.OpenFileWithPassword(entry.draftPath, password);
+            if (d.lastError == "") {
+                ok = true;
+                if (orig != "") { d.fileVersion.Capture(orig, null); }
+                d.filePath = orig;
+                EditorShell sh = new EditorShell(d);
+                sh.embeddedHost = true;
+                sh.statusText = orig != "" ? ("已从崩溃恢复（未保存至原文件）") : ("已恢复未命名草稿");
+                host.tableShell = sh;
+                host.savedRevision = 0L - 1L; // 标记为未保存脏状态
+            } else {
+                needPassword = d.passwordRequired;
+                err = d.lastError;
+            }
+        } else if (tabKind == OfficeTabItem.KindDoc) {
+            DocShell sh = new DocShell("");
+            sh.LoadFileWithPassword(entry.draftPath, password);
+            if (sh.state.loadOk) {
+                ok = true;
+                if (orig != "") { sh.state.fileVersion.Capture(orig, null); }
+                sh.state.filePath = orig;
+                sh.embeddedHost = true;
+                if (sh.edit != null) { sh.edit.dirty = true; }
+                sh.statusText = orig != "" ? ("已从崩溃恢复（未保存至原文件）") : ("已恢复未命名草稿");
+                host.docShell = sh;
+            } else {
+                needPassword = sh.state.passwordRequired;
+                err = sh.state.loadError;
+            }
+        } else if (tabKind == OfficeTabItem.KindPres) {
+            PresShell sh = new PresShell("");
+            sh.LoadFileWithPassword(entry.draftPath, password);
+            if (sh.state.loadOk) {
+                ok = true;
+                if (orig != "") { sh.state.fileVersion.Capture(orig, null); }
+                sh.state.filePath = orig;
+                sh.embeddedHost = true;
+                if (sh.edit != null) { sh.edit.dirty = true; }
+                sh.statusText = orig != "" ? ("已从崩溃恢复（未保存至原文件）") : ("已恢复未命名草稿");
+                host.presShell = sh;
+            } else {
+                needPassword = sh.state.passwordRequired;
+                err = sh.state.loadError;
+            }
+        } else if (tabKind == OfficeTabItem.KindBitable) {
+            string berr = "";
+            BitableBase loaded = BitableCodec.LoadFile(entry.draftPath, out berr);
+            if (loaded != null) {
+                ok = true;
+                loaded.dirty = true;
+                BitableShell sh = new BitableShell("");
+                sh.model = loaded;
+                if (orig != "") { sh.fileVersion.Capture(orig, null); }
+                sh.filePath = orig;
+                sh.embeddedHost = true;
+                sh.statusText = orig != "" ? ("已从崩溃恢复（未保存至原文件）") : ("已恢复未命名草稿");
+                host.bitableShell = sh;
+            } else {
+                err = berr;
+            }
+        } else if (tabKind == OfficeTabItem.KindWorkflow) {
+            WorkflowShell sh = new WorkflowShell("");
+            if (sh.LoadFromFile(entry.draftPath)) {
+                ok = true;
+                if (orig != "") { sh.fileVersion.Capture(orig, null); }
+                sh.filePath = orig;
+                sh.dirty = true;
+                sh.embeddedHost = true;
+                sh.statusText = orig != "" ? ("已从崩溃恢复（未保存至原文件）") : ("已恢复未命名草稿");
+                host.workflowShell = sh;
+            } else {
+                err = sh.statusText;
+            }
+        }
+        if (!ok) {
+            if (needPassword && this.unlockingDraft == null) {
+                this.OpenUnlockModal(entry.draftPath);
+                this.unlockingDraft = entry;
+                this.recoveryModalOpen = false;
+                return 0 - 1;
+            }
+            if (this.unlockingDraft == entry) {
+                this.pwUnlockError = err;
+                this.pwUnlockInput.SelectAll();
+                this.pwUnlockNeedFocus = true;
+                App redraw = this.App;
+                if (redraw != null) { redraw.RequestRedraw(); }
+                return 0 - 1;
+            }
+            this.statusMessage = "恢复草稿失败：" + entry.draftPath + "（" + err + "）";
+            return 0 - 1;
+        }
+        OfficeTabItem tab = this.tabBar.AddTab(tabKind, orig, orig != "" ? "" : recTitle);
+        tab.dirty = true;
+        host.tabId = tab.id;
+        host.draftDir = this.draftDir;
+        host.lastKnownPath = orig;
+        host.recoveredPendingSave = orig != "";
+        host.ApplySettings(this.settings);
+        this.hosts.Add(host);
+        this.ensureActiveTabVisible = true;
+        // 先写入新的影子草稿成功后再删旧草稿，防止磁盘满时丢失唯一恢复副本。
+        bool snapOk = host.SaveRecoverySnapshot(this.draftDir, tab.title);
+        if (snapOk) {
+            OfficeRecoveryStore.DeleteEntry(entry);
+        }
+        this.recoveryItems.RemoveAt(idx);
+        if (this.unlockingDraft == entry) { this.CancelUnlockModal(); }
+        if (this.recoveryItems.Count == 0) {
+            this.recoveryModalOpen = false;
+        }
+        this.statusMessage = "已恢复文档：" + tab.title;
+        App app = this.App;
+        if (app != null) {
+            host.FocusShell(app);
+            app.RequestRedraw();
+        }
+        return this.tabBar.activeIndex;
+    }
+
+    public void RecoverAllDrafts() {
+        int failedCount = 0;
+        int i = 0;
+        while (this.recoveryItems != null && i < this.recoveryItems.Count) {
+            int before = this.recoveryItems.Count;
+            int idx = this.OpenRecoveredDraft(i);
+            if (this.unlockingDraft != null) { return; }
+            if (idx < 0 && this.recoveryItems.Count == before) {
+                // 恢复失败时绝不删除磁盘草稿，保留原文件供用户排查或手动打开。
+                failedCount = failedCount + 1;
+                i = i + 1;
+            }
+        }
+        this.recoveryModalOpen = false;
+        this.rmHoverBtn = 0 - 1;
+        if (failedCount > 0) {
+            this.statusMessage = "有 " + failedCount.ToString() + " 份草稿恢复失败，原草稿文件已保留在磁盘未删除";
+        }
+        App app = this.App;
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+    public void DiscardAllRecoveryDrafts() {
+        if (this.recoveryItems != null) {
+            for (int i = 0; i < this.recoveryItems.Count; i = i + 1) {
+                OfficeRecoveryStore.DeleteEntry(this.recoveryItems[i]);
+            }
+            this.recoveryItems.Clear();
+        }
+        OfficeRecoveryStore.ClearAll(this.draftDir);
+        this.recoveryModalOpen = false;
+        this.rmHoverBtn = 0 - 1;
+        this.statusMessage = "已清理残留恢复草稿";
+        App app = this.App;
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+    public bool SelectTab(int index) {
+        if (index < 0 || index >= this.hosts.Count) { return false; }
+        OfficeTabHost prev = this.ActiveHost();
+        if (prev != null) { prev.CloseMenus(); }
+        if (!this.tabBar.SelectTab(index)) { return false; }
+        this.ensureActiveTabVisible = true;
+        OfficeTabHost next = this.ActiveHost();
+        if (next != null && next.kind != OfficeTabItem.KindStart && next.CheckExternalModification()) {
+            if (!next.externalChangeWarned) {
+                next.externalChangeWarned = true;
+                this.statusMessage = OfficeI18n.T("save.conflict", "原文件已被外部修改或移除。请另存为，或重新打开原文件。");
+                OfficeLogger.Warn("watch", "external change detected path=" + next.CurrentPath());
+            }
+        }
+        App app = this.App;
+        if (app != null) {
+            if (next != null && next.kind != OfficeTabItem.KindStart) {
+                next.FocusShell(app);
+            } else {
+                this.Focus(app);
+            }
+            app.RequestRedraw();
+        }
+        return true;
+    }
+
+    public bool CloseTab(int index) {
+        if (index <= 0 || index >= this.hosts.Count) { return false; }
+        OfficeTabItem tabMeta = this.tabBar.TabAt(index);
+        if (tabMeta == null || (tabMeta.pinned && !this.exitAfterCloseQueue)) { return false; }
+        bool closedBar = this.exitAfterCloseQueue ? this.tabBar.CloseTabForce(index) : this.tabBar.CloseTab(index);
+        if (!closedBar) { return false; }
+        if (this.printPreviewOpen) {
+            if (this.ppTabIndex == index) {
+                this.ClosePrintPreview();
+            } else if (index < this.ppTabIndex) {
+                this.ppTabIndex = this.ppTabIndex - 1;
+            }
+        }
+        OfficeTabHost closing = this.hosts[index];
+        if (closing != null) {
+            closing.ReleaseEditLock();
+            closing.DeleteDraftIn(this.draftDir);
+            if (closing.docShell != null) {
+                closing.docShell.onPasswordRequired = null;
+                closing.docShell.EvictImages();
+            }
+            if (closing.presShell != null) { closing.presShell.EvictImages(); }
+            if (closing.bitableShell != null && closing.bitableShell.galleryView != null) {
+                closing.bitableShell.galleryView.EvictImages();
+            }
+            if (this.collab != null) { this.collab.RemoveRoom(closing.tabId); }
+        }
+        App app = this.App;
+        if (app != null && closing != null) {
+            Control sub = closing.AsControl();
+            if (sub != null) { app.CancelInputSubtree(sub); }
+        }
+        this.hosts.RemoveAt(index);
+        OfficeTabHost now = this.ActiveHost();
+        if (app != null) {
+            if (now != null && now.kind != OfficeTabItem.KindStart) {
+                now.FocusShell(app);
+            } else {
+                this.Focus(app);
+            }
+            app.RequestRedraw();
+        }
+        return true;
+    }
+
+    public bool HasDirtyTabs() {
+        for (int i = 1; i < this.hosts.Count; i = i + 1) {
+            if (this.hosts[i].IsDirty()) { return true; }
+        }
+        return false;
+    }
+
+    public void TryCloseTab(int index) {
+        OfficeTabItem item = this.tabBar.TabAt(index);
+        if (item == null || item.pinned) { return; }
+        this.pendingCloseQueue.Clear();
+        this.pendingCloseAfterSaveTabId = 0 - 1;
+        this.pendingCloseQueue.Add(item.id);
+        this.exitAfterCloseQueue = false;
+        this.ProcessCloseQueue(false);
+    }
+
+    public void TryCloseOtherTabs(int keepIndex) {
+        this.pendingCloseQueue.Clear();
+        this.pendingCloseAfterSaveTabId = 0 - 1;
+        for (int pass = 0; pass < 2; pass = pass + 1) {
+            for (int i = 1; i < this.tabBar.TabCount() && i < this.hosts.Count; i = i + 1) {
+                if (i == keepIndex) { continue; }
+                OfficeTabItem item = this.tabBar.TabAt(i);
+                bool d = this.hosts[i].IsDirty();
+                if (item != null && !item.pinned && ((pass == 0 && d) || (pass == 1 && !d))) {
+                    this.pendingCloseQueue.Add(item.id);
+                }
+            }
+        }
+        this.exitAfterCloseQueue = false;
+        this.ProcessCloseQueue(false);
+    }
+
+    public void TryCloseRightTabs(int fromIndex) {
+        this.pendingCloseQueue.Clear();
+        this.pendingCloseAfterSaveTabId = 0 - 1;
+        int start = fromIndex + 1;
+        if (start < 1) { start = 1; }
+        for (int pass = 0; pass < 2; pass = pass + 1) {
+            for (int i = start; i < this.tabBar.TabCount() && i < this.hosts.Count; i = i + 1) {
+                OfficeTabItem item = this.tabBar.TabAt(i);
+                bool d = this.hosts[i].IsDirty();
+                if (item != null && !item.pinned && ((pass == 0 && d) || (pass == 1 && !d))) {
+                    this.pendingCloseQueue.Add(item.id);
+                }
+            }
+        }
+        this.exitAfterCloseQueue = false;
+        this.ProcessCloseQueue(false);
+    }
+
+    public void RequestExitApp(bool fromGuard) {
+        if (!this.HasDirtyTabs()) {
+            this.ClosePrintPreview();
+            this.pendingExit = true;
+            this.allowWindowClose = true;
+            this.settings.Save(this.configPath);
+            this.ShutdownCollab();
+            if (!fromGuard) {
+                App app = this.App;
+                if (app != null) { app.RequestClose(); }
+            }
+            return;
+        }
+        this.pendingCloseQueue.Clear();
+        this.pendingCloseAfterSaveTabId = 0 - 1;
+        for (int pass = 0; pass < 2; pass = pass + 1) {
+            for (int i = 1; i < this.tabBar.TabCount() && i < this.hosts.Count; i = i + 1) {
+                OfficeTabItem item = this.tabBar.TabAt(i);
+                bool d = this.hosts[i].IsDirty();
+                if (item != null && ((pass == 0 && d) || (pass == 1 && !d))) {
+                    this.pendingCloseQueue.Add(item.id);
+                }
+            }
+        }
+        this.exitAfterCloseQueue = true;
+        this.ProcessCloseQueue(fromGuard);
+    }
+
+    public bool OnWindowClosing() {
+        if (this.allowWindowClose) {
+            this.ClosePrintPreview();
+            this.ShutdownCollab();
+            return true;
+        }
+        if (!this.HasDirtyTabs()) {
+            this.ClosePrintPreview();
+            this.pendingExit = true;
+            this.allowWindowClose = true;
+            this.settings.Save(this.configPath);
+            this.ShutdownCollab();
+            return true;
+        }
+        this.RequestExitApp(true);
+        return false;
+    }
+
+    void ProcessCloseQueue(bool fromGuard) {
+        App app = this.App;
+        while (this.pendingCloseQueue.Count > 0) {
+            int tid = this.pendingCloseQueue[0];
+            int idx = this.tabBar.IndexOfId(tid);
+            if (idx <= 0 || idx >= this.hosts.Count) {
+                this.pendingCloseQueue.RemoveAt(0);
+                continue;
+            }
+            OfficeTabHost h = this.hosts[idx];
+            if (!h.IsDirty()) {
+                this.pendingCloseQueue.RemoveAt(0);
+                this.CloseTab(idx);
+                continue;
+            }
+            OfficeTabItem item = this.tabBar.TabAt(idx);
+            this.SelectTab(idx);
+            this.unsavedModalOpen = true;
+            this.unsavedTabId = tid;
+            this.unsavedDocName = item != null ? item.title : "未命名文档";
+            this.umHoverBtn = 0 - 1;
+            if (app != null) {
+                app.CancelInputSubtree(this);
+                this.Focus(app);
+                app.RequestRedraw();
+            }
+            return;
+        }
+        if (this.exitAfterCloseQueue) {
+            this.exitAfterCloseQueue = false;
+            this.pendingExit = true;
+            this.allowWindowClose = true;
+            this.settings.Save(this.configPath);
+            this.ShutdownCollab();
+            if (app != null) { app.RequestClose(); }
+        }
+    }
+
+    public void HandleUnsavedChoice(int choice) {
+        App app = this.App;
+        if (choice == 2) {
+            this.pendingCloseQueue.Clear();
+            this.pendingCloseAfterSaveTabId = 0 - 1;
+            this.exitAfterCloseQueue = false;
+            this.unsavedModalOpen = false;
+            this.unsavedTabId = 0 - 1;
+            if (app != null) { app.RequestRedraw(); }
+            return;
+        }
+        int tid = this.unsavedTabId;
+        int idx = this.tabBar.IndexOfId(tid);
+        this.unsavedModalOpen = false;
+        this.unsavedTabId = 0 - 1;
+        if (idx > 0 && idx < this.hosts.Count) {
+            OfficeTabHost h = this.hosts[idx];
+            if (choice == 1) {
+                if (this.pendingCloseQueue.Count > 0 && this.pendingCloseQueue[0] == tid) {
+                    this.pendingCloseQueue.RemoveAt(0);
+                }
+                this.CloseTab(idx);
+                this.ProcessCloseQueue(false);
+                return;
+            }
+            if (choice == 0) {
+                if (h.CurrentPath() != "") {
+                    if (h.SaveExisting(false)) {
+                        if (this.pendingCloseQueue.Count > 0 && this.pendingCloseQueue[0] == tid) {
+                            this.pendingCloseQueue.RemoveAt(0);
+                        }
+                        this.CloseTab(idx);
+                        this.ProcessCloseQueue(false);
+                        return;
+                    }
+                    this.pendingCloseQueue.Clear();
+                    this.pendingCloseAfterSaveTabId = 0 - 1;
+                    this.exitAfterCloseQueue = false;
+                    this.statusMessage = "保存失败，已取消关闭";
+                } else {
+                    // 无路径文档：保留关闭/退出意图，切到该标签并打开另存为选择器；
+                    // 在 SyncAllTabs/ProcessPendingSaveClose 中待保存完成后恢复关闭，取消则中止队列。
+                    this.pendingCloseAfterSaveTabId = tid;
+                    this.SelectTab(idx);
+                    h.OpenSaveAsPicker();
+                }
+            }
+        }
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+    void ProcessPendingSaveClose() {
+        int tid = this.pendingCloseAfterSaveTabId;
+        if (tid <= 0) { return; }
+        int idx = this.tabBar.IndexOfId(tid);
+        if (idx <= 0 || idx >= this.hosts.Count) {
+            this.pendingCloseAfterSaveTabId = 0 - 1;
+            if (this.pendingCloseQueue.Count > 0 && this.pendingCloseQueue[0] == tid) {
+                this.pendingCloseQueue.RemoveAt(0);
+            }
+            this.ProcessCloseQueue(false);
+            return;
+        }
+        OfficeTabHost h = this.hosts[idx];
+        if (h.IsSaveAsPickerOpen()) { return; }
+        this.pendingCloseAfterSaveTabId = 0 - 1;
+        if (h.CurrentPath() != "" && !h.IsDirty()) {
+            if (this.pendingCloseQueue.Count > 0 && this.pendingCloseQueue[0] == tid) {
+                this.pendingCloseQueue.RemoveAt(0);
+            }
+            this.CloseTab(idx);
+            this.ProcessCloseQueue(false);
+        } else {
+            this.pendingCloseQueue.Clear();
+            this.exitAfterCloseQueue = false;
+            this.statusMessage = "已取消关闭";
+        }
+    }
+
+    void RevealInExplorer(string path) {
+        if (path == null || path == "") { return; }
+        string full = Path.GetFullPath(path);
+        if (full == null || full == "") { return; }
+#if WINDOWS
+        string winPath = full.Replace("/", "\\");
+        nint wOp = Wide.Of("open");
+        nint wExe = Wide.Of("explorer.exe");
+        nint wArg = Wide.Of("/select,\"" + winPath + "\"");
+        OfficeAppShell.WinShellExecuteW(0, wOp, wExe, wArg, 0, 1);
+        Wide.Free(wOp);
+        Wide.Free(wExe);
+        Wide.Free(wArg);
+#elif MACOS
+        List<string> args = new List<string>();
+        args.Add("-R");
+        args.Add(full);
+        if (Process.StartDetachedSafe("open", args) != 0) {
+            this.statusMessage = "文件所在目录：" + Path.GetDirectoryName(full);
+        }
+#else
+        string dir = Path.GetDirectoryName(full);
+        string target = (dir != null && dir != "") ? dir : full;
+        List<string> args = new List<string>();
+        args.Add(target);
+        if (Process.StartDetachedSafe("xdg-open", args) != 0) {
+            this.statusMessage = "文件所在目录：" + target;
+        }
+#endif
+    }
+
+    public void PrintActiveTab() {
+        this.PrintTab(this.tabBar.activeIndex);
+    }
+
+    public bool PrintTab(int index) {
+        return this.OpenPrintPreviewTab(index);
+    }
+
+    public void ClosePrintPreview() {
+        if (this.ppCanvas != null) {
+            this.ppCanvas.Destroy();
+            this.ppCanvas = null;
+        }
+        this.ppSource = null;
+        this.ppWb = null;
+        this.printPreviewOpen = false;
+        this.ppTabIndex = 0 - 1;
+        this.ppPageIndex = 0;
+        this.ppPageCount = 0;
+        this.ppRangeOnly = false;
+        this.ppHoverBtn = 0 - 1;
+        App app = this.App;
+        if (app != null) {
+            OfficeTabHost cur = this.ActiveHost();
+            if (cur != null && cur.kind != OfficeTabItem.KindStart) { cur.FocusShell(app); }
+            else { this.Focus(app); }
+            app.RequestRedraw();
+        }
+    }
+
+    void LoadPreviewPage(int pageIndex) {
+        if (this.ppCanvas != null) {
+            this.ppCanvas.Destroy();
+            this.ppCanvas = null;
+        }
+        if (this.ppSource == null || this.ppPageCount <= 0) {
+            this.ppPageIndex = 0;
+            return;
+        }
+        if (pageIndex < 0) { pageIndex = 0; }
+        if (pageIndex >= this.ppPageCount) { pageIndex = this.ppPageCount - 1; }
+        this.ppPageIndex = pageIndex;
+        bool land = false;
+        this.ppCanvas = this.ppSource.RenderPage(pageIndex, out land);
+        this.ppLandscape = land;
+    }
+
+    void RebuildPrintPreviewSource(int targetPage) {
+        if (this.ppTabIndex <= 0 || this.ppTabIndex >= this.hosts.Count) { return; }
+        OfficeTabHost h = this.hosts[this.ppTabIndex];
+        if (h == null) { return; }
+        if (this.ppKind == OfficeTabItem.KindTable || this.ppKind == OfficeTabItem.KindBitable) {
+            if (this.ppWb == null) { return; }
+            XlsxPrintPageSource xs = new XlsxPrintPageSource(this.ppWb, this.ppOrient);
+            this.ppSource = xs;
+            this.ppPageCount = xs.PageCount();
+            this.ppLandscape = xs.defaultLandscape;
+        } else if (this.ppKind == OfficeTabItem.KindDoc && h.docShell != null) {
+            DocPrintPageSource ds = new DocPrintPageSource(h.docShell, this.ppOrient);
+            this.ppSource = ds;
+            this.ppPageCount = ds.PageCount();
+            this.ppLandscape = ds.defaultLandscape;
+        } else if (this.ppKind == OfficeTabItem.KindPres && h.presShell != null) {
+            PresPrintPageSource ps = new PresPrintPageSource(h.presShell);
+            this.ppSource = ps;
+            this.ppPageCount = ps.PageCount();
+            this.ppLandscape = ps.defaultLandscape;
+        }
+        this.LoadPreviewPage(targetPage);
+    }
+
+    public bool OpenPrintPreviewTab(int index) {
+        if (index <= 0 || index >= this.hosts.Count) { return false; }
+        if (index != this.tabBar.activeIndex) {
+            this.SelectTab(index);
+        }
+        OfficeTabHost h = this.hosts[index];
+        if (h == null || h.kind == OfficeTabItem.KindStart) { return false; }
+        this.collabPopoverOpen = false;
+        this.tabCtxOpen = false;
+        this.helpModalOpen = false;
+        if (this.tabBar.settingsOpen) { this.CancelSettingsModal(); }
+        App app = this.App;
+
+        string permErr = "";
+        if (h.kind == OfficeTabItem.KindTable && h.tableShell != null) {
+            if (h.tableShell.collab != null && !h.tableShell.collab.CanExport(out permErr)) {
+                h.tableShell.statusText = permErr != "" ? permErr : "当前协同角色禁止打印/导出";
+                this.statusMessage = h.tableShell.statusText;
+                if (app != null) { app.RequestRedraw(); }
+                return false;
+            }
+        } else if (h.kind == OfficeTabItem.KindDoc && h.docShell != null) {
+            if (h.docShell.collab != null && !h.docShell.collab.CanExport(out permErr)) {
+                h.docShell.statusText = permErr != "" ? permErr : "当前协同角色禁止打印/导出";
+                this.statusMessage = h.docShell.statusText;
+                if (app != null) { app.RequestRedraw(); }
+                return false;
+            }
+        } else if (h.kind == OfficeTabItem.KindPres && h.presShell != null) {
+            if (h.presShell.collab != null && !h.presShell.collab.CanExport(out permErr)) {
+                h.presShell.statusText = permErr != "" ? permErr : "当前协同角色禁止打印/导出";
+                this.statusMessage = h.presShell.statusText;
+                if (app != null) { app.RequestRedraw(); }
+                return false;
+            }
+        } else if (h.kind == OfficeTabItem.KindBitable && h.bitableShell != null) {
+            if (h.bitableShell.collab != null && !h.bitableShell.collab.CanExport(out permErr)) {
+                h.bitableShell.statusText = permErr != "" ? permErr : "当前协同角色禁止打印/导出";
+                this.statusMessage = h.bitableShell.statusText;
+                if (app != null) { app.RequestRedraw(); }
+                return false;
+            }
+        }
+
+        if (this.ppCanvas != null) {
+            this.ppCanvas.Destroy();
+            this.ppCanvas = null;
+        }
+        this.ppSource = null;
+        this.ppWb = null;
+        this.ppTabIndex = index;
+        this.ppKind = h.kind;
+        OfficeTabItem tItem = this.tabBar.TabAt(index);
+        this.ppTitle = (tItem != null && tItem.title != "") ? tItem.title : OfficeTabBarModel.DefaultTitleForKind(h.kind);
+
+        if (h.kind == OfficeTabItem.KindTable && h.tableShell != null && h.tableShell.doc != null) {
+            this.ppWb = h.tableShell.doc.wb;
+            this.ppCanOrient = true;
+            int asi = this.ppWb != null ? this.ppWb.IndexOfSheet(this.ppWb.activeSheetId) : (0 - 1);
+            Sheet actSh = asi >= 0 ? this.ppWb.sheets[asi] : ((this.ppWb != null && this.ppWb.sheets.Count > 0) ? this.ppWb.sheets[0] : null);
+            this.ppOrient = (actSh == null || actSh.pageOrientation != 1) ? 0 : 1;
+        } else if (h.kind == OfficeTabItem.KindDoc && h.docShell != null) {
+            this.ppCanOrient = true;
+            this.ppOrient = h.docShell.IsPrintLandscape() ? 0 : 1;
+        } else if (h.kind == OfficeTabItem.KindPres && h.presShell != null) {
+            this.ppCanOrient = false;
+            this.ppOrient = h.presShell.IsPrintLandscape() ? 0 : 1;
+        } else if (h.kind == OfficeTabItem.KindBitable && h.bitableShell != null && h.bitableShell.model != null) {
+            BitableBase exportBase = h.bitableShell.BuildRedactedExportBase();
+            this.ppWb = BitableXlsxBridge.ExportBaseToWorkbook(exportBase);
+            if (this.ppWb == null) {
+                this.statusMessage = "打印预览失败：多维表格转工作簿为空";
+                h.bitableShell.statusText = this.statusMessage;
+                if (app != null) { app.RequestRedraw(); }
+                return false;
+            }
+            this.ppCanOrient = true;
+            this.ppOrient = 0;
+        } else {
+            return false;
+        }
+
+        this.printPreviewOpen = true;
+        this.ppRangeOnly = false;
+        this.ppHoverBtn = 0 - 1;
+        this.RebuildPrintPreviewSource(0);
+        if (app != null) {
+            this.Focus(app);
+            app.RequestRedraw();
+        }
+        return true;
+    }
+
+    void ExecutePrintFromPreview() {
+        if (!this.printPreviewOpen || this.ppSource == null) { return; }
+        App app = this.App;
+        nint hwnd = (app != null && app.window != null) ? app.window.GetHandle() : 0;
+        IPrintPageSource src = this.ppSource;
+        string title = this.ppTitle != "" ? ("Zan Office - " + this.ppTitle) : "Zan Office 文档";
+        bool defLand = this.ppOrient == 0;
+        int tabIdx = this.ppTabIndex;
+        int totalPages = this.ppPageCount > 0 ? this.ppPageCount : 1;
+        int curPage1 = this.ppPageIndex + 1;
+        if (curPage1 < 1) { curPage1 = 1; }
+        if (curPage1 > totalPages) { curPage1 = totalPages; }
+        int fromP = this.ppRangeOnly ? curPage1 : 1;
+        int toP = this.ppRangeOnly ? curPage1 : totalPages;
+        PrintJobResult res = OfficePrint.PrintSourceRange(src, title, hwnd, defLand,
+            fromP, toP, this.ppRangeOnly);
+        string msg = res.ok
+            ? ("已发送打印：" + res.pageCount.ToString() + " 页"
+                + (res.printerName != "" ? ("（" + res.printerName + "）") : ""))
+            : res.error;
+        this.statusMessage = msg;
+        if (tabIdx > 0 && tabIdx < this.hosts.Count) {
+            OfficeTabHost h = this.hosts[tabIdx];
+            if (h.tableShell != null) { h.tableShell.statusText = msg; }
+            else if (h.docShell != null) { h.docShell.statusText = msg; }
+            else if (h.presShell != null) { h.presShell.statusText = msg; }
+            else if (h.bitableShell != null) { h.bitableShell.statusText = msg; }
+        }
+        if (res.ok) {
+            this.ClosePrintPreview();
+        } else if (app != null) {
+            app.RequestRedraw();
+        }
+    }
+
+    void ExportPdfFromPreview() {
+        int tabIdx = this.ppTabIndex;
+        this.ClosePrintPreview();
+        if (tabIdx > 0 && tabIdx < this.hosts.Count) {
+            this.ExportPdfTab(tabIdx);
+        }
+    }
+
+    void HandleDroppedFiles(App app) {
+        if (app == null || app.window == null) { return; }
+        if (app.EventKind() != 9 && !app.window.DropPending()) { return; }
+        List<string> drops = app.window.TakeDroppedFiles();
+        if (drops == null || drops.Count == 0) { return; }
+        int opened = 0;
+        string lastSkipped = "";
+        for (int i = 0; i < drops.Count; i = i + 1) {
+            string p = drops[i];
+            if (p == null || p == "") { continue; }
+            if (OfficeSettings.InferAppKind(p) >= 0) {
+                int idx = this.OpenFileTab(p);
+                if (idx >= 0) { opened = opened + 1; }
+            } else {
+                lastSkipped = Path.GetFileName(p);
+            }
+        }
+        if (opened == 0 && lastSkipped != "") {
+            this.statusMessage = "不支持的文件格式：" + lastSkipped;
+        } else if (opened > 1) {
+            this.statusMessage = "已拖放打开 " + opened.ToString() + " 个文件";
+        }
+        app.RequestRedraw();
+    }
+
+    public void ExportPdfActiveTab() {
+        this.ExportPdfTab(this.tabBar.activeIndex);
+    }
+
+    public bool ExportPdfTab(int index) {
+        if (index <= 0 || index >= this.hosts.Count) { return false; }
+        if (index != this.tabBar.activeIndex) {
+            this.SelectTab(index);
+        }
+        OfficeTabHost h = this.hosts[index];
+        if (h == null || h.kind == OfficeTabItem.KindStart) { return false; }
+        this.collabPopoverOpen = false;
+        this.tabCtxOpen = false;
+        this.helpModalOpen = false;
+        if (this.tabBar.settingsOpen) { this.CancelSettingsModal(); }
+        App app = this.App;
+
+        if (h.kind == OfficeTabItem.KindTable && h.tableShell != null) {
+            h.tableShell.RunCommand(ShellCmd.FileExportPdf);
+            if (app != null) { app.RequestRedraw(); }
+            return true;
+        }
+        if (h.kind == OfficeTabItem.KindDoc && h.docShell != null) {
+            h.docShell.RunCommand(ShellCmd.FileExportPdf);
+            if (app != null) { app.RequestRedraw(); }
+            return true;
+        }
+        if (h.kind == OfficeTabItem.KindPres && h.presShell != null) {
+            h.presShell.RunCommand(ShellCmd.FileExportPdf);
+            if (app != null) { app.RequestRedraw(); }
+            return true;
+        }
+        if (h.kind == OfficeTabItem.KindBitable && h.bitableShell != null) {
+            string permErr = "";
+            if (h.bitableShell.collab != null && !h.bitableShell.collab.CanExport(out permErr)) {
+                h.bitableShell.statusText = permErr != "" ? permErr : "当前协同角色禁止导出 PDF";
+                this.statusMessage = h.bitableShell.statusText;
+                if (app != null) { app.RequestRedraw(); }
+                return false;
+            }
+            this.pendingPdfExportTabId = h.tabId;
+            string cur = h.CurrentPath();
+            string seedDir = FilePickerModel.DefaultDirFor(cur);
+            string seedName = FilePickerModel.SeedNameWithExt(cur, "bitable", "pdf");
+            this.startFilePanel.OpenFor(2, "pdf", seedDir, seedName, "导出 PDF");
+            if (app != null) { app.RequestRedraw(); }
+            return true;
+        }
+        return false;
+    }
+
+    public bool ExportTabToPdfPath(int index, string outPath) {
+        if (index <= 0 || index >= this.hosts.Count || outPath == null || outPath == "") {
+            return false;
+        }
+        OfficeTabHost h = this.hosts[index];
+        if (h == null) { return false; }
+        if (h.kind == OfficeTabItem.KindBitable && h.bitableShell != null && h.bitableShell.model != null) {
+            BitableBase exportBase = h.bitableShell.BuildRedactedExportBase();
+            Workbook wb = BitableXlsxBridge.ExportBaseToWorkbook(exportBase);
+            if (wb == null) {
+                this.statusMessage = "导出 PDF 失败：多维表格转工作簿为空";
+                h.bitableShell.statusText = this.statusMessage;
+                return false;
+            }
+            PdfExportResult res = XlsxPdfExporter.Export(wb, outPath);
+            if (res.ok) {
+                this.statusMessage = "已导出 PDF：" + outPath + "（" + res.pageCount.ToString() + " 页）";
+                h.bitableShell.statusText = this.statusMessage;
+                return true;
+            }
+            this.statusMessage = "导出 PDF 失败：" + res.error;
+            h.bitableShell.statusText = this.statusMessage;
+            return false;
+        }
+        if (h.kind == OfficeTabItem.KindTable && h.tableShell != null) {
+            PdfExportResult res = XlsxPdfExporter.Export(h.tableShell.doc.wb, outPath);
+            if (res.ok) {
+                h.tableShell.statusText = "已导出 PDF：" + outPath;
+                return true;
+            }
+            h.tableShell.statusText = "导出 PDF 失败：" + res.error;
+            return false;
+        }
+        if (h.kind == OfficeTabItem.KindDoc && h.docShell != null) {
+            CmdResult r = h.docShell.ExportDocumentPdf(outPath);
+            h.docShell.statusText = r.status;
+            return r.ok;
+        }
+        if (h.kind == OfficeTabItem.KindPres && h.presShell != null) {
+            CmdResult r = h.presShell.commands.ExportPdfToPath(h.presShell.state, outPath);
+            h.presShell.statusText = r.status;
+            return r.ok;
+        }
+        return false;
+    }
+
+    public void OpenSettingsModal() {
+        this.collabPopoverOpen = false;
+        this.tabCtxOpen = false;
+        this.helpModalOpen = false;
+        App app = this.App;
+        this.settingsSnapshot = this.settings.Clone();
+        this.settingsAuthorInput.SetText(this.settings.defaultAuthor == null ? "" : this.settings.defaultAuthor);
+        this.settingsCollabUserInput.SetText(this.settings.collabUserName == null ? "" : this.settings.collabUserName);
+        this.settingsCollabUrlInput.SetText(this.settings.collabServerUrl == null ? "" : this.settings.collabServerUrl);
+        this.settingsUpdateUrlInput.SetText(this.settings.updateFeedUrl == null ? "" : this.settings.updateFeedUrl);
+        this.tabBar.settingsOpen = true;
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+    public void CancelSettingsModal() {
+        if (!this.tabBar.settingsOpen) { return; }
+        App app = this.App;
+        if (app != null) {
+            app.CancelInputSubtree(this);
+        }
+        if (this.settingsSnapshot != null) {
+            this.settings = this.settingsSnapshot;
+            this.settingsSnapshot = null;
+            OfficeI18n.ApplyLanguage(this.settings.uiLanguage);
+            if (app != null) { this.ApplyConfiguredSkin(app); }
+            for (int i = 1; i < this.hosts.Count; i = i + 1) {
+                this.hosts[i].ApplySettings(this.settings);
+            }
+            if (this.collab != null) {
+                this.collab.ConfigureFromSettings(this.settings);
+            }
+        }
+        this.tabBar.settingsOpen = false;
+        OfficeTabHost now = this.ActiveHost();
+        if (app != null) {
+            if (now != null && now.kind != OfficeTabItem.KindStart) { now.FocusShell(app); }
+            else { this.Focus(app); }
+            app.RequestRedraw();
+        }
+    }
+
+    public void SaveSettingsModal() {
+        App app = this.App;
+        if (app != null) {
+            app.CancelInputSubtree(this);
+        }
+        string au = this.settingsAuthorInput.GetText();
+        if (au != null) {
+            au = au.Trim();
+            if (au != "") { this.settings.defaultAuthor = au; }
+        }
+        string cu = this.settingsCollabUserInput.GetText();
+        this.settings.collabUserName = cu == null ? "" : cu.Trim();
+        string url = this.settingsCollabUrlInput.GetText();
+        this.settings.collabServerUrl = url == null ? "" : url.Trim();
+        string uFeed = this.settingsUpdateUrlInput.GetText();
+        this.settings.updateFeedUrl = uFeed == null ? "" : uFeed.Trim();
+        if (this.collab != null) {
+            if (this.settings.collabServerUrl == "") {
+                this.collab.wsMode = false;
+                this.collab.wsServerUrl = "ws://127.0.0.1:9640/ws";
+                this.collab.userNameOverride = this.settings.collabUserName;
+            }
+            this.collab.ConfigureFromSettings(this.settings);
+        }
+        this.settings.Save(this.configPath);
+        this.settingsSnapshot = null;
+        this.tabBar.settingsOpen = false;
+        this.ShowToast("偏好设置已保存", OfficeToast.KindSuccess);
+        OfficeTabHost now = this.ActiveHost();
+        if (app != null) {
+            if (now != null && now.kind != OfficeTabItem.KindStart) { now.FocusShell(app); }
+            else { this.Focus(app); }
+            app.RequestRedraw();
+        }
+    }
+
+    public void ResetSettingsToDefault() {
+        App app = this.App;
+        this.settings.ResetDefaults();
+        OfficeI18n.ApplyLanguage(this.settings.uiLanguage);
+        this.settingsAuthorInput.SetText(this.settings.defaultAuthor);
+        this.settingsCollabUserInput.SetText(this.settings.collabUserName);
+        this.settingsCollabUrlInput.SetText(this.settings.collabServerUrl);
+        this.settingsUpdateUrlInput.SetText(this.settings.updateFeedUrl);
+        if (app != null) { this.ApplyConfiguredSkin(app); }
+        for (int i = 1; i < this.hosts.Count; i = i + 1) {
+            this.hosts[i].ApplySettings(this.settings);
+        }
+        if (this.collab != null) {
+            this.collab.wsMode = false;
+            this.collab.wsServerUrl = "ws://127.0.0.1:9640/ws";
+            this.collab.userNameOverride = "";
+            this.collab.ConfigureFromSettings(this.settings);
+        }
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+    public void OpenHelpModal() {
+        this.OpenHelpModalAt(0);
+    }
+
+    public void OpenHelpModalAt(int tabIdx) {
+        this.collabPopoverOpen = false;
+        this.tabCtxOpen = false;
+        if (this.tabBar.settingsOpen) { this.CancelSettingsModal(); }
+        App app = this.App;
+        this.hmTab = (tabIdx == 1) ? 1 : 0;
+        this.helpModalOpen = true;
+        this.hmHoverClose = false;
+        this.hmHoverBtn = 0 - 1;
+        this.helpFeedInput.SetText(this.settings.updateFeedUrl == null ? "" : this.settings.updateFeedUrl);
+        this.RefreshDiagnostics();
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+    public void CloseHelpModal() {
+        App app = this.App;
+        if (app != null) {
+            app.CancelInputSubtree(this);
+        }
+        this.helpModalOpen = false;
+        this.hmHoverClose = false;
+        this.hmHoverBtn = 0 - 1;
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+    public void RefreshDiagnostics() {
+        this.diagSummary = OfficeDiagnosticsSummary.Collect(this.settings, this.configPath, this.draftDir);
+    }
+
+    public void TriggerCheckUpdates() {
+        string feed = this.helpFeedInput.GetText();
+        if (feed == null) { feed = ""; }
+        feed = feed.Trim();
+        if (feed != this.settings.updateFeedUrl) {
+            this.settings.updateFeedUrl = feed;
+            this.settings.Save(this.configPath);
+        }
+        if (feed == "") {
+            this.lastUpdateCheck = null;
+            this.updateStatusText = "请先输入更新源路径或 URL";
+            this.diagActionStatus = "";
+            App app0 = this.App;
+            if (app0 != null) { app0.RequestRedraw(); }
+            return;
+        }
+        if (!OfficeUpdateService.HasTrustedSigner()) {
+            OfficeUpdateService.ConfigureTrustedSignerLocalOnly(OfficeBuildInfo.ExeDir());
+        }
+        if (!OfficeUpdateService.HasTrustedSigner()) {
+            this.lastUpdateCheck = null;
+            this.updateStatusText = "未配置可信更新签名公钥（拒绝未签名更新）";
+            this.RefreshDiagnostics();
+            App appNoKey = this.App;
+            if (appNoKey != null) { appNoKey.RequestRedraw(); }
+            return;
+        }
+        UpdateCheckResult r = OfficeUpdateService.CheckForUpdates(feed, OfficeBuildInfo.AppVersion, true);
+        this.lastUpdateCheck = r;
+        if (!r.ok) {
+            this.updateStatusText = r.errorMessage;
+        } else if (r.hasUpdate) {
+            string sigTag = r.signatureVerified ? "（RSA 签名已验证）" : "（签名未验证，禁止安装）";
+            this.updateStatusText = "发现新版本 v" + r.remoteVersion + " " + sigTag;
+        } else {
+            this.updateStatusText = "当前已是最新版本 v" + r.currentVersion
+                + (r.signatureVerified ? "（签名已验证）" : "");
+        }
+        this.RefreshDiagnostics();
+        App app = this.App;
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+    public void TriggerApplyUpdates() {
+        if (this.lastUpdateCheck == null || !this.lastUpdateCheck.ok || !this.lastUpdateCheck.hasUpdate
+            || this.lastUpdateCheck.manifest == null) {
+            this.updateStatusText = "当前没有可安装的新版本";
+            return;
+        }
+        if (!this.lastUpdateCheck.signatureVerified) {
+            this.updateStatusText = "安全拦截：更新清单未通过 RSA 签名校验，禁止安装";
+            this.statusMessage = this.updateStatusText;
+            App appRej = this.App;
+            if (appRej != null) { appRej.RequestRedraw(); }
+            return;
+        }
+        bool needsRestart = false;
+        string msg = "";
+        string dataRoot = OfficeSettings.UserDataDir();
+        bool ok = OfficeUpdateService.StageAndApply(
+            this.lastUpdateCheck.manifest,
+            this.lastUpdateCheck.manifestSource,
+            OfficeBuildInfo.ExeDir(),
+            Path.Combine(dataRoot, "pending_update").Replace("\\", "/"),
+            Path.Combine(dataRoot, "update_work").Replace("\\", "/"),
+            null,
+            out needsRestart,
+            out msg);
+        this.updateStatusText = msg;
+        this.statusMessage = msg;
+        App app = this.App;
+        if (ok && needsRestart && app != null) {
+            this.CloseHelpModal();
+            app.RequestClose();
+            return;
+        }
+        this.RefreshDiagnostics();
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+    public void TriggerExportDiagnostics() {
+        this.RefreshDiagnostics();
+        string outPath = Path.Combine(OfficeSettings.UserDataDir(), "diagnostics_report.txt").Replace("\\", "/");
+        string err = "";
+        bool exported = false;
+        if (this.diagSummary != null && this.diagSummary.ExportToFile(outPath, out err)) {
+            exported = true;
+            // 附加运行期结构化滚动日志尾行，便于商用现场一键排障。
+            string logPath = OfficeLogger.CurrentLogPath();
+            if (logPath != "" && File.Exists(logPath)) {
+                try {
+                    List<string> lines = File.ReadAllLines(logPath);
+                    StringBuilder sb = new StringBuilder();
+                    sb.Append("\n\n=== Runtime Log Tail (");
+                    sb.Append(logPath);
+                    sb.Append(") ===\n");
+                    int start = lines.Count > 80 ? (lines.Count - 80) : 0;
+                    for (int i = start; i < lines.Count; i = i + 1) {
+                        sb.Append(lines[i]);
+                        sb.Append("\n");
+                    }
+                    File.AppendAllText(outPath, sb.ToString());
+                } catch (Exception) { }
+            }
+        } else {
+            exported = OfficeLogger.ExportDiagnosticsReport(outPath, this.settings, out err);
+        }
+        if (exported) {
+            this.diagActionStatus = OfficeI18n.TFmt("diag.exported", "已导出诊断报告：{0}", outPath);
+            this.statusMessage = this.diagActionStatus;
+            OfficeLogger.Info("diag", "exported diagnostics to " + outPath);
+        } else {
+            this.diagActionStatus = err != "" ? err : OfficeI18n.T("diag.export_failed", "导出诊断报告失败");
+            OfficeLogger.Warn("diag", "export failed: " + this.diagActionStatus);
+        }
+        App app = this.App;
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+    public void TriggerRegisterFileAssoc() {
+        string msg = "";
+        bool ok = false;
+        if (OfficeWinShell.AreUserFileAssociationsRegistered(OfficeBuildInfo.ExePath())) {
+            ok = OfficeWinShell.UnregisterUserFileAssociations(out msg);
+        } else {
+            ok = OfficeWinShell.RegisterUserFileAssociations(OfficeBuildInfo.ExePath(), out msg);
+        }
+        OfficeLogger.Info("assoc", "ok=" + (ok ? "1" : "0") + " msg=" + msg);
+        this.diagActionStatus = msg;
+        this.statusMessage = msg;
+        this.RefreshDiagnostics();
+        App app = this.App;
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+    public void ShowStartFilePicker() {
+        this.pendingPdfExportTabId = 0 - 1;
+        this.tabBar.OpenStartPage();
+        string seedDir = Directory.GetCurrentDirectory();
+        this.startFilePanel.OpenFor(0, "", seedDir, "", "打开办公文档");
+        App app = this.App;
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+    public void OnStartFilePicked(string path) {
+        if (this.pendingPdfExportTabId > 0) {
+            int tid = this.pendingPdfExportTabId;
+            int tabIdx = this.tabBar.IndexOfId(tid);
+            if (tabIdx <= 0) {
+                this.pendingPdfExportTabId = 0 - 1;
+                this.startFilePanel.model.lastError = "目标标签页已关闭";
+            } else if (this.ExportTabToPdfPath(tabIdx, path)) {
+                this.pendingPdfExportTabId = 0 - 1;
+                this.startFilePanel.visible = false;
+            } else {
+                this.startFilePanel.model.lastError = this.statusMessage;
+            }
+            App appPdf = this.App;
+            if (appPdf != null) { appPdf.RequestRedraw(); }
+            return;
+        }
+        int idx = this.OpenFileTab(path);
+        if (idx >= 0 || this.pwUnlockModalOpen) {
+            this.startFilePanel.visible = false;
+        } else {
+            this.startFilePanel.model.lastError = this.statusMessage;
+        }
+        App app = this.App;
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+    public void OnStartFileClosed() {
+        this.pendingPdfExportTabId = 0 - 1;
+        App app = this.App;
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+}
