@@ -25,6 +25,7 @@ STRICT_NULL_CLEAN_MODULES = (
     "packages/Zan.Office.UI/src/Office.UI/OfficeCrossFormatConverter.zan",
     "packages/Zan.Office.UI/src/Office.UI/OfficePerfBaseline.zan",
     "packages/Zan.Office.UI/src/Office.UI/OfficeDocumentSecurity.zan",
+    "packages/Zan.Office.UI/src/Office.UI/OfficeCollabSyncEngine.zan",
 )
 
 # Non-regressing ceiling for legacy E3108 count inside ZanOffice/** until upstream packages finish migrating.

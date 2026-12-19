@@ -2487,8 +2487,79 @@ class DocLayoutGate {
         }
     }
 
+    static void EnterpriseCollabOfflineConflictAndRollback() {
+        // 1. 离线结构化操作队列：入队、合并、持久化往返与 Ack 确认
+        OfflineOpQueue q = new OfflineOpQueue();
+        q.Enqueue(CollabOp.ForParaSet("alice", 1, 0, "旧标题", "中期草稿"));
+        long id2 = q.Enqueue(CollabOp.ForParaSet("alice", 1, 0, "中期草稿", "最终标题\t第二行\n确认"));
+        long id3 = q.Enqueue(CollabOp.ForTableCell("alice", 1, 1, 0, 1, "100", "250"));
+        Check(q.Count() == 3 && q.Coalesce() == 1 && q.Count() == 2 && q.pending[0].beforeValue == "旧标题",
+            "offline queue coalesces consecutive edits preserving original base");
+        string qPath = "build/gates/offline-collab-queue.tsv";
+        Check(q.SaveToFile(qPath), "offline queue persists to disk");
+        OfflineOpQueue restoredQ = new OfflineOpQueue();
+        Check(restoredQ.LoadFromFile(qPath) && restoredQ.Count() == 2
+            && restoredQ.pending[0].afterValue == "最终标题\t第二行\n确认"
+            && restoredQ.pending[1].targetPath == "doc/t:1/r:0/c:1",
+            "offline queue reload preserves escaped tabs, newlines and table target");
+        Check(restoredQ.AckThrough(id2) == 1 && restoredQ.Count() == 1 && restoredQ.pending[0].opId == id3,
+            "offline queue ack removes only confirmed operations");
+
+        // 2. 3-way 冲突检测与 diff/merge 解决（KeepLocal / MergeBoth + 互不冲突自动合入）
+        List<CollabOp> localOps = new List<CollabOp>();
+        localOps.Add(CollabOp.ForParaSet("alice", 2, 0, "Q3 目标", "Q3 冲刺目标（华东）"));
+        localOps.Add(CollabOp.ForParaSet("alice", 2, 1, "原正文", "本地更新正文"));
+        List<CollabOp> remoteOps = new List<CollabOp>();
+        remoteOps.Add(CollabOp.ForParaSet("bob", 2, 0, "Q3 目标", "Q3 冲刺目标（全国）"));
+        remoteOps.Add(CollabOp.ForTableCell("bob", 2, 2, 0, 0, "0", "99"));
+
+        CollabMergePlan plan = CollabConflictMerger.Analyze(localOps, remoteOps);
+        Check(plan.conflicts.Count == 1 && plan.autoApplyLocal.Count == 1 && plan.autoApplyRemote.Count == 1,
+            "3-way merge separates true conflict from disjoint auto-apply ops");
+        CollabConflict conflict = plan.conflicts[0];
+        Check(conflict.localAuthor == "alice" && conflict.remoteAuthor == "bob"
+            && CollabConflictMerger.Resolve(conflict, ConflictResolution.MergeBoth, ""),
+            "conflict merger resolves with MergeBoth");
+
+        DocDocument doc = new DocDocument();
+        doc.AddText("Q3 目标");
+        doc.AddText("原正文");
+        DocTable tbl = doc.AddTable(2400);
+        ((DocParagraph)tbl.AddRow().AddCell().blocks[0]).AddRun("0");
+        Check(OfflineOpQueue.ApplyOpToDoc(doc, plan.autoApplyLocal[0])
+            && OfflineOpQueue.ApplyOpToDoc(doc, plan.autoApplyRemote[0])
+            && CollabConflictMerger.ApplyResolvedToDoc(doc, conflict),
+            "apply auto-merged ops and resolved conflict to DocDocument");
+        Check(DocText.ParaText((DocParagraph)doc.blocks[0]) == "Q3 冲刺目标（华东） / Q3 冲刺目标（全国）"
+            && DocText.ParaText((DocParagraph)doc.blocks[1]) == "本地更新正文"
+            && DocText.ParaText((DocParagraph)tbl.rows[0].cells[0].blocks[0]) == "99",
+            "merged document reflects local, remote and merged conflict values");
+
+        // 3. 版本历史快照、版本间逐段 Diff 与一键回滚
+        VersionHistoryStore hist = new VersionHistoryStore();
+        string err = "";
+        VersionSnapshot? v1 = hist.CommitDocVersion(doc, "alice", "合并基线 v1", "2026-12-19T08:40:00Z", out err);
+        Check(v1 != null && v1.versionId == 1 && err == "", "commit version 1 snapshot");
+        // 未变更时去重不产生冗余版本
+        VersionSnapshot? v1Dup = hist.CommitDocVersion(doc, "alice", "重复提交", "2026-12-19T08:41:00Z", out err);
+        Check(v1Dup != null && v1Dup.versionId == 1 && hist.snapshots.Count == 1, "identical content deduplicates snapshot");
+
+        ((DocParagraph)doc.blocks[1]).runs[0].text = "v2 误删改正文";
+        doc.AddText("v2 新增附注");
+        VersionSnapshot? v2 = hist.CommitDocVersion(doc, "bob", "修订 v2", "2026-12-19T08:45:00Z", out err);
+        Check(v2 != null && v2.versionId == 2 && hist.snapshots.Count == 2, "commit version 2 snapshot");
+        List<VersionDiffLine> diffs = hist.DiffVersions(1, 2);
+        Check(diffs.Count == 3 && diffs[0].kind == "unchanged" && diffs[1].kind == "modified" && diffs[2].kind == "added",
+            "version diff detects unchanged, modified and added paragraphs");
+        DocDocument? rolledBack = hist.RollbackDoc(1, out err);
+        Check(rolledBack != null && err == "" && rolledBack.blocks.Count == 3
+            && DocText.ParaText((DocParagraph)rolledBack.blocks[1]) == "本地更新正文",
+            "one-click rollback restores exact v1 document content");
+    }
+
     static int Main() {
         try {
+            EnterpriseCollabOfflineConflictAndRollback();
             DocumentSecurityAndCompliance();
             LargeDocAndEndurancePerfBaseline();
             CrossFormatConversionAndCharts();

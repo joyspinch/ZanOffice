@@ -1,0 +1,626 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Text;
+using Zan.Docx;
+using Zan.Xlsx;
+
+namespace Office.UI;
+
+public static class CollabOpKind {
+    public static string SetParaText = "doc.para.set";
+    public static string InsertPara = "doc.para.insert";
+    public static string DeletePara = "doc.para.delete";
+    public static string SetTableCell = "doc.table.cell";
+    public static string SetSheetCell = "sheet.cell.set";
+    public static string RenameSlide = "ppt.slide.rename";
+}
+
+public static class ConflictResolution {
+    public static int Pending = 0;
+    public static int KeepLocal = 1;
+    public static int KeepRemote = 2;
+    public static int MergeBoth = 3;
+    public static int Custom = 4;
+}
+
+public class CollabOp {
+    public long opId;
+    public string clientId;
+    public int baseVersion;
+    public long lamportClock;
+    public string kind;
+    public string targetPath;
+    public int indexA;
+    public int indexB;
+    public int indexC;
+    public string beforeValue;
+    public string afterValue;
+
+    public CollabOp() {
+        this.opId = 0;
+        this.clientId = "";
+        this.baseVersion = 0;
+        this.lamportClock = 0;
+        this.kind = "";
+        this.targetPath = "";
+        this.indexA = 0;
+        this.indexB = 0;
+        this.indexC = 0;
+        this.beforeValue = "";
+        this.afterValue = "";
+    }
+
+    public static CollabOp ForParaSet(string clientId, int baseVersion, int paraIndex, string beforeText, string afterText) {
+        CollabOp op = new CollabOp();
+        op.clientId = clientId;
+        op.baseVersion = baseVersion;
+        op.kind = CollabOpKind.SetParaText;
+        op.targetPath = "doc/p:" + paraIndex.ToString();
+        op.indexA = paraIndex;
+        op.beforeValue = beforeText;
+        op.afterValue = afterText;
+        return op;
+    }
+
+    public static CollabOp ForParaInsert(string clientId, int baseVersion, int paraIndex, string text) {
+        CollabOp op = new CollabOp();
+        op.clientId = clientId;
+        op.baseVersion = baseVersion;
+        op.kind = CollabOpKind.InsertPara;
+        op.targetPath = "doc/p:" + paraIndex.ToString();
+        op.indexA = paraIndex;
+        op.beforeValue = "";
+        op.afterValue = text;
+        return op;
+    }
+
+    public static CollabOp ForTableCell(string clientId, int baseVersion, int blockIndex, int row, int col, string beforeText, string afterText) {
+        CollabOp op = new CollabOp();
+        op.clientId = clientId;
+        op.baseVersion = baseVersion;
+        op.kind = CollabOpKind.SetTableCell;
+        op.targetPath = "doc/t:" + blockIndex.ToString() + "/r:" + row.ToString() + "/c:" + col.ToString();
+        op.indexA = blockIndex;
+        op.indexB = row;
+        op.indexC = col;
+        op.beforeValue = beforeText;
+        op.afterValue = afterText;
+        return op;
+    }
+
+    public static CollabOp ForSheetCell(string clientId, int baseVersion, int sheetIndex, int row, int col, string beforeText, string afterText) {
+        CollabOp op = new CollabOp();
+        op.clientId = clientId;
+        op.baseVersion = baseVersion;
+        op.kind = CollabOpKind.SetSheetCell;
+        op.targetPath = "sheet:" + sheetIndex.ToString() + "/r:" + row.ToString() + "/c:" + col.ToString();
+        op.indexA = sheetIndex;
+        op.indexB = row;
+        op.indexC = col;
+        op.beforeValue = beforeText;
+        op.afterValue = afterText;
+        return op;
+    }
+}
+
+public class OfflineOpQueue {
+    public List<CollabOp> pending;
+    public long nextOpId;
+    public long lamportClock;
+
+    public OfflineOpQueue() {
+        this.pending = new List<CollabOp>();
+        this.nextOpId = 1;
+        this.lamportClock = 0;
+    }
+
+    public int Count() {
+        return this.pending.Count;
+    }
+
+    public long Enqueue(CollabOp op) {
+        this.lamportClock = this.lamportClock + 1;
+        op.opId = this.nextOpId;
+        this.nextOpId = this.nextOpId + 1;
+        op.lamportClock = this.lamportClock;
+        this.pending.Add(op);
+        return op.opId;
+    }
+
+    // Coalesce adjacent edits to the exact same targetPath & kind (preserves original beforeValue, takes latest afterValue).
+    public int Coalesce() {
+        if (this.pending.Count <= 1) { return 0; }
+        int merged = 0;
+        List<CollabOp> compact = new List<CollabOp>();
+        for (int i = 0; i < this.pending.Count; i++) {
+            CollabOp cur = this.pending[i];
+            if (compact.Count > 0) {
+                CollabOp prev = compact[compact.Count - 1];
+                if (prev.kind == cur.kind && prev.targetPath == cur.targetPath && prev.clientId == cur.clientId
+                    && (cur.kind == CollabOpKind.SetParaText || cur.kind == CollabOpKind.SetTableCell || cur.kind == CollabOpKind.SetSheetCell)) {
+                    prev.afterValue = cur.afterValue;
+                    prev.opId = cur.opId;
+                    prev.lamportClock = cur.lamportClock;
+                    merged++;
+                    continue;
+                }
+            }
+            compact.Add(cur);
+        }
+        this.pending = compact;
+        return merged;
+    }
+
+    public List<CollabOp> PeekBatch(int maxCount) {
+        List<CollabOp> batch = new List<CollabOp>();
+        int lim = maxCount < this.pending.Count ? maxCount : this.pending.Count;
+        for (int i = 0; i < lim; i++) {
+            batch.Add(this.pending[i]);
+        }
+        return batch;
+    }
+
+    public int AckThrough(long maxOpId) {
+        int removed = 0;
+        List<CollabOp> rest = new List<CollabOp>();
+        for (int i = 0; i < this.pending.Count; i++) {
+            if (this.pending[i].opId <= maxOpId) {
+                removed++;
+            } else {
+                rest.Add(this.pending[i]);
+            }
+        }
+        this.pending = rest;
+        return removed;
+    }
+
+    static string EscapeField(string s) {
+        return s.Replace("\\", "\\\\").Replace("\t", "\\t").Replace("\n", "\\n").Replace("\r", "\\r");
+    }
+
+    static string UnescapeField(string s) {
+        StringBuilder sb = new StringBuilder();
+        int segStart = 0;
+        int i = 0;
+        while (i < s.Length) {
+            if (s[i] == '\\' && i + 1 < s.Length) {
+                char nxt = s[i + 1];
+                if (nxt == '\\' || nxt == 't' || nxt == 'n' || nxt == 'r') {
+                    if (i > segStart) {
+                        sb.Append(s.Substring(segStart, i - segStart));
+                    }
+                    if (nxt == '\\') { sb.Append("\\"); }
+                    else if (nxt == 't') { sb.Append("\t"); }
+                    else if (nxt == 'n') { sb.Append("\n"); }
+                    else if (nxt == 'r') { sb.Append("\r"); }
+                    i += 2;
+                    segStart = i;
+                    continue;
+                }
+            }
+            i++;
+        }
+        if (segStart < s.Length) {
+            sb.Append(s.Substring(segStart, s.Length - segStart));
+        }
+        return sb.ToString();
+    }
+
+    static long ParseLongSafe(string s) {
+        long val = 0;
+        bool neg = false;
+        int i = 0;
+        if (s.Length > 0 && s[0] == '-') { neg = true; i = 1; }
+        while (i < s.Length) {
+            int d = (int)s[i] - 48;
+            if (d < 0 || d > 9) { break; }
+            val = val * 10 + (long)d;
+            i++;
+        }
+        return neg ? (0 - val) : val;
+    }
+
+    public string SerializeTsv() {
+        StringBuilder sb = new StringBuilder();
+        sb.Append("ZAN-OFFLINE-Q-V1\t");
+        sb.Append(this.nextOpId.ToString());
+        sb.Append("\t");
+        sb.Append(this.lamportClock.ToString());
+        sb.Append("\n");
+        for (int i = 0; i < this.pending.Count; i++) {
+            CollabOp op = this.pending[i];
+            sb.Append(op.opId.ToString()); sb.Append("\t");
+            sb.Append(EscapeField(op.clientId)); sb.Append("\t");
+            sb.Append(op.baseVersion.ToString()); sb.Append("\t");
+            sb.Append(op.lamportClock.ToString()); sb.Append("\t");
+            sb.Append(EscapeField(op.kind)); sb.Append("\t");
+            sb.Append(EscapeField(op.targetPath)); sb.Append("\t");
+            sb.Append(op.indexA.ToString()); sb.Append("\t");
+            sb.Append(op.indexB.ToString()); sb.Append("\t");
+            sb.Append(op.indexC.ToString()); sb.Append("\t");
+            sb.Append(EscapeField(op.beforeValue)); sb.Append("\t");
+            sb.Append(EscapeField(op.afterValue)); sb.Append("\n");
+        }
+        return sb.ToString();
+    }
+
+    static List<string> SplitTab(string line) {
+        List<string> cols = new List<string>();
+        int start = 0;
+        for (int i = 0; i <= line.Length; i++) {
+            if (i == line.Length || line[i] == '\t') {
+                cols.Add(line.Substring(start, i - start));
+                start = i + 1;
+            }
+        }
+        return cols;
+    }
+
+    public bool DeserializeTsv(string payload) {
+        if (!payload.StartsWith("ZAN-OFFLINE-Q-V1\t")) { return false; }
+        this.pending.Clear();
+        int lineStart = 0;
+        int lineNum = 0;
+        for (int i = 0; i <= payload.Length; i++) {
+            if (i < payload.Length && payload[i] != '\n') { continue; }
+            string line = payload.Substring(lineStart, i - lineStart);
+            lineStart = i + 1;
+            if (line.Length == 0) { continue; }
+            List<string> cols = SplitTab(line);
+            if (lineNum == 0) {
+                if (cols.Count >= 3) {
+                    this.nextOpId = ParseLongSafe(cols[1]);
+                    this.lamportClock = ParseLongSafe(cols[2]);
+                }
+                lineNum++;
+                continue;
+            }
+            if (cols.Count >= 11) {
+                CollabOp op = new CollabOp();
+                op.opId = ParseLongSafe(cols[0]);
+                op.clientId = UnescapeField(cols[1]);
+                op.baseVersion = (int)ParseLongSafe(cols[2]);
+                op.lamportClock = ParseLongSafe(cols[3]);
+                op.kind = UnescapeField(cols[4]);
+                op.targetPath = UnescapeField(cols[5]);
+                op.indexA = (int)ParseLongSafe(cols[6]);
+                op.indexB = (int)ParseLongSafe(cols[7]);
+                op.indexC = (int)ParseLongSafe(cols[8]);
+                op.beforeValue = UnescapeField(cols[9]);
+                op.afterValue = UnescapeField(cols[10]);
+                this.pending.Add(op);
+            }
+            lineNum++;
+        }
+        return true;
+    }
+
+    public bool SaveToFile(string path) {
+        try {
+            File.WriteAllText(path, this.SerializeTsv());
+            return true;
+        } catch (Exception) {
+            return false;
+        }
+    }
+
+    public bool LoadFromFile(string path) {
+        try {
+            if (!File.Exists(path)) { return false; }
+            string? raw = File.ReadAllText(path);
+            if (raw == null) { return false; }
+            return this.DeserializeTsv(raw);
+        } catch (Exception) {
+            return false;
+        }
+    }
+
+    public static bool ApplyOpToDoc(DocDocument doc, CollabOp op) {
+        if (op.kind == CollabOpKind.SetParaText) {
+            int pIdx = 0;
+            for (int i = 0; i < doc.blocks.Count; i++) {
+                DocParagraph? p = doc.blocks[i] as DocParagraph;
+                if (p == null) { continue; }
+                if (pIdx == op.indexA) {
+                    p.runs.Clear();
+                    p.AddRun(op.afterValue);
+                    return true;
+                }
+                pIdx++;
+            }
+            return false;
+        }
+        if (op.kind == CollabOpKind.InsertPara) {
+            DocParagraph np = new DocParagraph();
+            np.AddRun(op.afterValue);
+            int pos = op.indexA;
+            if (pos < 0) { pos = 0; }
+            if (pos > doc.blocks.Count) { pos = doc.blocks.Count; }
+            doc.blocks.Insert(pos, np);
+            return true;
+        }
+        if (op.kind == CollabOpKind.SetTableCell) {
+            if (op.indexA < 0 || op.indexA >= doc.blocks.Count) { return false; }
+            DocTable? tbl = doc.blocks[op.indexA] as DocTable;
+            if (tbl == null || op.indexB < 0 || op.indexB >= tbl.rows.Count) { return false; }
+            DocTableRow row = tbl.rows[op.indexB];
+            if (op.indexC < 0 || op.indexC >= row.cells.Count) { return false; }
+            DocTableCell cell = row.cells[op.indexC];
+            if (cell.blocks.Count == 0) {
+                cell.AddParagraph(op.afterValue);
+                return true;
+            }
+            DocParagraph? cp = cell.blocks[0] as DocParagraph;
+            if (cp == null) { return false; }
+            cp.runs.Clear();
+            cp.AddRun(op.afterValue);
+            return true;
+        }
+        return false;
+    }
+
+    public static bool ApplyOpToWorkbook(Workbook wb, CollabOp op) {
+        if (op.kind != CollabOpKind.SetSheetCell) { return false; }
+        Sheet? s = wb.SheetAt(op.indexA);
+        if (s == null) { return false; }
+        s.SetCellText(op.indexB, op.indexC, op.afterValue);
+        return true;
+    }
+}
+
+public class CollabConflict {
+    public int conflictId;
+    public string kind;
+    public string targetPath;
+    public int indexA;
+    public int indexB;
+    public int indexC;
+    public string baseValue;
+    public string localValue;
+    public string remoteValue;
+    public string localAuthor;
+    public string remoteAuthor;
+    public int resolution;
+    public string resolvedValue;
+
+    public CollabConflict() {
+        this.conflictId = 0;
+        this.kind = "";
+        this.targetPath = "";
+        this.indexA = 0;
+        this.indexB = 0;
+        this.indexC = 0;
+        this.baseValue = "";
+        this.localValue = "";
+        this.remoteValue = "";
+        this.localAuthor = "";
+        this.remoteAuthor = "";
+        this.resolution = ConflictResolution.Pending;
+        this.resolvedValue = "";
+    }
+}
+
+public class CollabMergePlan {
+    public List<CollabOp> autoApplyLocal;
+    public List<CollabOp> autoApplyRemote;
+    public List<CollabConflict> conflicts;
+
+    public CollabMergePlan() {
+        this.autoApplyLocal = new List<CollabOp>();
+        this.autoApplyRemote = new List<CollabOp>();
+        this.conflicts = new List<CollabConflict>();
+    }
+}
+
+public static class CollabConflictMerger {
+    public static CollabMergePlan Analyze(List<CollabOp> localOps, List<CollabOp> remoteOps) {
+        CollabMergePlan plan = new CollabMergePlan();
+        Dictionary<string, CollabOp> remoteByTarget = new Dictionary<string, CollabOp>();
+        for (int i = 0; i < remoteOps.Count; i++) {
+            remoteByTarget[remoteOps[i].targetPath] = remoteOps[i];
+        }
+        Dictionary<string, bool> conflictedTargets = new Dictionary<string, bool>();
+        int nextCid = 1;
+        for (int i = 0; i < localOps.Count; i++) {
+            CollabOp loc = localOps[i];
+            if (remoteByTarget.ContainsKey(loc.targetPath)) {
+                CollabOp rem = remoteByTarget[loc.targetPath];
+                if (loc.afterValue == rem.afterValue) {
+                    // Identical convergence: no conflict
+                    conflictedTargets[loc.targetPath] = true;
+                    plan.autoApplyLocal.Add(loc);
+                } else {
+                    CollabConflict c = new CollabConflict();
+                    c.conflictId = nextCid;
+                    nextCid++;
+                    c.kind = loc.kind;
+                    c.targetPath = loc.targetPath;
+                    c.indexA = loc.indexA;
+                    c.indexB = loc.indexB;
+                    c.indexC = loc.indexC;
+                    c.baseValue = loc.beforeValue;
+                    c.localValue = loc.afterValue;
+                    c.remoteValue = rem.afterValue;
+                    c.localAuthor = loc.clientId;
+                    c.remoteAuthor = rem.clientId;
+                    plan.conflicts.Add(c);
+                    conflictedTargets[loc.targetPath] = true;
+                }
+            } else {
+                plan.autoApplyLocal.Add(loc);
+            }
+        }
+        for (int i = 0; i < remoteOps.Count; i++) {
+            CollabOp rem = remoteOps[i];
+            if (!conflictedTargets.ContainsKey(rem.targetPath)) {
+                plan.autoApplyRemote.Add(rem);
+            }
+        }
+        return plan;
+    }
+
+    public static bool Resolve(CollabConflict c, int resolution, string customText) {
+        if (resolution == ConflictResolution.KeepLocal) {
+            c.resolution = resolution;
+            c.resolvedValue = c.localValue;
+            return true;
+        }
+        if (resolution == ConflictResolution.KeepRemote) {
+            c.resolution = resolution;
+            c.resolvedValue = c.remoteValue;
+            return true;
+        }
+        if (resolution == ConflictResolution.MergeBoth) {
+            c.resolution = resolution;
+            c.resolvedValue = c.localValue + " / " + c.remoteValue;
+            return true;
+        }
+        if (resolution == ConflictResolution.Custom) {
+            c.resolution = resolution;
+            c.resolvedValue = customText;
+            return true;
+        }
+        return false;
+    }
+
+    public static bool ApplyResolvedToDoc(DocDocument doc, CollabConflict c) {
+        if (c.resolution == ConflictResolution.Pending) { return false; }
+        CollabOp op = new CollabOp();
+        op.kind = c.kind;
+        op.targetPath = c.targetPath;
+        op.indexA = c.indexA;
+        op.indexB = c.indexB;
+        op.indexC = c.indexC;
+        op.afterValue = c.resolvedValue;
+        return OfflineOpQueue.ApplyOpToDoc(doc, op);
+    }
+}
+
+public class VersionDiffLine {
+    public string kind;
+    public int paraIndex;
+    public string beforeText;
+    public string afterText;
+
+    public VersionDiffLine(string kind, int paraIndex, string beforeText, string afterText) {
+        this.kind = kind;
+        this.paraIndex = paraIndex;
+        this.beforeText = beforeText;
+        this.afterText = afterText;
+    }
+}
+
+public class VersionSnapshot {
+    public int versionId;
+    public string author;
+    public string label;
+    public string createdAtIso;
+    public string contentHash;
+    public List<string> paraTexts;
+    public byte[] docxBytes;
+
+    public VersionSnapshot() {
+        this.versionId = 0;
+        this.author = "";
+        this.label = "";
+        this.createdAtIso = "";
+        this.contentHash = "";
+        this.paraTexts = new List<string>();
+        this.docxBytes = new byte[0];
+    }
+}
+
+public class VersionHistoryStore {
+    public List<VersionSnapshot> snapshots;
+
+    public VersionHistoryStore() {
+        this.snapshots = new List<VersionSnapshot>();
+    }
+
+    static List<string> ExtractParaTexts(DocDocument doc) {
+        List<string> list = new List<string>();
+        for (int i = 0; i < doc.blocks.Count; i++) {
+            DocParagraph? p = doc.blocks[i] as DocParagraph;
+            if (p != null) {
+                list.Add(DocText.ParaText(p));
+            }
+        }
+        return list;
+    }
+
+    public VersionSnapshot? CommitDocVersion(DocDocument doc, string author, string label, string createdAtIso, out string error) {
+        error = "";
+        string hash = OfficeDocSigner.Sha256Hex(OfficeDocSigner.CanonicalDocPayload(doc));
+        if (this.snapshots.Count > 0 && this.snapshots[this.snapshots.Count - 1].contentHash == hash) {
+            return this.snapshots[this.snapshots.Count - 1];
+        }
+        DocxWriter writer = new DocxWriter();
+        byte[]? bytes = writer.Save(doc);
+        if (bytes == null || bytes.Length == 0) {
+            error = "failed to serialize document snapshot";
+            return null;
+        }
+        VersionSnapshot snap = new VersionSnapshot();
+        snap.versionId = this.snapshots.Count + 1;
+        snap.author = author;
+        snap.label = label;
+        snap.createdAtIso = createdAtIso;
+        snap.contentHash = hash;
+        snap.paraTexts = ExtractParaTexts(doc);
+        snap.docxBytes = bytes;
+        this.snapshots.Add(snap);
+        return snap;
+    }
+
+    public VersionSnapshot? FindVersion(int versionId) {
+        for (int i = 0; i < this.snapshots.Count; i++) {
+            if (this.snapshots[i].versionId == versionId) {
+                return this.snapshots[i];
+            }
+        }
+        return null;
+    }
+
+    public List<VersionDiffLine> DiffVersions(int fromVersion, int toVersion) {
+        List<VersionDiffLine> diff = new List<VersionDiffLine>();
+        VersionSnapshot? a = this.FindVersion(fromVersion);
+        VersionSnapshot? b = this.FindVersion(toVersion);
+        if (a == null || b == null) { return diff; }
+        int maxLen = a.paraTexts.Count > b.paraTexts.Count ? a.paraTexts.Count : b.paraTexts.Count;
+        for (int i = 0; i < maxLen; i++) {
+            bool hasA = i < a.paraTexts.Count;
+            bool hasB = i < b.paraTexts.Count;
+            if (hasA && hasB) {
+                string ta = a.paraTexts[i];
+                string tb = b.paraTexts[i];
+                if (ta == tb) {
+                    diff.Add(new VersionDiffLine("unchanged", i, ta, tb));
+                } else {
+                    diff.Add(new VersionDiffLine("modified", i, ta, tb));
+                }
+            } else if (hasA) {
+                diff.Add(new VersionDiffLine("removed", i, a.paraTexts[i], ""));
+            } else {
+                diff.Add(new VersionDiffLine("added", i, "", b.paraTexts[i]));
+            }
+        }
+        return diff;
+    }
+
+    public DocDocument? RollbackDoc(int targetVersion, out string error) {
+        error = "";
+        VersionSnapshot? snap = this.FindVersion(targetVersion);
+        if (snap == null) {
+            error = "version not found";
+            return null;
+        }
+        DocxReader reader = new DocxReader();
+        DocDocument? restored = reader.Load(snap.docxBytes);
+        if (restored == null) {
+            error = "snapshot decode failed";
+            return null;
+        }
+        return restored;
+    }
+}
