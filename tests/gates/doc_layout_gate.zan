@@ -1833,7 +1833,133 @@ class DocLayoutGate {
             "rectangular cell range exports TSV on copy");
     }
 
+    static void ImePreeditAndCompositionGuards() {
+        // 1. InputRenderCompat 组合态与深浅色配色
+        InputRenderCompat.ClearTestComposing();
+        InputRenderCompat.ResetLastCaretRect();
+        Check(!InputRenderCompat.IsComposing() && InputRenderCompat.ActiveComposingText() == "",
+            "ime idle initially");
+        Check(InputRenderCompat.PreeditBg(true) != InputRenderCompat.PreeditBg(false)
+            && InputRenderCompat.PreeditFg(true, 0xFF111111) != 0xFF111111
+            && InputRenderCompat.PreeditAccent(true, 0xFF0078D4) != 0xFF0078D4,
+            "ime preedit palette adapts to dark theme");
+
+        // 2. DrawImePreedit 右边界防裁切 + 候选框矩形上报（组合态与非组合态）
+        Canvas cv = new Canvas(200, 60);
+        try {
+            cv.Clear(0xFFFFFFFF);
+            InputRenderCompat.DrawImePreedit(cv, 180, 14, 14, 20, 0xFF111111,
+                InputRenderCompat.PreeditBg(false), InputRenderCompat.PreeditAccent(false, 0xFF0078D4));
+            Check(InputRenderCompat.LastCaretX == 180 && InputRenderCompat.LastCaretY == 14
+                && InputRenderCompat.LastCaretW == 2 && InputRenderCompat.LastCaretH == 20,
+                "ime idle caret rect reported");
+
+            InputRenderCompat.SetTestComposing("中文组合预编辑测试");
+            Check(InputRenderCompat.IsComposing() && InputRenderCompat.ActiveComposingText() == "中文组合预编辑测试",
+                "ime composing active");
+            InputRenderCompat.DrawImePreedit(cv, 180, 14, 14, 20, 0xFF111111,
+                InputRenderCompat.PreeditBg(false), InputRenderCompat.PreeditAccent(false, 0xFF0078D4));
+            Check(InputRenderCompat.LastCaretX < 180 && InputRenderCompat.LastCaretX >= 2
+                && InputRenderCompat.LastCaretX + InputRenderCompat.LastCaretW <= 198
+                && InputRenderCompat.LastCaretW > 16 && InputRenderCompat.LastCaretH == 20,
+                "ime preedit clamps within right canvas edge");
+        } finally {
+            cv.Destroy();
+        }
+
+        // 3. DocShell.OnKeyDown 组合态拦截 Backspace/Enter，结束组合后恢复
+        DocShell docShell = new DocShell("");
+        DocDocument ddoc = new DocDocument();
+        ddoc.AddText("Hello");
+        docShell.state.doc = ddoc;
+        docShell.RebindDocument();
+        docShell.layoutRenderScale = 1.0;
+        docShell.RecomputeLayout(16);
+        docShell.edit.SetCaret(0, 5);
+
+        RoutedEventArgs evBs = new RoutedEventArgs("KeyDown");
+        evBs.keyCode = 8;
+        docShell.OnKeyDown(evBs);
+        Check(!evBs.handled && docShell.edit.ParaText(0) == "Hello" && docShell.edit.caretCp == 5,
+            "doc shell ignores backspace while IME composing");
+        RoutedEventArgs evEnter = new RoutedEventArgs("KeyDown");
+        evEnter.keyCode = 13;
+        docShell.OnKeyDown(evEnter);
+        Check(!evEnter.handled && docShell.edit.ParaCount() == 1,
+            "doc shell ignores enter while IME composing");
+
+        InputRenderCompat.ClearTestComposing();
+        RoutedEventArgs evBs2 = new RoutedEventArgs("KeyDown");
+        evBs2.keyCode = 8;
+        docShell.OnKeyDown(evBs2);
+        Check(evBs2.handled && docShell.edit.ParaText(0) == "Hell" && docShell.edit.caretCp == 4,
+            "doc shell resumes backspace after IME commit");
+
+        // 4. GridControl.OnKeyDown 组合态拦截方向键，结束组合后恢复
+        App app = new App("IME Grid Test", 400, 300, false, true);
+        try {
+            EditorDoc edoc = new EditorDoc();
+            GridModel gm = new GridModel(edoc);
+            GridControl gc = new GridControl(gm, null);
+            gc.UseApp(app);
+            InputRenderCompat.SetTestComposing("shu");
+            RoutedEventArgs evRight = new RoutedEventArgs("KeyDown");
+            evRight.keyCode = 39;
+            gc.OnKeyDown(evRight);
+            Check(!evRight.handled && gm.activeCol == 0 && gm.activeRow == 0,
+                "grid control ignores right arrow while IME composing");
+            InputRenderCompat.ClearTestComposing();
+            RoutedEventArgs evRight2 = new RoutedEventArgs("KeyDown");
+            evRight2.keyCode = 39;
+            gc.OnKeyDown(evRight2);
+            Check(evRight2.handled && gm.activeCol == 1 && gm.activeRow == 0,
+                "grid control resumes navigation after IME commit");
+        } finally {
+            app.canvas.Destroy();
+        }
+
+        // 5. PresShell.OnKeyDown 组合态拦截 Delete，结束组合后恢复
+        PresShell presShell = new PresShell("");
+        presShell.edit.AddTextBox(100000, 100000, 2000000, 600000, "Box");
+        List<PptShape> shapes = presShell.edit.ActiveShapeList();
+        int countBefore = shapes != null ? shapes.Count : 0;
+        InputRenderCompat.SetTestComposing("zhong");
+        RoutedEventArgs evDel = new RoutedEventArgs("KeyDown");
+        evDel.keyCode = 46;
+        presShell.OnKeyDown(evDel);
+        shapes = presShell.edit.ActiveShapeList();
+        int countComposing = shapes != null ? shapes.Count : -1;
+        Check(!evDel.handled && countComposing == countBefore,
+            "pres shell ignores delete while IME composing");
+        InputRenderCompat.ClearTestComposing();
+        RoutedEventArgs evDel2 = new RoutedEventArgs("KeyDown");
+        evDel2.keyCode = 46;
+        presShell.OnKeyDown(evDel2);
+        shapes = presShell.edit.ActiveShapeList();
+        int countAfter = shapes != null ? shapes.Count : -1;
+        Check(evDel2.handled && countAfter == countBefore - 1,
+            "pres shell resumes delete after IME commit");
+
+        // 6. OfficeInput 对话框子类组合态拦截 Enter/Esc，不提前确认或关闭浮层
+        FilePickerPanel picker = new FilePickerPanel();
+        picker.OpenFor(1, "docx", "build/gates", "ime-test.docx", "另存为");
+        picker.nameInput.SetText("ime-test.docx");
+        InputRenderCompat.SetTestComposing("ce");
+        RoutedEventArgs evDlgEnter = new RoutedEventArgs("KeyDown");
+        evDlgEnter.keyCode = 13;
+        picker.nameInput.OnKeyDown(evDlgEnter);
+        Check(picker.visible && !picker.model.confirmed,
+            "dialog input ignores enter while IME composing");
+        RoutedEventArgs evDlgEsc = new RoutedEventArgs("KeyDown");
+        evDlgEsc.keyCode = 27;
+        picker.nameInput.OnKeyDown(evDlgEsc);
+        Check(picker.visible,
+            "dialog input ignores escape while IME composing");
+        InputRenderCompat.ClearTestComposing();
+    }
+
     static int Main() {
+        ImePreeditAndCompositionGuards();
         EditorMixedFormatCellLineEdgeAndSelectionBar();
         TableOuterWidthAutoFitAndRangeDistribute();
         TableBordersPreviewAndBatchShading();
