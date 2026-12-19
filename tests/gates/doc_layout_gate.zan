@@ -1727,7 +1727,114 @@ class DocLayoutGate {
             "track changes blocks all table sizing v2 operations");
     }
 
+    static void EditorMixedFormatCellLineEdgeAndSelectionBar() {
+        // 1. 混合格式状态（正文 + 表格单元格：B/I/U/S 三态 + 字体名/字号混合）
+        DocDocument doc = new DocDocument();
+        DocParagraph p = doc.AddText("");
+        DocRun r1 = p.AddRun("Hello");
+        r1.runFormat.SetBold(true);
+        r1.runFormat.fontName = "Arial";
+        r1.runFormat.eastAsia = "Arial";
+        r1.runFormat.SetSizeHalf(24);
+        DocRun r2 = p.AddRun("World");
+        r2.runFormat.SetBold(false);
+        r2.runFormat.SetItalic(true);
+        r2.runFormat.fontName = "Georgia";
+        r2.runFormat.eastAsia = "Georgia";
+        r2.runFormat.SetSizeHalf(32);
+
+        DocTable t = doc.AddTable(1800, 1800);
+        DocTableRow tr0 = t.AddRow();
+        DocTableCell c00 = tr0.AddCell();
+        DocParagraph cp00 = (DocParagraph)c00.blocks[0];
+        DocRun cr1 = cp00.AddRun("Alpha ");
+        cr1.runFormat.SetUnderline("single");
+        cr1.runFormat.SetSizeHalf(22);
+        DocRun cr2 = cp00.AddRun("Beta Gamma Delta Epsilon Zeta Eta");
+        cr2.runFormat.SetStrike(true);
+        cr2.runFormat.SetSizeHalf(28);
+        DocTableCell c01 = tr0.AddCell();
+        ((DocParagraph)c01.blocks[0]).AddRun("B1");
+        DocTableRow tr1 = t.AddRow();
+        ((DocParagraph)tr1.AddCell().blocks[0]).AddRun("A2");
+        ((DocParagraph)tr1.AddCell().blocks[0]).AddRun("B2");
+
+        DocShell shell = new DocShell("");
+        shell.state.doc = doc;
+        shell.RebindDocument();
+        shell.layoutRenderScale = 1.0;
+        shell.RecomputeLayout(16);
+        DocEditModel edit = shell.edit;
+
+        // 正文纯粗体段 vs 混合选区
+        edit.SetSelection(0, 0, 0, 5);
+        Check(edit.SelectionFormatState(0) == 1 && edit.SelectionFormatState(1) == 0
+            && !edit.SelectionFontNameMixed() && !edit.SelectionFontSizeMixed(),
+            "uniform body selection reports all-on bold and non-mixed font");
+        edit.SetSelection(0, 0, 0, 10);
+        Check(edit.SelectionFormatState(0) == 2 && edit.SelectionFormatState(1) == 2
+            && edit.SelectionFormatState(2) == 0 && edit.SelectionFormatState(3) == 0
+            && edit.SelectionFontNameMixed() && edit.SelectionFontSizeMixed(),
+            "mixed body selection reports mixed bold/italic/font/size");
+
+        // 表格单元格内混合格式状态
+        Check(edit.EnterTableCellAt(1, 0, 0, 0, 0), "enter cell for mixed format & line edge");
+        edit.SetCellSelection(0, 0, 0, 12);
+        Check(edit.SelectionFormatState(2) == 2 && edit.SelectionFormatState(3) == 2
+            && edit.SelectionFontSizeMixed(),
+            "mixed cell selection reports mixed underline/strike/size");
+
+        // 2. 多行单元格的视觉行首尾导航（Home / End 与 Shift+Home / Shift+End）
+        if (shell.tableRows.Count > 0 && shell.tableRows[0].cells.Count > 0
+            && shell.tableRows[0].cells[0].paraLines.Count > 0
+            && shell.tableRows[0].cells[0].paraLines[0].Count >= 2) {
+            int line0EndByte = shell.tableRows[0].cells[0].paraLines[0][0].byteEnd;
+            int line1StartByte = shell.tableRows[0].cells[0].paraLines[0][1].byteStart;
+            int line1EndByte = shell.tableRows[0].cells[0].paraLines[0][1].byteEnd;
+            string ltxt = shell.tableRows[0].cells[0].paraInfos[0].layoutText;
+            int line0EndCp = DocEditModel.ByteToCp(ltxt, line0EndByte);
+            int line1StartCp = DocEditModel.ByteToCp(ltxt, line1StartByte);
+            int line1EndCp = DocEditModel.ByteToCp(ltxt, line1EndByte);
+            int midLine1 = line1StartCp + (line1EndCp > line1StartCp + 1 ? 2 : 0);
+            edit.MoveToTextPosition(0, midLine1, false);
+            Check(shell.MoveCaretLineEdge(0, false) && edit.tblCp == line1StartCp && edit.tblCp > 0,
+                "cell Home lands on visual line start rather than paragraph 0");
+            Check(shell.MoveCaretLineEdge(1, true) && edit.tblCp == line1EndCp && edit.HasTextSelection(),
+                "cell Shift+End selects to visual line end");
+            edit.MoveToTextPosition(0, 1, false);
+            Check(shell.MoveCaretLineEdge(1, false) && edit.tblCp == line0EndCp && edit.tblCp < DocCp.CpLen(ltxt),
+                "cell line 0 End stops at visual line 0 end");
+        } else {
+            Check(false, "narrow table cell should wrap into at least 2 visual lines");
+        }
+
+        // 3. 选区工具栏的键盘焦点导航
+        DocSelectionBar bar = new DocSelectionBar();
+        bar.visible = true;
+        Check(!bar.keyboardFocus && bar.FocusedCommand() == "", "selection bar starts unfocused");
+        bar.EnterKeyboardFocus();
+        Check(bar.keyboardFocus && bar.focusIndex == 0 && bar.FocusedCommand() == DocCmd.FormatBold,
+            "enter keyboard focus starts at bold");
+        bar.MoveFocus(1);
+        Check(bar.focusIndex == 1 && bar.FocusedCommand() == DocCmd.FormatItalic,
+            "move focus right reaches italic");
+        bar.MoveFocus(-2);
+        Check(bar.focusIndex == 6 && bar.FocusedCommand() == ShellCmd.EditCopy,
+            "move focus left wraps around to copy");
+        bar.ExitKeyboardFocus();
+        Check(!bar.keyboardFocus && bar.focusIndex == -1 && bar.FocusedCommand() == "",
+            "exit keyboard focus clears focus state");
+
+        // 4. 跨单元格矩形选区 TSV 复制
+        edit.SetTableCellRange(1, 0, 0, 1, 1);
+        Check(edit.HasTableCellRange(), "2x2 rectangular cell range active");
+        string tsv = edit.CopyText();
+        Check(tsv == "Alpha Beta Gamma Delta Epsilon Zeta Eta\tB1\nA2\tB2" && edit.SelectedText() == tsv,
+            "rectangular cell range exports TSV on copy");
+    }
+
     static int Main() {
+        EditorMixedFormatCellLineEdgeAndSelectionBar();
         TableOuterWidthAutoFitAndRangeDistribute();
         TableBordersPreviewAndBatchShading();
         CustomPageSetup();
