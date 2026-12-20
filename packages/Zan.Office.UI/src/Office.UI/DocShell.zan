@@ -4868,10 +4868,9 @@ public class DocShell : Control {
         return nxt != null && nxt.vMerge == DocVMerge.Continue;
     }
 
-    private static bool CanFlowRow(DocTableRow row, out bool splitText) {
-        splitText = false;
+    private static bool CanFlowRow(DocTableRow row, out bool splitText, out bool nested) {
+        splitText = false; nested = false;
         if (row.isHeader || row.cantSplit || (row.heightRule == "exact" && row.height > 0)) { return false; }
-        bool nested = false;
         bool textOnly = true;
         for (int i = 0; i < row.cells.Count; i++) {
             DocTableCell cell = row.cells[i];
@@ -4890,11 +4889,12 @@ public class DocShell : Control {
                 }
             }
         }
-        splitText = textOnly && !nested;
+        splitText = textOnly;
         return nested || textOnly;
     }
 
-    private static void AddTextBreaks(DocScreenTableCell cell, int pi, double full, double twipToPx) {
+    // 子表占用源块位置但不占用段落序号。分页断点需同时保留两者。
+    private static void AddTextBreaks(DocScreenTableCell cell, int bi, int pi, double full, double bottom) {
         DocScreenParaInfo info = cell.paraInfos[pi];
         int count = cell.paraLines[pi].Count;
         double step = cell.paraLineAdvs[pi];
@@ -4903,14 +4903,12 @@ public class DocShell : Control {
         if (count > 1 && step > 0.0 && !together) {
             for (int i = 1; i < count; i++) {
                 if (info.style.widowControl && full >= step * 2.0 && (i == 1 || i == count - 1)) { continue; }
-                DocCellBreak point = new DocCellBreak(pi, 0, start + i * step);
+                DocCellBreak point = new DocCellBreak(bi, 0, start + i * step);
                 point.paragraph = pi; point.lineEnd = i;
                 cell.breaks.Add(point);
             }
         }
-        double bottom = start + Math.Max(1, count) * step + Math.Max(0, info.pf.after) * twipToPx;
-        if (pi + 1 == cell.paraLines.Count) { bottom = cell.contentH; }
-        DocCellBreak last = new DocCellBreak(pi, 0, bottom);
+        DocCellBreak last = new DocCellBreak(bi, 0, bottom);
         last.paragraph = pi; last.lineEnd = count;
         cell.breaks.Add(last);
     }
@@ -5086,9 +5084,12 @@ public class DocShell : Control {
                 gridShift = this.state.bands.TableShift(tbl, margins, nestedGrid, depth, ri) * twipToPx;
             }
             bool splitText = false;
-            bool canFlow = depth == 0 && CanFlowRow(row, out splitText);
+            bool nested = false;
+            bool canFlow = depth == 0 && CanFlowRow(row, out splitText, out nested);
             double padY = tbl.RowMargin(row, false) * twipToPx;
             double padding = padY + tbl.RowMargin(row, true) * twipToPx;
+            double headerH = ri >= headerEnd ? headerHeight : 0.0;
+            double full = boxH - padding - headerH;
             bool fixedHeight = row.heightRule == "exact" && row.height > 0;
             double minH = 20.0 * twipToPx;
             double maxRowH = Math.Max(minH, tbl.RowHeightTwips(row) * twipToPx);
@@ -5120,7 +5121,7 @@ public class DocShell : Control {
                 DocTableInsets inset = margins.ForCell(tc);
                 double padX = inset.left * twipToPx;
                 DocScreenTableCell scell = new DocScreenTableCell(ci, cx, cw, padX, padY);
-                if (canFlow && !splitText) { scell.breaks = new List<DocCellBreak>(); }
+                if (canFlow && nested) { scell.breaks = new List<DocCellBreak>(); }
                 scell.padBottom = padding - padY;
                 if (!tc.shading.IsNone()) { scell.shading = tc.shading; }
                 else { scell.shading = tbl.shading; }
@@ -5264,7 +5265,10 @@ public class DocShell : Control {
                         }
                         lastAfter = cinfo.pf.after > 0 ? cinfo.pf.after * twipToPx : 0.0;
                         cellH += lastAfter;
-                        if (canFlow && !splitText) { scell.breaks.Add(new DocCellBreak(bi, 0, cellH - padding)); }
+                        if (canFlow && nested) {
+                            if (splitText) { AddTextBreaks(scell, bi, scell.paraLines.Count - 1, full, cellH - padding); }
+                            else { scell.breaks.Add(new DocCellBreak(bi, 0, cellH - padding)); }
+                        }
                     }
                 }
                 cellH += DocParagraphSpacing.HalfBorderTwips(lower) * twipToPx;
@@ -5296,16 +5300,20 @@ public class DocShell : Control {
                 cellNeededH.Add(cellH);
             }
 
-            double headerH = ri >= headerEnd ? headerHeight : 0.0;
             double pageLimit = depth == 0 ? boxH - this.pageFnReserve[curPageIdx] : boxH;
             if (canFlow && headerH + padding < boxH && minH + headerH > boxH && curY + maxRowH > pageLimit) {
                 // 普通行不保留逐行断点。只在整页装不下时为纯段落格建立分页索引。
-                if (splitText) {
+                if (!nested) {
                     for (int ci = 0; ci < rowCells.Count; ci++) {
                         DocScreenTableCell cell = rowCells[ci];
                         cell.breaks = new List<DocCellBreak>();
                         for (int pi = 0; pi < cell.paraLines.Count; pi++) {
-                            AddTextBreaks(cell, pi, boxH - padding - headerH, twipToPx);
+                            double bottom = cell.contentH;
+                            if (pi + 1 < cell.paraLines.Count) {
+                                bottom = cell.paraOffsets[pi] + Math.Max(1, cell.paraLines[pi].Count) * cell.paraLineAdvs[pi]
+                                    + Math.Max(0, cell.paraInfos[pi].pf.after) * twipToPx;
+                            }
+                            AddTextBreaks(cell, pi, pi, full, bottom);
                         }
                     }
                 }

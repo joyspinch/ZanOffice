@@ -113,6 +113,16 @@ def long_fixture(path, kind):
 
     def column(tag, count):
         words = [f'{tag}{i:03}' for i in range(1, count + 1)]
+        if kind == 'mixed' and tag == 'A':
+            # Child table crosses a page boundary between two long paragraphs.
+            child = ('<w:tbl><w:tblPr><w:tblW w:type="dxa" w:w="1800"/>'
+                     '<w:tblLayout w:type="fixed"/><w:tblCellMar>' + margins +
+                     '</w:tblCellMar></w:tblPr><w:tblGrid><w:gridCol w:w="1800"/></w:tblGrid>')
+            for word in words[37:41]:
+                child += ('<w:tr><w:tc><w:tcPr><w:tcW w:w="1800" w:type="dxa"/>'
+                          '<w:shd w:fill="F6C066"/></w:tcPr>' + para(word) + '</w:tc></w:tr>')
+            br = '</w:t><w:br/><w:t>'
+            return para(br.join(words[:37])) + child + '</w:tbl>' + para(br.join(words[41:]))
         if kind == 'blocks':
             return ''.join(map(para, words))
         if kind == 'cjk':
@@ -130,12 +140,14 @@ def long_fixture(path, kind):
                         f'<w:t xml:space="preserve">{text}</w:t></w:r>')
         return para('X').partition('<w:r>')[0] + ''.join(runs) + '</w:p>'
 
-    count = 93 if kind in ('blocks', 'lines', 'cjk') else 281
+    left, right = (281, 140) if kind in ('styled', 'wrapped') else (93, 46)
+    if kind == 'mixed':
+        right = 140
     margins = ''.join(f'<w:{side} w:w="{n}" w:type="dxa"/>'
                       for side, n in [('left', 100), ('right', 100), ('top', 0), ('bottom', 0)])
     table = ('<w:tbl><w:tblPr><w:tblW w:type="dxa" w:w="4400"/><w:tblLayout w:type="fixed"/><w:tblCellMar>' +
              margins + '</w:tblCellMar></w:tblPr><w:tblGrid><w:gridCol w:w="2200"/><w:gridCol w:w="2200"/></w:tblGrid>' +
-             row(para('LEFT'), para('RIGHT'), True) + row(column('A', count), column('B', count//2)) +
+             row(para('LEFT'), para('RIGHT'), True) + row(column('A', left), column('B', right)) +
              row(para('CLOSE'), para('STOP')) + '</w:tbl>')
     write_document(path, para('OPEN') + table, 15, (7100, 8000))
 
@@ -143,7 +155,8 @@ def long_fixture(path, kind):
 def long_words(pdf, kind):
     wrap = kind in ('styled', 'wrapped')
     left = [57, 60, 60, 60, 44] if wrap else [19, 20, 20, 20, 14]
-    right = [57, 60, 23, 0, 0] if wrap else [19, 20, 7, 0, 0]
+    right = [57, 60, 23, 0, 0] if wrap or kind == 'mixed' else [19, 20, 7, 0, 0]
+    pattern = r'B(\d{3})' if kind == 'mixed' else r'[AB](\d{3})'
     result = []
     with pymupdf.open(pdf) as doc:
         assert len(doc) == 5, (pdf, len(doc))
@@ -159,29 +172,33 @@ def long_words(pdf, kind):
             words = page.get_text('words')
             assert [w[4] for w in words] == expected, (pdf, i, words)
             assert all(60 < w[1] < w[3] < page.rect.height - 60 for w in words)
-            if kind == 'styled':
+            if kind in ('styled', 'mixed'):
                 for block in page.get_text('dict')['blocks']:
                     for line in block.get('lines', []):
                         for span in line['spans']:
-                            for number in re.findall(r'[AB](\d{3})', span['text']):
+                            for number in re.findall(pattern, span['text']):
                                 color = (0x184377, 0x007E64)[(int(number)-1)//13 % 2]
                                 assert span['color'] == color, (pdf, i, number, span)
             result.extend((w[0], w[1]) for w in words)
     return result
 
 
-def long_check(args, cases=('blocks', 'lines', 'wrapped', 'styled', 'cjk')):
+def long_check(args, cases=('blocks', 'lines', 'wrapped', 'styled', 'cjk', 'mixed')):
     for kind in cases:
         path = args.output / f'{kind}.docx'
         long_fixture(path, kind)
         actual = long_words(designer['reports']['export'](args.exe, path), kind)
-        if kind == 'styled':
-            saved = args.output / 'long-returned.docx'
-            designer['reports']['ui'](args.exe, path, 'save-long', designer['reports']['save'](saved.name))
+        if kind in ('styled', 'mixed'):
+            name = 'long' if kind == 'styled' else kind
+            saved = args.output / f'{name}-returned.docx'
+            designer['reports']['ui'](args.exe, path, f'save-{name}', designer['reports']['save'](saved.name))
             with ZipFile(path) as src, ZipFile(saved) as dest:
                 before, after = [ET.fromstring(z.read('word/document.xml')) for z in (src, dest)]
-                assert len(after.findall('.//{*}tr')) == 3 and not after.findall('.//{*}br')
+                for tag in ('tbl', 'tr', 'br'):
+                    assert len(after.findall('.//{*}' + tag)) == len(before.findall('.//{*}' + tag))
                 assert [t.text for t in before.findall('.//{*}t')] == [t.text for t in after.findall('.//{*}t')]
+            if kind == 'mixed':
+                assert long_words(designer['reports']['export'](args.exe, saved), kind) == actual
         if args.office:
             ref = args.output / f'{kind}-word.pdf'
             runpy.run_path(str(ROOT / 'tests/verify_report_pages.py'))['native'](path, ref)
