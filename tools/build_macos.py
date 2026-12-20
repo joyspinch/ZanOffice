@@ -281,7 +281,7 @@ def main():
 
     if not args.skip_compile:
         with tempfile.TemporaryDirectory(prefix="zan-office-macos-") as td:
-            files = sources(ROOT / "packages") + sources(ROOT / "app/ZanOffice")
+            files = sources(ROOT / "packages") + sources(ROOT / "app/ZanOffice") + _bw["pdf_metrics_sources"](sdk)
             rsp = Path(td) / "office.rsp"
             rsp.write_text("\n".join(f'"{p.as_posix()}"' for p in sorted(files)), encoding="utf-8")
             if args.dev and not args.oz:

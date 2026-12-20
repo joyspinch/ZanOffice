@@ -340,7 +340,7 @@ def check_shapes(exe, path, office):
         print('PASS', path.name, 'three plotted marker sizes match native Office within 3 px')
 
 
-def fixture(path, gap, axis=None):
+def fixture(path, gap, axis=None, category_labels=False):
     ppt = path.suffix == '.pptx'
     with ZipFile(ROOT / 'examples' / ('Office-sales' + path.suffix)) as src, ZipFile(path, 'w') as dest:
         for part in src.namelist():
@@ -359,7 +359,16 @@ def fixture(path, gap, axis=None):
                 for i in (1, 2):
                     color = '<a:schemeClr val="accent2"/>' if ppt and i == 1 else f'<a:srgbClr val="{COLORS[i]}"/>'
                     style += f'<c:dPt><c:idx val="{i}"/>{fill(color)}</c:dPt>'
-                style += '<c:dLbls><c:showVal val="0"/></c:dLbls>'
+                if category_labels:
+                    xml = xml.replace('<c:varyColors val="0"/>', '<c:varyColors val="1"/>')
+                    xml = xml.replace('<c:legendPos val="b"/>', '<c:legendPos val="b"/>'
+                                      '<c:legendEntry><c:idx val="1"/><c:delete val="1"/></c:legendEntry>')
+                    style += ('<c:dLbls><c:numFmt formatCode="#,##0" sourceLinked="0"/>'
+                              '<c:showLegendKey val="0"/><c:showVal val="1"/><c:showCatName val="1"/>'
+                              '<c:showSerName val="0"/><c:showPercent val="0"/><c:showBubbleSize val="0"/>'
+                              '<c:separator> / </c:separator></c:dLbls>')
+                else:
+                    style += '<c:dLbls><c:showVal val="0"/></c:dLbls>'
                 xml = xml.replace('<c:cat>', style + '<c:cat>')
                 xml = xml.replace('</c:ser>', f'</c:ser><c:gapWidth val="{gap}"/>')
                 xml = xml.replace('<c:axPos val="l"/>', '<c:axPos val="l"/><c:numFmt formatCode="#,##0.00" sourceLinked="0"/>')
@@ -439,6 +448,69 @@ def axis_ticks(page):
     assert [w[4] for w in words] == ticks, words
     assert all(a[1] > b[3] for a, b in zip(words, words[1:])), words
     return ticks
+
+
+def category_pixels(image):
+    runs = bars(image)
+    assert tuple(r[0] for r in runs) == COLORS, runs
+    rgb = {tuple(bytes.fromhex(code)): code for code in COLORS}
+    pixels = image.load()
+    keys = []
+    for y in range(round(image.height*.84), image.height):
+        row = [rgb.get(pixels[x, y]) for x in range(image.width)]
+        found = [code for i, code in enumerate(row) if code and (not i or code != row[i-1])]
+        if found:
+            assert found == ['18569D', '007E64', '18569D'], found
+            keys.append(y)
+    assert 5 <= len(keys) <= 9, keys
+    for code, x, width in runs:
+        center = x + width//2
+        top = next(y for y in range(image.height) if rgb.get(pixels[center, y]) == code)
+        # Label ink spans both category and value. Grid lines may continue on
+        # either side, but cannot run through the center of this text.
+        ink = [(a, b) for a in range(center-75, center+75) for b in range(top-34, top-3)
+               if max(pixels[a, b]) < 160]
+        assert len(ink) > 110 and max(a for a, b in ink)-min(a for a, b in ink) > 95, (code, len(ink))
+        assert not any(pixels[a, b] == (223, 229, 236) for a in range(center-48, center+48)
+                       for b in range(min(y for x, y in ink), max(y for x, y in ink)+1))
+    return len(keys)
+
+
+def category_pdf(page, *, word=False):
+    axis_ticks(page)
+    # Word repeats all four category names in the summary table below the chart.
+    clip = page.rect
+    if word:
+        clip.y1 = max(box.y0 for box in page.search_for('区域汇总'))
+    lines = [''.join(line.split()) for line in page.get_text(clip=clip).splitlines()]
+    labels = ['华东/42,251', '华北/18,620', '华南/27,000', '西南/20,580']
+    assert [line for line in lines if line in labels] == labels, lines
+    names = ['华东', '华北', '华南', '西南']
+    assert [lines.count(name) for name in names] == [2, 1, 2, 2], lines
+    keys = []
+    for d in page.get_drawings():
+        box = d['rect']
+        if d['fill'] and 3 <= box.width < 8 and 3 <= box.height < 8:
+            for code in set(COLORS):
+                if all(abs(c*255-n) < 2 for c, n in zip(d['fill'], bytes.fromhex(code))):
+                    keys.append((box.x0, code))
+    assert [code for x, code in sorted(keys)] == [COLORS[0], COLORS[2], COLORS[3]], keys
+    return labels
+
+
+def check_category_labels(args, ext):
+    source = args.output / f'category-{ext}.{ext}'
+    fixture(source, 75, axis=(10000, 60000, 6250), category_labels=True)
+    category_pixels(capture(args.exe, source))
+    if ext == 'pptx':
+        with pymupdf.open(reports['export'](args.exe, source)) as doc:
+            category_pdf(doc[0])
+    if args.office:
+        reference = source.with_name(source.stem + '-office.pdf')
+        runpy.run_path(str(TESTS / 'verify_report_pages.py'))['native'](source, reference)
+        with pymupdf.open(reference) as doc:
+            category_pdf(doc[0], word=ext == 'docx')
+    print('PASS', source.name, 'four composite labels clear of grid lines and three matching category keys')
 
 
 def check_scale(args, ext, upper=60000):
@@ -571,6 +643,7 @@ def check(args):
     if args.office:
         sheet_charts(args)
     for ext in ('pptx', 'docx'):
+        check_category_labels(args, ext)
         check_scale(args, ext)
         if ext == 'pptx':
             check_scale(args, ext, 61000)

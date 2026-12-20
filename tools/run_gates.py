@@ -13,6 +13,7 @@ _bw = runpy.run_path(str(ROOT / "tools/build_windows.py"))
 compiler_environment = _bw["compiler_environment"]
 sdk_package_src = _bw["sdk_package_src"]
 sdk_search_roots = _bw["sdk_search_roots"]
+publish_flags = _bw["publish_flags"]
 
 
 def gather_zan(paths):
@@ -44,24 +45,7 @@ def compile_gate(compiler, sdk, paths, out_exe, check_leaks=False, publish=True,
             for source in sdk_search_roots(sdk):
                 cmd.extend(["--search-root", str(source)])
         if publish:
-            if use_sdk_roots:
-                # GUI/SDK-root gates use --no-packages; apply all 7 publish strict checks
-                # directly so upstream W2201/linker dead-strip do not block gate execution.
-                cmd.extend([
-                    "--strict-bounds",
-                    "--strict-arithmetic",
-                    "--strict-parse",
-                    "--strict-string-throws",
-                    "--strict-throws",
-                    "--strict-tasks",
-                    "--strict-sendable",
-                ])
-                if strict_null:
-                    cmd.append("--strict-null")
-            else:
-                cmd.append("--publish")
-                if not strict_null:
-                    cmd.append("--no-strict-null")
+            cmd.extend(publish_flags(compiler, strict_null, gui_gate=use_sdk_roots))
         if check_leaks:
             cmd.append("--check-leaks")
         cmd.extend(["-o", str(out_exe)])
@@ -149,17 +133,18 @@ def main():
         (
             "report_layout",
             [ROOT / "packages", *[path for path in (ROOT / "app/ZanOffice").glob("*.zan")
-                                  if path.name != "ZanOffice.zan"], ROOT / "tests/gates/report_layout_gate.zan"],
+                                  if path.name != "ZanOffice.zan"], ROOT / "tests/gates/report_layout_gate.zan"] + _bw["pdf_metrics_sources"](sdk),
             [[gate_bin("report_layout")]],
         ),
         (
             "doc_layout",
-            [ui, ROOT / "tests/gates/doc_layout_gate.zan"],
+            [ui, ROOT / "tests/gates/doc_layout_gate.zan"] + _bw["pdf_metrics_sources"](sdk),
             [[gate_bin("doc_layout")]],
         ),
         (
             "grid",
-            [pkg_src("Zan.Office.Core"), pkg_src("Zan.Office.Format"), pkg_src("Zan.Xlsx"),
+            [pkg_src("Zan.Office.Core"), pkg_src("Zan.Office.Format"), pkg_src("Zan.Xlsx"), pkg_src("Zan.Docx"), pkg_src("Zan.Pptx"),
+             ui / "OfficeCollabSyncEngine.zan", ui / "OfficeDocumentSecurity.zan", ui / "OfficeFaultTolerance.zan",
              ui / "EditorDoc.zan", ui / "EditorDocCommands.zan", ui / "GridMetrics.zan", ui / "FindReplace.zan",
              ui / "ClipboardOps.zan", ui / "HtmlClipCell.zan", ROOT / "tests/gates/grid_gate.zan"] + sdk_base,
             [[gate_bin("grid")]],

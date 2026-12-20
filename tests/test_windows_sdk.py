@@ -47,6 +47,20 @@ class WindowsSdkTests(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()):
             build["verify_sdk"](self.sdk, self.compiler, {"revision": "a" * 40, "inputs": self.inputs})
 
+    def test_publish_flags_follow_selected_compiler(self):
+        flags = build["publish_flags"]
+        old = "--publish --strict-null --strict-bounds --strict-sendable"
+        new = old + " --strict-arithmetic --strict-parse --strict-string-throws --strict-throws --strict-tasks --no-strict-null"
+        current = self.sdk / "build/zanc2.exe"
+        with patch("subprocess.check_output", side_effect=[old, new]) as probe:
+            self.assertEqual(flags(self.compiler, False), ["--publish"])
+            self.assertEqual(flags(self.compiler, False, gui_gate=True), ["--publish"])
+            self.assertEqual(flags(self.compiler, True), ["--publish", "--strict-null"])
+            self.assertEqual(flags(current, False), ["--publish", "--no-strict-null"])
+            checks = flags(current, True, gui_gate=True)
+            self.assertEqual(set(checks), set(new.split()) - {"--publish", "--no-strict-null"})
+            self.assertEqual(probe.call_count, 2)
+
     def test_explicit_candidate_does_not_change_baseline(self):
         candidate = self.sdk / "proposed.json"
         accepted = build["read_lock"]()

@@ -9,6 +9,7 @@ import shutil
 import stat
 import subprocess
 import sys
+from functools import lru_cache
 import tempfile
 import time
 import zipfile
@@ -23,6 +24,29 @@ SDK_PACKAGES = (
     "Office.Collab Office.Collab.Net Office.Core Office.Format Office.Pdf Office.Workflow "
     "Pdf Pptx Security Text TextLayout Workflow Xml Xlsx"
 ).split()
+
+
+@lru_cache(maxsize=None)
+def compiler_options(compiler):
+    help_text = subprocess.check_output([str(compiler), "--help"], stderr=subprocess.STDOUT,
+                                        text=True, encoding="utf-8", errors="replace")
+    return frozenset(re.findall(r"--[a-z][a-z0-9-]*", help_text))
+
+
+def publish_flags(compiler, strict_null, gui_gate=False):
+    options = compiler_options(compiler)
+    checks = ["--strict-bounds", "--strict-arithmetic", "--strict-parse", "--strict-string-throws",
+              "--strict-throws", "--strict-tasks", "--strict-sendable"]
+    # The locked Windows compiler predates separate release checks. Keep its
+    # full --publish mode instead of passing unknown switches or dropping checks.
+    if gui_gate and all(flag in options for flag in checks):
+        return checks + (["--strict-null"] if strict_null else [])
+    flags = ["--publish"]
+    if strict_null:
+        flags.append("--strict-null")
+    elif "--no-strict-null" in options:
+        flags.append("--no-strict-null")
+    return flags
 
 
 def resolve_sdk_package(sdk: Path, pkg_name: str) -> Path:
@@ -40,6 +64,16 @@ def resolve_sdk_package(sdk: Path, pkg_name: str) -> Path:
 
 def sdk_package_src(sdk: Path, pkg_name: str) -> Path:
     return resolve_sdk_package(sdk, pkg_name) / "src"
+
+
+def pdf_metrics_sources(sdk):
+    # Unmodified MIT source from joyspinch/zan-office-pdf at
+    # 3d0c78f6a6ab223773cef27aaa2088c856fb3ee0. Remove when the toolchain
+    # package lock includes that revision. Never edit the exported SDK.
+    filename = "PdfCanonicalMetrics.zan"
+    if (sdk_package_src(sdk, "Zan.Office.Pdf") / "Zan/Office/Pdf" / filename).is_file():
+        return []
+    return [ROOT / "tools/compat/zan-office-pdf" / filename]
 
 
 def sdk_search_roots(sdk: Path) -> list[Path]:
@@ -378,16 +412,16 @@ def main():
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="zan-office-") as directory:
         temp = Path(directory)
-        files = sources(ROOT / "packages") + sources(ROOT / "app/ZanOffice")
+        files = sources(ROOT / "packages") + sources(ROOT / "app/ZanOffice") + pdf_metrics_sources(sdk)
         response = temp / "office.rsp"
         response.write_text("\n".join(f'"{path.as_posix()}"' for path in sorted(files)), encoding="utf-8")
 
-        if args.dev and not args.publish and not args.oz:
+        if args.check_only:
+            build_flags = []
+        elif args.dev and not args.publish and not args.oz:
             build_flags = ["-O0", "--strip"]
-        elif args.oz:
-            build_flags = ["--publish", "-Oz"] + ([] if args.strict_null else ["--no-strict-null"])
         else:
-            build_flags = ["--publish"] + ([] if args.strict_null else ["--no-strict-null"])
+            build_flags = publish_flags(compiler, args.strict_null) + (["-Oz"] if args.oz else [])
 
         subsystem = "console" if args.console else "windows"
         icon_flags = ["--icon", str(args.icon.resolve())] if args.icon and args.icon.is_file() else ["--default-icon"]

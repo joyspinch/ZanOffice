@@ -145,6 +145,43 @@ def variants(path):
     return pages
 
 
+def page_margins(path):
+    with ZipFile(path) as z:
+        report['check_parts'](z)
+        root = ET.fromstring(z.read('word/document.xml'))
+    tables = root.findall('.//{*}tbl')
+    first = 2 if path.stem.endswith('flat') else 1
+    details = tables[first:]
+    widths = [[col.get(W+'w') for col in t.findall('{*}tblGrid/{*}gridCol')] for t in details]
+    assert len(details) >= 3 and all(grid == widths[0] for grid in widths)
+    margins = [int(t.find('{*}tblPr/{*}tblCellMar/{*}right').get(W+'w')) for t in details]
+    assert margins == [100, 260, 380] + [100] * (len(details)-3), margins
+    # Grouped reports share the cover with the summary. Flat reports here
+    # start their two tall summary tables on fresh pages.
+    return [compact(t) for t in tables], first, margins
+
+
+def check_margins(path, expected):
+    pages, first, margins = expected
+    cover_tables = 1 if first == 1 else 0
+    refresh['check_pdf'](path, pages[cover_tables:])
+    with pymupdf.open(path) as doc:
+        if cover_tables:
+            assert pages[0] in ''.join(doc[0].get_text().split())
+        amounts = []
+        expected_amounts = [f'{n}.00' for n in range(201, 239)]
+        for i, margin in enumerate(margins, first + 1 - cover_tables):
+            page = doc[i]
+            right = max(d['rect'].x1 for d in page.get_drawings() if d['fill'] and d['rect'].height > 20
+                        and 100 < d['rect'].width < 250)
+            for word in page.get_text('words'):
+                if word[4] in expected_amounts:
+                    assert abs(right - word[2] - margin/20) < .25, (path, i, word, right, margin)
+                    amounts.append(word[4])
+        assert amounts == expected_amounts, amounts
+    print('PASS', path.name, '38 amounts, distinct 5, 13 and 19 pt page margins after two refreshes')
+
+
 def slides(path):
     pages = []
     with ZipFile(path) as z:
@@ -258,6 +295,8 @@ def verify(args):
                                    ('narrow-groups.docx', narrow, check_narrow),
                                    ('flat.docx', flat, check_tables),
                                    ('variants.docx', variants, check_tables),
+                                   ('margins-flat.docx', page_margins, check_margins),
+                                   ('margins-groups.docx', page_margins, check_margins),
                                    ('repaired.pptx', slides, check_slides), ('merge.docx', merge, None)]:
         path = args.output / name
         if inspect != merge:

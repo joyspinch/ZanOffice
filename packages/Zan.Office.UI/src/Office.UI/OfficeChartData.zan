@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using Zan.Docx;
 using Zan.Office.Core;
+using Zan.Office.Format;
 using Zan.Pptx;
 using Zan.Xml;
 
@@ -250,6 +251,47 @@ public class OfficeChartData {
     }
 }
 
+// 组合标签在测量前生成，分类下标与缺失点、图例的源下标一致。
+public class OfficeDataLabel {
+    public bool category;
+    public bool seriesName;
+    public bool deleted;
+    public int values = -1;
+    public string separator = ", ";
+    public string format;
+
+    private static bool Flag(XmlNode node, string tag, bool fallback) {
+        XmlNode child = node.Element(tag);
+        if (child == null) { return fallback; }
+        string flag = child.AttrOr("val", "1");
+        return flag == "1" || flag == "true" || flag == "on";
+    }
+
+    public void Apply(XmlNode node) {
+        if (node == null) { return; }
+        this.category = Flag(node, "showCatName", this.category);
+        this.seriesName = Flag(node, "showSerName", this.seriesName);
+        this.deleted = Flag(node, "delete", this.deleted);
+        if (node.Element("showVal") != null) { this.values = Flag(node, "showVal", false) ? 1 : 0; }
+        XmlNode sep = node.Element("separator");
+        if (sep != null) {
+            this.separator = sep.InnerText().Replace("\r\n", " ").Replace("\n", " ").Replace("\r", " ");
+        }
+        XmlNode fmt = node.Element("numFmt");
+        if (fmt != null) {
+            string linked = fmt.AttrOr("sourceLinked", "0");
+            this.format = linked == "1" || linked == "true" || linked == "on" ? "" : fmt.AttrOr("formatCode", "");
+        }
+    }
+
+    public OfficeDataLabel Copy() {
+        OfficeDataLabel item = new OfficeDataLabel();
+        item.category = this.category; item.seriesName = this.seriesName; item.deleted = this.deleted;
+        item.values = this.values; item.separator = this.separator; item.format = this.format;
+        return item;
+    }
+}
+
 // 仅供绘制使用。样式读取不重建原生图表、公式或嵌入工作簿。
 public class OfficeChartStyle {
     public bool roundedCorners = true;
@@ -287,6 +329,65 @@ public class OfficeChartStyle {
     private Dictionary<int, string> symbols;
     private Dictionary<int, int> sizes;
     private Dictionary<int, bool> hiddenLegend;
+    private Dictionary<int, OfficeDataLabel> labels;
+    public bool hasNamedLabels;
+
+    private void ReadLabels(int series, XmlNode group, XmlNode local) {
+        if (group == null && local == null) { return; }
+        if (this.labels == null) { this.labels = new Dictionary<int, OfficeDataLabel>(); }
+        OfficeDataLabel defaults = new OfficeDataLabel();
+        defaults.Apply(group); defaults.Apply(local);
+        if (defaults.category || defaults.seriesName) { this.hasNamedLabels = true; }
+        this.labels[-1 - series] = defaults;
+        for (int level = 0; level < 2; level++) {
+            XmlNode node = level == 0 ? group : local;
+            if (node == null) { continue; }
+            List<XmlNode> points = node.Elements("dLbl");
+            for (int i = 0; i < points.Count; i++) {
+                XmlNode idx = points[i].Element("idx");
+                int index = 0;
+                if (idx == null || !int.TryParse(idx.AttrOr("val", ""), out index) || index < 0 || index >= 65536) { continue; }
+                int key = series * 65536 + index;
+                OfficeDataLabel point = null;
+                if (!this.labels.TryGetValue(key, out point)) { point = defaults.Copy(); this.labels[key] = point; }
+                point.Apply(points[i]);
+                if (point.category || point.seriesName) { this.hasNamedLabels = true; }
+            }
+        }
+    }
+
+    public string LabelText(PptChartSeries data, List<string> cats, int series, int index, bool automatic) {
+        if (index < 0 || index >= data.values.Count) { return ""; }
+        OfficeDataLabel item = null;
+        if (this.labels != null && series >= 0 && series < 256 && index >= 0 && index < 65536) {
+            if (!this.labels.TryGetValue(series * 65536 + index, out item)) { this.labels.TryGetValue(-1 - series, out item); }
+        }
+        int show = data.showValues;
+        string text = "";
+        string code = data.DisplayFormat();
+        if (item != null) {
+            if (item.deleted) { return ""; }
+            if (item.seriesName) { text = data.name; }
+            if (item.category && cats != null && index < cats.Count && cats[index] != "") {
+                if (text != "") { text += item.separator; }
+                text += cats[index];
+            }
+            if (item.values >= 0) { show = item.values; }
+            if (item.category || item.seriesName) { automatic = false; }
+            if (item.format != null) { code = item.format == "" ? data.numberFormat : item.format; }
+        }
+        if (show == 1 || (automatic && show < 0)) {
+            string amount = FormatCode.Format(data.values[index], code);
+            if (text != "" && amount != "" && item != null) { text += item.separator; }
+            text += amount;
+        }
+        return text;
+    }
+
+    public int BarColor(PptChartSeries data, int series, int point, bool single, int[] palette) {
+        int idx = single && data.varyColors && !data.explicitColor ? point : series;
+        return this.PointColor(series, point, palette[idx % palette.Length]);
+    }
 
     public bool LegendVisible(int index) {
         return this.showLegend && (this.hiddenLegend == null || !this.hiddenLegend.ContainsKey(index));
@@ -450,9 +551,11 @@ public class OfficeChartStyle {
 
     private void ReadPoints(XmlNode group, int offset, bool markers, Presentation pres, Dictionary<string, string> map) {
         List<XmlNode> series = group.Elements("ser");
+        XmlNode defaults = group.Element("dLbls");
         for (int si = 0; si < series.Count && si < 256; si++) {
             int number = offset + si;
             if (number >= 256) { break; }
+            this.ReadLabels(number, defaults, series[si].Element("dLbls"));
             if (markers) {
                 XmlNode marker = series[si].Element("marker");
                 this.ReadMarker(marker, -1 - number);
