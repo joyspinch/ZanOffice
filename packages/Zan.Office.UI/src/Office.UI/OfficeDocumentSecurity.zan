@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Text;
 using Zan.Docx;
 using Zan.Pptx;
@@ -29,6 +30,73 @@ public class OfficeDocSignature {
         this.signedAtIso = "";
         this.contentHash = "";
         this.signatureHex = "";
+    }
+}
+
+public static class OfficeDocSignatureSidecar {
+    public static string SigPath(string filePath) {
+        return filePath + ".sig";
+    }
+
+    static string CleanLine(string s) {
+        return s.Replace("\r", "").Replace("\n", "");
+    }
+
+    public static bool Save(string filePath, OfficeDocSignature sig, out string error) {
+        error = "";
+        if (filePath.Length == 0) {
+            error = "empty file path";
+            return false;
+        }
+        StringBuilder sb = new StringBuilder();
+        sb.Append("ZAN-SIG-V1\n");
+        sb.Append(CleanLine(sig.algorithm));
+        sb.Append("\n");
+        sb.Append(CleanLine(sig.signerName));
+        sb.Append("\n");
+        sb.Append(CleanLine(sig.signedAtIso));
+        sb.Append("\n");
+        sb.Append(CleanLine(sig.contentHash));
+        sb.Append("\n");
+        sb.Append(CleanLine(sig.signatureHex));
+        sb.Append("\n");
+        byte[] data = Encoding.GetBytes(sb.ToString());
+        return AtomicJournalFile.WriteAtomic(SigPath(filePath), data, out error);
+    }
+
+    public static OfficeDocSignature? Load(string filePath) {
+        if (filePath.Length == 0) { return null; }
+        string sp = SigPath(filePath);
+        if (!File.Exists(sp)) { return null; }
+        string raw = File.ReadAllText(sp);
+        if (raw.Length == 0) { return null; }
+        string norm = raw.Replace("\r\n", "\n");
+        List<string> lines = norm.Split("\n");
+        if (lines.Count < 6 || lines[0] != "ZAN-SIG-V1") { return null; }
+        if (lines[4].Length == 0 || lines[5].Length == 0) { return null; }
+        OfficeDocSignature sig = new OfficeDocSignature();
+        sig.algorithm = lines[1];
+        sig.signerName = lines[2];
+        sig.signedAtIso = lines[3];
+        sig.contentHash = lines[4];
+        sig.signatureHex = lines[5];
+        return sig;
+    }
+
+    public static void Delete(string filePath) {
+        if (filePath.Length == 0) { return; }
+        string sp = SigPath(filePath);
+        if (File.Exists(sp)) { File.Delete(sp); }
+    }
+
+    public static void SyncAfterSave(string filePath, OfficeDocSignature? sig) {
+        if (filePath.Length == 0) { return; }
+        if (sig != null) {
+            string err = "";
+            Save(filePath, sig, out err);
+        } else {
+            Delete(filePath);
+        }
     }
 }
 
@@ -232,6 +300,144 @@ public static class OfficeDocSigner {
         sig.contentHash = Sha256BytesHex(data);
         sig.signatureHex = ComputeKeyedSeal(secretKey, signerName, signedAtIso, sig.contentHash);
         return sig;
+    }
+
+    static string CanonicalCellString(CellValue v) {
+        if (v.kind == CellValueKind.Text) { return "T:" + v.text; }
+        if (v.kind == CellValueKind.Number) { return "N:" + v.number.ToString(); }
+        if (v.kind == CellValueKind.Bool) { return v.flag ? "B:1" : "B:0"; }
+        if (v.kind == CellValueKind.Error) { return "E:" + v.text; }
+        return "";
+    }
+
+    public static string CanonicalWorkbookPayload(Workbook wb) {
+        StringBuilder sb = new StringBuilder();
+        sb.Append("ZAN-XLS-CANON-V1\n");
+        for (int si = 0; si < wb.sheets.Count; si++) {
+            Sheet? s = wb.SheetAt(si);
+            if (s == null) { continue; }
+            sb.Append("S:");
+            sb.Append(s.name);
+            sb.Append("\n");
+            int rows = s.maxRow < 2000 ? s.maxRow : 2000;
+            int cols = s.maxCol < 64 ? s.maxCol : 64;
+            for (int r = 0; r <= rows; r++) {
+                for (int c = 0; c <= cols; c++) {
+                    string? formula = s.GetFormula(r, c);
+                    CellValue cv = s.GetCellValue(r, c);
+                    string cs = CanonicalCellString(cv);
+                    if ((formula != null && formula.Length > 0) || cs.Length > 0) {
+                        sb.Append(r.ToString());
+                        sb.Append(",");
+                        sb.Append(c.ToString());
+                        sb.Append("=");
+                        if (formula != null && formula.Length > 0) {
+                            sb.Append("F:");
+                            sb.Append(formula);
+                            sb.Append("|");
+                        }
+                        sb.Append(cs);
+                        sb.Append("\n");
+                    }
+                }
+            }
+        }
+        return sb.ToString();
+    }
+
+    public static OfficeDocSignature SignWorkbook(Workbook wb, string signerName, string secretKey, string signedAtIso) {
+        OfficeDocSignature sig = new OfficeDocSignature();
+        sig.signerName = signerName;
+        sig.signedAtIso = signedAtIso;
+        sig.contentHash = Sha256Hex(CanonicalWorkbookPayload(wb));
+        sig.signatureHex = ComputeKeyedSeal(secretKey, signerName, signedAtIso, sig.contentHash);
+        return sig;
+    }
+
+    public static SignatureVerifyResult VerifyWorkbook(Workbook wb, OfficeDocSignature sig, string secretKey) {
+        string actualHash = Sha256Hex(CanonicalWorkbookPayload(wb));
+        if (actualHash != sig.contentHash) {
+            return new SignatureVerifyResult(false, "document_content_tampered", actualHash);
+        }
+        string expectedSeal = ComputeKeyedSeal(secretKey, sig.signerName, sig.signedAtIso, actualHash);
+        if (expectedSeal != sig.signatureHex) {
+            return new SignatureVerifyResult(false, "invalid_signature_or_key", actualHash);
+        }
+        return new SignatureVerifyResult(true, "ok", actualHash);
+    }
+
+    public static string CanonicalPresentationPayload(Presentation pres) {
+        StringBuilder sb = new StringBuilder();
+        sb.Append("ZAN-PPT-CANON-V1\n");
+        for (int si = 0; si < pres.slides.Count; si++) {
+            Slide slide = pres.slides[si];
+            sb.Append("SL:");
+            sb.Append(si.ToString());
+            sb.Append("\n");
+            for (int i = 0; i < slide.shapes.Count; i++) {
+                PptShape sp = slide.shapes[i];
+                PptTable? pt = sp as PptTable;
+                if (pt != null) {
+                    for (int r = 0; r < pt.rows.Count; r++) {
+                        PptTableRow row = pt.rows[r];
+                        for (int c = 0; c < row.cells.Count; c++) {
+                            string cellTxt = row.cells[c].PlainText();
+                            if (cellTxt.Length > 0) {
+                                sb.Append("T:");
+                                sb.Append(r.ToString());
+                                sb.Append(",");
+                                sb.Append(c.ToString());
+                                sb.Append("=");
+                                sb.Append(cellTxt);
+                                sb.Append("\n");
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if (sp.txBody != null) {
+                    for (int pi = 0; pi < sp.txBody.paras.Count; pi++) {
+                        string txt = sp.txBody.paras[pi].PlainText();
+                        if (txt.Length > 0) {
+                            sb.Append("SP:");
+                            sb.Append(i.ToString());
+                            sb.Append(":");
+                            sb.Append(pi.ToString());
+                            sb.Append("=");
+                            sb.Append(txt);
+                            sb.Append("\n");
+                        }
+                    }
+                }
+            }
+            if (slide.notesText.Length > 0) {
+                sb.Append("NOTE:");
+                sb.Append(slide.notesText);
+                sb.Append("\n");
+            }
+        }
+        return sb.ToString();
+    }
+
+    public static OfficeDocSignature SignPresentation(Presentation pres, string signerName, string secretKey, string signedAtIso) {
+        OfficeDocSignature sig = new OfficeDocSignature();
+        sig.signerName = signerName;
+        sig.signedAtIso = signedAtIso;
+        sig.contentHash = Sha256Hex(CanonicalPresentationPayload(pres));
+        sig.signatureHex = ComputeKeyedSeal(secretKey, signerName, signedAtIso, sig.contentHash);
+        return sig;
+    }
+
+    public static SignatureVerifyResult VerifyPresentation(Presentation pres, OfficeDocSignature sig, string secretKey) {
+        string actualHash = Sha256Hex(CanonicalPresentationPayload(pres));
+        if (actualHash != sig.contentHash) {
+            return new SignatureVerifyResult(false, "document_content_tampered", actualHash);
+        }
+        string expectedSeal = ComputeKeyedSeal(secretKey, sig.signerName, sig.signedAtIso, actualHash);
+        if (expectedSeal != sig.signatureHex) {
+            return new SignatureVerifyResult(false, "invalid_signature_or_key", actualHash);
+        }
+        return new SignatureVerifyResult(true, "ok", actualHash);
     }
 
     public static SignatureVerifyResult VerifyBytes(byte[] data, OfficeDocSignature sig, string secretKey) {
@@ -751,8 +957,18 @@ public static class OfficeSecurityGuard {
                         PptParagraph para = sp.txBody.paras[pi];
                         string txt = para.PlainText();
                         if (txt.Length > 0 && ContainsUnsafeUrl(txt)) {
+                            int hitRun = 0;
                             for (int ri = 0; ri < para.runs.Count; ri++) {
-                                para.runs[ri].text = "";
+                                string rt = para.runs[ri].text;
+                                if (rt.Length > 0 && ContainsUnsafeUrl(rt)) {
+                                    para.runs[ri].text = "";
+                                    hitRun++;
+                                }
+                            }
+                            if (hitRun == 0) {
+                                for (int ri = 0; ri < para.runs.Count; ri++) {
+                                    para.runs[ri].text = "";
+                                }
                             }
                             cleaned++;
                         }
