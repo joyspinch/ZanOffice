@@ -109,6 +109,41 @@ def narrow(path):
     return [compact(t) for t in tables]
 
 
+def local_flat(path):
+    with ZipFile(path) as archive, ZipFile(GATES / 'report-local-again.docx') as again:
+        report['check_parts'](archive)
+        xml = archive.read('word/document.xml')
+        assert xml == again.read('word/document.xml'), 'page layouts changed after second refresh'
+    tables = ET.fromstring(xml).findall('.//{*}tbl')[1:]
+    i = 0
+    for page, (table, count) in enumerate(zip(tables, (13, 10, 15), strict=True)):
+        width = table.find('{*}tblGrid/{*}gridCol').get(W+'w')
+        assert width == ('640' if page == 1 else '2950')
+        if page == 1:
+            assert table.find('{*}tblPr/{*}tblCellMar/{*}right').get(W+'w') == '260'
+        rows = table.findall('{*}tr')[1:]
+        assert len(rows) == count
+        for row in rows:
+            i += 1
+            cells = [compact(c) for c in row.findall('{*}tc')]
+            assert cells == ['华东' if i <= 34 else '华南', f'{i}.00', f'{200+i}.00'], cells
+            assert (b'F7D59B' in ET.tostring(row)) == (i == 26)
+    return [compact(t) for t in tables]
+
+
+def check_local(path, pages):
+    refresh['check_pdf'](path, pages)
+    with pymupdf.open(path) as doc:
+        # Word also paints a shorter rectangle behind the text in the same cell.
+        highlights = [(page.number, box) for page in doc for box in fills(page, 'F7D59B') if box.height > 30]
+        (index, box), = highlights
+        assert index == 3 and doc[index].get_text('text', clip=box).strip() == '26.00', (path, index, box)
+        for i, margin in enumerate((5, 13, 5), 1):
+            amounts = [w for w in doc[i].get_text('words') if w[4].endswith('.00') and w[2] < 400]
+            assert len(amounts) == (13, 10, 15)[i-1] and all(abs(box.x1-w[2]-margin) < .25 for w in amounts)
+        print('PASS', path.name, 'page-specific widths, 38 rows, moved highlight on 26.00, stable second refresh')
+
+
 def flat(path):
     with ZipFile(path) as archive, ZipFile(GATES / 'report-flat-again.docx') as again:
         report['check_parts'](archive)
@@ -293,6 +328,7 @@ def verify(args):
                                    ('rebuilt-groups.docx', rebuilt, check_rebuilt),
                                    ('narrow-flat.docx', narrow, check_narrow),
                                    ('narrow-groups.docx', narrow, check_narrow),
+                                   ('local-flat.docx', local_flat, check_local),
                                    ('flat.docx', flat, check_tables),
                                    ('variants.docx', variants, check_tables),
                                    ('margins-flat.docx', page_margins, check_margins),

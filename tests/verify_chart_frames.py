@@ -450,7 +450,7 @@ def axis_ticks(page):
     return ticks
 
 
-def category_pixels(image):
+def category_pixels(image, *, slide):
     runs = bars(image)
     assert tuple(r[0] for r in runs) == COLORS, runs
     rgb = {tuple(bytes.fromhex(code)): code for code in COLORS}
@@ -470,7 +470,9 @@ def category_pixels(image):
         # either side, but cannot run through the center of this text.
         ink = [(a, b) for a in range(center-75, center+75) for b in range(top-34, top-3)
                if max(pixels[a, b]) < 160]
-        assert len(ink) > 110 and max(a for a, b in ink)-min(a for a, b in ink) > 95, (code, len(ink))
+        # 10 pt PowerPoint text at slide zoom and a higher resolution Word chart bitmap.
+        low, high = (72, 86) if slide else (115, 140)
+        assert len(ink) > 110 and low <= max(a for a, b in ink)-min(a for a, b in ink) <= high, (code, len(ink))
         assert not any(pixels[a, b] == (223, 229, 236) for a in range(center-48, center+48)
                        for b in range(min(y for x, y in ink), max(y for x, y in ink)+1))
     return len(keys)
@@ -498,18 +500,76 @@ def category_pdf(page, *, word=False):
     return labels
 
 
+def slide_geometry(page):
+    ticks = [span for b in page.get_text('dict')['blocks'] for line in b.get('lines', [])
+             for span in line['spans'] if span['text'].endswith('.00')]
+    assert len(ticks) == 9 and all(abs(s['size']-10) < .1 for s in ticks), ticks
+    boxes = [d['rect'] for d in page.get_drawings() if d['fill'] and 100 < d['rect'].width < 115]
+    assert len(boxes) == 4
+    return sorted(tuple(box) for box in boxes)
+
+
+def explicit_axes(args, source):
+    path = args.output / 'explicit-axes.pptx'
+    def stroke(color):
+        return f'<a:ln><a:solidFill><a:srgbClr val="{color}"/></a:solidFill></a:ln>'
+
+    with ZipFile(source) as src, ZipFile(path, 'w') as dest:
+        for part in src.namelist():
+            data = src.read(part)
+            if part.endswith('/charts/chart1.xml'):
+                xml = data.decode()
+                for pos, code in [('l', '7C398A'), ('b', '176F87')]:
+                    token = f'<c:axPos val="{pos}"/>'
+                    xml = xml.replace(token, token + f'<c:majorGridlines><c:spPr>{stroke(code)}</c:spPr></c:majorGridlines>')
+                xml = xml.replace('<c:crossAx', '<c:majorTickMark val="none"/><c:crossAx')
+                xml = xml.replace('</c:plotArea>', '<c:spPr><a:solidFill><a:srgbClr val="FBF3D0"/>'
+                                  '</a:solidFill></c:spPr></c:plotArea>')
+                xml = xml.replace('</c:chart>', f'</c:chart><c:spPr><a:noFill/>{stroke("35662A")}</c:spPr>')
+                data = xml.encode()
+            dest.writestr(part, data)
+    with pymupdf.open(reports['export'](args.exe, path)) as doc:
+        page = doc[0]
+        category_pdf(page)
+        paths = page.get_drawings()
+
+        def color_boxes(key, code):
+            return [d['rect'] for d in paths if d[key] and
+                    all(abs(c*255-n) < 2 for c, n in zip(d[key], bytes.fromhex(code)))]
+
+        assert len([b for b in color_boxes('color', '7C398A') if b.width > 700]) == 9
+        assert len([b for b in color_boxes('color', '176F87') if b.height > 200]) == 5
+        assert len([b for b in color_boxes('fill', 'FBF3D0') if b.width > 700]) == 1
+        outline, = color_boxes('color', '35662A')
+        assert outline.width > 830 and outline.height > 340
+        assert not any(d['color'] and max(d['rect'].width, d['rect'].height) <= 6.1 for d in paths)
+        print('PASS explicit plot fill, transparent frame, outline, two grid colors and no tick marks')
+
+
 def check_category_labels(args, ext):
     source = args.output / f'category-{ext}.{ext}'
     fixture(source, 75, axis=(10000, 60000, 6250), category_labels=True)
-    category_pixels(capture(args.exe, source))
+    category_pixels(capture(args.exe, source), slide=ext == 'pptx')
     if ext == 'pptx':
         with pymupdf.open(reports['export'](args.exe, source)) as doc:
             category_pdf(doc[0])
+            boxes = slide_geometry(doc[0])
+            paths = doc[0].get_drawings()
+            assert not any(800 < d['rect'].width < 850 and d['rect'].height > 300 for d in paths)
+            assert len([d for d in paths if d['color'] and d['rect'].width > 700]) == 1
+            assert len([d for d in paths if d['color'] and abs(d['rect'].width-6) < .1]) == 9
+            assert len([d for d in paths if d['color'] and abs(d['rect'].height-6) < .1]) == 5
+        explicit_axes(args, source)
     if args.office:
         reference = source.with_name(source.stem + '-office.pdf')
         runpy.run_path(str(TESTS / 'verify_report_pages.py'))['native'](source, reference)
         with pymupdf.open(reference) as doc:
             category_pdf(doc[0], word=ext == 'docx')
+            if ext == 'pptx':
+                expected = slide_geometry(doc[0])
+                delta = max(abs(a-b) for x, y in zip(boxes, expected, strict=True) for a, b in zip(x, y))
+                assert delta < 2.5, (boxes, expected)
+                print(f'PASS PowerPoint automatic axes, 10 pt labels, maximum bar edge displacement {delta:.3f} pt')
     print('PASS', source.name, 'four composite labels clear of grid lines and three matching category keys')
 
 

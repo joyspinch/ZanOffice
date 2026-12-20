@@ -71,7 +71,12 @@ python -I -X utf8 tests/verify_word_baselines.py build/ZanOffice.exe build/verif
 python -I -X utf8 tests/verify_ribbon_layout.py build/ZanOffice.exe build/verify/ribbon
 python -I -X utf8 tests/verify_ppt_connectors.py build/ZanOffice.exe build/verify/connectors --office
 python -I -X utf8 tests/verify_ppt_chart_layout.py build/ZanOffice.exe build/verify/chart-layout
+python -I -X utf8 tests/verify_word_inline.py build/ZanOffice.exe build/verify/inline --office
+python -I -X utf8 tests/verify_chart_frames.py build/ZanOffice.exe build/verify/frames --office
+python -I -X utf8 tests/verify_report_reflow.py build/ZanOffice.exe build/verify/reflow --office
 ```
+
+`verify_word_inline.py` 比较图文段落中的手动换行、行首空行、连续换行、表格及跨页定位。`verify_chart_frames.py` 检查未指定图框和网格线时的透明背景、刻度与组合标签，以及显式绘图区底色、边框和两种网格线。带 `--office` 时还使用 Excel，并比较 PowerPoint 的柱边坐标与刻度字号。`verify_report_reflow.py` 依赖本次 `report_layout` 生成的样本，核对普通明细第二页缩窄后的 38 条记录、逐页边距、移行底色和再次刷新后的 XML。
 
 文件选择器和曲线测试用独立 Windows 桌面、默认浅色主题与 Pillow。文件选择器检查目录和类型两侧的实际像素、上级按钮与空白间隔。曲线样本覆盖旋转椭圆、负向椭圆弧、三次及二次贝塞尔。带 `--office` 时使用 PowerPoint 导出参考图，在 1204 × 676 的幻灯片区域双向检查轮廓，横纵各允许 2 像素偏差。`verify_word_rows.py` 需要桌面 Word 与 PyMuPDF，比较 36 行对称和非对称边距样本的 PDF 行高，以及另 18 行双列混合边距的文字相对位置，允许偏差小于 0.2 磅。
 

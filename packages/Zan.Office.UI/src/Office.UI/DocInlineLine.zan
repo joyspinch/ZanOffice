@@ -275,11 +275,15 @@ public class DocInlineWrap {
             DocRun run = p.runs[i];
             if (run.imageRid != null && run.imageRid != "") { next = 0.0; continue; }
             string text = run.text;
-            if (text == null || text == "") { continue; }
+            if (text == null || text == "") {
+                if (run.brType == DocBreakKind.Line) { next = 0.0; }
+                continue;
+            }
             span--;
             if (span < 0) { return null; }
             tail[i] = next;
-            if (i == 0 || (p.runs[i-1].imageRid != null && p.runs[i-1].imageRid != "")) { next = 0.0; continue; }
+            if (i == 0 || run.brType == DocBreakKind.Line ||
+                (p.runs[i-1].imageRid != null && p.runs[i-1].imageRid != "")) { next = 0.0; continue; }
             DocRunFormat fmt = this.segment.spans[span].fmt;
             double pt = fmt.szHalf > 0 ? fmt.szHalf / 2.0 : this.size;
             PdfFontMetrics fm = new PdfFontMetrics(pt, fmt.bold == DocTriState.On, fmt.fontName, fmt.eastAsia);
@@ -401,9 +405,12 @@ public class DocInlineWrap {
         if (p == null || p.tocRole != 0 || pf.numId > 0) { return null; }
         bool image = false;
         bool text = false;
+        bool breaks = false;
         for (int i = 0; i < p.runs.Count; i++) {
             DocRun r = p.runs[i];
-            if (r.brType != DocBreakKind.None || r.revType != "" || r.IsFloatingImage() || r.IsShape() || r.isMath) { return null; }
+            if (r.brType == DocBreakKind.Line) { breaks = true; }
+            else if (r.brType != DocBreakKind.None) { return null; }
+            if (r.revType != "" || r.IsFloatingImage() || r.IsShape() || r.isMath) { return null; }
             if (r.imageRid != null && r.imageRid != "") {
                 if (r.text != "") { return null; }
                 image = true;
@@ -421,6 +428,23 @@ public class DocInlineWrap {
         if (parts.Count != 1) { return null; }
         DocInlineWrap wrap = new DocInlineWrap();
         wrap.segment = parts[0];
+        if (breaks) {
+            // PDF 为换行单独建 span，编辑器仅计入正文偏移。统一到 DocText 的坐标，
+            // 保留行首图片后的换行，但不为正文前的换行虚增光标位置。
+            string source = DocText.ParaText(p);
+            int leading = wrap.segment.text.Length - source.Length;
+            if (leading < 0 || wrap.segment.text.Substring(leading) != source) { return null; }
+            List<DocPdfRunSpan> content = new List<DocPdfRunSpan>();
+            for (int i = 0; i < wrap.segment.spans.Count; i++) {
+                DocPdfRunSpan part = wrap.segment.spans[i];
+                if (part.byteEnd == part.byteStart + 1 && wrap.segment.text[part.byteStart] == 10) { continue; }
+                part.byteStart -= leading;
+                part.byteEnd -= leading;
+                content.Add(part);
+            }
+            wrap.segment.spans = content;
+            wrap.segment.text = source;
+        }
         wrap.format = pf;
         wrap.markHeight = DocInlineLine.MarkHeight(doc, pf);
         wrap.size = DocxPdfExporter.DominantFontPt(doc, pf.styleId, parts[0].spans);
@@ -432,6 +456,12 @@ public class DocInlineWrap {
         int span = 0;
         for (int i = 0; i < p.runs.Count; i++) {
             DocRun r = p.runs[i];
+            if (r.brType == DocBreakKind.Line) {
+                if (!wrap.Finish()) { return null; }
+                if (wrap.offset > 0) { wrap.offset++; wrap.cpOffset++; }
+                wrap.continuesWord = false;
+                wrap.Begin();
+            }
             if (r.imageRid != null && r.imageRid != "") {
                 DocImageAsset asset = doc.FindImageByRid(r.imageRid);
                 if (asset == null || asset.data == null || asset.data.Length == 0) { return null; }
@@ -452,7 +482,7 @@ public class DocInlineWrap {
                 span++;
             }
         }
-        if (span != parts[0].spans.Count || !wrap.Finish()) { return null; }
+        if (span != parts[0].spans.Count || wrap.offset != wrap.segment.text.Length || !wrap.Finish()) { return null; }
         return wrap;
     }
 

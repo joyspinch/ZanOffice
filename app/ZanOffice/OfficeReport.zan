@@ -966,6 +966,62 @@ public class OfficeReport {
         return tallest - normal;
     }
 
+    // 逐页列宽不同的明细不能用同一组行高分页。先保留原分页，溢出的记录在下一页按新宽度重测。
+    // 仅预量，不改共享行。遇到无法容纳金额的列时仍由 PageWidths 单独拒绝该页的格式。
+    private List<int> LocalDetailBreaks(DocDocument doc, DocTable grid, List<DocTable> heads,
+        int capacity, int offset, List<int> balanced) {
+        if (heads.Count < 2 || balanced.Count == 0) { return balanced; }
+        int records = grid.rows.Count - 1;
+        int oldCount = 0;
+        bool varied = false;
+        for (int i = 0; i < heads.Count; i++) {
+            DocTable old = heads[i];
+            oldCount += old.rows.Count - 1;
+            if (old.grid.Count != grid.grid.Count) { return balanced; }
+            if (old.tblCellMarXml != heads[0].tblCellMarXml) { varied = true; }
+            for (int c = 0; c < old.grid.Count; c++) {
+                if (old.grid[c] != heads[0].grid[c]) { varied = true; }
+            }
+        }
+        if (!varied) { return balanced; }
+        List<int> ends = new List<int>();
+        int pos = 0;
+        int target = 0;
+        while (pos < records) {
+            int i = ends.Count;
+            DocTable original = i < heads.Count ? heads[i] : grid;
+            DocTable layout = this.Grid(false, new List<ReportRow>(), false, original.grid, offset);
+            ReportStyles.WordTableFormat(grid, layout);
+            if (original.tblCellMarXml != null && original.tblCellMarXml != "") { ReportStyles.WordMargins(original, layout); }
+            ReportStyles.WordRow(heads[i < heads.Count ? i : 0].rows[0], layout.rows[0], false);
+            DocTableInsets margins = DocTableInsets.ForTable(layout, false);
+            int total = 0;
+            for (int c = 0; c < layout.grid.Count; c++) {
+                int size = layout.grid[c];
+                if (size <= 0 || size > doc.page.ColumnWidthTwips() - total) { return balanced; }
+                total += size;
+            }
+            int header = PageRowHeight(doc, layout, layout.rows[0], margins, layout.grid, total, true);
+            if (header <= 0) { return balanced; }
+            int room = capacity - header;
+            if (oldCount == records && i < heads.Count) { target += heads[i].rows.Count - 1; }
+            else { target = i < balanced.Count ? balanced[i] : records; }
+            int end = pos;
+            while (end < target) {
+                int h = PageRowHeight(doc, layout, grid.rows[end + 1], margins, layout.grid, total, true);
+                if (h <= 0) { return balanced; }
+                if (h > room) { break; }
+                room -= h;
+                end++;
+            }
+            if (end == pos) { return balanced; }
+            if (records - end == 1 && end - pos > 2) { end--; }
+            ends.Add(end);
+            pos = end;
+        }
+        return ends;
+    }
+
     private bool WordTables(DocDocument doc, bool summary, ReportPanel panel, int occupied, DocDocument old, bool reflow, out bool matched) {
         matched = false;
         string name = summary ? this.headings[0] + (this.Mixed() ? "汇总" : this.SummaryLabel()) : "明细记录";
@@ -987,6 +1043,7 @@ public class OfficeReport {
             else { heights.Add(h); }
         }
         List<int> ends = ReportSection.Breaks(heights, room - occupied, room);
+        if (reflow && !summary) { ends = this.LocalDetailBreaks(doc, grid, heads, capacity, panel.offset, ends); }
         if (ends.Count == 0) { return false; }
         int skip = ends[0] == 0 ? 1 : 0;
         int count = ends.Count - skip;
@@ -1093,6 +1150,23 @@ public class OfficeReport {
         PageWidths(doc, grid, heads[0], -1);
     }
 
+    private static int PageRowHeight(DocDocument doc, DocTable layout, DocTableRow row, DocTableInsets margins,
+        List<int> widths, int total, bool measure) {
+        int height = (int)Math.Ceiling(layout.RowHeightTwips(row));
+        int padding = layout.RowInset(row, false);
+        for (int c = 0; c < row.cells.Count; c++) {
+            DocTableCell cell = row.cells[c];
+            DocTableInsets inset = margins.ForCell(cell);
+            int width = (row.cells.Count == 1 ? total : widths[c]) - inset.left - inset.right;
+            if (width <= 0 || (c > 0 && !row.isHeader && !AmountFits(cell, width))) { return -1; }
+            if (measure) {
+                int text = DocShell.PlainParagraphTwips(doc, (DocParagraph)cell.blocks[0], width);
+                height = Math.Max(height, text + padding);
+            }
+        }
+        return height;
+    }
+
     // 未单独设置的续页沿用章节格式。已设置的页即使列宽相同，也要用本页内边距复核后再迁移。
     private static bool PageWidths(DocDocument doc, DocTable page, DocTable original, int capacity) {
         if (page.grid.Count != original.grid.Count) { return false; }
@@ -1111,18 +1185,8 @@ public class OfficeReport {
         if (!changed) { return true; }
         for (int r = 0; r < page.rows.Count; r++) {
             DocTableRow row = page.rows[r];
-            int height = (int)Math.Ceiling(layout.RowHeightTwips(row));
-            for (int c = 0; c < row.cells.Count; c++) {
-                DocTableCell cell = row.cells[c];
-                DocTableInsets inset = margins.ForCell(cell);
-                int width = (row.cells.Count == 1 ? total : original.grid[c]) - inset.left - inset.right;
-                if (width <= 0) { return false; }
-                if (c > 0 && !row.isHeader && !AmountFits(cell, width)) { return false; }
-                if (capacity >= 0) {
-                    int text = DocShell.PlainParagraphTwips(doc, (DocParagraph)cell.blocks[0], width);
-                    height = Math.Max(height, text + layout.RowInset(row, false));
-                }
-            }
+            int height = PageRowHeight(doc, layout, row, margins, original.grid, total, capacity >= 0);
+            if (height < 0) { return false; }
             if (capacity >= 0) {
                 if (height > capacity) { return false; }
                 capacity -= height;

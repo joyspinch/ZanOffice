@@ -40,6 +40,92 @@ def mixed_fixture(source, path):
             dest.writestr(part, data)
 
 
+def breaks_fixture(source, path):
+    with ZipFile(source) as src, ZipFile(path, 'w') as dest:
+        for part in src.namelist():
+            data = src.read(part)
+            if part == 'word/document.xml':
+                xml = data.decode()
+                image = re.search('<w:r><w:drawing>.*?</w:drawing></w:r>', xml).group()
+                body = [xml.partition('<w:body>')[0], '<w:body>']
+                for i, align in enumerate(('left', 'center', 'right', 'left')):
+                    body.append(f'<w:p><w:pPr><w:widowControl w:val="0"/><w:jc w:val="{align}"/>'
+                                '<w:spacing w:before="0" w:after="0" w:line="240" w:lineRule="auto"/></w:pPr>')
+                    for j in range(3):
+                        idx = 3*i+j+1
+                        text = f'<w:r><w:t>Mark{idx}</w:t></w:r>'
+                        pic = image.replace('wp:docPr id="1"', f'wp:docPr id="{idx}"')
+                        if j == 0:
+                            body.append(text + pic)
+                        elif j == 1:
+                            body.append('<w:r><w:br/></w:r>' + pic + text)
+                        else:
+                            body.append(f'<w:r><w:cr/><w:t>Note{i}</w:t></w:r>' + pic + text)
+                    body.append('</w:p>')
+                body.append('<w:sectPr><w:pgSz w:w="7200" w:h="6600"/><w:pgMar w:top="1200" w:left="1200" '
+                            'w:right="1200" w:bottom="1200"/></w:sectPr></w:body></w:document>')
+                data = ''.join(body).encode()
+            dest.writestr(part, data)
+
+
+def breaks_positions(path):
+    frames, labels = [], []
+    with pymupdf.open(path) as doc:
+        for page, count in zip(doc, (5, 5, 2), strict=True):
+            words = page.get_text('words')
+            images = [i['bbox'] for i in page.get_image_info()]
+            assert len(images) == count
+            for j, box in enumerate(images):
+                i = len(frames)
+                assert abs(box[1] - (60 + j*(36 + 11*550/2048))) < .1, box
+                row = [w for w in words if box[1] < w[1] < box[3]]
+                expected = ([f'Note{i//3}'] if i % 3 == 2 else []) + [f'Mark{i+1}']
+                assert [w[4] for w in row] == expected, (i, row)
+                if i % 3 != 1:
+                    assert abs(row[0][2] - box[0]) < .35, row
+                if i % 3:
+                    assert abs(row[-1][0] - box[2]) < .25, row
+                frames.append(box)
+            labels.extend(w[:2] for w in words)
+    assert len(labels) == 16
+    print('PASS', path.name, '12 pictures and 16 words on three pages with explicit line breaks')
+    return frames, labels
+
+
+def blank_fixture(source, path):
+    # The first two breaks precede all text. A blank line between images must
+    # take up a paragraph mark's height without shifting the following spans.
+    with ZipFile(source) as src, ZipFile(path, 'w') as dest:
+        for part in src.namelist():
+            data = src.read(part)
+            if part == 'word/document.xml':
+                xml = data.decode()
+                body = xml.partition('<w:body>')[2].partition('<w:sectPr>')[0]
+                line = '<w:r><w:br/></w:r>'
+                para = body.partition('</w:p>')[0] + '</w:p>'
+                para = para.replace(line, line*2).replace('<w:r><w:t>Mark1</w:t></w:r>', line)
+                cell = re.sub(r'wp:docPr id="(\d+)"', lambda m: f'wp:docPr id="{int(m[1])+3}"',
+                              para.replace('<w:cr/>', '<w:br/></w:r><w:r>'))
+                table = ('<w:tbl><w:tblPr><w:tblW w:w="4000" w:type="dxa"/><w:tblLayout w:type="fixed"/>'
+                         '<w:tblCellMar><w:top w:w="80" w:type="dxa"/><w:left w:w="100" w:type="dxa"/>'
+                         '<w:bottom w:w="80" w:type="dxa"/><w:right w:w="100" w:type="dxa"/></w:tblCellMar>'
+                         '</w:tblPr><w:tblGrid><w:gridCol w:w="4000"/></w:tblGrid><w:tr><w:tc><w:tcPr>'
+                         '<w:tcW w:w="4000" w:type="dxa"/></w:tcPr>' + cell + '</w:tc></w:tr></w:tbl><w:p/>')
+                data = xml.replace(body, para+table).replace('w:h="6600"', 'w:h="14000"').encode()
+            dest.writestr(part, data)
+
+
+def blank_positions(path):
+    with pymupdf.open(path) as doc:
+        page, = doc
+        frames = [i['bbox'] for i in page.get_image_info()]
+        words = page.get_text('words')
+        assert [w[4] for w in words] == ['Mark2', 'Note0', 'Mark3']*2
+        for box, top in zip(frames, (73.43, 122.86, 161.81, 218.19, 267.62, 306.57), strict=True):
+            assert abs(box[1] - top) < .15, box
+        return frames, [w[:2] for w in words]
+
+
 def wrap_fixture(source, path, variant='wrap'):
     # A 148 pt column fits one picture plus one word. The last word is split across two runs.
     orders = [('left', 'ititit'), ('center', 'tititi'), ('right', 'ititit'),
@@ -536,6 +622,21 @@ def verify(args):
     path = args.output / 'inline.docx'
     fixture(path)
     reports = runpy.run_path(str(TESTS / 'smoke_office_reports.py'))
+    broken = args.output / 'breaks.docx'
+    breaks_fixture(path, broken)
+    blank = args.output / 'blank.docx'
+    blank_fixture(broken, blank)
+    for source, positions_for in [(broken, breaks_positions), (blank, blank_positions)]:
+        boxes, words = positions_for(reports['export'](args.exe, source))
+        if not args.office:
+            continue
+        reference = args.output / f'{source.stem}-word.pdf'
+        runpy.run_path(str(TESTS / 'verify_report_pages.py'))['native'](source, reference)
+        expected, text = positions_for(reference)
+        shift = max(abs(a-b) for x, y in zip(boxes, expected, strict=True) for a, b in zip(x, y))
+        delta = max(abs(a-b) for x, y in zip(words, text, strict=True) for a, b in zip(x, y))
+        assert shift < .1 and delta < .25, (shift, delta)
+        print(f'PASS Word {source.stem} maximum displacement pictures {shift:.3f} pt, words {delta:.3f} pt')
     actual = frames(reports['export'](args.exe, path))
     editor(reports, args.exe, path, actual[:3])
     mixed = args.output / 'mixed.docx'
