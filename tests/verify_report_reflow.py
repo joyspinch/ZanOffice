@@ -109,6 +109,41 @@ def narrow(path):
     return [compact(t) for t in tables]
 
 
+def local_summary(path):
+    with ZipFile(path) as archive, ZipFile(GATES / 'report-local-summary-again.docx') as again:
+        report['check_parts'](archive)
+        xml = archive.read('word/document.xml')
+        assert xml == again.read('word/document.xml')
+    tables = ET.fromstring(xml).findall('.//{*}tbl')
+    values = [[f'区域{i}', f'{i}.00', f'{200+i}.00'] for i in range(1, 13)]
+    values.append(['合计', '78.00', '2,478.00'])
+    for page, (table, rows) in enumerate(zip(tables, (values[:7], values[7:10], values[10:]), strict=True)):
+        width = table.find('{*}tblGrid/{*}gridCol').get(W+'w')
+        assert width == ('640' if page == 1 else '3092')
+        if page == 1:
+            assert table.find('{*}tblPr/{*}tblCellMar/{*}right').get(W+'w') == '260'
+        actual = [[compact(c) for c in row.findall('{*}tc')] for row in table.findall('{*}tr')[1:]]
+        assert actual == rows, actual
+    return [compact(t) for t in tables]
+
+
+def check_local_summary(path, pages):
+    refresh['check_pdf'](path, pages)
+    with pymupdf.open(path) as doc:
+        box, = [b for b in fills(doc[-1], 'F7D59B') if b.height > 30]
+        assert doc[-1].get_text('text', clip=box).strip() == '78.00'
+        assert '区域12' in ''.join(doc[-1].get_text().split())
+        print('PASS', path.name, '12 categories, repeated headers, final total and highlight after two refreshes')
+
+
+def summary_positions(path):
+    with pymupdf.open(path) as doc:
+        # Skip the cover chart, which also contains decimal axis labels in Word.
+        return [(p.number, s['text'], *s['origin']) for p in doc if p.number
+                for b in p.get_text('dict')['blocks'] for line in b.get('lines', [])
+                for s in line['spans'] if s['text'].endswith('.00')]
+
+
 def local_flat(path):
     with ZipFile(path) as archive, ZipFile(GATES / 'report-local-again.docx') as again:
         report['check_parts'](archive)
@@ -329,6 +364,7 @@ def verify(args):
                                    ('narrow-flat.docx', narrow, check_narrow),
                                    ('narrow-groups.docx', narrow, check_narrow),
                                    ('local-flat.docx', local_flat, check_local),
+                                   ('local-summary.docx', local_summary, check_local_summary),
                                    ('flat.docx', flat, check_tables),
                                    ('variants.docx', variants, check_tables),
                                    ('margins-flat.docx', page_margins, check_margins),
@@ -348,6 +384,14 @@ def verify(args):
                 compare(pdf, expected)
             else:
                 positions.append(check_merge(pdf))
+        if inspect == local_summary and args.office:
+            actual = summary_positions(path.with_suffix('.pdf'))
+            reference = summary_positions(pdf)
+            assert len(actual) == len(reference) == 26
+            assert [p[:2] for p in actual] == [p[:2] for p in reference]
+            dx, dy = [max(abs(a[k]-b[k]) for a, b in zip(actual, reference)) for k in (2, 3)]
+            assert dx < .25 and dy < .25, (dx, dy)
+            print(f'PASS 26 summary amounts on matching Word pages, x {dx:.3f} pt, baseline {dy:.3f} pt')
         if len(positions) == 2:
             delta = max(abs(y - positions[1][label]) for label, y in positions[0].items())
             assert delta < 2, (delta, positions)

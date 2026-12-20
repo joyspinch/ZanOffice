@@ -542,20 +542,84 @@ def explicit_axes(args, source):
         assert len([b for b in color_boxes('fill', 'FBF3D0') if b.width > 700]) == 1
         outline, = color_boxes('color', '35662A')
         assert outline.width > 830 and outline.height > 340
-        # Explicit minor ticks are short vector lines at each major interval.
-        short_lines = 0
-        for drawing in paths:
-            if not drawing['color'] or drawing['type'] != 's':
-                continue
-            for item in drawing['items']:
-                if item[0] != 'l':
-                    continue
-                a, b = item[1], item[2]
-                if (abs(a.x - b.x) <= 5.1 and abs(a.y - b.y) <= 5.1 and
-                        abs(a.x - b.x) + abs(a.y - b.y) > 0):
-                    short_lines += 1
-        assert short_lines >= 48, short_lines
-        print('PASS explicit plot fill, transparent frame, outline, two grid colors and no tick marks')
+        minor_positions(page, 'cross', 40)
+        print('PASS explicit plot fill, transparent frame, outline, two grid colors and minor ticks only')
+
+
+def minor_positions(page, kind, intervals):
+    # PowerPoint groups its line segments into paths. Compare individual endpoints.
+    lines = [item[1:3] for d in page.get_drawings() if d['color'] for item in d['items'] if item[0] == 'l']
+    short = [(a, b) for a, b in lines if 0 < abs(a.x-b.x) + abs(a.y-b.y) < 8]
+    if kind == 'none':
+        assert not short, short
+        return []
+    horizontal = sorted([(a.y, min(a.x, b.x), max(a.x, b.x)) for a, b in short if a.y == b.y], reverse=True)
+    vertical = sorted((a.x, min(a.y, b.y), max(a.y, b.y)) for a, b in short if a.x == b.x)
+    assert len(horizontal) == int(intervals)+1 and len(vertical) == 5, (horizontal, vertical)
+    left, right = next((min(a.x, b.x), max(a.x, b.x)) for a, b in lines if abs(a.x-b.x) > 700 and a.y == b.y)
+    top, bottom = next((min(a.y, b.y), max(a.y, b.y)) for a, b in lines if abs(a.y-b.y) > 200 and a.x == b.x)
+    for i, (y, x0, x1) in enumerate(horizontal):
+        assert abs(y - (bottom - i*(bottom-top)/intervals)) < .4
+        assert abs((x1 if kind == 'out' else x0 if kind == 'in' else (x0+x1)/2) - left) < .2
+    for (x, y0, y1), ratio in zip(vertical, (.125, .375, .625, .875, 1), strict=True):
+        assert abs(x - left - (right-left)*ratio) < .4
+        assert abs((y0 if kind == 'out' else y1 if kind == 'in' else (y0+y1)/2) - bottom) < .2
+    return [n for line in horizontal+vertical for n in line]
+
+
+def axis_type(page):
+    spans = [s for block in page.get_text('dict')['blocks'] for line in block.get('lines', []) for s in line['spans']]
+    title, = [s for s in spans if s['text'] == '净销售额（按区域汇总）']
+    assert title['flags'] & pymupdf.TEXT_FONT_BOLD and abs(title['size']-16) < .1 and title['color'] == 0x5E3053
+    values = [s for s in spans if s['text'].endswith('.00')]
+    assert len(values) == 9 and all(abs(s['size']-12) < .1 and s['color'] == 0x3462A4 for s in values)
+    cats = [s for s in spans if s['color'] == 0x0D766E]
+    assert [s['text'] for s in cats] == ['华东', '华北', '华南', '西南'] and all(abs(s['size']-11) < .1 for s in cats)
+    return sorted(s['origin'][1] for s in values+cats+[title])
+
+
+def axis_variants(args, source):
+    for kind in ('out', 'in', 'none', 'partial', 'type'):
+        path = args.output / f'axis-{kind}.pptx'
+        tick = 'out' if kind == 'partial' else kind
+        high = 63750 if kind == 'partial' else 60000
+        with ZipFile(source) as src, ZipFile(path, 'w') as dest:
+            for part in src.namelist():
+                data = src.read(part)
+                if part.endswith('/charts/chart1.xml'):
+                    xml = data.decode()
+                    if kind == 'type':
+                        xml = xml.replace('<a:r><a:t>', '<a:r><a:rPr sz="1600" b="1"><a:solidFill>'
+                                          '<a:srgbClr val="5E3053"/></a:solidFill></a:rPr><a:t>', 1)
+                        for axis, size, color in [(1, 1200, '<a:srgbClr val="3462A4"/>'),
+                                                  (2, 1100, '<a:schemeClr val="accent1"/>')]:
+                            token = f'<c:crossAx val="{axis}"/>'
+                            xml = xml.replace(token, '<c:txPr><a:bodyPr/><a:lstStyle/><a:p><a:pPr>'
+                                              f'<a:defRPr sz="{size}"><a:solidFill>{color}</a:solidFill></a:defRPr>'
+                                              '</a:pPr></a:p></c:txPr>' + token)
+                    else:
+                        xml = xml.replace('<c:max val="60000"/>', f'<c:max val="{high}"/>')
+                        xml = xml.replace('<c:crossAx', '<c:majorTickMark val="none"/>'
+                                          f'<c:minorTickMark val="{tick}"/><c:crossAx')
+                        xml = xml.replace('</c:valAx>', '<c:minorUnit val="2500"/></c:valAx>')
+                    data = xml.encode()
+                dest.writestr(part, data)
+        outputs = [reports['export'](args.exe, path)]
+        if args.office:
+            reference = path.with_name(path.stem + '-office.pdf')
+            runpy.run_path(str(TESTS / 'verify_report_pages.py'))['native'](path, reference)
+            outputs.append(reference)
+        positions = []
+        for pdf in outputs:
+            with pymupdf.open(pdf) as doc:
+                category_pdf(doc[0])
+                positions.append(axis_type(doc[0]) if kind == 'type' else
+                                 minor_positions(doc[0], tick, (high-10000)/2500))
+        if args.office and positions[0]:
+            delta = max(abs(x-y) for x, y in zip(*positions, strict=True))
+            assert delta < 2.5, (kind, delta)
+            print(f'PASS {kind} maximum displacement from PowerPoint {delta:.3f} pt')
+        print('PASS', path.name, 'title and independent axis styles' if kind == 'type' else 'minor tick placement')
 
 
 def check_category_labels(args, ext):
@@ -572,6 +636,7 @@ def check_category_labels(args, ext):
             assert len([d for d in paths if d['color'] and abs(d['rect'].width-6) < .1]) == 9
             assert len([d for d in paths if d['color'] and abs(d['rect'].height-6) < .1]) == 5
         explicit_axes(args, source)
+        axis_variants(args, source)
     if args.office:
         reference = source.with_name(source.stem + '-office.pdf')
         runpy.run_path(str(TESTS / 'verify_report_pages.py'))['native'](source, reference)

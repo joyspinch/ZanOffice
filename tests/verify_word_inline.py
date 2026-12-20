@@ -445,6 +445,77 @@ def cell_fixture(source, path):
             dest.writestr(part, data)
 
 
+def default_table_fixture(source, path, mode):
+    """No table style, horizontal cell margins or line spacing in the file."""
+    with ZipFile(source) as src, ZipFile(path, 'w') as dest:
+        for part in src.namelist():
+            data = src.read(part)
+            if part == 'word/settings.xml':
+                data, count = re.subn(rb'(w:name="compatibilityMode"[^>]+w:val=")\d+',
+                                      rb'\g<1>'+str(mode).encode(), data)
+                assert count == 1
+            if part == 'word/document.xml':
+                xml = data.decode()
+                image = re.search('<w:r><w:drawing>.*?</w:drawing></w:r>', xml).group()
+                image = image.replace('cx="1524000"', 'cx="508000"')
+                body = [xml.partition('<w:body>')[0], '<w:body>']
+                for i, align in enumerate(('left', 'center', 'right')):
+                    body.append('<w:tbl><w:tblPr><w:tblW w:w="4400" w:type="dxa"/>'
+                                f'<w:jc w:val="{align}"/><w:tblLayout w:type="fixed"/></w:tblPr>'
+                                '<w:tblGrid><w:gridCol w:w="2200"/><w:gridCol w:w="2200"/></w:tblGrid><w:tr>')
+                    for j, just in enumerate(('left', 'right')):
+                        pic = image.replace('wp:docPr id="1"', f'wp:docPr id="{1+i*2+j}"')
+                        body.append('<w:tc><w:tcPr><w:tcW w:w="2200" w:type="dxa"/><w:shd w:fill="E3E5FF"/></w:tcPr>'
+                                    f'<w:p><w:pPr><w:jc w:val="{just}"/></w:pPr><w:r><w:t>Cell{i}{j}0</w:t></w:r></w:p>'
+                                    f'<w:p><w:pPr><w:jc w:val="center"/></w:pPr><w:r><w:t>Cell{i}{j}1</w:t></w:r>'
+                                    + pic + '</w:p></w:tc>')
+                    body.append('</w:tr></w:tbl><w:p/>')
+                body.append('<w:sectPr><w:pgSz w:w="7200" w:h="14000"/><w:pgMar w:top="1200" w:left="1200" '
+                            'w:right="1200" w:bottom="1200"/></w:sectPr></w:body></w:document>')
+                data = ''.join(body).encode()
+            dest.writestr(part, data)
+
+
+def default_table_positions(path, mode):
+    with pymupdf.open(path) as doc:
+        page, = doc
+        words = [w for w in page.get_text('words') if w[4].startswith('Cell')]
+        assert [w[4] for w in words] == [f'Cell{i}{j}{k}' for i in range(3) for j in range(2) for k in range(2)]
+        pictures = [img['bbox'] for img in page.get_image_info()]
+        assert len(pictures) == 6
+        for i, left in enumerate((54.6, 70, 85.4) if mode == 14 else (60, 70, 80)):
+            assert abs(words[4*i][0] - left - 5.4) < .15
+            assert abs(words[4*i+2][2] - (left+220-5.4)) < .25
+            for j in range(2):
+                x, y = pictures[2*i+j][:2]
+                assert abs(x - left - 110*j - 51.56) < .1 and abs(y - 73.43 - i*65.8) < .35
+        return [w[:2] for w in words] + [box[:2] for box in pictures]
+
+
+def table_editor(reports, exe, path):
+    name = path.stem + '-editor'
+    reports['ui'](exe, path, name, f'wait 700\nredraw full\ndump pixels {name}.raw 0 0 1920 1182\n')
+    raw = path.with_name(name + '.raw').read_bytes()
+    image = Image.frombytes('RGB', (1920, 1182), raw[24:], 'raw', 'BGRX')
+    # This narrower page begins at (417, 349) at 150% DPI. Compare both outer
+    # grid edges and inline images so the text-area clip cannot hide a margin.
+    with pymupdf.open(path.with_suffix('.pdf')) as pdf:
+        cells = [p['rect'] for p in pdf[0].get_drawings() if p['fill']]
+        pictures = [p['bbox'] for p in pdf[0].get_image_info()]
+        assert len(cells) == len(pictures) == 6
+        rows = [cells[i] | cells[i+1] for i in range(0, 6, 2)]
+        for boxes, color, inset in [(rows, '#E3E5FF', 0), (pictures, '#10685F', 4)]:
+            for x0, y0, x1, y1 in boxes:
+                x, y = round(417 + x0*2), round(349 + y0*2)
+                w, h = round((x1-x0)*2), round((y1-y0)*2)
+                region = image.crop((x-8, y-8, x+w+8, y+h+8))
+                diff = ImageChops.difference(region, Image.new('RGB', region.size, color))
+                box = ImageChops.invert(diff.convert('L').point(lambda n: 255 if n else 0)).getbbox()
+                expected = (8+inset, 8, w+8, h+8)
+                assert box and max(abs(a-b) for a, b in zip(box, expected)) <= 2, (name, box, expected)
+    print('PASS', name, 'three table fills and six inline images within 2 px of PDF')
+
+
 def origin_fixture(source, path, mode):
     positions = [('left', 0), ('center', 0), ('right', 0), ('left', 340), ('left', -160),
                  ('right', 260), ('center', 280)]
@@ -676,6 +747,17 @@ def verify(args):
         assert delta < .25 and dx < .25, (delta, dx)
         print(f'PASS fixed cell text displacement x {dx:.3f} pt, y {delta:.3f} pt, PDF reading order')
     for mode in (14, 15):
+        plain = args.output / f'defaults{mode}.docx'
+        default_table_fixture(path, plain, mode)
+        points = default_table_positions(reports['export'](args.exe, plain), mode)
+        table_editor(reports, args.exe, plain)
+        if args.office:
+            ref = args.output / f'defaults{mode}-word.pdf'
+            runpy.run_path(str(TESTS / 'verify_report_pages.py'))['native'](plain, ref)
+            reference = default_table_positions(ref, mode)
+            dx, dy = [max(abs(a[k]-b[k]) for a, b in zip(points, reference, strict=True)) for k in (0, 1)]
+            assert dx < .25 and dy < .4, (dx, dy)
+            print(f'PASS mode {mode} default table margins and line spacing, x {dx:.3f} pt, y {dy:.3f} pt')
         path_mode = args.output / f'origin{mode}.docx'
         origin_fixture(cell, path_mode, mode)
         xs = origins(reports['export'](args.exe, path_mode), mode)
