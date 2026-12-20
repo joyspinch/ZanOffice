@@ -146,7 +146,7 @@ def run(exe, folder, server, kind, office):
     source = folder / ('Office-sales-source.' + kind)
     copyfile(ROOT / 'examples' / source.name, source)
     original = source.read_bytes()
-    start = 'wait 1500\n' + (reports['SELECT'] + 'click 950 75\n' if grid else 'click 1275 75\n') + DESIGN
+    start = 'wait 1500\n' + (reports['SELECT'] + reports['GRID_DESIGN'] if grid else reports['BITABLE_DESIGN']) + DESIGN
 
     def drive(name, steps, expected=0):
         # An unsaved source in the refresh case must not restore into another test.
@@ -170,7 +170,7 @@ def run(exe, folder, server, kind, office):
     if grid:
         # Change D2 then move to D3. Refresh must still use A1:D10 and preserve the first draft.
         drive('refresh', 'click 960 936\nwait 1100\nclick 234 75\nwait 550\nclick 620 437\nwait 300\ntype 1\nwait 350\n'
-              'keydown 13 0\nkeyup 13 0\nwait 600\nclick 480 75\nwait 600\nclick 1170 75\nwait 1200\n' +
+              'keydown 13 0\nkeyup 13 0\nwait 600\nclick 480 75\nwait 600\n' + reports['REFRESH'] + 'wait 1200\n' +
               reports['save']('refreshed.docx') + 'click 480 75\nwait 550\n' + reports['save']('original.docx'))
         verify(folder / 'refreshed.docx', [1601.25] + PROFIT[1:], '16,789.25', '108,450.60')
         verify(folder / 'original.docx', PROFIT, '23,888.50', '108,450.60')
@@ -187,7 +187,7 @@ def run(exe, folder, server, kind, office):
 
     grouped = folder / ('Office-grouped' + dest.suffix)
     drive('grouped', 'click 1310 344\nwait 350\n' + SHOT.format('grouped') +
-          ('click 960 936\nwait 1400\nclick 1170 75\n' if grid else 'click 1310 936\n') +
+          ('click 960 936\nwait 1400\n' + reports['REFRESH'] if grid else 'click 1310 936\n') +
           'wait 1400\n' + reports['save'](grouped.name))
     preview(folder, 'grouped')
     verify_grouped(grouped)
@@ -200,7 +200,7 @@ def run(exe, folder, server, kind, office):
     single = 'click 1350 875\nwait 350\n'
     # Cycle the chart selection away and back. Neither metric should lose its aggregation.
     drive('mixed', single + 'click 590 344\nwait 300\n' * 2 + SHOT.format('mixed') +
-          ('click 960 936\nwait 1400\nclick 1170 75\n' if grid else 'click 1310 936\n') +
+          ('click 960 936\nwait 1400\n' + reports['REFRESH'] if grid else 'click 1310 936\n') +
           'wait 1400\n' + reports['save'](mixed.name))
     preview(folder, 'mixed')
     verify(mixed, avg, '2,986.06', '108,450.60', '平均值', mixed=True)
@@ -214,7 +214,7 @@ def run(exe, folder, server, kind, office):
     if office:
         native(average, avg)
     if grid:
-        drive('maximum', toggle * 2 + 'click 960 936\nwait 1100\nclick 1170 75\nwait 1200\n' +
+        drive('maximum', toggle * 2 + 'click 960 936\nwait 1100\n' + reports['REFRESH'] + 'wait 1200\n' +
               reports['save']('maximum.docx'))
         verify(folder / 'maximum.docx', [7100.25, 4100.50, 6300, 3000], '7,100.25', '31,250.65', '最大值')
         drive('minimum', toggle * 3 + 'click 590 936\nwait 600\n' + SEND, 1)

@@ -111,7 +111,7 @@ def main():
     folder = args.folder.resolve()
     folder.mkdir(parents=True)
     source = fixture(folder)
-    start = 'click 1275 75\nwait 600\n' + 'click 1310 344\nwait 350\n' * 2
+    start = report['BITABLE_DESIGN'] + 'wait 600\n' + 'click 1310 344\nwait 350\n' * 2
     shot = designer['SHOT']
     for ext, skip in [('docx', 1), ('pptx', 3)]:
         dest = folder / ('long-' + ext + '.' + ext)

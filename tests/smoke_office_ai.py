@@ -17,6 +17,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+# Title bar at 1920 x 1182, 150% DPI, without collaboration peers.
+PDF_CLICK = "click 1485 75\n"
 
 
 def chart_preview_matches(source, pdf):
@@ -710,7 +712,7 @@ def run_chart_conversion(exe, server, directory, output=None):
         print("chart-pptx: PASS (native chart, workbook and editable table agree on blank and zero)")
     before = result.read_bytes()
     script = directory / "chart-pdf.txt"
-    script.write_text("wait 1200\nclick 1575 75\nwait 650\nkeydown 13 0\nkeyup 13 0\nwait 1600\nquit\n", encoding="ascii")
+    script.write_text(f"wait 1200\n{PDF_CLICK}wait 650\nkeydown 13 0\nkeyup 13 0\nwait 1600\nquit\n", encoding="ascii")
     launch(exe, [result], server, "chart-pdf", directory, script, cwd=directory)
     pdf = result.with_suffix(".pdf").read_bytes()
     if (server.requests or result.read_bytes() != before or not chart_preview_matches(result, pdf)
@@ -937,7 +939,7 @@ def run_word_edits(exe, server, directory, output=None):
                 or len([n for n in after.namelist() if n.endswith(".xlsx")]) != 2 or after.testzip()):
             raise AssertionError("word-insert: missing native drawing, duplicate ID or damaged sibling")
     print("word-insert: PASS (second native drawing, original chart and worksheet byte-identical)")
-    run("word-edit-pdf", edited, "click 1575 75\nwait 700\n" + enter)
+    run("word-edit-pdf", edited, PDF_CLICK + "wait 700\n" + enter)
     pdf = edited.with_suffix(".pdf")
     if not chart_preview_matches(edited, pdf.read_bytes()):
         raise AssertionError("word-edit-pdf: missing chart")
@@ -994,7 +996,7 @@ def run_pdf_exports(exe, server, directory, output=None):
             copy = case / name
             shutil.copyfile(source, copy)
             script = case / "export.txt"
-            script.write_text(f"wait 950\nclick 1575 75\nwait 650\n{action}\nwait 1400\nquit\n", encoding="ascii")
+            script.write_text(f"wait 950\n{PDF_CLICK}wait 650\n{action}\nwait 1400\nquit\n", encoding="ascii")
             launch(exe, [copy], server, kind, case, script)
             if server.requests or copy.read_bytes() != source.read_bytes():
                 raise AssertionError(f"{kind}: unexpected request or changed source")

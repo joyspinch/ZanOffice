@@ -248,11 +248,6 @@ public class OfficeChartData {
             for (int j = 0; j < series.Count; j++) {
                 XmlNode ser = series[j];
                 ReadStyle(data.chart.series[index], group, ser);
-                XmlNode invert = ser.Element("invertIfNegative");
-                if (invert != null) {
-                    string flag = invert.AttrOr("val", "1");
-                    data.style.SetInvertNegative(index, flag == "1" || flag == "true" || flag == "on");
-                }
                 index++;
             }
         }
@@ -318,6 +313,16 @@ public class OfficeChartStyle {
     public string categoryMinorTicks = "none";
     public bool valueLabels = true;
     public bool categoryLabels = true;
+    public string categoryPosition = "nextTo";
+    public string categoryCross = "autoZero";
+    private double categoryCrossAt;
+
+    public double CategoryBaseline(double low, double high) {
+        if (this.categoryCross == "min") { return low; }
+        if (this.categoryCross == "max") { return high; }
+        double at = this.categoryCross == "at" ? this.categoryCrossAt : 0.0;
+        return Math.Max(low, Math.Min(at, high));
+    }
     public bool slideAxes;
     public bool wordAxes;
     public bool autoColumns;
@@ -365,6 +370,7 @@ public class OfficeChartStyle {
     private Dictionary<int, string> symbols;
     private Dictionary<int, int> sizes;
     private Dictionary<int, bool> invertNegative;
+    private Dictionary<int, int> barOutlines;
     private Dictionary<int, bool> hiddenLegend;
     private Dictionary<int, OfficeDataLabel> labels;
     public bool hasNamedLabels;
@@ -426,24 +432,33 @@ public class OfficeChartStyle {
         return this.PointColor(series, point, palette[idx % palette.Length]);
     }
 
-    public bool InvertNegative(int series) {
-        bool value = true;
-        if (this.invertNegative != null) {
-            bool stored = true;
-            if (this.invertNegative.TryGetValue(series, out stored)) { value = stored; }
-        }
-        return value;
-    }
-
-    public void SetInvertNegative(int series, bool value) {
+    // 系列使用负键，数据点沿用颜色索引。没有 OOXML 样式的新图表保留调色板。
+    private void ReadInversion(XmlNode node, int key, Presentation pres, Dictionary<string, string> map) {
+        XmlNode invert = node.Element("invertIfNegative");
+        string flag = invert == null ? "1" : invert.AttrOr("val", "1");
         if (this.invertNegative == null) { this.invertNegative = new Dictionary<int, bool>(); }
-        this.invertNegative[series] = value;
+        this.invertNegative[key] = flag == "1" || flag == "true" || flag == "on";
+        XmlNode props = node.Element("spPr");
+        if (props != null && props.Element("ln") != null) {
+            if (this.barOutlines == null) { this.barOutlines = new Dictionary<int, int>(); }
+            this.barOutlines[key] = Stroke(node, 0xFF000000, pres, map);
+        }
     }
 
-    public int BarColor(PptChartSeries data, int series, int point, bool single, int[] palette,
-        double value, int negativeColor) {
-        if (value < 0.0 && this.InvertNegative(series)) { return negativeColor; }
-        return this.BarColor(data, series, point, single, palette);
+    public bool InvertNegative(int series, int point) {
+        if (this.invertNegative == null) { return false; }
+        bool value = false;
+        if (this.invertNegative.TryGetValue(series * 65536 + point, out value)) { return value; }
+        return this.invertNegative.TryGetValue(-1 - series, out value) && value;
+    }
+
+    public int InvertedOutline(int series, int point) {
+        int color = 0;
+        if (this.barOutlines != null) {
+            if (this.barOutlines.TryGetValue(series * 65536 + point, out color)) { return color; }
+            if (this.barOutlines.TryGetValue(-1 - series, out color)) { return color; }
+        }
+        return 0xFF000000;
     }
 
     public bool LegendVisible(int index) {
@@ -648,6 +663,14 @@ public class OfficeChartStyle {
         this.categoryAxis = AxisDeleted(cat) ? 0 : Stroke(cat, axisColor, pres, map);
         this.valueLabels = AxisLabels(val);
         this.categoryLabels = AxisLabels(cat);
+        XmlNode pos = cat.Element("tickLblPos");
+        if (pos != null) { this.categoryPosition = pos.AttrOr("val", "nextTo"); }
+        XmlNode crossing = cat.Element("crosses");
+        double at;
+        if (AxisValue(cat.Element("crossesAt"), out at)) {
+            this.categoryCross = "at";
+            this.categoryCrossAt = at;
+        } else if (crossing != null) { this.categoryCross = crossing.AttrOr("val", "autoZero"); }
         this.valueTicks = TickKind(val, "majorTickMark");
         this.categoryTicks = TickKind(cat, "majorTickMark");
         this.valueMinorTicks = TickKind(val, "minorTickMark");
@@ -751,12 +774,7 @@ public class OfficeChartStyle {
         for (int si = 0; si < series.Count && si < 256; si++) {
             int number = offset + si;
             if (number >= 256) { break; }
-            XmlNode invert = series[si].Element("invertIfNegative");
-            if (invert != null) {
-                string flag = invert.AttrOr("val", "1");
-                if (this.invertNegative == null) { this.invertNegative = new Dictionary<int, bool>(); }
-                this.invertNegative[number] = flag == "1" || flag == "true" || flag == "on";
-            }
+            if (number < this.barSeriesCount) { this.ReadInversion(series[si], -1 - number, pres, map); }
             this.ReadLabels(number, defaults, series[si].Element("dLbls"));
             if (markers) {
                 XmlNode marker = series[si].Element("marker");
@@ -777,6 +795,7 @@ public class OfficeChartStyle {
                 int index = 0;
                 if (idx == null || !int.TryParse(idx.AttrOr("val", ""), out index) || index < 0 || index >= 65536) { continue; }
                 int key = number * 65536 + index;
+                if (number < this.barSeriesCount) { this.ReadInversion(points[j], key, pres, map); }
                 if (markers) {
                     XmlNode point = points[j].Element("marker");
                     this.ReadMarker(point, key);

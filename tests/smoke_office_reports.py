@@ -10,7 +10,13 @@ from xml.etree import ElementTree as ET
 from zipfile import ZipFile
 
 ROOT = Path(__file__).resolve().parents[1]
-launch = runpy.run_path(str(ROOT / 'tests/smoke_office_ai.py'))['launch']
+ai = runpy.run_path(str(ROOT / 'tests/smoke_office_ai.py'))
+launch = ai['launch']
+WORD_REPORT = 976
+PPT_REPORT = 1084
+GRID_DESIGN = 'click 860 75\n'
+BITABLE_DESIGN = 'click 1185 75\n'
+REFRESH = 'click 1080 75\n'
 SELECT = 'keydown 65 1\nkeyup 65 1\nwait 650\n'
 
 
@@ -42,8 +48,11 @@ def generate(exe, folder, ext, x):
 
 
 def export(exe, path):
-    ui(exe, path, 'export-' + path.stem, 'click 1575 75\nwait 850\nkeydown 13 0\nkeyup 13 0\nwait 2300\n')
-    return path.with_suffix('.pdf')
+    pdf = path.with_suffix('.pdf')
+    before = pdf.stat().st_mtime_ns if pdf.exists() else None
+    ui(exe, path, 'export-' + path.stem, ai['PDF_CLICK'] + 'wait 850\nkeydown 13 0\nkeyup 13 0\nwait 2300\n')
+    assert pdf.is_file() and pdf.stat().st_mtime_ns != before and pdf.stat().st_size > 0, pdf
+    return pdf
 
 
 VALUES = [42250.70, 18620.15, 26999.75, 20580.00]
@@ -211,8 +220,8 @@ def rejected(exe, folder):
     # and the selected cells outside the toast. The area containing the warning must change.
     folder.mkdir()
     for case, part, old, new, button in [
-        ('subtotal', 'xl/sharedStrings.xml', '华北', '合计', 1066),
-        ('precision', 'xl/worksheets/sheet1.xml', '31250.65', '0.0000001', 1174),
+        ('subtotal', 'xl/sharedStrings.xml', '华北', '合计', WORD_REPORT),
+        ('precision', 'xl/worksheets/sheet1.xml', '31250.65', '0.0000001', PPT_REPORT),
     ]:
         source = folder / (case + '.xlsx')
         with ZipFile(ROOT / 'examples/Office-sales-source.xlsx') as original, ZipFile(source, 'w') as book:
@@ -243,7 +252,7 @@ def main():
     exe = args.exe.resolve()
     if args.office:
         check_excel(ROOT / 'examples/Office-sales-source.xlsx')
-    for ext, x in [('docx', 1066), ('pptx', 1174)]:
+    for ext, x in [('docx', WORD_REPORT), ('pptx', PPT_REPORT)]:
         path = generate(exe, directory / ext, ext, x)
         check_report(path)
         check_pdf(export(exe, path), ext == 'docx', False)

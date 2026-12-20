@@ -340,7 +340,8 @@ def check_shapes(exe, path, office):
         print('PASS', path.name, 'three plotted marker sizes match native Office within 3 px')
 
 
-def fixture(path, gap, axis=None, category_labels=False, amounts=None, invert_negative=False):
+def fixture(path, gap, axis=None, category_labels=False, amounts=None, invert_negative=False,
+            position=None, crossing=None, point_invert=None):
     ppt = path.suffix == '.pptx'
     with ZipFile(ROOT / 'examples' / ('Office-sales' + path.suffix)) as src, ZipFile(path, 'w') as dest:
         for part in src.namelist():
@@ -364,7 +365,13 @@ def fixture(path, gap, axis=None, category_labels=False, amounts=None, invert_ne
                         style += f'<c:invertIfNegative val="{"1" if invert_negative else "0"}"/>'
                 for i in (1, 2):
                     color = '<a:schemeClr val="accent2"/>' if ppt and i == 1 else f'<a:srgbClr val="{COLORS[i]}"/>'
-                    style += f'<c:dPt><c:idx val="{i}"/>{fill(color)}</c:dPt>'
+                    override = '' if point_invert is None else f'<c:invertIfNegative val="{int(point_invert)}"/>'
+                    style += f'<c:dPt><c:idx val="{i}"/>{override}{fill(color)}</c:dPt>'
+                if position:
+                    xml = xml.replace('<c:crossAx val="2"/>', f'<c:tickLblPos val="{position}"/><c:crossAx val="2"/>')
+                if crossing is not None:
+                    tag = 'crosses' if isinstance(crossing, str) else 'crossesAt'
+                    xml = xml.replace('</c:catAx>', f'<c:{tag} val="{crossing}"/></c:catAx>')
                 if category_labels:
                     xml = xml.replace('<c:varyColors val="0"/>', '<c:varyColors val="1"/>')
                     xml = xml.replace('<c:legendPos val="b"/>', '<c:legendPos val="b"/>'
@@ -684,53 +691,82 @@ def check_scale(args, ext, upper=60000):
 
 
 def signed_columns(args):
-    for name, amounts, lower, upper, unit in (
-            ('mixed', (95, -25, 35, -14), -40, 120, 20),
-            ('negative', (-85, -95, -90, -88), -96, -80, 2),
-            ('close', (98, 100, 99, 98.5), 97, 100.5, .5),
-            ('zero', (0, 0, 0, 0), 0, 1, .1)):
+    mixed = (95, -25, 35, -14)
+    negative = (-85, -95, -90, -88)
+    for name, amounts, lower, upper, unit, options in (
+            ('mixed', mixed, -40, 120, 20, {}),
+            ('mixed-zero', (10, -10, 0, 0), -15, 15, 5, {}),
+            ('negative', negative, -96, -80, 2, {}),
+            ('negative-default', negative, -96, -80, 2, dict(invert_negative=None)),
+            ('negative-points', negative, -96, -80, 2, dict(point_invert=False)),
+            ('close', (98, 100, 99, 98.5), 97, 100.5, .5, {}),
+            ('zero', (0, 0, 0, 0), 0, 1, .1, {}),
+            ('low', mixed, -40, 120, 20, dict(position='low')),
+            ('high', mixed, -40, 120, 20, dict(position='high')),
+            ('hidden', mixed, -40, 120, 20, dict(position='none')),
+            ('cross', mixed, -40, 120, 20, dict(position='nextTo', crossing=40)),
+            ('top', mixed, -40, 120, 20, dict(crossing='max')),
+            ('bottom', mixed, -40, 120, 20, dict(crossing='min'))):
         source = args.output / f'auto-{name}.pptx'
-        fixture(source, 75, amounts=amounts)
+        fixture(source, 75, amounts=amounts, **options)
         paths = [reports['export'](args.exe, source)]
         if args.office:
             paths.append(source.with_name('office-' + source.stem + '.pdf'))
             runpy.run_path(str(TESTS / 'verify_report_pages.py'))['native'](source, paths[-1])
         ticks = [f'{lower+i*unit:.2f}' for i in range(round((upper-lower)/unit)+1)]
+        crossing = options.get('crossing', 0)
+        baseline = {'max': upper, 'min': lower}.get(crossing, crossing)
+        baseline = min(upper, max(baseline, lower))
+        positions = []
         for pdf in paths:
             with pymupdf.open(pdf) as doc:
                 page = doc[0]
-                words = [w for w in page.get_text('words') if w[0] < 120 and re.fullmatch(r'-?\d+\.\d{2}', w[4])]
+                text = page.get_text('words')
+                words = [w for w in text if w[0] < 120 and re.fullmatch(r'-?\d+\.\d{2}', w[4])]
                 assert [w[4] for w in words] == ticks, (pdf, words)
                 assert all(a[1] > b[3] for a, b in zip(words, words[1:]))
-                # Compare signed lengths relative to each application's actual plot area.
                 span = words[0][1] - words[-1][1]
-                boxes = sorted((item[1] for d in page.get_drawings() if d['fill'] for item in d['items']
-                                if item[0] == 're' and 90 < item[1].width < 120), key=lambda b: b.x0)
-                baseline = min(upper, max(0, lower))
-                zero = []
-                for box, value in zip(boxes, (a for a in amounts if a != baseline), strict=True):
+                bars = sorted(((item[1], d['fill']) for d in page.get_drawings() if d['fill'] for item in d['items']
+                               if item[0] == 're' and 90 < item[1].width < 120), key=lambda pair: pair[0].x0)
+                zero, edges = [], []
+                visible = [(i, a) for i, a in enumerate(amounts) if a != baseline]
+                for (box, fill), (i, value) in zip(bars, visible, strict=True):
                     assert abs(box.height/span - abs(value-baseline)/(upper-lower)) < .005, (pdf, box, span)
                     zero.append(box.y1 if value > baseline else box.y0)
+                    edges.extend([box.y0, box.y1])
+                    # PowerPoint gives a formatted dPt its own default inversion, independent of the series.
+                    if i in (1, 2):
+                        invert = options.get('point_invert', True)
+                    else:
+                        invert = options.get('invert_negative', False) is not False
+                    code = 'FFFFFF' if value < baseline and invert else COLORS[i]
+                    assert all(abs(c*255-v) < 2 for c, v in zip(fill, bytes.fromhex(code))), (pdf, i, code, fill)
+                    if code == 'FFFFFF':
+                        # A white bar on a light background must retain its visible edge.
+                        strip = pymupdf.Rect(box.x0-2, box.y0+2, box.x0+2, box.y1-2)
+                        edge = page.get_pixmap(matrix=pymupdf.Matrix(3, 3), clip=strip, colorspace=pymupdf.csGRAY)
+                        pixels = edge.samples
+                        dark = sum(min(pixels[y:y+edge.width]) < 100 for y in range(0, len(pixels), edge.stride))
+                        assert dark > edge.height * .85, (pdf, i, dark, edge.height)
                 if zero:
                     assert max(zero)-min(zero) < .25, (pdf, zero)
-                print('PASS', pdf.name, 'automatic ticks, signed lengths and common baseline')
-    default = args.output / 'auto-negative-default.pptx'
-    fixture(default, 75, amounts=(-85, -95, -90, -88), invert_negative=None)
-    targets = [reports['export'](args.exe, default)]
-    if args.office:
-        targets.append(default.with_name('office-' + default.stem + '.pdf'))
-        runpy.run_path(str(TESTS / 'verify_report_pages.py'))['native'](default, targets[-1])
-    fills = []
-    for pdf in targets:
-        with pymupdf.open(pdf) as doc:
-            bars = [(tuple(round(v, 4) for v in drawing['fill']), item[1])
-                    for drawing in doc[0].get_drawings()
-                    for item in drawing['items']
-                    if drawing['fill'] and item[0] == 're' and 90 < item[1].width < 120]
-            assert len(bars) == 4, (pdf, bars)
-            fills.append([color for color, _ in bars])
-    assert fills[0] == fills[-1], (targets, fills)
-    print('PASS', default.name, 'default invertIfNegative preserves PowerPoint negative bar colors')
+                # Exclude the bottom legend and the series-prefixed data labels in the native PDF.
+                labels = [w for w in text if w[4] in reports['GROUPS'] and w[1] < 450 and w[7] == 0]
+                assert [w[4] for w in labels] == ([] if name == 'hidden' else reports['GROUPS']), (pdf, labels)
+                if labels:
+                    y = (labels[0][1]+labels[0][3])/2
+                    anchor = words[-1] if name in ('high', 'top') else words[0]
+                    expected = (anchor[1]+anchor[3])/2 + (-15 if name in ('high', 'top') else 15)
+                    if name not in ('high', 'low', 'top') and zero:
+                        expected = zero[0]+15
+                    assert all(abs((w[1]+w[3])/2-expected) < 3 for w in labels), (pdf, labels, expected)
+                    edges.append(y)
+                positions.append(edges)
+        if args.office and positions[0]:
+            delta = max(abs(a-b) for a, b in zip(*positions, strict=True))
+            assert delta < .5, (source, delta, positions)
+            print(f'PASS {name} maximum vertical displacement from PowerPoint {delta:.3f} pt')
+        print('PASS', source.name, 'ticks, category labels, fills, signed lengths and common baseline')
 
 
 def compare_auto_columns(exported, reference):

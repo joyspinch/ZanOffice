@@ -261,14 +261,19 @@ def changed_details(path):
         xml = archive.read('word/document.xml')
         assert xml == again.read('word/document.xml'), path
     grouped = 'groups' in path.stem
-    added = path.stem.endswith('-add')
+    replaced = path.stem.endswith('-replace')
+    added = replaced or path.stem.endswith('-add')
     records = list(range(1, 39))
     if added:
         records.insert(3, 39)
+        if replaced:
+            records.remove(30)
     else:
         records.remove(4)
     anchor = 12 if grouped else 13
     counts = [anchor + (1 if added else -1)] + ([9, 13, 4] if grouped else [10, 15])
+    if replaced:
+        counts[2] -= 1
     tables = ET.fromstring(xml).findall('.//{*}tbl')[1:]
     pos = 0
     for i, (table, count) in enumerate(zip(tables, counts, strict=True)):
@@ -280,7 +285,8 @@ def changed_details(path):
         if grouped:
             assert compact(rows.pop(0)) == ('区域·华东', '区域·华东（续）', '区域·华东（续）', '区域·华南')[i]
             if i == 2:
-                assert compact(rows.pop()) == ('华东·小计634.007,634.00' if added else '华东·小计591.007,191.00')
+                east = [n for n in records if not 35 <= n <= 38]
+                assert compact(rows.pop()) == f'华东·小计{sum(east):,.2f}{sum(n+200 for n in east):,.2f}'
             if i == 3:
                 assert compact(rows.pop()) == '华南·小计146.00946.00'
         assert len(rows) == count
@@ -492,8 +498,10 @@ def verify(args):
                                    ('local-groups.docx', local_groups, check_local),
                                    ('changing-groups-add.docx', changed_details, check_changed),
                                    ('changing-groups-remove.docx', changed_details, check_changed),
+                                   ('changing-groups-replace.docx', changed_details, check_changed),
                                    ('changing-flat-add.docx', changed_details, check_changed),
                                    ('changing-flat-remove.docx', changed_details, check_changed),
+                                   ('changing-flat-replace.docx', changed_details, check_changed),
                                    ('local-summary.docx', local_summary, check_local_summary),
                                    ('flat.docx', flat, check_tables),
                                    ('variants.docx', variants, check_tables),
@@ -526,7 +534,7 @@ def verify(args):
                 assert delta < 1.5, (delta, bars, native_bars)
                 print(f'PASS 12 bar outlines, maximum displacement from Word {delta:.3f} pt')
         if args.office and inspect in (local_summary, local_flat, local_groups, changed_details):
-            changed_count = (78 if '-add.' in name else 74) + (4 if 'groups' in name else 0)
+            changed_count = (78 if '-add.' in name else 76 if '-replace.' in name else 74) + (4 if 'groups' in name else 0)
             count = {local_summary: 26, local_flat: 76, local_groups: 80, changed_details: changed_count}[inspect]
             actual = amount_positions(path.with_suffix('.pdf'))
             reference = amount_positions(pdf)

@@ -8,7 +8,8 @@ from types import SimpleNamespace
 from xml.etree import ElementTree as ET
 from zipfile import ZipFile
 
-launch = runpy.run_path(str(Path(__file__).with_name('smoke_office_ai.py')))['launch']
+ai = runpy.run_path(str(Path(__file__).with_name('smoke_office_ai.py')))
+launch = ai['launch']
 W = '{http://schemas.openxmlformats.org/wordprocessingml/2006/main}'
 
 
@@ -146,7 +147,7 @@ quit
         assert z.testzip() is None
     original = target.read_bytes()
     script = directory / ('export-' + ext + '.txt')
-    script.write_text('wait 1200\nclick 1575 75\nwait 750\nkeydown 13 0\nkeyup 13 0\nwait 2200\nquit\n', encoding='ascii')
+    script.write_text('wait 1200\n' + ai['PDF_CLICK'] + 'wait 750\nkeydown 13 0\nkeyup 13 0\nwait 2200\nquit\n', encoding='ascii')
     launch(exe, [target], SimpleNamespace(requests=[], server_port=1), ext, directory, script, cwd=directory)
     assert target.read_bytes() == original
     pdf = target.with_suffix('.pdf').rename(directory / (ext + '.pdf'))

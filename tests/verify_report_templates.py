@@ -31,9 +31,9 @@ def run(exe, folder, server):
     folder.mkdir(parents=True)
     def drive(source, case, steps, requests=0):
         before = source.read_bytes()
-        start = reports['SELECT'] + click(950, 75) if source.suffix == '.xlsx' else click(1275, 75)
+        start = reports['SELECT'] + reports['GRID_DESIGN'] if source.suffix == '.xlsx' else reports['BITABLE_DESIGN']
         script = folder / (case + '.txt')
-        script.write_text('wait 1550\n' + start + 'wait 600\n' + steps + 'wait 300\nquit\n', encoding='ascii')
+        script.write_text('wait 1550\n' + start + 'wait 880\n' + steps + 'wait 300\nquit\n', encoding='ascii')
         reports['launch'](exe, [source], server, case, folder, script, cwd=folder)
         assert source.read_bytes() == before and len(server.requests) == requests, case
         for shot in folder.glob('*.raw'):
@@ -57,7 +57,7 @@ def run(exe, folder, server):
     view = folder / 'reordered.zbit'
     view.write_text(json.dumps(source, ensure_ascii=False), encoding='utf8')
     drive(view, 'reopen', LOAD + SHOT.format('loaded') + APPLY + SHOT.format('applied') + click(1310, 936) +
-          'wait 1300\n' + click(1170, 75) + 'wait 1300\n' + reports['save']('mapped.pptx'))
+          'wait 1300\n' + reports['REFRESH'] + 'wait 1580\n' + reports['save']('mapped.pptx'))
     with ZipFile(folder / 'mapped.pptx') as z:
         reports['check_parts'](z)
         assert 'ppt/slides/slide4.xml' not in z.namelist()

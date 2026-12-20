@@ -243,20 +243,27 @@ def snapshot_packages(repo, staged, tmp):
     items = {p["name"]: p for p in lock["packages"]}
     if len(items) != len(lock["packages"]):
         raise SystemExit("Duplicate SDK package")
+    pins = []
+    invalid = []
     for suffix in SDK_PACKAGES:
         name = "Zan." + suffix
         item = items.get(name, {})
         commit, digest = item.get("gitCommit", ""), item.get("integrity", "")
         match = re.fullmatch(r"github:[A-Za-z0-9-]+/([A-Za-z0-9][A-Za-z0-9_-]*)#main", item.get("source", ""))
         if not match or not re.fullmatch("[0-9a-f]{40}", commit) or not re.fullmatch("sha256:[0-9a-f]{64}", digest):
-            raise SystemExit(f"Missing or invalid SDK package pin: {name}")
+            invalid.append(name)
+        else:
+            pins.append((name, commit, digest, match[1]))
+    if invalid:
+        raise SystemExit("Missing or invalid SDK package pins in tools/sdk_packages/zan.lock: " + ", ".join(invalid))
+    for name, commit, digest, repository in pins:
         dest = staged / "packages" / name
         installed = repo / "packages" / name
         if installed.is_dir() and package_digest(installed) == digest:
             shutil.copytree(installed, dest, symlinks=True)
         else:
             # Never check out a developer branch or execute scripts from the audited revision.
-            source = repo.parent / "zan-packages-split" / match[1]
+            source = repo.parent / "zan-packages-split" / repository
             archive = Path(tmp).resolve() / "package.zip"
             if not (source / ".git").exists() or subprocess.run(
                     ["git", "-c", "core.autocrlf=false", "-C", str(source), "archive", "--format=zip", "-0", "-o", str(archive), commit]

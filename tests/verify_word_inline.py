@@ -445,7 +445,7 @@ def cell_fixture(source, path):
             dest.writestr(part, data)
 
 
-def default_table_fixture(source, path, mode, marked=False, short=False, keep=False):
+def default_table_fixture(source, path, mode, marked=False, short=False, keep=False, minimum=0):
     """No table style, horizontal cell margins or line spacing in the file."""
     with ZipFile(source) as src, ZipFile(path, 'w') as dest:
         for part in src.namelist():
@@ -465,6 +465,8 @@ def default_table_fixture(source, path, mode, marked=False, short=False, keep=Fa
                                 '<w:tblGrid><w:gridCol w:w="2200"/><w:gridCol w:w="2200"/></w:tblGrid><w:tr>')
                     if keep:
                         body.append('<w:trPr><w:cantSplit/></w:trPr>')
+                    elif minimum and i == 2:
+                        body.append(f'<w:trPr><w:trHeight w:val="{minimum*20}" w:hRule="atLeast"/></w:trPr>')
                     for j, just in enumerate(('left', 'right')):
                         pic = image.replace('wp:docPr id="1"', f'wp:docPr id="{1+i*2+j}"')
                         body.append('<w:tc><w:tcPr><w:tcW w:w="2200" w:type="dxa"/><w:shd w:fill="E3E5FF"/></w:tcPr>'
@@ -480,9 +482,12 @@ def default_table_fixture(source, path, mode, marked=False, short=False, keep=Fa
             dest.writestr(part, data)
 
 
-def check_mark_pages(args, reports, source, keep):
+def check_mark_pages(args, reports, source, keep, minimum=0):
     path = args.output / ('mark-keep-row.docx' if keep else 'mark-split-row.docx')
-    default_table_fixture(source, path, 14, marked=True, short=True, keep=keep)
+    if minimum:
+        path = args.output / f'mark-min-{minimum}.docx'
+    default_table_fixture(source, path, 14, marked=True, short=True, keep=keep, minimum=minimum)
+    together = keep or minimum > 46
     targets = [reports['export'](args.exe, path)]
     if args.office:
         targets.append(args.output / (path.stem + '-word.pdf'))
@@ -490,17 +495,21 @@ def check_mark_pages(args, reports, source, keep):
     for target in targets:
         with pymupdf.open(target) as doc:
             assert len(doc) == 2
-            for page, rows, origins in zip(doc, ((0, 1), (2,)), ((73.43, 147.78), (73.43 if keep else 60,)), strict=True):
+            for page, rows, origins in zip(doc, ((0, 1), (2,)), ((73.43, 147.78), (73.43 if together else 60,)), strict=True):
                 words = [w[4] for w in page.get_text('words') if w[4].startswith('Cell')]
                 expected = [f'Cell{i}{j}{k}' for i in rows for j in range(2) for k in range(2)]
-                if not keep:
+                if not together:
                     expected = expected + ['Cell200', 'Cell210'] if page.number == 0 else ['Cell201', 'Cell211']
                 assert words == expected, (target, words)
                 images = page.get_image_info()
                 assert len(images) == 2*len(rows)
                 assert all(abs(box['bbox'][1]-origins[i//2]) < .1 for i, box in enumerate(images))
-        print('PASS', target.name, '18 pt marks, third row', 'kept together' if keep else 'split at picture paragraphs')
-    if not keep:
+            if minimum:
+                page = doc[int(together)]
+                fills = [d['rect'] for d in page.get_drawings() if d['fill'] and d['rect'].width > 85]
+                assert sum(abs(box.height-minimum) < .2 for box in fills) >= 2, fills
+        print('PASS', target.name, '18 pt marks, third row', 'kept together' if together else 'split at picture paragraphs')
+    if not together:
         table_editor(reports, args.exe, path, split=True)
 
 
@@ -823,6 +832,8 @@ def verify(args):
         print(f'PASS 18 pt paragraph marks between tables, maximum y error {dy:.3f} pt')
     for keep in (True, False):
         check_mark_pages(args, reports, path, keep)
+    for minimum in (20, 66):
+        check_mark_pages(args, reports, path, False, minimum)
     for mode in (14, 15):
         plain = args.output / f'defaults{mode}.docx'
         default_table_fixture(path, plain, mode)

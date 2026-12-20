@@ -131,6 +131,19 @@ class WindowsSdkTests(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, "Unsupported SDK package lock"):
             build["revision_inputs"](self.sdk, self.compiler, self.git("rev-parse", "HEAD"))
 
+    def test_split_preflight_lists_all_missing_and_invalid_pins_before_copy(self):
+        staged = self.sdk / "snapshot"
+        snapshot = build["snapshot_packages"]
+        self.write("snapshot/tools/sdk_packages/zan.lock", json.dumps({
+            "name": "Zan.Toolchain.Packages", "lockfileVersion": 1,
+            "packages": [{"name": "Zan.Ai", "gitCommit": "f" * 40, "source": "github:test/zan-ai#main",
+                          "integrity": build["package_digest"](self.sdk / "packages/Zan.Ai")},
+                         {"name": "Zan.Account.UI", "gitCommit": "invalid"}]}).encode())
+        with patch.dict(snapshot.__globals__, SDK_PACKAGES=["Ai", "Account", "Account.UI", "Collab"]):
+            with self.assertRaisesRegex(SystemExit, r"Zan\.Account, Zan\.Account\.UI, Zan\.Collab$"):
+                snapshot(self.sdk, staged, self.sdk)
+        self.assertFalse((staged / "packages").exists())
+
     def test_split_fallback_uses_pinned_commit_not_developer_head(self):
         repo = self.sdk / "lang"
         staged = self.sdk / "snapshot"

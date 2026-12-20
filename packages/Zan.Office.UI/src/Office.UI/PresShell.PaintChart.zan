@@ -181,6 +181,26 @@ public partial class PresShell {
         labels.Offer(text, cx, cy, Canvas.MeasureText(text, font) + 2, Canvas.FontHeight(font), value < 0.0);
     }
 
+    private static void PaintColumn(OfficePlotSurface c, OfficeChartStyle style, int series, int point,
+        int x, int valueY, int originY, int width, int radius, int color, double delta, double scale) {
+        if (delta == 0.0) { return; }
+        int h = Math.Max(2, Math.Abs(valueY - originY));
+        if (delta > 0.0) {
+            c.FillRoundRectIn(x, originY - h, width, h, radius, Corner.Top(), color);
+            return;
+        }
+        // PowerPoint 反色柱为白底，默认细轮廓使其在浅色背景上仍可辨识。
+        bool inverted = style.InvertNegative(series, point);
+        c.FillRoundRectIn(x, originY, width, h, radius, Corner.Bottom(), inverted ? 0xFFFFFFFF : color);
+        if (inverted) {
+            int outline = style.InvertedOutline(series, point);
+            if (outline != 0) {
+                int stroke = Math.Max(1, Math.Min(Math.Min(width, h), ChartOption.RoundOff(0.75 * scale)));
+                c.DrawRoundRect(x, originY, width, h, 0, outline, stroke);
+            }
+        }
+    }
+
     private static void PaintLabels(OfficePlotSurface canvas, ChartLabelLayout layout, int x, int y, int w, int h, int font, int color, bool axis, int mask) {
         layout.Place(x, y, w, h, axis);
         for (int i = 0; i < layout.labels.Count; i++) {
@@ -207,9 +227,6 @@ public partial class PresShell {
         int p0 = pth != null ? pth.accent : 0xFF4472C4;
         int[] pal = new int[] { p0, 0xFFDF621C, 0xFF098375, 0xFF8454C9, 0xFFAC385C, 0xFFB48400,
             0xFF408FCA, 0xFF854324, 0xFF819A30, 0xFF4F476E, 0xFF256571 };
-        // OOXML 默认 invertIfNegative=true。PowerPoint 用白色反色柱，
-        // 明确写入 val="0" 时由系列色绘制。
-        int negativeBarColor = 0xFFFFFFFF;
         int[] softPal = new int[11];
         for (int i = 0; i < pal.Length; i++) { softPal[i] = 0x38000000 | (pal[i] & 0x00FFFFFF); }
         double chartScale = v.chartPxPerPt > 0.0 ? v.chartPxPerPt : 1.4;
@@ -265,6 +282,7 @@ public partial class PresShell {
         int labelH = isThumb || !style.categoryLabels ? 0 : Canvas.FontHeight(categoryFont) + categoryGap + categoryFont / 2;
         if (style.wordAxes && labelH > 0) { labelH -= categoryFont * 2 / 5; }
         int leftAxisW = isThumb || !style.valueLabels ? 0 : valueFont;
+        int legendBottom = 0;
         int legendLeft = 0;
         int legendWidth = 0;
         if (v.chartKind == PptChartKind.Pie || v.chartKind == PptChartKind.Radar) { leftAxisW = 0; labelH = 0; }
@@ -332,6 +350,7 @@ public partial class PresShell {
                     ly = y + pad + titleH;
                     titleH += blockH;
                 } else {
+                    legendBottom = blockH;
                     labelH += blockH;
                     if (style.slideAxes || style.wordAxes) { ly += Math.Min(pad / 3, axisFont / 5); }
                 }
@@ -522,8 +541,27 @@ public partial class PresShell {
             int extra = Math.Max(0, Math.Min(need, limit) - leftAxisW);
             px += extra; pw -= extra; leftAxisW += extra;
         }
-        double baseline = Math.Max(yMin, Math.Min(0.0, yMax));
-        int zeroY = py + ph - (int)Math.Round(valueScale.Normalize(baseline) * ph);
+        bool columns = v.chartKind == PptChartKind.Bar || v.chartKind == PptChartKind.Combo;
+        double baseline = columns ? style.CategoryBaseline(yMin, yMax) : Math.Max(yMin, Math.Min(0.0, yMax));
+        int categoryLabelH = Canvas.FontHeight(categoryFont);
+        bool topLabels = style.slideAxes && columns && (style.categoryPosition == "high" ||
+            (style.categoryPosition == "nextTo" && style.categoryCross == "max"));
+        bool innerLabels = false;
+        if (columns && style.slideAxes && !isThumb) {
+            // 图例、最低数值刻度和分类文字分别计量。内置标签只占绘图区内的空间。
+            int edge = style.valueLabels ? Canvas.FontHeight(valueFont) / 2 : 0;
+            if (legendBottom > 0) { edge += tickGap / 3; }
+            int available = v.h - pad * 2 - titleH - legendBottom - edge;
+            int reserve = Math.Max(0, available - ph);
+            if (topLabels && style.categoryLabels) { py += reserve; }
+            else if (style.categoryLabels && style.categoryPosition == "nextTo" &&
+                     valueScale.Normalize(baseline) * available >= categoryGap + categoryLabelH) {
+                innerLabels = true;
+                ph += reserve;
+            } else if (!style.categoryLabels && available >= 8) { ph = available; }
+        }
+        // 与 Zan.Gui.Charts.CartesianCoord.Project 统一半像素舍入，零值不产生一像素的柱。
+        int zeroY = py + ph - ChartOption.RoundOff(valueScale.Normalize(baseline) * ph);
 
         if (v.chartKind == PptChartKind.Radar && n >= 3) {
             int radR = (pw < ph ? pw : ph) * 40 / 100;
@@ -598,7 +636,7 @@ public partial class PresShell {
             }
             if (style.valueAxis != 0) { c.DrawLine(px, py, px, py + ph, style.valueAxis, 1); }
             for (int g = 0; g <= intervals; g++) {
-                int gy = py + ph - (int)Math.Round(gap * g);
+                int gy = py + ph - ChartOption.RoundOff(gap * g);
                 if (style.horizontalGrid != 0) { c.DrawLine(px, gy, px + pw, gy, style.horizontalGrid, 1); }
                 if (style.valueAxis != 0 && inside + valueOut > 0) {
                     c.DrawLine(px - valueOut, gy, px + inside, gy, style.valueAxis, 1);
@@ -775,19 +813,8 @@ public partial class PresShell {
                         valuesLayout.Block(bx2, Math.Min(valY, zeroY), barW, Math.Abs(valY - zeroY));
                         ValueLabel(valuesLayout, v, serList[si], si, i, bx2 + barW / 2, valY, axisFont, false);
                     }
-                    if (val >= 0.0) {
-                        int bh = zeroY - valY;
-                        if (bh < 2 && val > baseline) { bh = 2; valY = zeroY - bh; }
-                        if (bh > 0) {
-                            c.FillRoundRectIn(bx2, valY, barW, bh, barRadius, Corner.Top(),
-                                v.chartStyle.BarColor(serList[si], si, i, false, pal, val, negativeBarColor));
-                        }
-                    } else if (val < baseline) {
-                        int bh = valY - zeroY;
-                        if (bh < 2) { bh = 2; }
-                        c.FillRoundRectIn(bx2, zeroY, barW, bh, barRadius, Corner.Bottom(),
-                            v.chartStyle.BarColor(serList[si], si, i, false, pal, val, negativeBarColor));
-                    }
+                    PaintColumn(c, style, si, i, bx2, valY, zeroY, barW, barRadius,
+                        style.BarColor(serList[si], si, i, false, pal), val - baseline, scale);
                 }
             }
             for (int lsi = barCnt; lsi < sc; lsi++) {
@@ -836,16 +863,8 @@ public partial class PresShell {
                     if (valY > py + ph) { valY = py + ph; }
                     int bx2 = Math.Max(px, Math.Min(px + pw - barW, center + (int)Math.Round(inset + si * barStep - slotW * 0.5)));
                     PptChartSeries series = serList[si];
-                    int bCol = v.chartStyle.BarColor(series, si, i, sc == 1, pal, val, negativeBarColor);
-                    if (val >= 0.0) {
-                        int bh = zeroY - valY;
-                        if (bh < 2 && val > baseline) { bh = 2; valY = zeroY - bh; }
-                        if (bh > 0) { c.FillRoundRectIn(bx2, valY, barW, bh, barRadius, Corner.Top(), bCol); }
-                    } else if (val < baseline) {
-                        int bh = valY - zeroY;
-                        if (bh < 2) { bh = 2; }
-                        c.FillRoundRectIn(bx2, zeroY, barW, bh, barRadius, Corner.Bottom(), bCol);
-                    }
+                    PaintColumn(c, style, si, i, bx2, valY, zeroY, barW, barRadius,
+                        style.BarColor(series, si, i, sc == 1, pal), val - baseline, scale);
                     if (valuesLayout != null) {
                         valuesLayout.Block(bx2, Math.Min(valY, zeroY), barW, Math.Abs(valY - zeroY));
                         ValueLabel(valuesLayout, v, series, si, i, bx2 + barW / 2, valY, axisFont, n <= 8 && sc <= 2);
@@ -862,13 +881,29 @@ public partial class PresShell {
             }
         }
         int mask = style.plotFill != 0 ? style.plotFill : (cardBg != 0 ? cardBg : style.backdrop);
+        int categoryLabelY = py + ph + categoryGap;
+        if (innerLabels) { categoryLabelY = zeroY + categoryGap; }
+        else if (topLabels) { categoryLabelY = py - categoryGap - categoryLabelH; }
+        if (innerLabels) {
+            // 内置标签在柱和网格上留出字面底色，数值标签避开同一组实测文字框。
+            categories.Place(px, categoryLabelY, pw, categoryLabelH, true);
+            for (int i = 0; i < categories.labels.Count; i++) {
+                ChartLabelBox box = categories.labels[i];
+                if (mask != 0 && (style.horizontalGrid != 0 || style.verticalGrid != 0 || valuesLayout == null ||
+                    !valuesLayout.Free(box.x, box.y, box.w, box.h))) { c.FillRect(box.x, box.y, box.w, box.h, mask); }
+                c.DrawTextCentered(box.x, box.y, box.w, box.h, box.text, style.categoryText, categoryFont);
+                if (valuesLayout != null) { valuesLayout.Block(box.x, box.y, box.w, box.h); }
+            }
+        }
         if (style.horizontalGrid == 0 && style.verticalGrid == 0) { mask = 0; }
         if (valuesLayout != null) {
             // 自动柱轴不为标签扩大量程。最高柱可利用标题下的留白，顶部图例不能被盖住。
-            int above = autoColumns && style.legendPosition != "t" ? Math.Min(axisFont, titleH) : 0;
+            int above = autoColumns && !topLabels && style.legendPosition != "t" ? Math.Min(axisFont, titleH) : 0;
             PaintLabels(c, valuesLayout, px, py - above, pw, ph + above, axisFont, mutedCol, false, mask);
         }
-        if (!isThumb && style.categoryLabels) { PaintLabels(c, categories, px, py + ph + categoryGap, pw, Canvas.FontHeight(categoryFont), categoryFont, style.categoryText, true, 0); }
+        if (!innerLabels && !isThumb && style.categoryLabels) {
+            PaintLabels(c, categories, px, categoryLabelY, pw, categoryLabelH, categoryFont, style.categoryText, true, 0);
+        }
         c.PopClip();
     }
 

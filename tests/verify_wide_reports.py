@@ -116,7 +116,7 @@ def main():
     folder.mkdir(parents=True)
     source = fixture(folder)
     for mode in ['plain', 'grouped']:
-        start = 'click 1275 75\nwait 650\n'
+        start = report['BITABLE_DESIGN'] + 'wait 650\n'
         if mode == 'grouped':
             start += 'click 1310 344\nwait 350\n' * 2
         for ext, x in [('docx', 960), ('pptx', 1310)]:
