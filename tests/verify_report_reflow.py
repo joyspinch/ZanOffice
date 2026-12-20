@@ -255,6 +255,55 @@ def check_local(path, pages):
         print('PASS', path.name, f'page-specific widths, 38 rows, moved highlight on {value}, stable second refresh')
 
 
+def changed_details(path):
+    with ZipFile(path) as archive, ZipFile(GATES / f'report-{path.stem}-again.docx') as again:
+        report['check_parts'](archive)
+        xml = archive.read('word/document.xml')
+        assert xml == again.read('word/document.xml'), path
+    grouped = 'groups' in path.stem
+    added = path.stem.endswith('-add')
+    records = list(range(1, 39))
+    if added:
+        records.insert(3, 39)
+    else:
+        records.remove(4)
+    anchor = 12 if grouped else 13
+    counts = [anchor + (1 if added else -1)] + ([9, 13, 4] if grouped else [10, 15])
+    tables = ET.fromstring(xml).findall('.//{*}tbl')[1:]
+    pos = 0
+    for i, (table, count) in enumerate(zip(tables, counts, strict=True)):
+        width = int(table.find('{*}tblGrid/{*}gridCol').get(W+'w'))
+        assert width == (640 if i == 1 else 3355 if grouped else 2950)
+        if i == 1:
+            assert table.find('{*}tblPr/{*}tblCellMar/{*}right').get(W+'w') == '260'
+        rows = table.findall('{*}tr')[1:]
+        if grouped:
+            assert compact(rows.pop(0)) == ('区域·华东', '区域·华东（续）', '区域·华东（续）', '区域·华南')[i]
+            if i == 2:
+                assert compact(rows.pop()) == ('华东·小计634.007,634.00' if added else '华东·小计591.007,191.00')
+            if i == 3:
+                assert compact(rows.pop()) == '华南·小计146.00946.00'
+        assert len(rows) == count
+        for row in rows:
+            n = records[pos]
+            region = '华南' if 35 <= n <= 38 else '华东'
+            assert [compact(c) for c in row.findall('{*}tc')] == [region, f'{n}.00', f'{n+200}.00']
+            assert (b'F7D59B' in ET.tostring(row)) == (n == anchor)
+            pos += 1
+    assert pos == len(records)
+    return [compact(t) for t in tables]
+
+
+def check_changed(path, pages):
+    refresh['check_pdf'](path, pages)
+    with pymupdf.open(path) as doc:
+        anchor = '12.00' if 'groups' in path.stem else '13.00'
+        box, = [b for b in fills(doc[1], 'F7D59B') if b.height > 30]
+        assert doc[1].get_text('text', clip=box).strip() == anchor
+        assert all(w[1] < box.y1 for w in doc[1].get_text('words') if w[4].endswith('.00'))
+        print('PASS', path.name, 'first detail page still ends on highlighted record', anchor)
+
+
 def flat(path):
     with ZipFile(path) as archive, ZipFile(GATES / 'report-flat-again.docx') as again:
         report['check_parts'](archive)
@@ -441,6 +490,10 @@ def verify(args):
                                    ('narrow-groups.docx', narrow, check_narrow),
                                    ('local-flat.docx', local_flat, check_local),
                                    ('local-groups.docx', local_groups, check_local),
+                                   ('changing-groups-add.docx', changed_details, check_changed),
+                                   ('changing-groups-remove.docx', changed_details, check_changed),
+                                   ('changing-flat-add.docx', changed_details, check_changed),
+                                   ('changing-flat-remove.docx', changed_details, check_changed),
                                    ('local-summary.docx', local_summary, check_local_summary),
                                    ('flat.docx', flat, check_tables),
                                    ('variants.docx', variants, check_tables),
@@ -472,8 +525,9 @@ def verify(args):
                 delta = max(abs(x-y) for a, b in zip(bars, native_bars, strict=True) for x, y in zip(a, b))
                 assert delta < 1.5, (delta, bars, native_bars)
                 print(f'PASS 12 bar outlines, maximum displacement from Word {delta:.3f} pt')
-        if args.office and inspect in (local_summary, local_flat, local_groups):
-            count = {local_summary: 26, local_flat: 76, local_groups: 80}[inspect]
+        if args.office and inspect in (local_summary, local_flat, local_groups, changed_details):
+            changed_count = (78 if '-add.' in name else 74) + (4 if 'groups' in name else 0)
+            count = {local_summary: 26, local_flat: 76, local_groups: 80, changed_details: changed_count}[inspect]
             actual = amount_positions(path.with_suffix('.pdf'))
             reference = amount_positions(pdf)
             assert len(actual) == len(reference) == count

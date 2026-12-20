@@ -340,7 +340,7 @@ def check_shapes(exe, path, office):
         print('PASS', path.name, 'three plotted marker sizes match native Office within 3 px')
 
 
-def fixture(path, gap, axis=None, category_labels=False):
+def fixture(path, gap, axis=None, category_labels=False, amounts=None):
     ppt = path.suffix == '.pptx'
     with ZipFile(ROOT / 'examples' / ('Office-sales' + path.suffix)) as src, ZipFile(path, 'w') as dest:
         for part in src.namelist():
@@ -356,6 +356,11 @@ def fixture(path, gap, axis=None, category_labels=False):
                 def fill(value):
                     return f'<c:spPr><a:solidFill>{value}</a:solidFill></c:spPr>'
                 style = fill('<a:srgbClr val="18569D"/>')
+                if amounts is not None:
+                    values = iter(amounts)
+                    xml, count = re.subn(r'<c:v>[0-9.]+</c:v>', lambda _: f'<c:v>{next(values)}</c:v>', xml)
+                    assert count == len(amounts)
+                    style += '<c:invertIfNegative val="0"/>'
                 for i in (1, 2):
                     color = '<a:schemeClr val="accent2"/>' if ppt and i == 1 else f'<a:srgbClr val="{COLORS[i]}"/>'
                     style += f'<c:dPt><c:idx val="{i}"/>{fill(color)}</c:dPt>'
@@ -677,6 +682,39 @@ def check_scale(args, ext, upper=60000):
     print(f'PASS {path.name} manual scale, relative height error {error:.4f}')
 
 
+def signed_columns(args):
+    for name, amounts, lower, upper, unit in (
+            ('mixed', (95, -25, 35, -14), -40, 120, 20),
+            ('negative', (-85, -95, -90, -88), -96, -80, 2),
+            ('close', (98, 100, 99, 98.5), 97, 100.5, .5),
+            ('zero', (0, 0, 0, 0), 0, 1, .1)):
+        source = args.output / f'auto-{name}.pptx'
+        fixture(source, 75, amounts=amounts)
+        paths = [reports['export'](args.exe, source)]
+        if args.office:
+            paths.append(source.with_name('office-' + source.stem + '.pdf'))
+            runpy.run_path(str(TESTS / 'verify_report_pages.py'))['native'](source, paths[-1])
+        ticks = [f'{lower+i*unit:.2f}' for i in range(round((upper-lower)/unit)+1)]
+        for pdf in paths:
+            with pymupdf.open(pdf) as doc:
+                page = doc[0]
+                words = [w for w in page.get_text('words') if w[0] < 120 and re.fullmatch(r'-?\d+\.\d{2}', w[4])]
+                assert [w[4] for w in words] == ticks, (pdf, words)
+                assert all(a[1] > b[3] for a, b in zip(words, words[1:]))
+                # Compare signed lengths relative to each application's actual plot area.
+                span = words[0][1] - words[-1][1]
+                boxes = sorted((item[1] for d in page.get_drawings() if d['fill'] for item in d['items']
+                                if item[0] == 're' and 90 < item[1].width < 120), key=lambda b: b.x0)
+                baseline = min(upper, max(0, lower))
+                zero = []
+                for box, value in zip(boxes, (a for a in amounts if a != baseline), strict=True):
+                    assert abs(box.height/span - abs(value-baseline)/(upper-lower)) < .005, (pdf, box, span)
+                    zero.append(box.y1 if value > baseline else box.y0)
+                if zero:
+                    assert max(zero)-min(zero) < .25, (pdf, zero)
+                print('PASS', pdf.name, 'automatic ticks, signed lengths and common baseline')
+
+
 def compare_auto_columns(exported, reference):
     # PowerPoint may put multiple bars of the same color into one drawing.
     def bars_in(page):
@@ -794,6 +832,7 @@ def sheet_charts(args):
 
 def check(args):
     args.output.mkdir(parents=True)
+    signed_columns(args)
     multi_column_legends(args.exe, args.output)
     if args.office:
         sheet_charts(args)

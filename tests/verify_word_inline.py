@@ -445,7 +445,7 @@ def cell_fixture(source, path):
             dest.writestr(part, data)
 
 
-def default_table_fixture(source, path, mode, marked=False, short=False):
+def default_table_fixture(source, path, mode, marked=False, short=False, keep=False):
     """No table style, horizontal cell margins or line spacing in the file."""
     with ZipFile(source) as src, ZipFile(path, 'w') as dest:
         for part in src.namelist():
@@ -463,7 +463,7 @@ def default_table_fixture(source, path, mode, marked=False, short=False):
                     body.append('<w:tbl><w:tblPr><w:tblW w:w="4400" w:type="dxa"/>'
                                 f'<w:jc w:val="{align}"/><w:tblLayout w:type="fixed"/></w:tblPr>'
                                 '<w:tblGrid><w:gridCol w:w="2200"/><w:gridCol w:w="2200"/></w:tblGrid><w:tr>')
-                    if short:
+                    if keep:
                         body.append('<w:trPr><w:cantSplit/></w:trPr>')
                     for j, just in enumerate(('left', 'right')):
                         pic = image.replace('wp:docPr id="1"', f'wp:docPr id="{1+i*2+j}"')
@@ -480,23 +480,28 @@ def default_table_fixture(source, path, mode, marked=False, short=False):
             dest.writestr(part, data)
 
 
-def check_mark_pages(args, reports, source):
-    path = args.output / 'mark-keep-row.docx'
-    default_table_fixture(source, path, 14, marked=True, short=True)
+def check_mark_pages(args, reports, source, keep):
+    path = args.output / ('mark-keep-row.docx' if keep else 'mark-split-row.docx')
+    default_table_fixture(source, path, 14, marked=True, short=True, keep=keep)
     targets = [reports['export'](args.exe, path)]
     if args.office:
-        targets.append(args.output / 'mark-keep-row-word.pdf')
+        targets.append(args.output / (path.stem + '-word.pdf'))
         runpy.run_path(str(TESTS / 'verify_report_pages.py'))['native'](path, targets[-1])
     for target in targets:
         with pymupdf.open(target) as doc:
             assert len(doc) == 2
-            for page, rows, origins in zip(doc, ((0, 1), (2,)), ((73.43, 147.78), (73.43,)), strict=True):
+            for page, rows, origins in zip(doc, ((0, 1), (2,)), ((73.43, 147.78), (73.43 if keep else 60,)), strict=True):
                 words = [w[4] for w in page.get_text('words') if w[4].startswith('Cell')]
-                assert words == [f'Cell{i}{j}{k}' for i in rows for j in range(2) for k in range(2)]
+                expected = [f'Cell{i}{j}{k}' for i in rows for j in range(2) for k in range(2)]
+                if not keep:
+                    expected = expected + ['Cell200', 'Cell210'] if page.number == 0 else ['Cell201', 'Cell211']
+                assert words == expected, (target, words)
                 images = page.get_image_info()
                 assert len(images) == 2*len(rows)
                 assert all(abs(box['bbox'][1]-origins[i//2]) < .1 for i, box in enumerate(images))
-        print('PASS', target.name, '18 pt marks move third unsplittable row to page two with both pictures')
+        print('PASS', target.name, '18 pt marks, third row', 'kept together' if keep else 'split at picture paragraphs')
+    if not keep:
+        table_editor(reports, args.exe, path, split=True)
 
 
 def inherited_table_fixture(source, path, mode):
@@ -545,28 +550,34 @@ def default_table_positions(path, mode, styled=False, marked=False):
         return [w[:2] for w in words] + [box[:2] for box in pictures]
 
 
-def table_editor(reports, exe, path):
+def table_editor(reports, exe, path, split=False):
     name = path.stem + '-editor'
-    reports['ui'](exe, path, name, f'wait 700\nredraw full\ndump pixels {name}.raw 0 0 1920 1182\n')
+    # Ctrl+End brings the complete second fragment into view on the short page.
+    scroll = 'wait 700\nkeydown 35 1\nkeyup 35 1\n' if split else ''
+    reports['ui'](exe, path, name, scroll + f'wait 700\nredraw full\ndump pixels {name}.raw 0 0 1920 1182\n')
     raw = path.with_name(name + '.raw').read_bytes()
     image = Image.frombytes('RGB', (1920, 1182), raw[24:], 'raw', 'BGRX')
-    # This narrower page begins at (417, 349) at 150% DPI. Compare both outer
+    # Page origins at 150% DPI in the isolated desktop. Compare both outer
     # grid edges and inline images so the text-area clip cannot hide a margin.
+    origins = (289, 944) if split else (349,)
     with pymupdf.open(path.with_suffix('.pdf')) as pdf:
-        cells = [p['rect'] for p in pdf[0].get_drawings() if p['fill']]
-        pictures = [p['bbox'] for p in pdf[0].get_image_info()]
-        assert len(cells) == len(pictures) == 6
-        rows = [cells[i] | cells[i+1] for i in range(0, 6, 2)]
+        rows, pictures = [], []
+        for page, top in zip(pdf, origins, strict=True):
+            cells = [p['rect'] for p in page.get_drawings() if p['fill']]
+            assert len(cells) == (6 if page.number == 0 else 2)
+            rows.extend((top, cells[i] | cells[i+1]) for i in range(0, len(cells), 2))
+            pictures.extend((top, p['bbox']) for p in page.get_image_info())
+        assert len(pictures) == 6
         for boxes, color, inset in [(rows, '#E3E5FF', 0), (pictures, '#10685F', 4)]:
-            for x0, y0, x1, y1 in boxes:
-                x, y = round(417 + x0*2), round(349 + y0*2)
+            for top, (x0, y0, x1, y1) in boxes:
+                x, y = round(417 + x0*2), round(top + y0*2)
                 w, h = round((x1-x0)*2), round((y1-y0)*2)
                 region = image.crop((x-8, y-8, x+w+8, y+h+8))
                 diff = ImageChops.difference(region, Image.new('RGB', region.size, color))
                 box = ImageChops.invert(diff.convert('L').point(lambda n: 255 if n else 0)).getbbox()
                 expected = (8+inset, 8, w+8, h+8)
                 assert box and max(abs(a-b) for a, b in zip(box, expected)) <= 2, (name, box, expected)
-    print('PASS', name, 'three table fills and six inline images within 2 px of PDF')
+    print('PASS', name, len(rows), 'table fills and six inline images within 2 px of PDF')
 
 
 def origin_fixture(source, path, mode):
@@ -810,7 +821,8 @@ def verify(args):
         dy = max(abs(a[1]-b[1]) for a, b in zip(points, reference, strict=True))
         assert dy < .4, dy
         print(f'PASS 18 pt paragraph marks between tables, maximum y error {dy:.3f} pt')
-    check_mark_pages(args, reports, path)
+    for keep in (True, False):
+        check_mark_pages(args, reports, path, keep)
     for mode in (14, 15):
         plain = args.output / f'defaults{mode}.docx'
         default_table_fixture(path, plain, mode)

@@ -1083,29 +1083,34 @@ public partial class DocShell {
         return nxt != null && nxt.vMerge == DocVMerge.Continue;
     }
 
-    private static bool CanFlowRow(DocTableRow row, out bool splitText, out bool nested) {
-        splitText = false; nested = false;
+    private static bool CanFlowRow(DocTableRow row, out bool splitText, out bool nested, out bool mixed) {
+        splitText = false; nested = false; mixed = false;
         if (row.isHeader || row.cantSplit || (row.heightRule == "exact" && row.height > 0)) { return false; }
-        bool textOnly = true;
+        bool simpleContent = true;
+        bool multiple = false;
         for (int i = 0; i < row.cells.Count; i++) {
             DocTableCell cell = row.cells[i];
             if (cell.vMerge != DocVMerge.None) { return false; }
+            if (cell.blocks.Count > 1) { multiple = true; }
             for (int j = 0; j < cell.blocks.Count; j++) {
                 if (cell.blocks[j] is DocTable) { nested = true; continue; }
                 DocParagraph p = cell.blocks[j] as DocParagraph;
-                if (p == null || p.tocRole != 0 || p.paraFormat.numId > 0) { textOnly = false; continue; }
+                if (p == null || p.tocRole != 0 || p.paraFormat.numId > 0) { simpleContent = false; continue; }
                 for (int k = 0; k < p.runs.Count; k++) {
                     DocRun run = p.runs[k];
+                    bool image = run.imageRid != null && run.imageRid != "";
+                    if (image) { mixed = true; }
                     if (run.brType == DocBreakKind.Page || run.brType == DocBreakKind.Column ||
-                        (run.imageRid != null && run.imageRid != "") || run.IsShape() || run.isMath ||
-                        run.revType != "" || run.rawXml != "" || (run.text != null && run.text.Contains("{"))) {
-                        textOnly = false; break;
+                        run.IsFloatingImage() || run.IsShape() || run.isMath || run.revType != "" ||
+                        (!image && run.rawXml != "") || (run.text != null && run.text.Contains("{"))) {
+                        simpleContent = false; break;
                     }
                 }
             }
         }
-        splitText = textOnly;
-        return nested || textOnly;
+        splitText = simpleContent && !mixed;
+        mixed = mixed && multiple && !nested && simpleContent && row.height <= 0;
+        return nested || splitText || mixed;
     }
 
     // 子表占用源块位置但不占用段落序号。分页断点需同时保留两者。
@@ -1300,7 +1305,8 @@ public partial class DocShell {
             }
             bool splitText = false;
             bool nested = false;
-            bool canFlow = depth == 0 && CanFlowRow(row, out splitText, out nested);
+            bool mixed = false;
+            bool canFlow = depth == 0 && CanFlowRow(row, out splitText, out nested, out mixed);
             double padY = tbl.RowMargin(row, false) * twipToPx;
             double padding = padY + tbl.RowMargin(row, true) * twipToPx;
             double headerH = ri >= headerEnd ? headerHeight : 0.0;
@@ -1336,7 +1342,7 @@ public partial class DocShell {
                 DocTableInsets inset = margins.ForCell(tc);
                 double padX = inset.left * twipToPx;
                 DocScreenTableCell scell = new DocScreenTableCell(ci, cx, cw, padX, padY);
-                if (canFlow && nested) { scell.breaks = new List<DocCellBreak>(); }
+                if (canFlow && (nested || mixed)) { scell.breaks = new List<DocCellBreak>(); }
                 scell.padBottom = padding - padY;
                 if (!tc.shading.IsNone()) { scell.shading = tc.shading; }
                 else { scell.shading = tbl.shading; }
@@ -1423,6 +1429,7 @@ public partial class DocShell {
                                     int iw = Math.Max(1, Units.RoundHalfUp(x + rowLine.widths[j] * cellScale) - ix);
                                     int ih = Math.Max(1, Units.RoundHalfUp(y + rowLine.heights[j] * cellScale) - iy);
                                     DocScreenImage placed = new DocScreenImage(0, ix, iy, iw, ih, this.ridMemKeys[rowLine.assets[j].rId]);
+                                    placed.cellParagraph = scell.paraInfos.Count;
                                     if (rowLine.exact) {
                                         placed.cropTop = Math.Max(0, Units.RoundHalfUp(cellH - padding + rowLine.top * cellScale) - iy);
                                     }
@@ -1440,6 +1447,7 @@ public partial class DocShell {
                         for (int rii = 0; pictures == null && rii < cp.runs.Count; rii = rii + 1) {
                             DocRun dr = cp.runs[rii];
                             if (dr.imageRid == null || dr.imageRid == "") { continue; }
+                            if (mixed) { canFlow = false; }
                             string mkey = "";
                             if (!this.ridMemKeys.TryGetValue(dr.imageRid, out mkey)) { continue; }
                             int natW = Canvas.ImageWidth(mkey);
@@ -1480,7 +1488,9 @@ public partial class DocShell {
                         }
                         lastAfter = cinfo.pf.after > 0 ? cinfo.pf.after * twipToPx : 0.0;
                         cellH += lastAfter;
-                        if (canFlow && nested) {
+                        // 图文段按源块整体续排，保留同段的图片、文字和字形基线。不能用纯文字切片替代图片。
+                        if (mixed && (cinfo.pf.numId > 0 || cinfo.style.keepWithNext)) { canFlow = false; }
+                        if (canFlow && (nested || mixed)) {
                             if (splitText) { AddTextBreaks(scell, bi, scell.paraLines.Count - 1, full, cellH - padding); }
                             else { scell.breaks.Add(new DocCellBreak(bi, 0, cellH - padding)); }
                         }
@@ -1516,9 +1526,9 @@ public partial class DocShell {
             }
 
             double pageLimit = depth == 0 ? boxH - this.pageFnReserve[curPageIdx] : boxH;
-            if (canFlow && headerH + padding < boxH && minH + headerH > boxH && curY + maxRowH > pageLimit) {
+            if (canFlow && headerH + padding < boxH && (mixed || minH + headerH > boxH) && curY + maxRowH > pageLimit) {
                 // 普通行不保留逐行断点。只在整页装不下时为纯段落格建立分页索引。
-                if (!nested) {
+                if (!nested && !mixed) {
                     for (int ci = 0; ci < rowCells.Count; ci++) {
                         DocScreenTableCell cell = rowCells[ci];
                         cell.breaks = new List<DocCellBreak>();
