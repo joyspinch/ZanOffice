@@ -18,7 +18,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 LOCK = Path(__file__).with_name("windows-sdk.lock.json")
 SDK_PACKAGES = (
-    "Ai AppUpdate Barcode Bitable.Core Data DataFrame Desktop Diagnostics Docx Drawing Formats Globalization "
+    "Account Account.UI Ai AppUpdate Barcode Bitable.Core Collab Data DataFrame Desktop Diagnostics Docx Drawing Formats Globalization "
     "Gui Gui.Charts Gui.DataTable Gui.Markup Gui.Testing Gui.Workflow Gui.Workplace IO Json Linq Net "
     "Office.Collab Office.Collab.Net Office.Core Office.Format Office.Pdf Office.Workflow "
     "Pdf Pptx Security Text TextLayout Workflow Xml Xlsx"
@@ -335,6 +335,9 @@ def main():
     parser.add_argument("--icon", type=Path, default=ROOT / "app/ZanOffice/ZanOffice.ico", help="Windows executable .ico path")
     parser.add_argument("--timings", action="store_true", help="print compiler phase timings and output size")
     parser.add_argument("--check-only", action="store_true", help="type-check all sources without codegen/link")
+    parser.add_argument("--sign-pfx", type=Path, help="optional Authenticode .pfx certificate path for signtool.exe")
+    parser.add_argument("--sign-sha1", help="optional Authenticode certificate SHA-1 thumbprint in Windows store")
+    parser.add_argument("--timestamp-url", default="", help="optional RFC 3161 Authenticode timestamp server URL")
     args = parser.parse_args()
     if args.require_aligned and args.audit_upstream is None:
         parser.error("--require-aligned requires --audit-upstream")
@@ -415,7 +418,28 @@ def main():
         # --stdlib-path adds a search root but still auto-discovers the compiler checkout.
         env = compiler_environment(sdk, strict=args.verify_sdk)
         result = subprocess.run(cmd, cwd=ROOT, env=env)
-        return result.returncode
+        if result.returncode != 0 or args.check_only:
+            return result.returncode
+        if args.sign_pfx or args.sign_sha1:
+            signtool = shutil.which("signtool.exe") or shutil.which("signtool")
+            if not signtool:
+                raise SystemExit("Authenticode signing requested, but signtool.exe was not found in PATH")
+            sign_cmd = [signtool, "sign", "/fd", "SHA256"]
+            if args.timestamp_url:
+                sign_cmd.extend(["/tr", args.timestamp_url, "/td", "SHA256"])
+            if args.sign_pfx:
+                if not args.sign_pfx.is_file():
+                    raise SystemExit(f"Missing Authenticode PFX file: {args.sign_pfx}")
+                sign_cmd.extend(["/f", str(args.sign_pfx.resolve())])
+                pfx_pw = os.environ.get("ZAN_SIGN_PFX_PASSWORD", "")
+                if pfx_pw:
+                    sign_cmd.extend(["/p", pfx_pw])
+            elif args.sign_sha1:
+                sign_cmd.extend(["/sha1", args.sign_sha1])
+            sign_cmd.append(str(output))
+            subprocess.run(sign_cmd, check=True)
+            subprocess.run([signtool, "verify", "/pa", "/v", str(output)], check=True)
+        return 0
 
 
 if __name__ == "__main__":

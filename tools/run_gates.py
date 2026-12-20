@@ -124,7 +124,7 @@ def main():
 
     sdk_base = [sdk_package_src(sdk, f"Zan.{p}") for p in ("IO", "Xml", "Security", "Json", "Text")]
     sdk_net = sdk_base + [sdk_package_src(sdk, "Zan.Net"), sdk_package_src(sdk, "Zan.Diagnostics")]
-    sdk_comm = sdk_net + [sdk_package_src(sdk, f"Zan.{p}") for p in ("Drawing", "Globalization", "AppUpdate", "Pdf")]
+    sdk_comm = sdk_net + [sdk_package_src(sdk, f"Zan.{p}") for p in ("Account", "Drawing", "Globalization", "AppUpdate", "Pdf")]
     sdk_wf = sdk_comm + [sdk_package_src(sdk, "Zan.Workflow")]
     engine_all = [
         pkg_src("Zan.Office.Core"),
@@ -217,9 +217,11 @@ def main():
                           pkg_src("Zan.Office.Pdf"),
                           ROOT / "app/ZanOffice/OfficeCrashTelemetry.zan",
                           ROOT / "app/ZanOffice/OfficeI18n.zan",
+                          ROOT / "app/ZanOffice/OfficeLicense.zan",
                           ROOT / "app/ZanOffice/OfficeLogger.zan",
                           ROOT / "app/ZanOffice/OfficeRecovery.zan",
                           ROOT / "app/ZanOffice/OfficeSettings.zan",
+                          ROOT / "app/ZanOffice/OfficeSingleInstance.zan",
                           ROOT / "app/ZanOffice/OfficeTabModel.zan",
                           ROOT / "app/ZanOffice/OfficeUpdater.zan",
                           ROOT / "app/ZanOffice/OfficeWinShell.zan",

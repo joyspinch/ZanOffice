@@ -372,6 +372,40 @@ public static class OfficeUpdateService {
         return s;
     }
 
+    public static bool IsLoopbackHost(string host) {
+        if (host == null) { return false; }
+        string lo = host.Trim().ToLower();
+        return lo == "127.0.0.1" || lo == "localhost" || lo == "::1" || lo == "[::1]";
+    }
+
+    public static bool IsAllowedUpdateUrl(string url, out string err) {
+        err = "";
+        bool useTls = false;
+        string host = "";
+        int port = 80;
+        string reqPath = "/";
+        if (!OfficeUpdateService.ParseHttpUrl(url, out useTls, out host, out port, out reqPath)) {
+            err = "更新地址格式无效";
+            return false;
+        }
+        if (useTls || OfficeUpdateService.IsLoopbackHost(host)) {
+            return true;
+        }
+        string allowInsecure = Environment.GetEnvironmentVariable("ZAN_UPDATE_ALLOW_INSECURE_HTTP");
+        if (allowInsecure != null) {
+            string lo = allowInsecure.Trim().ToLower();
+            if (lo == "1" || lo == "true") { return true; }
+        }
+        err = OfficeI18n.T("update.https_required", "安全策略拒绝非本机明文 HTTP 更新源，请改用 HTTPS");
+        return false;
+    }
+
+    public static bool IsInsideMacAppBundle(string targetRoot) {
+        if (targetRoot == null || targetRoot == "") { return false; }
+        string norm = targetRoot.Replace("\\", "/").ToLower();
+        return norm.IndexOf(".app/contents/macos") >= 0;
+    }
+
     public static string FetchManifestText(string feedOrManifest, out string resolvedSource, out string err) {
         resolvedSource = "";
         err = "";
@@ -385,6 +419,11 @@ public static class OfficeUpdateService {
         int port = 80;
         string reqPath = "/";
         if (OfficeUpdateService.ParseHttpUrl(trimmed, out useTls, out host, out port, out reqPath)) {
+            string urlErr = "";
+            if (!OfficeUpdateService.IsAllowedUpdateUrl(trimmed, out urlErr)) {
+                err = urlErr;
+                return "";
+            }
             int qp = reqPath.IndexOf("?");
             string pathOnly = qp >= 0 ? reqPath.Substring(0, qp) : reqPath;
             string queryPart = qp >= 0 ? reqPath.Substring(qp) : "";
@@ -488,6 +527,11 @@ public static class OfficeUpdateService {
         int port = 80;
         string reqPath = "/";
         if (OfficeUpdateService.ParseHttpUrl(u, out useTls, out host, out port, out reqPath)) {
+            string urlErr = "";
+            if (!OfficeUpdateService.IsAllowedUpdateUrl(u, out urlErr)) {
+                err = urlErr;
+                return false;
+            }
             OfficeUpdateService.downloadAttemptSeq = OfficeUpdateService.downloadAttemptSeq + 1;
             string partPath = destZipPath + ".part" + OfficeUpdateService.downloadAttemptSeq.ToString();
             if (File.Exists(partPath)) {
@@ -569,6 +613,10 @@ public static class OfficeUpdateService {
         }
         if (!AppUpdater.HasNewVersion(OfficeBuildInfo.AppVersion, manifest.version)) {
             message = "目标版本 v" + manifest.version + " 不高于当前版本 v" + OfficeBuildInfo.AppVersion + "（防降级保护已拒绝）";
+            return false;
+        }
+        if (OfficeUpdateService.IsInsideMacAppBundle(tgt)) {
+            message = OfficeI18n.T("update.macos_bundle_inplace_blocked", "macOS .app 包禁止原地部分覆盖（会破坏代码签名），请下载完整 .dmg 或整包替换");
             return false;
         }
         try {
@@ -771,6 +819,50 @@ public static class OfficeUpdateService {
         }
     }
 
+    // 带 Windows 自锁保护的回滚入口：避免在当前 EXE 运行时原地 Move 失败，并在必要时落盘延迟回滚标记以打破崩溃循环。
+    public static bool RollbackWithSelfLockGuard(string targetRoot, string backupRoot, string dataDir, out bool deferred, out string message) {
+        deferred = false;
+        message = "";
+        bool selfLocked = false;
+        #if WINDOWS
+        string exePath = OfficeBuildInfo.ExePath();
+        string exeDir = exePath != "" ? Path.GetDirectoryName(exePath) : "";
+        if (exeDir != "" && targetRoot != "" && OfficeUpdateService.SameNormalizedPath(exeDir, targetRoot)) {
+            selfLocked = true;
+        }
+        #endif
+        if (selfLocked) {
+            try {
+                string metaPath = Path.Combine(backupRoot, "rollback_meta.json").Replace("\\", "/");
+                if (!File.Exists(metaPath)) {
+                    message = "未找到可用的更新回滚快照";
+                    return false;
+                }
+                string deferPath = Path.Combine(backupRoot, "rollback_deferred.json").Replace("\\", "/");
+                JsonValue req = JsonValue.NewObject();
+                req.PutInt("schemaVersion", 1L);
+                req.PutStr("targetRoot", targetRoot);
+                req.PutStr("backupRoot", backupRoot);
+                req.PutInt("requestedUnix", DateTime.GetCurrentUnixMilliseconds() / 1000L);
+                string tmp = deferPath + ".tmp";
+                File.WriteAllText(tmp, req.ToJson() + "\n");
+                File.Move(tmp, deferPath, true);
+                OfficeBootSentinel.MarkBootHealthy(dataDir, OfficeBuildInfo.AppVersion);
+                deferred = true;
+                message = "检测到 Windows 主程序自锁，已登记延迟回滚任务并解除崩溃循环标记";
+                return true;
+            } catch (Exception ex) {
+                message = "登记延迟回滚失败: " + ex.Message;
+                return false;
+            }
+        }
+        bool ok = OfficeUpdateService.RollbackLastUpdate(targetRoot, backupRoot, out message);
+        if (ok) {
+            OfficeBootSentinel.MarkBootHealthy(dataDir, OfficeBuildInfo.AppVersion);
+        }
+        return ok;
+    }
+
     // UpdateBootstrap.Handle 回调：在独立工作目录副本中校验并原子覆盖安装目录。
     public static int BootstrapApply(string targetRoot, string pendingRoot, string manifestSha256, bool install) {
         if (!OfficeUpdateService.HasTrustedSigner()) {
@@ -811,6 +903,7 @@ public class OfficeDiagnosticsSummary {
     public bool integrityClean;
     public bool hasInstalledManifest;
     public bool fileAssocRegistered;
+    public string licenseSummary;
     public string crashLogTail;
 
     public OfficeDiagnosticsSummary() {
@@ -827,6 +920,7 @@ public class OfficeDiagnosticsSummary {
         this.integrityClean = false;
         this.hasInstalledManifest = false;
         this.fileAssocRegistered = false;
+        this.licenseSummary = "community (active)";
         this.crashLogTail = "";
     }
 
@@ -840,6 +934,7 @@ public class OfficeDiagnosticsSummary {
         }
         d.signerInfo = OfficeUpdateService.TrustedSignerInfo();
         d.fileAssocRegistered = OfficeWinShell.AreUserFileAssociationsRegistered(d.exePath);
+        d.licenseSummary = OfficeLicenseManager.SummaryLine(OfficeLicenseManager.LoadCurrent(OfficeSettings.UserDataDir()));
 
         string appDir = OfficeBuildInfo.ExeDir();
         string localManifest = appDir + "/manifest.json";
@@ -926,6 +1021,8 @@ public class OfficeDiagnosticsSummary {
         sb.Append(this.signerInfo);
         sb.Append("\nIntegrity: ");
         sb.Append(this.integritySummary);
+        sb.Append("\nLicense: ");
+        sb.Append(this.licenseSummary);
         sb.Append("\nFileAssociations: ");
         #if WINDOWS
         sb.Append(this.fileAssocRegistered ? "Registered (HKCU)" : "Not Registered");

@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using Zan.AppUpdate;
 using Office.App;
 using Office.UI;
@@ -52,14 +53,54 @@ public static class ZanOfficeApp {
         BootStartupStatus bootSt = OfficeBootSentinel.BeginStartup(dataDir, OfficeBuildInfo.AppVersion);
         if (bootSt.needsUpdateRollback) {
             string rbMsg = "";
+            bool rbDeferred = false;
             string bakDir = OfficeUpdateService.DefaultRollbackBackupDir(dataDir);
-            if (OfficeUpdateService.RollbackLastUpdate(OfficeBuildInfo.ExeDir(), bakDir, out rbMsg)) {
-                OfficeLogger.Warn("update", "crash-loop detected after update, rolled back: " + rbMsg);
+            if (OfficeUpdateService.RollbackWithSelfLockGuard(OfficeBuildInfo.ExeDir(), bakDir, dataDir, out rbDeferred, out rbMsg)) {
+                OfficeLogger.Warn("update", "crash-loop detected after update, rollback=" + (rbDeferred ? "deferred: " : "applied: ") + rbMsg);
             } else {
                 OfficeLogger.Warn("update", "crash-loop detected after update, rollback skipped: " + rbMsg);
             }
         } else if (bootSt.enterSafeMode) {
             OfficeLogger.Warn("boot", "consecutive startup crashes=" + bootSt.consecutiveCrashes.ToString() + ", safe mode advisory active");
+        }
+        OfficeLicenseState licState = OfficeLicenseManager.LoadCurrent(dataDir);
+        OfficeLogger.Info("license", OfficeLicenseManager.SummaryLine(licState));
+        bool ownsSingleInstance = false;
+        string uiScriptGate = Environment.GetEnvironmentVariable("ZAN_UI_SCRIPT");
+        bool singleInstanceEligible = !OfficeSingleInstance.IsMultiInstanceAllowed() && (uiScriptGate == null || uiScriptGate == "");
+        if (singleInstanceEligible) {
+            bool hasCollabOrCloudArgs = false;
+            List<string> cliFiles = new List<string>();
+            int cliNewKind = 0 - 1;
+            for (int ci = 0; ci < argc; ci = ci + 1) {
+                string cp = Environment.ArgAt(ci);
+                if (cp == null || cp == "") { continue; }
+                if (cp == "--collab" || cp == "--server" || cp == "--open-ticket") {
+                    hasCollabOrCloudArgs = true;
+                    ci = ci + 1;
+                } else if (cp == "--room" || cp == "--user" || cp == "--role") {
+                    ci = ci + 1;
+                } else if (cp == "--new" && ci + 1 < argc) {
+                    ci = ci + 1;
+                    string ck = Environment.ArgAt(ci);
+                    if (ck == "table" || ck == "xlsx") { cliNewKind = OfficeTabItem.KindTable; }
+                    else if (ck == "doc" || ck == "docx") { cliNewKind = OfficeTabItem.KindDoc; }
+                    else if (ck == "pres" || ck == "pptx") { cliNewKind = OfficeTabItem.KindPres; }
+                    else if (ck == "bitable" || ck == "zbit") { cliNewKind = OfficeTabItem.KindBitable; }
+                    else if (ck == "workflow" || ck == "zanflow") { cliNewKind = OfficeTabItem.KindWorkflow; }
+                } else if (!cp.StartsWith("-")) {
+                    cliFiles.Add(cp);
+                }
+            }
+            if (!hasCollabOrCloudArgs) {
+                if (OfficeSingleInstance.TryAcquirePrimary(dataDir, OfficeSingleInstance.DefaultStaleThresholdMs)) {
+                    ownsSingleInstance = true;
+                } else if (OfficeSingleInstance.ForwardOpenFiles(dataDir, cliFiles, cliNewKind)) {
+                    OfficeBootSentinel.MarkBootHealthy(dataDir, OfficeBuildInfo.AppVersion);
+                    OfficeLogger.Info("instance", OfficeI18n.T("instance.forwarded", "已将文档移交至正在运行的 Zan Office 窗口"));
+                    return;
+                }
+            }
         }
         OfficeSettings bootSettings = new OfficeSettings();
         string defaultCfg = OfficeSettings.ResolveDefaultConfigPath();
@@ -170,6 +211,9 @@ public static class ZanOfficeApp {
                 try { a11y.Detach(); } catch (Exception) { }
             }
             sh.ShutdownCollab();
+            if (ownsSingleInstance) {
+                OfficeSingleInstance.ReleasePrimary(dataDir);
+            }
             OfficeLogger.Info("app", "shutdown");
         }
     }

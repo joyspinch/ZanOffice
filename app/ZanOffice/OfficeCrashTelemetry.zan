@@ -2,7 +2,10 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Text;
+using System.Threading;
 using Zan.Json;
+using Zan.Net.Http;
+using Zan.Net.Http.Client;
 
 namespace Office.App;
 
@@ -399,5 +402,139 @@ public static class OfficeCrashTelemetry {
             err = "导出脱敏诊断包失败: " + ex.Message;
             return false;
         }
+    }
+
+    // 仅在用户明确开启 telemetryOptIn 且配置了受信任 HTTPS 端点时，将 pending/ 队列中的脱敏报告逐条上传并清理。
+    public static bool FlushPendingTelemetry(string dataDir, OfficeSettings settings, out int uploadedCount, out string err) {
+        uploadedCount = 0;
+        err = "";
+        if (settings == null || !settings.telemetryOptIn) {
+            err = OfficeI18n.T("telemetry.opt_in_disabled", "遥测上报未开启，已跳过上传");
+            return false;
+        }
+        string ep = settings.telemetryEndpointUrl == null ? "" : settings.telemetryEndpointUrl.Trim();
+        if (ep == "") {
+            err = OfficeI18n.T("telemetry.endpoint_empty", "未配置遥测上报地址");
+            return false;
+        }
+        string urlErr = "";
+        if (!OfficeUpdateService.IsAllowedUpdateUrl(ep, out urlErr)) {
+            err = urlErr;
+            return false;
+        }
+        bool useTls = false;
+        string host = "";
+        int port = 443;
+        string reqPath = "/";
+        if (!OfficeUpdateService.ParseHttpUrl(ep, out useTls, out host, out port, out reqPath)) {
+            err = "遥测上报地址格式无效";
+            return false;
+        }
+        string pDir = OfficeCrashTelemetry.PendingDir(dataDir);
+        if (!Directory.Exists(pDir)) {
+            return true;
+        }
+        List<string> files = null;
+        try {
+            files = Directory.GetFileNames(pDir);
+        } catch (Exception ex) {
+            err = "读取待上报队列失败: " + ex.Message;
+            return false;
+        }
+        if (files == null || files.Count == 0) { return true; }
+        files.Sort();
+        for (int i = 0; i < files.Count; i = i + 1) {
+            string fn = files[i];
+            if (fn == null || !fn.StartsWith("crash_") || !fn.EndsWith(".json")) { continue; }
+            string fp = Path.Combine(pDir, fn).Replace("\\", "/");
+            string payload = "";
+            try {
+                payload = OfficeCrashTelemetry.RedactPii(File.ReadAllText(fp));
+            } catch (Exception) { continue; }
+            TelemetryPostJob job = new TelemetryPostJob();
+            job.AttachTask(Task.Spawn(job.RunPostJson(useTls, host, port, reqPath, payload)));
+            bool finished = job.WaitDone(10000);
+            job.ReleaseTask(!finished);
+            if (!finished || !job.ok) {
+                err = !finished ? "遥测上报超时" : (job.err != "" ? job.err : "遥测上报失败");
+                return uploadedCount > 0;
+            }
+            try { File.Delete(fp); } catch (Exception) { }
+            uploadedCount = uploadedCount + 1;
+        }
+        return true;
+    }
+}
+
+class TelemetryPostJob {
+    public Mutex gate;
+    public bool done;
+    public bool ok;
+    public string err;
+    private long taskHandle;
+
+    public TelemetryPostJob() {
+        this.gate = new Mutex();
+        this.done = false;
+        this.ok = false;
+        this.err = "";
+        this.taskHandle = 0L;
+    }
+
+    public void AttachTask(long handle) {
+        this.taskHandle = handle;
+    }
+
+    public void ReleaseTask(bool cancelIfPending) {
+        if (this.taskHandle == 0L) { return; }
+        if (cancelIfPending) {
+            Task.Cancel(this.taskHandle);
+        }
+        Task.Release(this.taskHandle);
+        this.taskHandle = 0L;
+    }
+
+    public async void RunPostJson(bool useTls, string host, int port, string reqPath, string jsonBody) {
+        bool succ = false;
+        string errMsg = "";
+        HttpClient cli = null;
+        try {
+            cli = useTls ? HttpClient.CreateHttps(host, port) : new HttpClient(host, port);
+            cli.SetTimeout(8000);
+            HttpResponse resp = await cli.SendAsync("POST", reqPath, jsonBody);
+            if (resp != null && resp.statusCode >= 200 && resp.statusCode < 300) {
+                succ = true;
+            } else {
+                int code = resp != null ? resp.statusCode : 0;
+                errMsg = "遥测端点返回 HTTP " + code.ToString();
+            }
+        } catch (Exception ex) {
+            errMsg = "遥测上传异常: " + ex.Message;
+        } finally {
+            if (cli != null) {
+                try { cli.Close(); } catch (Exception) { }
+            }
+        }
+        this.gate.WaitOne();
+        this.ok = succ;
+        this.err = errMsg;
+        this.done = true;
+        this.gate.ReleaseMutex();
+    }
+
+    public bool WaitDone(int timeoutMs) {
+        int waited = 0;
+        while (waited < timeoutMs) {
+            this.gate.WaitOne();
+            bool d = this.done;
+            this.gate.ReleaseMutex();
+            if (d) { return true; }
+            Thread.Sleep(15);
+            waited = waited + 15;
+        }
+        this.gate.WaitOne();
+        bool fin = this.done;
+        this.gate.ReleaseMutex();
+        return fin;
     }
 }

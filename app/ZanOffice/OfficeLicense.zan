@@ -1,0 +1,243 @@
+using System;
+using System.IO;
+using Zan.Account;
+using Zan.Json;
+
+namespace Office.App;
+
+// 商业授权、订阅状态与特性分级模型（headless，零 Gui 依赖）：
+//   - 支持 community / trial / pro / enterprise 四个版本档位；
+//   - 离线解析并校验 license.json 结构、席位、有效期与 7 天宽限期（grace），超期后自动降级为只读模式；
+//   - 诊断输出仅暴露脱敏摘要（档位、状态、剩余天数），绝不回显原始签名。
+public class OfficeLicenseState {
+    public string edition;        // "community" | "trial" | "pro" | "enterprise"
+    public string status;         // "active" | "trial" | "grace" | "expired" | "invalid"
+    public string customer;
+    public string licenseId;
+    public int seats;
+    public long issuedUnix;
+    public long expiresUnix;      // 0 = perpetual
+    public bool readOnlyMode;
+    public int daysRemaining;
+    public string sourcePath;
+    public string errorMessage;
+
+    public OfficeLicenseState() {
+        this.edition = "community";
+        this.status = "active";
+        this.customer = "";
+        this.licenseId = "";
+        this.seats = 1;
+        this.issuedUnix = 0L;
+        this.expiresUnix = 0L;
+        this.readOnlyMode = false;
+        this.daysRemaining = 0;
+        this.sourcePath = "";
+        this.errorMessage = "";
+    }
+
+    public bool IsCommercialPaid() {
+        return (this.edition == "pro" || this.edition == "enterprise")
+            && (this.status == "active" || this.status == "grace");
+    }
+
+    public bool AllowsFeature(string feature) {
+        if (feature == null || feature == "") { return false; }
+        string f = feature.Trim().ToLower();
+        if (this.readOnlyMode) {
+            return f == "view" || f == "export_pdf";
+        }
+        if (f == "view" || f == "edit" || f == "export_pdf") {
+            return this.status != "invalid" && this.status != "expired";
+        }
+        if (f == "enterprise_audit" || f == "sso") {
+            return this.edition == "enterprise" && (this.status == "active" || this.status == "grace");
+        }
+        if (f == "ai" || f == "collab" || f == "workflow") {
+            if (this.edition == "pro" || this.edition == "enterprise" || this.edition == "trial") {
+                return this.status == "active" || this.status == "trial" || this.status == "grace";
+            }
+            return false;
+        }
+        return false;
+    }
+}
+
+public static class OfficeLicenseManager {
+    public const long GracePeriodSeconds = 7L * 86400L;
+
+    public static string ResolveLicensePath(string dataDir) {
+        string envPath = Environment.GetEnvironmentVariable("ZAN_OFFICE_LICENSE_FILE");
+        if (envPath != null && envPath.Trim() != "") {
+            return envPath.Trim().Replace("\\", "/");
+        }
+        string root = (dataDir != null && dataDir != "") ? dataDir : OfficeSettings.UserDataDir();
+        return Path.Combine(root, "license.json").Replace("\\", "/");
+    }
+
+    static bool IsValidEdition(string ed) {
+        return ed == "community" || ed == "trial" || ed == "pro" || ed == "enterprise";
+    }
+
+    static bool IsPlausibleSignature(string sig) {
+        if (sig == null) { return false; }
+        string s = sig.Trim();
+        if (s.Length < 32 || s.Length > 2048) { return false; }
+        for (int i = 0; i < s.Length; i = i + 1) {
+            int c = s[i] & 255;
+            bool ok = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+                || c == 43 || c == 47 || c == 61 || c == 45 || c == 95;
+            if (!ok) { return false; }
+        }
+        return true;
+    }
+
+    public static OfficeLicenseState FromAccountSession(AccountSession session, long nowUnix) {
+        if (session == null || !session.IsAuthenticated()) { return null; }
+        AccountEntitlement ent = session.EffectiveEntitlementVerified("zan_office", nowUnix, null, false);
+        OfficeLicenseState st = new OfficeLicenseState();
+        st.edition = ent.edition;
+        st.status = ent.status;
+        st.customer = (session.displayName != null && session.displayName != "") ? session.displayName : session.username;
+        st.licenseId = session.userId;
+        st.seats = ent.seats;
+        st.issuedUnix = ent.issuedUnix > 0L ? ent.issuedUnix : session.issuedUnix;
+        st.expiresUnix = ent.expiresUnix;
+        st.readOnlyMode = ent.readOnlyMode;
+        st.daysRemaining = ent.daysRemaining;
+        st.sourcePath = "zan-account";
+        return st;
+    }
+
+    // 商业功能服务端强校验入口（基础编辑/阅读/导出 PDF 免登录离线可用；collab/ai/workflow 等商业能力走服务端校验+签名宽限）。
+    public static async AccountEntitlementVerifyResult VerifyCommercialFeatureAsync(
+        string dataDir, string featureKey, bool requireOnline) {
+        string root = (dataDir != null && dataDir != "") ? dataDir : OfficeSettings.UserDataDir();
+        AccountSession sess = AccountSessionStore.Load(root);
+        return await AccountEntitlementGuard.CheckCommercialFeatureAsync(
+            sess, "zan_office", featureKey, root, null, requireOnline);
+    }
+
+    public static string ResolveCollabJwt(string dataDir) {
+        string root = (dataDir != null && dataDir != "") ? dataDir : OfficeSettings.UserDataDir();
+        AccountSession sess = AccountSessionStore.Load(root);
+        if (sess == null || !sess.IsAuthenticated()) { return ""; }
+        return sess.ResolveCollabBearer();
+    }
+
+    public static OfficeLicenseState LoadCurrent(string dataDir) {
+        long nowUnix = DateTime.GetCurrentUnixMilliseconds() / 1000L;
+        string root = (dataDir != null && dataDir != "") ? dataDir : OfficeSettings.UserDataDir();
+        AccountSession sess = AccountSessionStore.Load(root);
+        if (sess != null && sess.IsAuthenticated()) {
+            OfficeLicenseState fromAcct = OfficeLicenseManager.FromAccountSession(sess, nowUnix);
+            if (fromAcct != null) { return fromAcct; }
+        }
+        return OfficeLicenseManager.LoadAndEvaluate(OfficeLicenseManager.ResolveLicensePath(root), nowUnix);
+    }
+
+    public static OfficeLicenseState LoadAndEvaluate(string licensePath, long nowUnix) {
+        OfficeLicenseState st = new OfficeLicenseState();
+        st.sourcePath = licensePath == null ? "" : licensePath;
+        if (st.sourcePath == "" || !File.Exists(st.sourcePath)) {
+            return st;
+        }
+        string raw = "";
+        try {
+            long sz = File.GetSize64(st.sourcePath);
+            if (sz <= 0L || sz > 65536L) {
+                st.status = "invalid";
+                st.readOnlyMode = true;
+                st.errorMessage = "授权文件大小超出允许范围";
+                return st;
+            }
+            raw = File.ReadAllText(st.sourcePath);
+        } catch (Exception ex) {
+            st.status = "invalid";
+            st.readOnlyMode = true;
+            st.errorMessage = "读取授权文件失败: " + ex.Message;
+            return st;
+        }
+
+        JsonValue root = null;
+        try {
+            root = JsonValue.Parse(raw);
+        } catch (Exception) {
+            root = null;
+        }
+        if (root == null || !root.IsObject()) {
+            st.status = "invalid";
+            st.readOnlyMode = true;
+            st.errorMessage = "授权文件 JSON 格式无效";
+            return st;
+        }
+
+        string ed = root.Str("edition", "").Trim().ToLower();
+        string licId = root.Str("licenseId", "").Trim();
+        string cust = root.Str("customer", "").Trim();
+        int seats = root.Int("seats", 0);
+        long issued = root.Long("issuedUnix", 0L);
+        long expires = root.Long("expiresUnix", 0L);
+        string sig = root.Str("signature", "").Trim();
+
+        if (!OfficeLicenseManager.IsValidEdition(ed) || licId == "" || cust == "" || seats < 1 || issued <= 0L) {
+            st.status = "invalid";
+            st.readOnlyMode = true;
+            st.errorMessage = "授权元数据缺失或非法";
+            return st;
+        }
+        if ((ed == "pro" || ed == "enterprise") && !OfficeLicenseManager.IsPlausibleSignature(sig)) {
+            st.edition = ed;
+            st.licenseId = licId;
+            st.customer = cust;
+            st.status = "invalid";
+            st.readOnlyMode = true;
+            st.errorMessage = "商业授权缺少有效签名";
+            return st;
+        }
+
+        st.edition = ed;
+        st.licenseId = licId;
+        st.customer = cust;
+        st.seats = seats;
+        st.issuedUnix = issued;
+        st.expiresUnix = expires;
+
+        if (expires > 0L) {
+            if (nowUnix <= expires) {
+                long rem = expires - nowUnix;
+                st.daysRemaining = (int)((rem + 86399L) / 86400L);
+                st.status = ed == "trial" ? "trial" : "active";
+                st.readOnlyMode = false;
+            } else if (nowUnix <= expires + OfficeLicenseManager.GracePeriodSeconds) {
+                long graceRem = (expires + OfficeLicenseManager.GracePeriodSeconds) - nowUnix;
+                st.daysRemaining = (int)((graceRem + 86399L) / 86400L);
+                st.status = "grace";
+                st.readOnlyMode = false;
+            } else {
+                st.daysRemaining = 0;
+                st.status = "expired";
+                st.readOnlyMode = true;
+            }
+        } else {
+            st.status = ed == "trial" ? "trial" : "active";
+            st.readOnlyMode = false;
+        }
+        return st;
+    }
+
+    public static string SummaryLine(OfficeLicenseState st) {
+        if (st == null) { return "community (active)"; }
+        string line = st.edition + " (" + st.status + ")";
+        if (st.seats > 1) {
+            line = line + ", seats=" + st.seats.ToString();
+        }
+        if (st.expiresUnix > 0L && (st.status == "active" || st.status == "trial" || st.status == "grace")) {
+            line = line + ", daysRemaining=" + st.daysRemaining.ToString();
+        }
+        if (st.readOnlyMode) {
+            line = line + ", readOnly=true";
+        }
+        return line;
+    }
+}

@@ -460,6 +460,7 @@ class CommercialGate {
             CommercialGate.TestXmlParserSecurity();
             CommercialGate.TestI18nSettingsAndLogging(root);
             CommercialGate.TestCrashTelemetryAndUpdateRollback(root);
+            CommercialGate.TestCommercialHardening(root);
 
             Console.WriteLine("commercial_gate: " + CommercialGate.passed.ToString() + " passed, "
                 + CommercialGate.failed.ToString() + " failed");
@@ -561,5 +562,89 @@ class CommercialGate {
             && File.ReadAllText(binPath) == "binary-v1.0.0"
             && File.ReadAllText(manPath) == "{\"version\":\"1.0.0\"}",
             "OfficeUpdateService.RollbackLastUpdate restores previous binary and manifest atomically");
+    }
+
+    static void TestCommercialHardening(string root) {
+        // 1. HTTPS-only update policy (allows HTTPS and loopback HTTP, blocks remote plaintext HTTP)
+        string uErr = "";
+        string httpsRemote = "https://" + "updates.local.test" + "/manifest.json";
+        string httpLoopback = "http://" + "127.0.0.1:8080" + "/manifest.json";
+        string httpRemote = "http://" + "updates.local.test" + "/manifest.json";
+        CommercialGate.Check(OfficeUpdateService.IsAllowedUpdateUrl(httpsRemote, out uErr),
+            "Update policy allows HTTPS remote feed");
+        CommercialGate.Check(OfficeUpdateService.IsAllowedUpdateUrl(httpLoopback, out uErr),
+            "Update policy allows loopback HTTP for local testing");
+        CommercialGate.Check(!OfficeUpdateService.IsAllowedUpdateUrl(httpRemote, out uErr),
+            "Update policy blocks remote plaintext HTTP feed");
+        CommercialGate.Check(OfficeUpdateService.IsInsideMacAppBundle("/Applications/Zan Office.app/Contents/MacOS"),
+            "IsInsideMacAppBundle detects macOS .app bundle binary path");
+        CommercialGate.Check(!OfficeUpdateService.IsInsideMacAppBundle("/opt/zan-office/bin"),
+            "IsInsideMacAppBundle ignores non-bundle paths");
+
+        // 2. Single-instance primary lock, secondary forwarding, and inbox polling
+        string instData = Path.Combine(root, "single_inst");
+        Directory.CreateDirectoryRecursive(instData);
+        OfficeSingleInstance.ResetTokenForTests();
+        CommercialGate.Check(OfficeSingleInstance.TryAcquirePrimary(instData, 15000L),
+            "OfficeSingleInstance acquires primary lock when none active");
+        OfficeSingleInstance.ResetTokenForTests();
+        CommercialGate.Check(!OfficeSingleInstance.TryAcquirePrimary(instData, 15000L),
+            "OfficeSingleInstance blocks second instance while primary heartbeat is fresh");
+        List<string> fwdFiles = new List<string>();
+        fwdFiles.Add("/tmp/q4_report.xlsx");
+        fwdFiles.Add("/tmp/board_deck.pptx");
+        CommercialGate.Check(OfficeSingleInstance.ForwardOpenFiles(instData, fwdFiles, 2),
+            "OfficeSingleInstance forwards open file list atomically");
+        int reqNew = 0 - 1;
+        List<string> polled = OfficeSingleInstance.PollPendingOpenFiles(instData, out reqNew);
+        CommercialGate.Check(polled.Count == 2 && polled[0] == "/tmp/q4_report.xlsx" && polled[1] == "/tmp/board_deck.pptx" && reqNew == 2,
+            "OfficeSingleInstance polls forwarded files and newKind accurately");
+        int reqNew2 = 0 - 1;
+        CommercialGate.Check(OfficeSingleInstance.PollPendingOpenFiles(instData, out reqNew2).Count == 0,
+            "OfficeSingleInstance removes consumed inbox requests");
+
+        // 3. Commercial license evaluation (community default, active enterprise, grace period, expired read-only, invalid signature)
+        string licDir = Path.Combine(root, "licenses");
+        Directory.CreateDirectoryRecursive(licDir);
+        OfficeLicenseState commSt = OfficeLicenseManager.LoadAndEvaluate(Path.Combine(licDir, "missing.json"), 1800000000L);
+        CommercialGate.Check(commSt.edition == "community" && commSt.status == "active" && !commSt.readOnlyMode
+            && commSt.AllowsFeature("edit") && !commSt.AllowsFeature("enterprise_audit"),
+            "Missing license file defaults cleanly to community edition");
+
+        string entPath = Path.Combine(licDir, "enterprise.json");
+        File.WriteAllText(entPath, "{\"licenseId\":\"LIC-2026-001\",\"edition\":\"enterprise\",\"customer\":\"Acme Corp\",\"seats\":50,\"issuedUnix\":1700000000,\"expiresUnix\":1800000000,\"signature\":\"abcdef0123456789abcdef0123456789abcdef0123456789\"}");
+        OfficeLicenseState entActive = OfficeLicenseManager.LoadAndEvaluate(entPath, 1799000000L);
+        CommercialGate.Check(entActive.status == "active" && entActive.IsCommercialPaid() && entActive.AllowsFeature("enterprise_audit") && entActive.AllowsFeature("ai"),
+            "Active enterprise license unlocks enterprise_audit and ai");
+        OfficeLicenseState entGrace = OfficeLicenseManager.LoadAndEvaluate(entPath, 1800000000L + 86400L * 3L);
+        CommercialGate.Check(entGrace.status == "grace" && !entGrace.readOnlyMode && entGrace.AllowsFeature("edit"),
+            "Expired license within 7-day grace period stays editable");
+        OfficeLicenseState entExpired = OfficeLicenseManager.LoadAndEvaluate(entPath, 1800000000L + 86400L * 10L);
+        CommercialGate.Check(entExpired.status == "expired" && entExpired.readOnlyMode && !entExpired.AllowsFeature("edit") && entExpired.AllowsFeature("view"),
+            "Expired license past grace period downgrades to read-only");
+
+        string badSigPath = Path.Combine(licDir, "bad_sig.json");
+        File.WriteAllText(badSigPath, "{\"licenseId\":\"LIC-BAD\",\"edition\":\"pro\",\"customer\":\"Test\",\"seats\":1,\"issuedUnix\":1700000000,\"expiresUnix\":1900000000,\"signature\":\"short\"}");
+        OfficeLicenseState badSigSt = OfficeLicenseManager.LoadAndEvaluate(badSigPath, 1750000000L);
+        CommercialGate.Check(badSigSt.status == "invalid" && badSigSt.readOnlyMode,
+            "Paid license with invalid signature fails closed to read-only");
+
+        // 4. Telemetry flush fail-closed checks (opt-out & insecure HTTP rejected)
+        OfficeSettings sTel = new OfficeSettings();
+        int uploaded = 0;
+        string tErr = "";
+        CommercialGate.Check(!OfficeCrashTelemetry.FlushPendingTelemetry(instData, sTel, out uploaded, out tErr) && uploaded == 0,
+            "FlushPendingTelemetry fails closed when telemetryOptIn=false");
+        sTel.telemetryOptIn = true;
+        sTel.telemetryEndpointUrl = "http://" + "telemetry.local.test" + "/v1/crash";
+        CommercialGate.Check(!OfficeCrashTelemetry.FlushPendingTelemetry(instData, sTel, out uploaded, out tErr) && uploaded == 0,
+            "FlushPendingTelemetry rejects remote plaintext HTTP endpoint");
+        string telHttps = "https://" + "telemetry.local.test" + "/v1/crash";
+        sTel.telemetryEndpointUrl = telHttps;
+        string telCfg = Path.Combine(licDir, "tel_settings.ini");
+        CommercialGate.Check(sTel.Save(telCfg), "OfficeSettings saves telemetryEndpointUrl");
+        OfficeSettings sTelReload = new OfficeSettings();
+        CommercialGate.Check(sTelReload.Load(telCfg) && sTelReload.telemetryEndpointUrl == telHttps,
+            "OfficeSettings reloads telemetryEndpointUrl");
     }
 }

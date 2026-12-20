@@ -1,0 +1,199 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using Zan.Json;
+
+namespace Office.App;
+
+// 商业级单实例协调与跨进程文件打开路由（headless，零 Gui 依赖）：
+//   - 通过用户数据目录下的 instance/primary.lock 心跳锁识别活跃主实例；
+//   - 次实例启动时将命令行文件路径原子投递到 instance/inbox/*.req 后快速退出，避免多开进程与配置文件竞态；
+//   - 主实例在主循环中周期性拉取 inbox 队列，将文件作为新标签页在当前窗口打开并刷新心跳。
+public static class OfficeSingleInstance {
+    public const long DefaultStaleThresholdMs = 15000L;
+    private static string instanceToken = "";
+    private static int reqSeq = 0;
+
+    public static bool IsMultiInstanceAllowed() {
+        string v = Environment.GetEnvironmentVariable("ZAN_OFFICE_ALLOW_MULTI_INSTANCE");
+        if (v == null) { return false; }
+        string lo = v.Trim().ToLower();
+        return lo == "1" || lo == "true" || lo == "yes";
+    }
+
+    static string InstanceDir(string dataDir) {
+        string root = (dataDir != null && dataDir != "") ? dataDir : OfficeSettings.UserDataDir();
+        return Path.Combine(root, "instance").Replace("\\", "/");
+    }
+
+    static string LockPath(string dataDir) {
+        return Path.Combine(OfficeSingleInstance.InstanceDir(dataDir), "primary.lock").Replace("\\", "/");
+    }
+
+    static string InboxDir(string dataDir) {
+        return Path.Combine(OfficeSingleInstance.InstanceDir(dataDir), "inbox").Replace("\\", "/");
+    }
+
+    static string EnsureToken() {
+        if (OfficeSingleInstance.instanceToken == "") {
+            long now = DateTime.GetCurrentUnixMilliseconds();
+            OfficeSingleInstance.reqSeq = OfficeSingleInstance.reqSeq + 1;
+            OfficeSingleInstance.instanceToken = "inst_" + now.ToString() + "_" + OfficeSingleInstance.reqSeq.ToString();
+        }
+        return OfficeSingleInstance.instanceToken;
+    }
+
+    public static void ResetTokenForTests() {
+        OfficeSingleInstance.instanceToken = "";
+    }
+
+    static bool WriteLockFile(string lockPath, string token, long nowMs) {
+        try {
+            string dir = Path.GetDirectoryName(lockPath);
+            if (dir != null && dir != "" && !Directory.Exists(dir)) {
+                Directory.CreateDirectoryRecursive(dir);
+            }
+            JsonValue obj = JsonValue.NewObject();
+            obj.PutInt("schemaVersion", 1L);
+            obj.PutStr("token", token);
+            obj.PutInt("heartbeatMs", nowMs);
+            obj.PutStr("appVersion", OfficeBuildInfo.AppVersion);
+            string tmp = lockPath + ".tmp";
+            File.WriteAllText(tmp, obj.ToJson() + "\n");
+            File.Move(tmp, lockPath, true);
+            return true;
+        } catch (Exception) {
+            return false;
+        }
+    }
+
+    static bool IsLockFresh(string lockPath, long nowMs, long staleThresholdMs, out string ownerToken) {
+        ownerToken = "";
+        if (!File.Exists(lockPath)) { return false; }
+        try {
+            string raw = File.ReadAllText(lockPath);
+            if (raw == null || raw == "") { return false; }
+            JsonValue obj = JsonValue.Parse(raw);
+            if (obj == null || !obj.IsObject()) { return false; }
+            ownerToken = obj.Str("token", "");
+            long hb = obj.Long("heartbeatMs", 0L);
+            if (hb <= 0L) { return false; }
+            long delta = nowMs - hb;
+            if (delta < 0L) { delta = 0L; }
+            return delta < staleThresholdMs;
+        } catch (Exception) {
+            return false;
+        }
+    }
+
+    public static bool TryAcquirePrimary(string dataDir, long staleThresholdMs) {
+        long thresh = staleThresholdMs > 0L ? staleThresholdMs : OfficeSingleInstance.DefaultStaleThresholdMs;
+        long nowMs = DateTime.GetCurrentUnixMilliseconds();
+        string lp = OfficeSingleInstance.LockPath(dataDir);
+        string myTok = OfficeSingleInstance.EnsureToken();
+        string existingOwner = "";
+        if (OfficeSingleInstance.IsLockFresh(lp, nowMs, thresh, out existingOwner)) {
+            if (existingOwner != "" && existingOwner != myTok) {
+                return false;
+            }
+        }
+        return OfficeSingleInstance.WriteLockFile(lp, myTok, nowMs);
+    }
+
+    public static void RefreshHeartbeat(string dataDir) {
+        if (OfficeSingleInstance.instanceToken == "") { return; }
+        long nowMs = DateTime.GetCurrentUnixMilliseconds();
+        OfficeSingleInstance.WriteLockFile(OfficeSingleInstance.LockPath(dataDir), OfficeSingleInstance.instanceToken, nowMs);
+    }
+
+    public static void ReleasePrimary(string dataDir) {
+        if (OfficeSingleInstance.instanceToken == "") { return; }
+        string lp = OfficeSingleInstance.LockPath(dataDir);
+        if (!File.Exists(lp)) { return; }
+        try {
+            string raw = File.ReadAllText(lp);
+            JsonValue obj = JsonValue.Parse(raw);
+            if (obj != null && obj.IsObject() && obj.Str("token", "") == OfficeSingleInstance.instanceToken) {
+                File.Delete(lp);
+            }
+        } catch (Exception) { }
+    }
+
+    public static bool ForwardOpenFiles(string dataDir, List<string> files, int newKind) {
+        try {
+            string inbox = OfficeSingleInstance.InboxDir(dataDir);
+            if (!Directory.Exists(inbox)) {
+                Directory.CreateDirectoryRecursive(inbox);
+            }
+            long nowMs = DateTime.GetCurrentUnixMilliseconds();
+            OfficeSingleInstance.reqSeq = OfficeSingleInstance.reqSeq + 1;
+            string name = "open_" + nowMs.ToString() + "_" + OfficeSingleInstance.reqSeq.ToString() + ".req";
+            string dst = Path.Combine(inbox, name).Replace("\\", "/");
+            string tmp = dst + ".tmp";
+
+            JsonValue obj = JsonValue.NewObject();
+            obj.PutInt("schemaVersion", 1L);
+            obj.PutInt("tsMs", nowMs);
+            obj.PutInt("newKind", (long)newKind);
+            JsonValue arr = JsonValue.NewArray();
+            if (files != null) {
+                for (int i = 0; i < files.Count; i = i + 1) {
+                    string f = files[i];
+                    if (f != null && f.Trim() != "") {
+                        arr.AppendStr(f.Trim());
+                    }
+                }
+            }
+            obj.Put("files", arr);
+            File.WriteAllText(tmp, obj.ToJson() + "\n");
+            File.Move(tmp, dst, true);
+            return true;
+        } catch (Exception) {
+            return false;
+        }
+    }
+
+    public static List<string> PollPendingOpenFiles(string dataDir, out int requestedNewKind) {
+        requestedNewKind = 0 - 1;
+        List<string> results = new List<string>();
+        string inbox = OfficeSingleInstance.InboxDir(dataDir);
+        if (!Directory.Exists(inbox)) { return results; }
+        List<string> names = null;
+        try {
+            names = Directory.GetFileNames(inbox);
+        } catch (Exception) {
+            return results;
+        }
+        if (names == null || names.Count == 0) { return results; }
+        names.Sort();
+        for (int i = 0; i < names.Count; i = i + 1) {
+            string fn = names[i];
+            if (fn == null || !fn.EndsWith(".req")) { continue; }
+            string full = Path.Combine(inbox, fn).Replace("\\", "/");
+            try {
+                string raw = File.ReadAllText(full);
+                File.Delete(full);
+                JsonValue obj = JsonValue.Parse(raw);
+                if (obj == null || !obj.IsObject()) { continue; }
+                int nk = obj.Int("newKind", 0 - 1);
+                if (nk >= 1 && requestedNewKind < 0) {
+                    requestedNewKind = nk;
+                }
+                JsonValue arr = obj.Get("files");
+                if (arr != null && arr.IsArray()) {
+                    int n = arr.Count();
+                    for (int j = 0; j < n; j = j + 1) {
+                        JsonValue item = arr.At(j);
+                        if (item != null && item.IsString()) {
+                            string p = item.AsString("").Trim();
+                            if (p != "") { results.Add(p); }
+                        }
+                    }
+                }
+            } catch (Exception) {
+                try { if (File.Exists(full)) { File.Delete(full); } } catch (Exception) { }
+            }
+        }
+        return results;
+    }
+}
