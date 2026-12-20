@@ -340,7 +340,7 @@ def check_shapes(exe, path, office):
         print('PASS', path.name, 'three plotted marker sizes match native Office within 3 px')
 
 
-def fixture(path, gap, axis=None, category_labels=False, amounts=None):
+def fixture(path, gap, axis=None, category_labels=False, amounts=None, invert_negative=False):
     ppt = path.suffix == '.pptx'
     with ZipFile(ROOT / 'examples' / ('Office-sales' + path.suffix)) as src, ZipFile(path, 'w') as dest:
         for part in src.namelist():
@@ -360,7 +360,8 @@ def fixture(path, gap, axis=None, category_labels=False, amounts=None):
                     values = iter(amounts)
                     xml, count = re.subn(r'<c:v>[0-9.]+</c:v>', lambda _: f'<c:v>{next(values)}</c:v>', xml)
                     assert count == len(amounts)
-                    style += '<c:invertIfNegative val="0"/>'
+                    if invert_negative is not None:
+                        style += f'<c:invertIfNegative val="{"1" if invert_negative else "0"}"/>'
                 for i in (1, 2):
                     color = '<a:schemeClr val="accent2"/>' if ppt and i == 1 else f'<a:srgbClr val="{COLORS[i]}"/>'
                     style += f'<c:dPt><c:idx val="{i}"/>{fill(color)}</c:dPt>'
@@ -713,6 +714,23 @@ def signed_columns(args):
                 if zero:
                     assert max(zero)-min(zero) < .25, (pdf, zero)
                 print('PASS', pdf.name, 'automatic ticks, signed lengths and common baseline')
+    default = args.output / 'auto-negative-default.pptx'
+    fixture(default, 75, amounts=(-85, -95, -90, -88), invert_negative=None)
+    targets = [reports['export'](args.exe, default)]
+    if args.office:
+        targets.append(default.with_name('office-' + default.stem + '.pdf'))
+        runpy.run_path(str(TESTS / 'verify_report_pages.py'))['native'](default, targets[-1])
+    fills = []
+    for pdf in targets:
+        with pymupdf.open(pdf) as doc:
+            bars = [(tuple(round(v, 4) for v in drawing['fill']), item[1])
+                    for drawing in doc[0].get_drawings()
+                    for item in drawing['items']
+                    if drawing['fill'] and item[0] == 're' and 90 < item[1].width < 120]
+            assert len(bars) == 4, (pdf, bars)
+            fills.append([color for color, _ in bars])
+    assert fills[0] == fills[-1], (targets, fills)
+    print('PASS', default.name, 'default invertIfNegative preserves PowerPoint negative bar colors')
 
 
 def compare_auto_columns(exported, reference):
