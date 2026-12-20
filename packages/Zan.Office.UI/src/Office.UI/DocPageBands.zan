@@ -25,6 +25,20 @@ public class DocTableInsets {
         return inherited;
     }
 
+    public static DocTableInsets StyleEdges(XmlNode node) {
+        DocTableInsets pair = new DocTableInsets();
+        pair.left = Edge(node, "left", "start", -1);
+        pair.right = Edge(node, "right", "end", -1);
+        return pair;
+    }
+
+    public DocTableInsets WithDirectMargins(DocTable table) {
+        if (table.tblCellMarXml != null && table.tblCellMarXml != "") {
+            return Read(table.tblCellMarXml, "tblCellMar", this);
+        }
+        return table.cellMarginX > 0 ? ForTable(table, false) : this;
+    }
+
     static DocTableInsets Read(string raw, string tag, DocTableInsets inherited) {
         if (raw == null || raw.Length == 0 || raw.Length > 65536 ||
             (!raw.Contains("left") && !raw.Contains("right") && !raw.Contains("start") && !raw.Contains("end"))) {
@@ -83,13 +97,85 @@ public class DocPageBands {
     double footer = 36.0;
     DocParagraph[] styles = new DocParagraph[6];
 
-    // Word 2010 及以前以首末单元格的内容边界对齐。新建文档、缺少明确模式时保持网格边界。
+    // 有设置部件但未指定兼容模式时，Word 使用旧版表格对齐。新建文档保留网格边界。
     public bool legacyTables;
     bool implicitMode;
     bool wordTables;
+    Dictionary<string, DocTableInsets> tableStyles;
 
-    // 只有导入且声明兼容模式的普通表使用 Word 缺省值。模板、嵌套表及已指定的边距单独处理。
+    static void AddTables(DocTable table, List<DocTable> result) {
+        if (table == null) { return; }
+        result.Add(table);
+        for (int r = 0; r < table.rows.Count; r++) {
+            DocTableRow row = table.rows[r];
+            for (int c = 0; c < row.cells.Count; c++) {
+                DocTableCell cell = row.cells[c];
+                for (int b = 0; b < cell.blocks.Count; b++) {
+                    DocTable child = cell.blocks[b] as DocTable;
+                    if (child != null) { AddTables(child, result); }
+                }
+            }
+        }
+    }
+
+    // SDK 保留 basedOn 和样式 ID，但未建模表样式的 tblCellMar。加载时只提取水平边距，
+    // 不保留 XML 树。每条边沿 SDK 已截断环的继承链独立取值，显式零不参与回退。
+    void ReadTableStyles(DocDocument doc, DocxPackage pkg) {
+        if (doc.styles == null || pkg.stylesPath == null || pkg.stylesPath == "") { return; }
+        List<DocTable> tables = new List<DocTable>();
+        for (int i = 0; i < doc.blocks.Count; i++) {
+            DocTable table = doc.blocks[i] as DocTable;
+            if (table != null) { AddTables(table, tables); }
+        }
+        bool needed = false;
+        for (int i = 0; i < tables.Count; i++) {
+            DocTable t = tables[i];
+            if (t != null && t.tblPrPreWXml != null && t.tblPrPreWXml.Contains("tblStyle")) { needed = true; break; }
+        }
+        if (!needed) { return; }
+        try {
+            byte[] xml = pkg.PartBytes(pkg.stylesPath);
+            if (xml == null || xml.Length > 4194304) { return; }
+            XmlNode root = XmlDocument.Parse(Encoding.GetString(xml)).RootElement();
+            if (root == null) { return; }
+            Dictionary<string, DocTableInsets> edges = new Dictionary<string, DocTableInsets>();
+            List<XmlNode> styles = root.Elements("style");
+            for (int i = 0; i < styles.Count; i++) {
+                XmlNode style = styles[i];
+                if (style.AttrOr("type", "") != "table") { continue; }
+                XmlNode props = style.Element("tblPr");
+                XmlNode mar = props == null ? null : props.Element("tblCellMar");
+                if (mar != null) { edges[style.AttrOr("styleId", "")] = DocTableInsets.StyleEdges(mar); }
+            }
+            this.tableStyles = new Dictionary<string, DocTableInsets>();
+            for (int i = 0; i < tables.Count; i++) {
+                DocTable t = tables[i];
+                string raw = t.tblPrPreWXml;
+                if (raw == null || raw.Length > 65536 || !raw.Contains("tblStyle") || this.tableStyles.ContainsKey(raw)) { continue; }
+                XmlNode pr = XmlDocument.Parse("<pr xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\">" + raw + "</pr>").RootElement();
+                XmlNode refStyle = pr == null ? null : pr.Element("tblStyle");
+                if (refStyle == null) { continue; }
+                List<DocStyle> chain = doc.styles.Chain(refStyle.AttrOr("val", ""));
+                if (chain.Count == 0 || chain[0].kind != DocStyleKind.Table) { continue; }
+                DocTableInsets inherited = new DocTableInsets();
+                inherited.left = 108; inherited.right = 108; inherited.hasLeft = true;
+                for (int j = chain.Count - 1; j >= 0; j--) {
+                    DocTableInsets item = null;
+                    if (!edges.TryGetValue(chain[j].styleId, out item)) { continue; }
+                    if (item.left >= 0) { inherited.left = item.left; }
+                    if (item.right >= 0) { inherited.right = item.right; }
+                }
+                this.tableStyles[raw] = inherited;
+            }
+        } catch (Exception) { return; }
+    }
+
     public DocTableInsets TableInsets(DocTable table, bool nested) {
+        DocTableInsets inherited = null;
+        if (this.tableStyles != null && table.tblPrPreWXml != null &&
+            this.tableStyles.TryGetValue(table.tblPrPreWXml, out inherited)) {
+            return inherited.WithDirectMargins(table);
+        }
         DocTableInsets margins = DocTableInsets.ForTable(table, nested);
         if (this.wordTables && !nested && table.cellMarginX <= 0 &&
             (table.tblCellMarXml == null || table.tblCellMarXml == "") &&
@@ -126,8 +212,9 @@ public class DocPageBands {
             byte[] data = pkg.PartBytes(path);
             if (data == null || data.Length > 1048576) { return false; }
             XmlNode root = XmlDocument.Parse(Encoding.GetString(data)).RootElement();
+            if (root == null) { return false; }
             XmlNode compat = root == null ? null : root.Element("compat");
-            if (compat == null) { return false; }
+            if (compat == null) { implicitMode = true; return true; }
             List<XmlNode> options = compat.Elements("compatSetting");
             for (int i = 0; i < options.Count; i++) {
                 XmlNode option = options[i];
@@ -137,8 +224,9 @@ public class DocPageBands {
                 implicitMode = false;
                 return DocxXml.TryParseInt(option.AttrOr("val", ""), out mode) && mode >= 11 && mode <= 14;
             }
+            implicitMode = true;
+            return true;
         } catch (Exception) { return false; }
-        return false;
     }
 
     public static bool HasChildTable(DocTable table) {
@@ -157,6 +245,10 @@ public class DocPageBands {
     // 旧版左对齐以首行首格为锚，右对齐逐行使用首格左边距。子表从父格正文区起算。
     public int TableShift(DocTable table, DocTableInsets margins, bool nested, int depth, int row) {
         bool legacy = this.legacyTables;
+        // 带表样式且无显式缩进时，左对齐以网格为准；右对齐仍按首格的有效左边距调整。
+        if (!nested && table.jc != "right" && this.tableStyles != null && table.tblPrPreWXml != null &&
+            this.tableStyles.ContainsKey(table.tblPrPreWXml) &&
+            (table.tblPrPostJcXml == null || !table.tblPrPostJcXml.Contains("tblInd"))) { legacy = false; }
         if (nested) {
             legacy = depth == 0 && (legacy || this.implicitMode) && table.tblPrPostJcXml != null &&
                 table.tblPrPostJcXml.Contains("tblInd");
@@ -208,7 +300,8 @@ public class DocPageBands {
         DocPageBands bands = new DocPageBands();
         if (pkg == null || doc.page == null) { return bands; }
         bands.legacyTables = LegacyTables(pkg, out bands.implicitMode);
-        bands.wordTables = !bands.implicitMode;
+        bands.wordTables = true;
+        bands.ReadTableStyles(doc, pkg);
         if ((!doc.page.extraHead.Contains("footerReference")
             && !doc.page.extraHead.Contains("headerReference"))) { return bands; }
         try {

@@ -476,19 +476,49 @@ def default_table_fixture(source, path, mode):
             dest.writestr(part, data)
 
 
-def default_table_positions(path, mode):
+def inherited_table_fixture(source, path, mode):
+    # Distribute the two edges between parent, child and direct table properties.
+    with ZipFile(source) as src, ZipFile(path, 'w') as dest:
+        for part in src.namelist():
+            data = src.read(part)
+            if mode is None and part == 'word/settings.xml':
+                data, count = re.subn(rb'<w:compatSetting\b[^>]*w:name="compatibilityMode"[^>]*/>', b'', data)
+                assert count == 1
+            if mode and part == 'word/document.xml':
+                data = data.replace(b'<w:tblPr>', b'<w:tblPr><w:tblStyle w:val="OfficeTable"/>')
+                if mode == 14:
+                    data = data.replace(b'</w:tblPr>', b'<w:tblCellMar><w:right w:w="100" w:type="dxa"/>'
+                                        b'</w:tblCellMar></w:tblPr>')
+            if mode and part == 'word/styles.xml':
+                data = data.replace(
+                    b'</w:styles>',
+                    b'<w:style w:type="table" w:styleId="OfficeTable">'
+                    b'<w:name w:val="Office Table"/><w:basedOn w:val="BaseTable"/>'
+                    b'<w:tblPr><w:tblCellMar><w:right w:w="80" w:type="dxa"/></w:tblCellMar></w:tblPr>'
+                    b'</w:style><w:style w:type="table" w:styleId="BaseTable">'
+                    b'<w:name w:val="Base Table"/><w:tblPr><w:tblCellMar>'
+                    b'<w:left w:w="240" w:type="dxa"/><w:right w:w="160" w:type="dxa"/>'
+                    b'</w:tblCellMar></w:tblPr></w:style></w:styles>')
+            dest.writestr(part, data)
+
+
+def default_table_positions(path, mode, styled=False):
     with pymupdf.open(path) as doc:
         page, = doc
         words = [w for w in page.get_text('words') if w[4].startswith('Cell')]
         assert [w[4] for w in words] == [f'Cell{i}{j}{k}' for i in range(3) for j in range(2) for k in range(2)]
         pictures = [img['bbox'] for img in page.get_image_info()]
         assert len(pictures) == 6
-        for i, left in enumerate((54.6, 70, 85.4) if mode == 14 else (60, 70, 80)):
-            assert abs(words[4*i][0] - left - 5.4) < .15
-            assert abs(words[4*i+2][2] - (left+220-5.4)) < .25
+        starts = (60, 70, 80) if mode == 15 else (60, 70, 92) if styled else (54.6, 70, 85.4)
+        pad_left = 12 if styled else 5.4
+        pad_right = (5 if mode == 14 else 4) if styled else 5.4
+        for i, left in enumerate(starts):
+            assert abs(words[4*i][0] - left - pad_left) < .15
+            assert abs(words[4*i+2][2] - (left+220-pad_right)) < .25
             for j in range(2):
                 x, y = pictures[2*i+j][:2]
-                assert abs(x - left - 110*j - 51.56) < .1 and abs(y - 73.43 - i*65.8) < .35
+                assert abs(x - left - 110*j - 51.56 - (pad_left-pad_right)/2) < .1
+                assert abs(y - 73.43 - i*65.8) < .35
         return [w[:2] for w in words] + [box[:2] for box in pictures]
 
 
@@ -779,6 +809,20 @@ def verify(args):
             pic = max(abs(x-y) for x, y in zip(picture_x, frame_x, strict=True))
             assert dx < .25 and pic < .1, (dx, pic)
             print(f'PASS mode {mode} asymmetric cell insets, 45 words x {dx:.3f} pt, 12 pictures x {pic:.3f} pt')
+    for mode in (None, 14, 15):
+        name = f'table-style{mode}' if mode else 'implicit'
+        table_doc = args.output / f'{name}.docx'
+        inherited_table_fixture(args.output / f'defaults{mode or 14}.docx', table_doc, mode)
+        exported = reports['export'](args.exe, table_doc)
+        points = default_table_positions(exported, mode, styled=bool(mode))
+        table_editor(reports, args.exe, table_doc)
+        if args.office:
+            reference_path = args.output / f'{name}-word.pdf'
+            runpy.run_path(str(TESTS / 'verify_report_pages.py'))['native'](table_doc, reference_path)
+            reference = default_table_positions(reference_path, mode, styled=bool(mode))
+            dx, dy = [max(abs(a[k]-b[k]) for a, b in zip(points, reference, strict=True)) for k in (0, 1)]
+            assert dx < .25 and dy < .4, (name, dx, dy)
+            print(f'PASS {name} table margins, x {dx:.3f} pt, y {dy:.3f} pt')
     for variant in ('wrap', 'cjk', 'long', 'styled', 'hanging'):
         narrow = args.output / f'{variant}.docx'
         if variant == 'styled':
