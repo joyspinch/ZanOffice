@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Text;
+using Zan.Office.Core;
 using Zan.Docx;
 using Zan.Xlsx;
 using Zan.Pptx;
@@ -165,6 +166,31 @@ public static class AtomicJournalFile {
         res.ok = false;
         res.diagnostic = "no valid primary, tmp journal, or backup available";
         return res;
+    }
+
+    // 兼顾跨进程锁/fsync/外部修改检测的主保存入口：
+    // 先快照旧主文件内容，再委托 OfficeFileSave.Write 执行原子写入；仅在主写入成功后更新 .bak 与 .sha256 旁路校验文件。
+    public static bool WriteWithVersionAndBackup(string targetPath, byte[] data, OfficeFileVersion? expected, out string error) {
+        error = "";
+        if (targetPath.Length == 0) {
+            error = "empty target path";
+            return false;
+        }
+        byte[]? prevBytes = ReadBytesSafe(targetPath);
+        OfficeFileVersion ver = expected != null ? expected : new OfficeFileVersion();
+        if (!OfficeFileSave.Write(targetPath, data, ver, out error)) {
+            return false;
+        }
+        try {
+            if (prevBytes != null && prevBytes.Length > 0) {
+                File.WriteAllBytes(BakPath(targetPath), prevBytes);
+            }
+            string digest = OfficeDocSigner.Sha256BytesHex(data);
+            File.WriteAllText(ShaPath(targetPath), digest);
+        } catch (Exception) {
+            // 旁路备份/校验写失败不影响已成功落盘的主文件
+        }
+        return true;
     }
 
     // 打开前断电日志/备份自动自愈：仅当目标路径存在 .sha256/.journal/.bak 旁路文件且主文件缺失或校验失败时触发，普通文件零副作用。
