@@ -76,7 +76,7 @@ python -I -X utf8 tests/verify_chart_frames.py build/ZanOffice.exe build/verify/
 python -I -X utf8 tests/verify_report_reflow.py build/ZanOffice.exe build/verify/reflow --office
 ```
 
-`verify_word_inline.py` 比较图文段落中的手动换行、行首空行、连续换行、表格及跨页定位，并按兼容模式 14 和 15 检查无显式边距的表格与行框。另测保留 settings 但未指定 compatibilityMode 的表格，以及父样式左边距、子样式右边距、表格直接覆盖右边距的组合。三种对齐共 12 个词和 6 张图片，横向误差小于 0.25 磅，纵向误差小于 0.4 磅。在 150% DPI 下，三张表的左右底纹和六张行内图片的四边与同一份文件的 PDF 偏差不得超过 2 像素。`verify_chart_frames.py` 检查未指定图框和网格线时的透明背景、刻度与组合标签，以及显式绘图区底色、边框和两种网格线。带 `--office` 时还使用 Excel，并比较 PowerPoint 的柱边、主次刻度端点（包括末尾不足一个间隔时的次刻度）、独立轴标签和标题颜色、字号及字重。`verify_report_reflow.py` 依赖本次 `report_layout` 生成的样本，核对普通明细第二页缩窄后的 38 条记录、逐页边距、移行底色和再次刷新后的 XML。另核对 12 个分类在汇总续页缩窄后仍与合计按顺序排布，合计与末条同页，26 个金额的页码与 Word 相同，横坐标和基线误差均小于 0.25 磅。
+`verify_word_inline.py` 比较图文段落中的手动换行、行首空行、连续换行、表格及跨页定位，并按兼容模式 14 和 15 检查无显式边距的表格与行框。另测保留 settings 但未指定 compatibilityMode 的表格，以及父样式左边距、子样式右边距、表格直接覆盖右边距的组合。三种对齐共 12 个词和 6 张图片，横向误差小于 0.25 磅，纵向误差小于 0.4 磅。在 150% DPI 下，三张表的左右底纹和六张行内图片的四边与同一份文件的 PDF 偏差不得超过 2 像素。`verify_chart_frames.py` 检查 PPTX 未指定图框和网格线时的透明背景、刻度与组合标签，以及显式绘图区底色、边框和两种网格线。带 `--office` 时还使用 Excel，并比较 PowerPoint 的柱边、主次刻度端点（包括末尾不足一个间隔时的次刻度）、独立轴标签和标题颜色、字号及字重。`verify_report_reflow.py` 依赖本次 `report_layout` 生成的样本，核对普通明细第二页缩窄后的 38 条记录、逐页边距、移行底色和再次刷新后的 XML。另核对 12 个分类在汇总续页缩窄后仍与合计按顺序排布，合计与末条同页，26 个金额的页码与 Word 相同，横坐标和基线误差均小于 0.25 磅。
 
 文件选择器和曲线测试用独立 Windows 桌面、默认浅色主题与 Pillow。文件选择器检查目录和类型两侧的实际像素、上级按钮与空白间隔。曲线样本覆盖旋转椭圆、负向椭圆弧、三次及二次贝塞尔。带 `--office` 时使用 PowerPoint 导出参考图，在 1204 × 676 的幻灯片区域双向检查轮廓，横纵各允许 2 像素偏差。`verify_word_rows.py` 需要桌面 Word 与 PyMuPDF，比较 36 行对称和非对称边距样本的 PDF 行高，以及另 18 行双列混合边距的文字相对位置，允许偏差小于 0.2 磅。
 
@@ -101,6 +101,12 @@ python -I -X utf8 tests/smoke_office_reports.py build/ZanOffice.exe build/verify
 在安装上述软件的电脑上，可用 `python -I -X utf8 tests/verify_report_charts.py build/ZanOffice.exe build/verify/embedded` 验证嵌入数据的编辑。脚本复制 `examples/Office-sales.docx` 与 `examples/Office-sales.pptx`，分别激活嵌入工作簿，将 B2 改为 43000.25。Zan Office 另存后，由 Word 和 PowerPoint 重新打开，分别检查序列和 Excel 单元格，同时确认独立汇总表的首项仍为 42,250.70。Excel 编辑窗口可能短暂出现。
 
 `doc_layout` 分别验证 DOCX、XLSX、PPTX 的外部编辑、损坏后从备份打开和临时文件恢复。主文件可正常读取时，旧的 `.sha256` 和 `.bak` 不应触发回滚。主文件损坏时只在内存中打开备份，检查原文件字节数不变。另测临时文件已改名但摘要还没更新时，按日志校验新文件并补写摘要。`smoke_office_reports.py --office` 在 Word 和 PowerPoint 修改表头后放入旧摘要及备份，检查桌面导出与另存重开均保留修改，且不改变原件和旁路文件。
+
+`verify_word_inline.py` 把表间空段的段落标记设为 18 磅，检测三张表的文字和图片位置。短页设置 `w:cantSplit`，核对第一张纸四张图片和第二张纸两张图片的顺序与纵坐标，偏差小于 0.1 磅。仅核对加载、排版和导出，SDK 写回时的空段标记仍待补齐。
+
+`verify_chart_frames.py` 检查上界为 42,250.70 的自动柱轴，演示 PDF 和原生 Word、PowerPoint 的刻度应覆盖 0 至 45,000，每格 5,000。`verify_report_reflow.py` 从 DOCX 汇总页的图表图像中检测圆角框、八个轴标签、12 根柱高和完整分类前缀。对照 Word 的 12 根矢量柱四边，误差小于 1.5 磅。
+
+`report_layout` 将分组明细第二页首列缩至 640 缇，右内边距调至 260 缇，连续刷新两次。检查续标、记录底色、下一页恢复的宽度与正文 XML 稳定性。`verify_report_reflow.py --office` 另核对四张明细页分别有 12、9、13、4 条记录，金额 24.00 的底色随记录移到第三张明细页，两个小计均紧随组末行。分组的 80 个金额和普通明细的 76 个金额与 Word 页码相同，横坐标与基线误差小于 0.25 磅。
 
 `verify_report_reflow.py --office` 对照普通和分组报表在两次刷新后的分页。明细表列宽相同，右内边距分别为 5、13 和 19 磅。核对 38 个金额的顺序和逐页右边距，偏差须小于 0.25 磅。
 

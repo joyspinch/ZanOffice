@@ -102,6 +102,44 @@ public class DocPageBands {
     bool implicitMode;
     bool wordTables;
     Dictionary<string, DocTableInsets> tableStyles;
+    Dictionary<int, DocParagraph> markOwners;
+    Dictionary<int, DocRunFormat> markFormats;
+
+    // SDK 的段落格式尚未携带 w:pPr/w:rPr。仅在正文块一一对应时关联，不能把
+    // 内容控件展开前的下标或编辑前的标记套用到其他段落。
+    private void ReadMarks(DocDocument doc, XmlNode body) {
+        List<XmlNode> blocks = body.ElementChildren();
+        int n = blocks.Count;
+        if (n > 0 && blocks[n - 1].LocalName() == "sectPr") { n--; }
+        if (n != doc.blocks.Count) { return; }
+        for (int i = 0; i < n; i++) {
+            string tag = blocks[i].LocalName();
+            if (tag == "tbl" && doc.blocks[i] is DocTable) { continue; }
+            if (tag != "p" || !(doc.blocks[i] is DocParagraph)) { return; }
+        }
+        for (int i = 0; i < n; i++) {
+            DocParagraph p = doc.blocks[i] as DocParagraph;
+            if (p == null || p.runs.Count != 0) { continue; }
+            XmlNode props = blocks[i].Element("pPr");
+            XmlNode mark = props == null ? null : props.Element("rPr");
+            if (mark == null) { continue; }
+            DocRunFormat fmt = new DocRunFormat();
+            DocxRunFormatReader.Read(mark, fmt, null);
+            if (fmt.szHalf > 3276) { continue; }
+            if (this.markOwners == null) {
+                this.markOwners = new Dictionary<int, DocParagraph>();
+                this.markFormats = new Dictionary<int, DocRunFormat>();
+            }
+            this.markOwners[i] = p;
+            this.markFormats[i] = fmt;
+        }
+    }
+
+    public DocRunFormat EmptyMark(int block, DocParagraph p) {
+        if (this.markOwners == null || p.runs.Count != 0 || !this.markOwners.ContainsKey(block) ||
+            this.markOwners[block] != p) { return null; }
+        return this.markFormats[block];
+    }
 
     static void AddTables(DocTable table, List<DocTable> result) {
         if (table == null) { return; }
@@ -302,13 +340,20 @@ public class DocPageBands {
         bands.legacyTables = LegacyTables(pkg, out bands.implicitMode);
         bands.wordTables = true;
         bands.ReadTableStyles(doc, pkg);
-        if ((!doc.page.extraHead.Contains("footerReference")
-            && !doc.page.extraHead.Contains("headerReference"))) { return bands; }
+        bool refsPresent = doc.page.extraHead.Contains("footerReference") || doc.page.extraHead.Contains("headerReference");
+        bool empty = false;
+        for (int i = 0; i < doc.blocks.Count; i++) {
+            DocParagraph p = doc.blocks[i] as DocParagraph;
+            if (p != null && p.runs.Count == 0) { empty = true; break; }
+        }
+        if (!refsPresent && !empty) { return bands; }
         try {
             byte[] xml = pkg.PartBytes(pkg.documentPath);
             if (xml == null || xml.Length > 8388608) { return bands; }
             XmlNode root = XmlDocument.Parse(Encoding.GetString(xml)).RootElement();
             XmlNode body = root == null ? null : root.Element("body");
+            if (empty && body != null) { bands.ReadMarks(doc, body); }
+            if (!refsPresent) { return bands; }
             XmlNode section = body == null ? null : body.Element("sectPr");
             if (section == null) { return bands; }
             XmlNode margin = section.Element("pgMar");

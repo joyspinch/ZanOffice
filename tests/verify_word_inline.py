@@ -445,7 +445,7 @@ def cell_fixture(source, path):
             dest.writestr(part, data)
 
 
-def default_table_fixture(source, path, mode):
+def default_table_fixture(source, path, mode, marked=False, short=False):
     """No table style, horizontal cell margins or line spacing in the file."""
     with ZipFile(source) as src, ZipFile(path, 'w') as dest:
         for part in src.namelist():
@@ -463,17 +463,40 @@ def default_table_fixture(source, path, mode):
                     body.append('<w:tbl><w:tblPr><w:tblW w:w="4400" w:type="dxa"/>'
                                 f'<w:jc w:val="{align}"/><w:tblLayout w:type="fixed"/></w:tblPr>'
                                 '<w:tblGrid><w:gridCol w:w="2200"/><w:gridCol w:w="2200"/></w:tblGrid><w:tr>')
+                    if short:
+                        body.append('<w:trPr><w:cantSplit/></w:trPr>')
                     for j, just in enumerate(('left', 'right')):
                         pic = image.replace('wp:docPr id="1"', f'wp:docPr id="{1+i*2+j}"')
                         body.append('<w:tc><w:tcPr><w:tcW w:w="2200" w:type="dxa"/><w:shd w:fill="E3E5FF"/></w:tcPr>'
                                     f'<w:p><w:pPr><w:jc w:val="{just}"/></w:pPr><w:r><w:t>Cell{i}{j}0</w:t></w:r></w:p>'
                                     f'<w:p><w:pPr><w:jc w:val="center"/></w:pPr><w:r><w:t>Cell{i}{j}1</w:t></w:r>'
                                     + pic + '</w:p></w:tc>')
-                    body.append('</w:tr></w:tbl><w:p/>')
-                body.append('<w:sectPr><w:pgSz w:w="7200" w:h="14000"/><w:pgMar w:top="1200" w:left="1200" '
+                    body.append('</w:tr></w:tbl>')
+                    body.append('<w:p><w:pPr><w:rPr><w:sz w:val="36"/></w:rPr></w:pPr></w:p>' if marked else '<w:p/>')
+                height = 6300 if short else 14000
+                body.append(f'<w:sectPr><w:pgSz w:w="7200" w:h="{height}"/><w:pgMar w:top="1200" w:left="1200" '
                             'w:right="1200" w:bottom="1200"/></w:sectPr></w:body></w:document>')
                 data = ''.join(body).encode()
             dest.writestr(part, data)
+
+
+def check_mark_pages(args, reports, source):
+    path = args.output / 'mark-keep-row.docx'
+    default_table_fixture(source, path, 14, marked=True, short=True)
+    targets = [reports['export'](args.exe, path)]
+    if args.office:
+        targets.append(args.output / 'mark-keep-row-word.pdf')
+        runpy.run_path(str(TESTS / 'verify_report_pages.py'))['native'](path, targets[-1])
+    for target in targets:
+        with pymupdf.open(target) as doc:
+            assert len(doc) == 2
+            for page, rows, origins in zip(doc, ((0, 1), (2,)), ((73.43, 147.78), (73.43,)), strict=True):
+                words = [w[4] for w in page.get_text('words') if w[4].startswith('Cell')]
+                assert words == [f'Cell{i}{j}{k}' for i in rows for j in range(2) for k in range(2)]
+                images = page.get_image_info()
+                assert len(images) == 2*len(rows)
+                assert all(abs(box['bbox'][1]-origins[i//2]) < .1 for i, box in enumerate(images))
+        print('PASS', target.name, '18 pt marks move third unsplittable row to page two with both pictures')
 
 
 def inherited_table_fixture(source, path, mode):
@@ -502,7 +525,7 @@ def inherited_table_fixture(source, path, mode):
             dest.writestr(part, data)
 
 
-def default_table_positions(path, mode, styled=False):
+def default_table_positions(path, mode, styled=False, marked=False):
     with pymupdf.open(path) as doc:
         page, = doc
         words = [w for w in page.get_text('words') if w[4].startswith('Cell')]
@@ -518,7 +541,7 @@ def default_table_positions(path, mode, styled=False):
             for j in range(2):
                 x, y = pictures[2*i+j][:2]
                 assert abs(x - left - 110*j - 51.56 - (pad_left-pad_right)/2) < .1
-                assert abs(y - 73.43 - i*65.8) < .35
+                assert abs(y - 73.43 - i*(74.35 if marked else 65.8)) < .35, (path, i, y)
         return [w[:2] for w in words] + [box[:2] for box in pictures]
 
 
@@ -776,6 +799,18 @@ def verify(args):
         dx = max(abs(a[1]-b[1]) for a, b in zip(words, ref_words))
         assert delta < .25 and dx < .25, (delta, dx)
         print(f'PASS fixed cell text displacement x {dx:.3f} pt, y {delta:.3f} pt, PDF reading order')
+    marked = args.output / 'mark.docx'
+    default_table_fixture(path, marked, 14, marked=True)
+    points = default_table_positions(reports['export'](args.exe, marked), 14, marked=True)
+    table_editor(reports, args.exe, marked)
+    if args.office:
+        ref = args.output / 'mark-word.pdf'
+        runpy.run_path(str(TESTS / 'verify_report_pages.py'))['native'](marked, ref)
+        reference = default_table_positions(ref, 14, marked=True)
+        dy = max(abs(a[1]-b[1]) for a, b in zip(points, reference, strict=True))
+        assert dy < .4, dy
+        print(f'PASS 18 pt paragraph marks between tables, maximum y error {dy:.3f} pt')
+    check_mark_pages(args, reports, path)
     for mode in (14, 15):
         plain = args.output / f'defaults{mode}.docx'
         default_table_fixture(path, plain, mode)

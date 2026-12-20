@@ -1,11 +1,13 @@
 """Check report reflow and nine-row nested merges in Zan Office and optionally Word and PowerPoint."""
 from pathlib import Path
+from itertools import groupby
 import runpy
 from shutil import copyfile
 from xml.etree import ElementTree as ET
 from zipfile import ZipFile
 
 import pymupdf
+from PIL import Image, ImageChops
 
 TESTS = Path(__file__).resolve().parent
 refresh = runpy.run_path(str(TESTS / 'verify_report_refresh.py'))
@@ -127,16 +129,60 @@ def local_summary(path):
     return [compact(t) for t in tables]
 
 
+def summary_chart(page):
+    """Read the actual Word preview pixels, independently of the source chart cache."""
+    info, = page.get_image_info(xrefs=True)
+    pix = pymupdf.Pixmap(page.parent, info['xref'])
+    image = Image.frombytes('RGB', (pix.width, pix.height), pix.samples)
+    assert image.size == (960, 480)
+    assert image.getpixel((0, 0)) == (255, 255, 255)
+    for point in ((0, 100), (480, 0), (959, 100), (480, 479)):
+        assert max(image.getpixel(point)) < 200, point
+
+    def runs(projection):
+        for ink, group in groupby(range(len(projection)), key=lambda k: bool(projection[k])):
+            if ink:
+                cells = list(group)
+                yield cells[0], cells[-1]+1
+
+    teal = ImageChops.difference(image, Image.new('RGB', image.size, '#0D766E'))
+    mask = teal.convert('L').point(lambda n: 0 if n else 255).crop((0, 0, 960, 400))
+    black = image.convert('L').point(lambda n: 255 if n < 124 else 0)
+    ticks = list(runs(black.crop((5, 65, 68, 408)).getprojection()[1]))
+    assert len(ticks) == 8, ticks
+    boxes = []
+    labels = []
+    for left, right in runs(mask.getprojection()[0]):
+        _, top, _, bottom = mask.crop((left, 0, right, 400)).getbbox()
+        boxes.append((left, top, right, bottom))
+        x = (left + right)//2
+        ink = black.crop((x-33, bottom+12, x+34, bottom+44))
+        assert ink.getbbox(), (left, right)
+        labels.append(ink.crop(ink.getbbox()))
+    assert len(boxes) == 12 and len({b[3] for b in boxes}) == 1
+    # The final three labels need both the shared prefix and two distinct digits.
+    assert all(ink.width >= 56 for ink in labels[9:])
+    assert len({ink.crop((0, 0, 36, ink.height)).tobytes() for ink in labels}) == 1
+    assert len({ink.tobytes() for ink in labels}) == 12
+    span = ticks[-1][0] - ticks[0][0]
+    assert all(abs((b[3]-b[1])/span - n/14) < .01 for n, b in enumerate(boxes, 1))
+    x, y = info['bbox'][:2]
+    return [tuple(a/2 + (x if i % 2 == 0 else y) for i, a in enumerate(b)) for b in boxes]
+
+
 def check_local_summary(path, pages):
     refresh['check_pdf'](path, pages)
     with pymupdf.open(path) as doc:
         box, = [b for b in fills(doc[-1], 'F7D59B') if b.height > 30]
         assert doc[-1].get_text('text', clip=box).strip() == '78.00'
         assert '区域12' in ''.join(doc[-1].get_text().split())
+        if path.stem == 'local-summary':
+            summary_chart(doc[0])
+            print('PASS 12 distinct category labels, rounded frame and eight ticks from 0 to 14')
         print('PASS', path.name, '12 categories, repeated headers, final total and highlight after two refreshes')
 
 
-def summary_positions(path):
+def amount_positions(path):
     with pymupdf.open(path) as doc:
         # Skip the cover chart, which also contains decimal axis labels in Word.
         return [(p.number, s['text'], *s['origin']) for p in doc if p.number
@@ -166,17 +212,47 @@ def local_flat(path):
     return [compact(t) for t in tables]
 
 
+def local_groups(path):
+    with ZipFile(path) as archive, ZipFile(GATES / 'report-local-groups-again.docx') as again:
+        report['check_parts'](archive)
+        xml = archive.read('word/document.xml')
+        assert xml == again.read('word/document.xml'), 'group boundaries moved on second refresh'
+    tables = ET.fromstring(xml).findall('.//{*}tbl')[1:]
+    i = 0
+    for page, (table, count) in enumerate(zip(tables, (12, 9, 13, 4), strict=True)):
+        width = table.find('{*}tblGrid/{*}gridCol').get(W+'w')
+        assert width == ('640' if page == 1 else '3355')
+        if page == 1:
+            assert table.find('{*}tblPr/{*}tblCellMar/{*}right').get(W+'w') == '260'
+        rows = table.findall('{*}tr')[1:]
+        region = '华南' if page == 3 else '华东'
+        assert compact(rows[0]) == '区域·' + region + ('（续）' if page in (1, 2) else '')
+        assert (b'F8E5CC' in ET.tostring(rows[0])) == (page == 1)
+        if page >= 2:
+            assert compact(rows.pop()) == ('华东·小计595.007,395.00' if page == 2 else '华南·小计146.00946.00')
+        assert len(rows) == count + 1
+        for row in rows[1:]:
+            i += 1
+            assert [compact(c) for c in row.findall('{*}tc')] == [region, f'{i}.00', f'{i+200}.00']
+            assert (b'F7D59B' in ET.tostring(row)) == (i == 24)
+    return [compact(t) for t in tables]
+
+
 def check_local(path, pages):
     refresh['check_pdf'](path, pages)
+    grouped = path.stem.endswith('groups')
+    value = '24.00' if grouped else '26.00'
+    counts = (12, 9, 14, 5) if grouped else (13, 10, 15)
     with pymupdf.open(path) as doc:
         # Word also paints a shorter rectangle behind the text in the same cell.
         highlights = [(page.number, box) for page in doc for box in fills(page, 'F7D59B') if box.height > 30]
         (index, box), = highlights
-        assert index == 3 and doc[index].get_text('text', clip=box).strip() == '26.00', (path, index, box)
-        for i, margin in enumerate((5, 13, 5), 1):
+        assert index == 3 and doc[index].get_text('text', clip=box).strip() == value, (path, index, box)
+        for i, count in enumerate(counts, 1):
+            margin = 13 if i == 2 else 5
             amounts = [w for w in doc[i].get_text('words') if w[4].endswith('.00') and w[2] < 400]
-            assert len(amounts) == (13, 10, 15)[i-1] and all(abs(box.x1-w[2]-margin) < .25 for w in amounts)
-        print('PASS', path.name, 'page-specific widths, 38 rows, moved highlight on 26.00, stable second refresh')
+            assert len(amounts) == count and all(abs(box.x1-w[2]-margin) < .25 for w in amounts), (i, amounts)
+        print('PASS', path.name, f'page-specific widths, 38 rows, moved highlight on {value}, stable second refresh')
 
 
 def flat(path):
@@ -364,6 +440,7 @@ def verify(args):
                                    ('narrow-flat.docx', narrow, check_narrow),
                                    ('narrow-groups.docx', narrow, check_narrow),
                                    ('local-flat.docx', local_flat, check_local),
+                                   ('local-groups.docx', local_groups, check_local),
                                    ('local-summary.docx', local_summary, check_local_summary),
                                    ('flat.docx', flat, check_tables),
                                    ('variants.docx', variants, check_tables),
@@ -385,13 +462,25 @@ def verify(args):
             else:
                 positions.append(check_merge(pdf))
         if inspect == local_summary and args.office:
-            actual = summary_positions(path.with_suffix('.pdf'))
-            reference = summary_positions(pdf)
-            assert len(actual) == len(reference) == 26
+            with pymupdf.open(path.with_suffix('.pdf')) as zan, pymupdf.open(pdf) as word:
+                bars = summary_chart(zan[0])
+                text = word[0].get_text().splitlines()
+                assert all(f'{k}.00' in text for k in range(0, 15, 2))
+                native_bars = [item[1] for d in word[0].get_drawings() if d['fill'] and
+                               all(abs(c*255-v) < 2 for c, v in zip(d['fill'], bytes.fromhex('0D766E')))
+                               for item in d['items'] if item[0] == 're' and item[1].height > 8]
+                delta = max(abs(x-y) for a, b in zip(bars, native_bars, strict=True) for x, y in zip(a, b))
+                assert delta < 1.5, (delta, bars, native_bars)
+                print(f'PASS 12 bar outlines, maximum displacement from Word {delta:.3f} pt')
+        if args.office and inspect in (local_summary, local_flat, local_groups):
+            count = {local_summary: 26, local_flat: 76, local_groups: 80}[inspect]
+            actual = amount_positions(path.with_suffix('.pdf'))
+            reference = amount_positions(pdf)
+            assert len(actual) == len(reference) == count
             assert [p[:2] for p in actual] == [p[:2] for p in reference]
             dx, dy = [max(abs(a[k]-b[k]) for a, b in zip(actual, reference)) for k in (2, 3)]
             assert dx < .25 and dy < .25, (dx, dy)
-            print(f'PASS 26 summary amounts on matching Word pages, x {dx:.3f} pt, baseline {dy:.3f} pt')
+            print(f'PASS {name} {count} amounts on matching Word pages, x {dx:.3f} pt, baseline {dy:.3f} pt')
         if len(positions) == 2:
             delta = max(abs(y - positions[1][label]) for label, y in positions[0].items())
             assert delta < 2, (delta, positions)

@@ -677,6 +677,24 @@ def check_scale(args, ext, upper=60000):
     print(f'PASS {path.name} manual scale, relative height error {error:.4f}')
 
 
+def compare_auto_columns(exported, reference):
+    # PowerPoint may put multiple bars of the same color into one drawing.
+    def bars_in(page):
+        bars = [tuple(item[1]) for d in page.get_drawings() if d['fill'] and
+                any(all(abs(c*255-v) < 2 for c, v in zip(d['fill'], bytes.fromhex(code))) for code in COLORS)
+                for item in d['items'] if item[0] == 're' and item[1].height > 10]
+        assert len(bars) == 4, bars
+        return sorted(bars)
+
+    with pymupdf.open(exported) as doc:
+        actual = bars_in(doc[0])
+    expected = bars_in(reference)
+    dx, dy = [max(abs(a[k]-b[k]) for a, b in zip(actual, expected) for k in edges)
+              for edges in ((0, 2), (1, 3))]
+    assert dx < 2 and dy < .5, (actual, expected)
+    print(f'PASS auto scale 0 to 45,000, maximum bar edge errors vs PowerPoint x {dx:.3f} pt, y {dy:.3f} pt')
+
+
 def vector_plot(exe, source, gap=None):
     """The same slide must keep vector colors, positions and text in the desktop PDF."""
     with pymupdf.open(reports['export'](exe, source)) as document:
@@ -700,7 +718,7 @@ def vector_plot(exe, source, gap=None):
             assert abs(x[0]-x[2]) < 1 and x[1]-x[0] > page.rect.width*.25, x
             print('PASS', source.name, 'PDF vector marker sizes and sparse coordinates')
         else:
-            assert all(f'{n:,}.00' in text for n in range(0, 50001, 10000)), text
+            assert all(f'{n:,}.00' in text for n in range(0, 45001, 5000)) and '50,000.00' not in text, text
             bars = sorted([(box.x0, code, box.width) for code in set(COLORS) for box in fills(code)])
             assert tuple(b[1] for b in bars) == COLORS, bars
             ratio = (bars[-1][0]-bars[0][0]) / 3 / bars[0][2] - 1
@@ -811,7 +829,9 @@ def check(args):
                     fills = [d['fill'] for d in page.get_drawings() if d['fill'] and d['rect'].height > 10]
                     for code in set(COLORS):
                         assert any(all(abs(c*255 - n) < 2 for c, n in zip(fill, bytes.fromhex(code))) for fill in fills), code
-                    assert '10,000.00' in page.get_text()
+                    assert all(f'{n:,}.00' in page.get_text().splitlines() for n in range(0, 45001, 5000))
+                    if ext == 'pptx':
+                        compare_auto_columns(source.with_suffix('.pdf'), page)
                 print('PASS', out.name, 'reference fills and formatted ticks')
 
 

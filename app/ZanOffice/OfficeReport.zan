@@ -797,6 +797,117 @@ public class OfficeReport {
         return h;
     }
 
+    private DocTableRow RepeatStyle(ReportRepeats styles, List<DocTableRow> repeats, int group, int index) {
+        DocTableRow style = repeats[group];
+        string name = this.groups[group].label;
+        if (styles.labels.ContainsKey(name) && index < styles.labels[name].Count &&
+            ReportStyles.SameRow(styles.labels[name][index], style)) { return styles.labels[name][index]; }
+        return style;
+    }
+
+    // 测量用的表头和页边距与最终输出保持一致。只向新表复制格式，不改原报表或共享行。
+    private DocTable PageLayout(DocTable grid, List<DocTable> heads, int index, bool summary, int offset) {
+        DocTable original = index < heads.Count ? heads[index] : grid;
+        DocTable layout = this.Grid(summary, new List<ReportRow>(), false, original.grid, offset);
+        ReportStyles.WordTableFormat(grid, layout);
+        if (original.tblCellMarXml != null && original.tblCellMarXml != "") { ReportStyles.WordMargins(original, layout); }
+        ReportStyles.WordRow(original.rows[0], layout.rows[0], false);
+        return layout;
+    }
+
+    private static int PageWidth(DocDocument doc, DocTable layout) {
+        int total = 0;
+        for (int c = 0; c < layout.grid.Count; c++) {
+            int size = layout.grid[c];
+            if (size <= 0 || size > doc.page.ColumnWidthTwips() - total) { return 0; }
+            total += size;
+        }
+        return total;
+    }
+
+    // 旧分页只限定本页最多排到第几条明细。窄列挤出的记录按下一页实际列宽重新量，
+    // 不沿用上页的折行高度。标题、续标和小计都不占记录序号。
+    private List<ReportSection> LocalGroups(DocDocument doc, DocTable grid, ReportRepeats styles,
+        List<DocTableRow> repeats, List<int> starts, List<ReportBand> bands, List<ReportSection> balanced,
+        int offset, int capacity) {
+        if (styles.pages.Count < 2) { return balanced; }
+        bool varied = false;
+        List<int> targets = new List<int>();
+        int records = 0;
+        for (int i = 0; i < styles.pages.Count; i++) {
+            DocTable old = styles.pages[i];
+            if (old.grid.Count != grid.grid.Count) { return balanced; }
+            if (old.tblCellMarXml != styles.pages[0].tblCellMarXml) { varied = true; }
+            for (int c = 0; c < old.grid.Count; c++) {
+                if (old.grid[c] != styles.pages[0].grid[c]) { varied = true; }
+            }
+            for (int r = 1; r < old.rows.Count; r++) {
+                if (old.rows[r] is DocBoundRow) { records++; }
+            }
+            targets.Add(records);
+        }
+        if (!varied) { return balanced; }
+        if (records != this.records.Count) {
+            targets.Clear();
+            records = 0;
+            for (int i = 0; i < balanced.Count; i++) {
+                if (i > 0 && balanced[i].newPage) { targets.Add(records); }
+                records += balanced[i].count;
+            }
+            targets.Add(records);
+        }
+        List<ReportSection> parts = new List<ReportSection>();
+        int page = 0; int done = 0; int g = 0; int pos = 0; int repeat = 0;
+        while (g < bands.Count) {
+            DocTable layout = this.PageLayout(grid, styles.pages, page, false, offset);
+            DocTableInsets margins = DocTableInsets.ForTable(layout, false);
+            int total = PageWidth(doc, layout);
+            if (total == 0) { return balanced; }
+            int header = PageRowHeight(doc, layout, layout.rows[0], margins, layout.grid, total, true);
+            if (header <= 0) { return balanced; }
+            int room = capacity - header;
+            int target = page < targets.Count ? targets[page] : records;
+            int first = done;
+            while (done < target && g < bands.Count) {
+                int start = starts[g];
+                int n = bands[g].details.Count;
+                DocTableRow title = grid.rows[start];
+                if (pos > 0) { title = this.RepeatStyle(styles, repeats, g, repeat); }
+                int h = PageRowHeight(doc, layout, title, margins, layout.grid, total, true);
+                if (h <= 0) { return balanced; }
+                room -= h;
+                int end = pos;
+                while (end < n && end - pos < target - done) {
+                    h = PageRowHeight(doc, layout, grid.rows[start + end + 1], margins, layout.grid, total, true);
+                    if (h <= 0) { return balanced; }
+                    if (end + 1 == n) {
+                        int sum = PageRowHeight(doc, layout, grid.rows[start + n + 1], margins, layout.grid, total, true);
+                        if (sum <= 0) { return balanced; }
+                        room -= sum;
+                    }
+                    if (h > room) { break; }
+                    room -= h;
+                    end++;
+                }
+                // 已有完整组时下一组尽量整组移页；新页至少要放得下一条及其附属行。
+                if (end < n && done > first) { break; }
+                if (end == pos) { return balanced; }
+                if (n - end == 1 && end - pos > 2) { end--; }
+                ReportSection part = new ReportSection();
+                part.group = g; part.offset = pos; part.count = end - pos;
+                part.newPage = done == first; part.last = end == n;
+                parts.Add(part);
+                done += part.count;
+                if (pos > 0) { repeat++; }
+                if (!part.last) { pos = end; break; }
+                g++; pos = 0; repeat = 0;
+            }
+            if (done == first) { return balanced; }
+            page++;
+        }
+        return parts;
+    }
+
     private bool GroupedTables(DocDocument doc, ReportPanel panel, DocDocument old, bool reflow, out bool matched) {
         List<int> widths = panel.widths;
         string section = "分组明细" + panel.suffix;
@@ -848,6 +959,7 @@ public class OfficeReport {
         int[] repeatIndex = new int[bands.Count];
         List<ReportSection> parts = ReportSection.Measured(bands, room);
         if (parts.Count == 0) { return false; }
+        if (reflow) { parts = this.LocalGroups(doc, grid, styles, repeats, starts, bands, parts, panel.offset, capacity); }
         int pages = 0;
         for (int i = 0; i < parts.Count; i++) { if (parts[i].newPage) { pages++; } }
         DocTable page = null;
@@ -870,12 +982,8 @@ public class OfficeReport {
             int start = starts[part.group];
             if (part.offset == 0) { page.rows.Add(grid.rows[start]); }
             else {
-                DocTableRow style = repeats[part.group];
-                string name = this.groups[part.group].label;
-                int which = repeatIndex[part.group];
+                DocTableRow style = this.RepeatStyle(styles, repeats, part.group, repeatIndex[part.group]);
                 repeatIndex[part.group]++;
-                if (styles.labels.ContainsKey(name) && which < styles.labels[name].Count &&
-                    ReportStyles.SameRow(styles.labels[name][which], style)) { style = styles.labels[name][which]; }
                 DocTableRow continuation = this.Continuation(rows[start - 1].label, grid.grid, style, panel.offset);
                 GroupHeight(doc, page, continuation);
                 page.rows.Add(continuation);
@@ -992,18 +1100,10 @@ public class OfficeReport {
         int target = 0;
         while (pos < records) {
             int i = ends.Count - skip;
-            DocTable original = i < heads.Count ? heads[i] : grid;
-            DocTable layout = this.Grid(summary, new List<ReportRow>(), false, original.grid, offset);
-            ReportStyles.WordTableFormat(grid, layout);
-            if (original.tblCellMarXml != null && original.tblCellMarXml != "") { ReportStyles.WordMargins(original, layout); }
-            ReportStyles.WordRow(heads[i < heads.Count ? i : 0].rows[0], layout.rows[0], false);
+            DocTable layout = this.PageLayout(grid, heads, i, summary, offset);
             DocTableInsets margins = DocTableInsets.ForTable(layout, false);
-            int total = 0;
-            for (int c = 0; c < layout.grid.Count; c++) {
-                int size = layout.grid[c];
-                if (size <= 0 || size > doc.page.ColumnWidthTwips() - total) { return balanced; }
-                total += size;
-            }
+            int total = PageWidth(doc, layout);
+            if (total == 0) { return balanced; }
             int header = PageRowHeight(doc, layout, layout.rows[0], margins, layout.grid, total, true);
             if (header <= 0) { return balanced; }
             int room = capacity - header - (ends.Count == 0 ? occupied : 0);
