@@ -1,5 +1,6 @@
 """Native XLSX to Word and PowerPoint reports, 1920 x 1182 at 150% DPI."""
 import argparse
+from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
 import runpy
@@ -249,10 +250,19 @@ def main():
         if args.office:
             revised = office(path, True)
             check_pdf(path.parent / ('word.pdf' if ext == 'docx' else 'powerpoint.pdf'), ext == 'docx', False)
+            # An external editor updates the document without rewriting Zan's sidecars.
+            backup = revised.with_suffix(revised.suffix + '.bak')
+            checksum = revised.with_suffix(revised.suffix + '.sha256')
+            copyfile(path, backup)
+            digest = sha256(path.read_bytes()).hexdigest()
+            assert sha256(revised.read_bytes()).hexdigest() != digest
+            checksum.write_text(digest, encoding='ascii')
             check_pdf(export(exe, revised), ext == 'docx', True)
             returned = revised.with_name('Returned.' + ext)
             ui(exe, revised, 'return', save(returned.name))
+            assert backup.read_bytes() == path.read_bytes() and checksum.read_text('ascii') == digest
             office(returned, False)
+            print('PASS', revised.name, 'external edit preserved with stale digest and backup')
     rejected(exe, directory / 'invalid')
 
 

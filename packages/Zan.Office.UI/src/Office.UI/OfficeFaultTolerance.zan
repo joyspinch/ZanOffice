@@ -39,7 +39,7 @@ public static class AtomicJournalFile {
     static string ReadTrimmedText(string path) {
         try {
             if (!File.Exists(path)) { return ""; }
-            string? txt = File.ReadAllText(path);
+            var txt = File.ReadAllText(path);
             if (txt == null) { return ""; }
             return txt.Trim();
         } catch (Exception) {
@@ -47,12 +47,25 @@ public static class AtomicJournalFile {
         }
     }
 
-    static byte[]? ReadBytesSafe(string path) {
+    // 锁定编译器下显式 byte[]? 与 IO 返回的 byte[] 表示不一致。用成功标志区分空文件和读取失败。
+    static bool TryReadBytes(string path, out byte[] data) {
+        data = new byte[0];
         try {
-            if (!File.Exists(path)) { return null; }
-            return File.ReadAllBytes(path);
+            if (!File.Exists(path)) { return false; }
+            data = File.ReadAllBytes(path);
+            return data != null;
         } catch (Exception) {
-            return null;
+            return false;
+        }
+    }
+
+    static bool TryReadRecoveryFile(string path, out byte[] data) {
+        data = new byte[0];
+        try {
+            if (!File.Exists(path) || File.GetSize64(path) > 134217728L) { return false; }
+            return TryReadBytes(path, out data) && data.Length > 0;
+        } catch (Exception) {
+            return false;
         }
     }
 
@@ -69,7 +82,7 @@ public static class AtomicJournalFile {
         string digest = OfficeDocSigner.Sha256BytesHex(data);
         bool movedBak = false;
         try {
-            string? dir = Path.GetDirectoryName(targetPath);
+            var dir = Path.GetDirectoryName(targetPath);
             if (dir != null && dir.Length > 0 && !Directory.Exists(dir)) {
                 Directory.CreateDirectoryRecursive(dir);
             }
@@ -77,8 +90,8 @@ public static class AtomicJournalFile {
             File.WriteAllText(journal, digest);
             // 2. Write payload to .tmp and read-back verify checksum
             File.WriteAllBytes(tmp, data);
-            byte[]? verify = ReadBytesSafe(tmp);
-            if (verify == null || verify.Length != data.Length || OfficeDocSigner.Sha256BytesHex(verify) != digest) {
+            byte[] verify = new byte[0];
+            if (!TryReadBytes(tmp, out verify) || verify.Length != data.Length || OfficeDocSigner.Sha256BytesHex(verify) != digest) {
                 error = "tmp write checksum verification failed";
                 try { if (File.Exists(tmp)) { File.Delete(tmp); } } catch (Exception) { }
                 return false;
@@ -116,8 +129,8 @@ public static class AtomicJournalFile {
 
         // Case 1: Power lost right after target->bak rename and before tmp->target rename, with verified tmp
         if (!File.Exists(targetPath) && File.Exists(tmp) && journalHash.Length == 64) {
-            byte[]? tmpBytes = ReadBytesSafe(tmp);
-            if (tmpBytes != null && tmpBytes.Length > 0 && MatchesExpectedHash(tmpBytes, journalHash)) {
+            byte[] tmpBytes = new byte[0];
+            if (TryReadRecoveryFile(tmp, out tmpBytes) && MatchesExpectedHash(tmpBytes, journalHash)) {
                 try {
                     File.Move(tmp, targetPath);
                     File.WriteAllText(sha, journalHash);
@@ -132,8 +145,14 @@ public static class AtomicJournalFile {
         }
 
         // Case 2: Primary target exists and passes checksum verification
-        byte[]? primary = ReadBytesSafe(targetPath);
-        if (primary != null && primary.Length > 0 && MatchesExpectedHash(primary, committedHash)) {
+        byte[] primary = new byte[0];
+        bool hasPrimary = TryReadRecoveryFile(targetPath, out primary);
+        // The rename may already have succeeded while .sha256 still describes the old file.
+        bool swapped = hasPrimary && journalHash.Length == 64 && MatchesExpectedHash(primary, journalHash);
+        if (hasPrimary && (swapped || MatchesExpectedHash(primary, committedHash))) {
+            if (swapped) {
+                try { File.WriteAllText(sha, journalHash); } catch (Exception) { }
+            }
             // Clean up any stale unverified .tmp left by a mid-write crash
             if (File.Exists(tmp)) {
                 try { File.Delete(tmp); } catch (Exception) { }
@@ -148,18 +167,13 @@ public static class AtomicJournalFile {
         }
 
         // Case 3: Primary is missing, truncated, or checksum-corrupted -> fall back to .bak
-        byte[]? backup = ReadBytesSafe(bak);
-        if (backup != null && backup.Length > 0) {
-            try {
-                File.WriteAllBytes(targetPath, backup);
-                File.WriteAllText(sha, OfficeDocSigner.Sha256BytesHex(backup));
-                if (File.Exists(tmp)) { File.Delete(tmp); }
-                if (File.Exists(journal)) { File.Delete(journal); }
-            } catch (Exception) { }
+        byte[] backup = new byte[0];
+        if (TryReadRecoveryFile(bak, out backup)) {
+            // A backup may itself be damaged. Only load it in memory, never overwrite the original on open.
             res.ok = true;
             res.recoveredFromBackup = true;
             res.data = backup;
-            res.diagnostic = "primary file corrupted or truncated; restored from .bak";
+            res.diagnostic = "loaded backup in memory; save as a new file";
             return res;
         }
 
@@ -176,15 +190,15 @@ public static class AtomicJournalFile {
             error = "empty target path";
             return false;
         }
-        byte[]? prevBytes = ReadBytesSafe(targetPath);
+        byte[] prevBytes = new byte[0];
         string prevSha = ReadTrimmedText(ShaPath(targetPath));
-        bool prevValid = prevBytes != null && prevBytes.Length > 0 && MatchesExpectedHash(prevBytes, prevSha);
+        bool prevValid = TryReadBytes(targetPath, out prevBytes) && prevBytes.Length > 0 && MatchesExpectedHash(prevBytes, prevSha);
         OfficeFileVersion ver = expected != null ? expected : new OfficeFileVersion();
         if (!OfficeFileSave.Write(targetPath, data, ver, out error)) {
             return false;
         }
         try {
-            if (prevValid && prevBytes != null) {
+            if (prevValid) {
                 File.WriteAllBytes(BakPath(targetPath), prevBytes);
             }
             string digest = OfficeDocSigner.Sha256BytesHex(data);
@@ -195,11 +209,11 @@ public static class AtomicJournalFile {
         return true;
     }
 
-    // 打开前断电日志/备份自动自愈：仅当目标路径存在 .sha256/.journal/.bak 旁路文件且主文件缺失或校验失败时触发，普通文件零副作用。
-    public static bool TryRecoverBeforeOpen(string targetPath, out byte[]? recoveredBytes, out string recoveryNote) {
-        recoveredBytes = null;
+    // Office 等外部编辑器不会更新 .sha256。已有文档优先交给原格式读取器，不能凭旧摘要回滚。
+    public static bool TryRecoverBeforeOpen(string targetPath, out byte[] recoveredBytes, out string recoveryNote) {
+        recoveredBytes = new byte[0];
         recoveryNote = "";
-        if (targetPath.Length == 0) { return false; }
+        if (targetPath.Length == 0 || File.Exists(targetPath)) { return false; }
         string bak = BakPath(targetPath);
         string sha = ShaPath(targetPath);
         string journal = JournalPath(targetPath);
@@ -209,10 +223,20 @@ public static class AtomicJournalFile {
         AtomicJournalResult res = ReadOrRecover(targetPath);
         if (res.ok && (res.recoveredFromTmp || res.recoveredFromBackup) && res.data.Length > 0) {
             recoveredBytes = res.data;
-            recoveryNote = res.diagnostic;
+            recoveryNote = res.recoveredFromBackup ? "已从备份打开，请另存为" : "断电日志自动恢复";
             return true;
         }
         return false;
+    }
+
+    public static bool TryBackupAfterLoadFailure(string path, byte[] primary, out byte[] backup) {
+        backup = new byte[0];
+        if (path == null || path == "" || !File.Exists(BakPath(path))) { return false; }
+        string committed = ReadTrimmedText(ShaPath(path));
+        if (primary.Length > 0 && (committed.Length != 64 || MatchesExpectedHash(primary, committed))) {
+            return false;
+        }
+        return TryReadRecoveryFile(BakPath(path), out backup);
     }
 }
 

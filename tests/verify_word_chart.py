@@ -67,7 +67,10 @@ def verify_selection(word, path, cross_page):
             title = [doc.Range(i, i + 1).Font.Italic for i in range(4)]
             start = doc.Paragraphs(2).Range.Start
             if (title != [0, 0, -1, -1] or doc.Range(start, start + 6).Font.Underline != 0
-                    or doc.Range(start + 6, start + 12).Font.Underline != 1
+                    or doc.Range(start + 6, start + 10).Text != "客户服务"
+                    or doc.Range(start + 6, start + 10).Font.Underline != 1
+                    or doc.Range(start + 10, start + 12).Text != "月报"
+                    or doc.Range(start + 10, start + 12).Font.Underline != 0
                     or doc.Paragraphs(3).Range.Characters(1).Font.Italic != -1):
                 raise AssertionError("Word did not see the exact character ranges")
         for col in (2, 3):

@@ -761,7 +761,8 @@ def run_word_selection(exe, server, directory, output=None):
                 "move 650 911\nev 3 650 911 0 0 0\nwait 300\nclick 595 849\n")
     paras = doc.findall("{*}body/{*}p")
     cells = doc.findall(".//{*}tbl/{*}tr/{*}tc/{*}p")
-    if (runs(paras[0], "i") != ["讲义"] or runs(paras[1], "u") != ["客户服务月报"]
+    # The dictionary separates 客户服务 from 月报. The second word must remain unformatted.
+    if (runs(paras[0], "i") != ["讲义"] or runs(paras[1], "u") != ["客户服务"]
             or runs(paras[2], "i") != ["第 2 页　上半年工单处理量（件）"]
             or [v for p in cells for v in runs(p, "u")] != ["128"]):
         raise AssertionError("word-selection: unexpected run boundaries or lost selection")
@@ -861,8 +862,8 @@ def run_word_selection(exe, server, directory, output=None):
     doc = apply("ribbon", "click 466 915\nwait 350\nclick 64 206\nwait 500\ntype 6.35\nwait 250\n" + enter +
                 "click 780 915\nwait 350\nclick 1480 208\nwait 300\nclick 642 130\nwait 300\n"
                 "click 336 206\nwait 300\nkeydown 27 0\nkeyup 27 0\nwait 250\nclick 336 206\nwait 300\n"
-                "click 422 365\nwait 350\nclick 1015 915\nwait 300\nclick 622 195\nwait 300\n"
-                "click 429 202\nwait 250\n" + undo + "click 979 206\nwait 300\n" + undo + redo)
+                "click 422 365\nwait 350\nclick 1015 915\nwait 300\nclick 704 195\nwait 300\n"
+                "click 429 202\nwait 250\n" + undo + "click 1062 206\nwait 300\n" + undo + redo)
     check_size(doc, [3600, 1937, 2769], None)
     first, second = doc.findall("{*}body/{*}tbl")
     props = first.findall("{*}tr")[1].findall("{*}tc/{*}tcPr")
@@ -874,7 +875,7 @@ def run_word_selection(exe, server, directory, output=None):
     print("word-ribbon: PASS (dialog focus, alignment, Esc, palette, quick color, clear, undo/redo, header)")
 
     doc = apply("headers", "click 466 915\nwait 450\nclick 267 208\nwait 500\nclick 642 130\nwait 350\n"
-                "click 1089 206\nwait 450\n" + undo + redo)
+                "click 1173 206\nwait 450\n" + undo + redo)
     first, second = doc.findall("{*}body/{*}tbl")
     rows = first.findall("{*}tr")
     assert [i for i, r in enumerate(rows) if r.find("{*}trPr/{*}tblHeader") is not None] == [0, 1]

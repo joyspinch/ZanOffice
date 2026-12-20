@@ -2579,13 +2579,13 @@ class DocLayoutGate {
         DocDocument d1 = new DocDocument();
         d1.AddText("第一版已安全提交的合同正文");
         DocxWriter dw = new DocxWriter();
-        byte[]? b1 = dw.Save(d1);
+        var b1 = dw.Save(d1);
         if (b1 == null) { Check(false, "save v1 docx bytes"); return; }
 
         string err = "";
         Check(AtomicJournalFile.WriteAtomic(basePath, b1, out err) && err == "", "atomic write v1");
         d1.AddText("第二版追加条款");
-        byte[]? b2 = dw.Save(d1);
+        var b2 = dw.Save(d1);
         if (b2 == null) { Check(false, "save v2 docx bytes"); return; }
         Check(AtomicJournalFile.WriteAtomic(basePath, b2, out err) && err == "", "atomic write v2 rotates v1 to .bak");
 
@@ -2604,6 +2604,13 @@ class DocLayoutGate {
         AtomicJournalResult recTmp = AtomicJournalFile.ReadOrRecover(tmpPath);
         Check(recTmp.ok && recTmp.recoveredFromTmp && EqualBytes(recTmp.data, b2) && File.Exists(tmpPath),
             "interrupted commit with verified .tmp journal auto-completes");
+        File.WriteAllBytes(tmpPath + ".bak", b1);
+        File.WriteAllText(tmpPath + ".sha256", OfficeDocSigner.Sha256BytesHex(b1));
+        File.WriteAllText(tmpPath + ".journal", OfficeDocSigner.Sha256BytesHex(b2));
+        AtomicJournalResult swapped = AtomicJournalFile.ReadOrRecover(tmpPath);
+        Check(swapped.ok && !swapped.recoveredFromBackup && EqualBytes(swapped.data, b2)
+            && File.ReadAllText(tmpPath + ".sha256") == OfficeDocSigner.Sha256BytesHex(b2)
+            && !File.Exists(tmpPath + ".journal"), "journal finishes checksum after rename without reverting v2");
 
         // 模拟主文件已损坏但 .bak 仍有效时，重新保存不应将损坏主文件轮转覆盖进 .bak
         string guardBakPath = "build/gates/powerloss-bak-guard.docx";
@@ -2615,7 +2622,7 @@ class DocLayoutGate {
         Check(AtomicJournalFile.WriteWithVersionAndBackup(guardBakPath, b2, guardVer, out err), "guard save v2 rotates b1 to bak");
         File.WriteAllBytes(guardBakPath, new byte[] { 9, 8, 7, 6 });
         Check(AtomicJournalFile.WriteWithVersionAndBackup(guardBakPath, b2, null, out err), "guard overwrite after corrupt primary");
-        byte[]? keptBak = File.ReadAllBytes(guardBakPath + ".bak");
+        var keptBak = File.ReadAllBytes(guardBakPath + ".bak");
         Check(keptBak != null && EqualBytes(keptBak, b1),
             "corrupt primary does not overwrite verified good .bak on save");
 
@@ -3086,16 +3093,20 @@ class DocLayoutGate {
         DocDocument jd1 = new DocDocument();
         jd1.AddText("Word 断电恢复 v1");
         DocxWriter dw = new DocxWriter();
-        byte[]? jdb1 = dw.Save(jd1);
+        var jdb1 = dw.Save(jd1);
         jd1.AddText("Word v2");
-        byte[]? jdb2 = dw.Save(jd1);
+        var jdb2 = dw.Save(jd1);
         if (jdb1 != null && jdb2 != null) {
             Check(AtomicJournalFile.WriteAtomic(recDocxPath, jdb1, out err)
                 && AtomicJournalFile.WriteAtomic(recDocxPath, jdb2, out err), "prepare docx journal pair");
+            File.WriteAllText(recDocxPath + ".sha256", OfficeDocSigner.Sha256BytesHex(jdb1));
+            DocShell changedDoc = new DocShell(recDocxPath);
+            Check(changedDoc.state.loadOk && !changedDoc.state.salvagedOpen && changedDoc.state.doc.blocks.Count == 2
+                && EqualBytes(File.ReadAllBytes(recDocxPath), jdb2), "word preserves externally updated docx with stale digest");
             File.WriteAllBytes(recDocxPath, new byte[] { 80, 75, 0, 1, 2, 3 });
             DocShell ds = new DocShell("");
             ds.LoadFile(recDocxPath);
-            Check(ds.state.loadOk && ds.state.salvagedOpen && ds.state.doc.blocks.Count == 1
+            Check(ds.state.loadOk && ds.state.salvagedOpen && ds.state.doc.blocks.Count == 1 && File.GetSize64(recDocxPath) == 6L
                 && DocText.ParaText((DocParagraph)ds.state.doc.blocks[0]) == "Word 断电恢复 v1",
                 "DocShell.LoadFile auto-recovers corrupt primary from .bak journal");
         } else {
@@ -3108,16 +3119,21 @@ class DocLayoutGate {
         Sheet? jws1 = jw1.SheetAt(0);
         if (jws1 != null) { jws1.SetCellText(0, 0, "Sheet 断电恢复 v1"); }
         XlsxWriter xw = new XlsxWriter();
-        byte[]? jxb1 = xw.Save(jw1);
+        var jxb1 = xw.Save(jw1);
         if (jws1 != null) { jws1.SetCellText(0, 0, "Sheet v2"); }
-        byte[]? jxb2 = xw.Save(jw1);
+        var jxb2 = xw.Save(jw1);
         if (jxb1 != null && jxb2 != null) {
             Check(AtomicJournalFile.WriteAtomic(recXlsxPath, jxb1, out err)
                 && AtomicJournalFile.WriteAtomic(recXlsxPath, jxb2, out err), "prepare xlsx journal pair");
+            File.WriteAllText(recXlsxPath + ".sha256", OfficeDocSigner.Sha256BytesHex(jxb1));
+            EditorDoc changedSheet = EditorDoc.OpenFile(recXlsxPath);
+            Check(changedSheet.lastError == "" && !changedSheet.salvagedOpen
+                && changedSheet.ActiveSheet().GetCellValue(0, 0).text == "Sheet v2"
+                && EqualBytes(File.ReadAllBytes(recXlsxPath), jxb2), "sheet preserves externally updated xlsx with stale digest");
             File.WriteAllBytes(recXlsxPath, new byte[] { 80, 75, 0, 1, 2, 3 });
             EditorDoc recSheet = EditorDoc.OpenFile(recXlsxPath);
             Sheet? rws = recSheet.wb.SheetAt(0);
-            Check(recSheet.lastError == "" && recSheet.salvagedOpen && rws != null
+            Check(recSheet.lastError == "" && recSheet.salvagedOpen && rws != null && File.GetSize64(recXlsxPath) == 6L
                 && rws.GetCellValue(0, 0).text == "Sheet 断电恢复 v1",
                 "EditorDoc.OpenFile auto-recovers corrupt primary from .bak journal");
         } else {
@@ -3130,16 +3146,20 @@ class DocLayoutGate {
         Slide js1 = jp1.AddSlide();
         js1.AddTextBox(100000, 100000, 4000000, 600000, "Pres 断电恢复 v1");
         PptxWriter pw = new PptxWriter();
-        byte[]? jpb1 = pw.Save(jp1);
+        var jpb1 = pw.Save(jp1);
         jp1.AddSlide();
-        byte[]? jpb2 = pw.Save(jp1);
+        var jpb2 = pw.Save(jp1);
         if (jpb1 != null && jpb2 != null) {
             Check(AtomicJournalFile.WriteAtomic(recPptxPath, jpb1, out err)
                 && AtomicJournalFile.WriteAtomic(recPptxPath, jpb2, out err), "prepare pptx journal pair");
+            File.WriteAllText(recPptxPath + ".sha256", OfficeDocSigner.Sha256BytesHex(jpb1));
+            PresShell changedPres = new PresShell(recPptxPath);
+            Check(changedPres.state.loadOk && !changedPres.state.salvagedOpen && changedPres.state.pres.slides.Count == 2
+                && EqualBytes(File.ReadAllBytes(recPptxPath), jpb2), "pres preserves externally updated pptx with stale digest");
             File.WriteAllBytes(recPptxPath, new byte[] { 80, 75, 0, 1, 2, 3 });
             PresShell recPres = new PresShell("");
             recPres.LoadFile(recPptxPath);
-            Check(recPres.state.loadOk && recPres.state.salvagedOpen
+            Check(recPres.state.loadOk && recPres.state.salvagedOpen && File.GetSize64(recPptxPath) == 6L
                 && recPres.state.pres.slides.Count == 1
                 && recPres.state.pres.slides[0].shapes.Count >= 1
                 && recPres.state.pres.slides[0].shapes[0].txBody != null

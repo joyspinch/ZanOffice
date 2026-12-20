@@ -95,6 +95,10 @@ python -I -X utf8 tests/smoke_office_reports.py build/ZanOffice.exe build/verify
 
 在安装上述软件的电脑上，可用 `python -I -X utf8 tests/verify_report_charts.py build/ZanOffice.exe build/verify/embedded` 验证嵌入数据的编辑。脚本复制 `examples/Office-sales.docx` 与 `examples/Office-sales.pptx`，分别激活嵌入工作簿，将 B2 改为 43000.25。Zan Office 另存后，由 Word 和 PowerPoint 重新打开，分别检查序列和 Excel 单元格，同时确认独立汇总表的首项仍为 42,250.70。Excel 编辑窗口可能短暂出现。
 
+`doc_layout` 分别验证 DOCX、XLSX、PPTX 的外部编辑、损坏后从备份打开和临时文件恢复。主文件可正常读取时，旧的 `.sha256` 和 `.bak` 不应触发回滚。主文件损坏时只在内存中打开备份，检查原文件字节数不变。另测临时文件已改名但摘要还没更新时，按日志校验新文件并补写摘要。`smoke_office_reports.py --office` 在 Word 和 PowerPoint 修改表头后放入旧摘要及备份，检查桌面导出与另存重开均保留修改，且不改变原件和旁路文件。
+
+`verify_report_reflow.py --office` 对照普通和分组报表在两次刷新后的分页。明细表列宽相同，右内边距分别为 5、13 和 19 磅。核对 38 个金额的顺序和逐页右边距，偏差须小于 0.25 磅。
+
 #### 图文混排与跨页表格
 
 `verify_word_nested.py` 还检查单个正文行高于整页的六份双列表格。多段落、手工换行、中英混排各有 139 个编号，自动换行和跨页混色各有 421 个编号。混合样本的左列在两段长文之间插入跨页子表，右列为混色自动换行文字，共 233 个编号，另存重开后检查子表、换行和文字位置。逐页检查五页的编号顺序、重复表头、短列结束后的留空和末行后的正文。混色样本还检查每组编号的颜色、另存后的行数和源文本。`--office` 逐词对照 Word 的页面和位置，横纵偏差均须小于 0.25 磅。`doc_layout` 在 50%、100%、150%、200% 检查续页行号和源文档隔离。
@@ -152,6 +156,8 @@ python -I -X utf8 tests/verify_word_inline.py build/ZanOffice.exe build/verify/i
 `verify_chart_frames.py` 用四种颜色检查饼图的五种图例位置、隐藏类别、长图例换行与扇区间距。按像素复核占圆面积、扇区比例和中线颜色，覆盖从十二点起画及 315 度跨零点。另用占全圆 1/800 的首项隐藏图例，检查演示截图和文字 PDF 中 0.45 度扇区的实际着色像素。`--office` 检查 Word 和 PowerPoint 中的扇区填充和隐藏图例项。
 
 `verify_chart_frames.py` 分别读取演示桌面截图与文字 PDF 中的图表，核对折线缺失点、逐点配色、隐藏标记、一个柱形系列与两条折线的位置。另在 180 磅高的演示图框内，核对左、右、右上三种侧栏都将 10 个可见图例分成两列，保留隐藏项索引，并与 44 根矢量柱分离。按填充颜色分别定位绘图区和图例，检查上、下、左、右、右上五种位置，以及系列图例不会带上逐点覆盖。另用同一个组合图逐行扫描 12 磅方形、16 磅菱形和 10 磅三角形的填充轮廓，核对屏幕缩放和逐点覆盖，`--office` 还会与 Word 和 PowerPoint 的矢量图元比较直径，误差不超过 3 像素。`ai` 门禁另测反向线段和大标记对标签的避让。按像素判断四根柱子的颜色顺序，由中心距和柱宽反算 75% 和 225% 两档间距。`--office` 额外核对 Word 和 PowerPoint 参考 PDF 的柱形颜色和金额刻度。`verify_report_columns.py` 也检查窄纸图框两轴采样比例、单系列图例和柱形间的留白。`doc_layout` 另验收一个图表关系被多个尺寸的图框引用时，编辑、撤销、重做会更新全部预览。
+
+`verify_chart_frames.py --office` 还检查单系列按点着色的柱形图。分别在 DOCX 和 PPTX 中核对四个分类与金额组合标签、两处逐点覆盖、隐藏第二个分类后的三个图例色块，以及标签与网格线的避让。
 
 运行完整的桌面排版回归时可使用下列命令。默认串行，`--jobs 6` 最多并行六组。启用 `--office` 会在测试副本中调用 Word、PowerPoint 和 Excel，最后单独复核嵌入工作簿编辑。脚本保存 `desktop.json`，其中包括实际测试的 EXE 的 SHA-256 和各组退出码。第二条命令还需要先运行 `doc_layout` 门禁生成对照文件。
 
