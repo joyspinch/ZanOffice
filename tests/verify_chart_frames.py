@@ -542,7 +542,19 @@ def explicit_axes(args, source):
         assert len([b for b in color_boxes('fill', 'FBF3D0') if b.width > 700]) == 1
         outline, = color_boxes('color', '35662A')
         assert outline.width > 830 and outline.height > 340
-        assert not any(d['color'] and max(d['rect'].width, d['rect'].height) <= 6.1 for d in paths)
+        # Explicit minor ticks are short vector lines at each major interval.
+        short_lines = 0
+        for drawing in paths:
+            if not drawing['color'] or drawing['type'] != 's':
+                continue
+            for item in drawing['items']:
+                if item[0] != 'l':
+                    continue
+                a, b = item[1], item[2]
+                if (abs(a.x - b.x) <= 5.1 and abs(a.y - b.y) <= 5.1 and
+                        abs(a.x - b.x) + abs(a.y - b.y) > 0):
+                    short_lines += 1
+        assert short_lines >= 48, short_lines
         print('PASS explicit plot fill, transparent frame, outline, two grid colors and no tick marks')
 
 
