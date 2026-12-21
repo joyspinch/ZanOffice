@@ -1119,6 +1119,80 @@ public class OfficeReport {
         return tallest - normal;
     }
 
+    // 按每段文字的实际字体计算宽度，预量和最终溢出检查使用同一口径。
+    private static int AmountNeed(DocTableCell cell) {
+        if (cell == null || cell.blocks.Count == 0) { return 0; }
+        DocParagraph amount = cell.blocks[0] as DocParagraph;
+        if (amount == null) { return 0; }
+        double required = 0.0;
+        for (int k = 0; k < amount.runs.Count; k++) {
+            DocRun run = amount.runs[k];
+            DocRunFormat f = run.runFormat;
+            int font = f.szHalf > 0 ? f.szHalf * 4 : 84;
+            required += DocCanvasMetrics.MeasureTextSplit(run.text, font, f.fontName, f.eastAsia,
+                f.bold == DocTriState.On, f.italic == DocTriState.On) * 2.5;
+        }
+        return (int)Math.Ceiling(required);
+    }
+
+    // 逐页按新数据及迁移后的字体测量，末页包含合计。只调整放不下金额的列，
+    // 保留分类宽度、页总宽和其他金额列的表头空间。无足够余量时交给 PageWidths 复核。
+    private static bool RepairSummaryPage(DocTable grid, DocTable copy, int first, int last) {
+        DocTable layout = copy.tblCellMarXml != null && copy.tblCellMarXml != "" ? copy : grid;
+        DocTableInsets margins = DocTableInsets.ForTable(layout, false);
+        int columns = copy.grid.Count;
+        int[] spare = new int[columns];
+        int deficit = 0;
+        for (int c = 1; c < columns; c++) {
+            int need = 0;
+            for (int r = first; r <= last; r++) {
+                DocTableCell cell = grid.rows[r].cells[c];
+                DocTableInsets inset = margins.ForCell(cell);
+                need = Math.Max(need, AmountNeed(cell) + inset.left + inset.right);
+            }
+            DocTableCell header = copy.rows[0].cells[c];
+            DocTableInsets edges = margins.ForCell(header);
+            int preferred = Math.Max(need, AmountNeed(header) + edges.left + edges.right) + 60;
+            int width = copy.grid[c];
+            if (width < need) {
+                spare[c] = width - preferred;
+                deficit -= spare[c];
+            } else { spare[c] = Math.Max(0, width - preferred); }
+        }
+        if (deficit == 0) { return false; }
+        for (int c = 1; c < columns; c++) {
+            if (spare[c] < 0) { continue; }
+            spare[c] = Math.Min(spare[c], deficit);
+            deficit -= spare[c];
+        }
+        if (deficit > 0) { return false; }
+        for (int c = 1; c < columns; c++) { copy.grid[c] -= spare[c]; }
+        return true;
+    }
+
+    // 只改临时副本中的列宽，旧页的行仅用于读取格式与定位页界。
+    private static bool RepairSummaryHeads(DocDocument doc, DocTable grid, List<DocTable> heads) {
+        if (heads.Count == 0 || grid.grid.Count < 3 || grid.rows.Count < 3) { return false; }
+        List<int> ends = PageTargets(grid, heads, grid.rows.Count - 2, true);
+        if (ends == null) { return false; }
+        bool changed = false;
+        for (int i = 0; i < heads.Count; i++) {
+            DocTable old = heads[i];
+            if (PageWidth(doc, old) == 0) { continue; }
+            int first = i == 0 ? 1 : ends[i - 1] + 1;
+            int last = i + 1 == heads.Count ? grid.rows.Count - 1 : ends[i];
+            DocTable copy = new DocTable();
+            for (int c = 0; c < old.grid.Count; c++) { copy.grid.Add(old.grid[c]); }
+            ReportStyles.WordTableFormat(old, copy);
+            copy.rows = old.rows;
+            if (RepairSummaryPage(grid, copy, first, last)) {
+                heads[i] = copy;
+                changed = true;
+            }
+        }
+        return changed;
+    }
+
     // 逐页列宽不同的表不能用同一组行高分页。先保留原分页，溢出的记录在下一页按新宽度重测。
     // 仅预量，不改共享行。遇到无法容纳金额的列时仍由 PageWidths 单独拒绝该页的格式。
     private List<int> LocalTableBreaks(DocDocument doc, DocTable grid, List<DocTable> heads,
@@ -1192,6 +1266,7 @@ public class OfficeReport {
         DocTable grid = this.Grid(summary, rows, summary, panel.widths, panel.offset);
         List<DocTable> heads = new List<DocTable>();
         if (old != null) { matched = this.RestoreFlat(old, name, summary, grid, heads); }
+        if (reflow && summary && RepairSummaryHeads(doc, grid, heads)) { matched = false; }
         if (reflow) { SharedWidths(doc, grid, heads); }
         int room = TableRoom(doc, grid, name, summary);
         int capacity = room + DocShell.PlainRowTwips(doc, grid, grid.rows[0]);
@@ -1288,16 +1363,7 @@ public class OfficeReport {
     }
 
     private static bool AmountFits(DocTableCell cell, int width) {
-        DocParagraph amount = (DocParagraph)cell.blocks[0];
-        double required = 0.0;
-        for (int k = 0; k < amount.runs.Count; k++) {
-            DocRun run = amount.runs[k];
-            DocRunFormat f = run.runFormat;
-            int font = f.szHalf > 0 ? f.szHalf * 4 : 84;
-            required += DocCanvasMetrics.MeasureTextSplit(run.text, font, f.fontName, f.eastAsia,
-                f.bold == DocTriState.On, f.italic == DocTriState.On) * 2.5;
-        }
-        return required <= width;
+        return AmountNeed(cell) <= width;
     }
 
     // 同一章节的所有页都采用相同列宽时，先套用列宽再分页。新增的续页也沿用这些宽度。

@@ -118,7 +118,7 @@ def local_summary(path):
         assert xml == again.read('word/document.xml')
     tables = ET.fromstring(xml).findall('.//{*}tbl')
     keys = list(range(1, 13))
-    if path.stem != 'local-summary':
+    if path.stem in ('summary-remove', 'summary-replace'):
         keys.remove(4)
     if path.stem == 'summary-replace':
         keys.append(13)
@@ -131,6 +131,14 @@ def local_summary(path):
         assert width == ('640' if page == 1 else '3092')
         if page == 1:
             assert table.find('{*}tblPr/{*}tblCellMar/{*}right').get(W+'w') == '260'
+        if path.stem == 'summary-repair':
+            widths = [int(c.get(W+'w')) for c in table.findall('{*}tblGrid/{*}gridCol')]
+            if page == 1:
+                assert 450 < widths[1] < 5751 and sum(widths) == 9600, widths
+            else:
+                assert widths == [3092, 3299, 3209], widths
+            for row in table.findall('{*}tr'):
+                assert [int(c.get(W+'w')) for c in row.findall('{*}tc/{*}tcPr/{*}tcW')] == widths
         actual = [[compact(c) for c in row.findall('{*}tc')] for row in table.findall('{*}tr')[1:]]
         assert actual == rows, actual
     return [compact(t) for t in tables]
@@ -182,7 +190,8 @@ def check_local_summary(path, pages):
     with pymupdf.open(path) as doc:
         box, = [b for b in fills(doc[-1], 'F7D59B') if b.height > 30]
         name = path.stem.removeprefix('office-')
-        total = {'local-summary': '78.00', 'summary-remove': '74.00', 'summary-replace': '87.00'}[name]
+        total = {'local-summary': '78.00', 'summary-repair': '78.00',
+                 'summary-remove': '74.00', 'summary-replace': '87.00'}[name]
         assert doc[-1].get_text('text', clip=box).strip() == total
         last = '区域13' if name == 'summary-replace' else '区域12'
         assert last in ''.join(doc[-1].get_text().split())
@@ -190,7 +199,7 @@ def check_local_summary(path, pages):
             # Word paints both the full cell and a second rectangle behind the text.
             anchor, = [b for b in fills(doc[1], 'DEED92') if b.height > 30]
             assert doc[1].get_text('text', clip=anchor).strip() == '7.00'
-        if path.stem == 'local-summary':
+        if path.stem in ('local-summary', 'summary-repair'):
             summary_chart(doc[0])
             print('PASS 12 distinct category labels, rounded frame and eight ticks from 0 to 14')
         print('PASS', path.name, 'category boundaries, repeated headers, final total and highlight after two refreshes')
@@ -517,6 +526,7 @@ def verify(args):
                                    ('changing-flat-remove.docx', changed_details, check_changed),
                                    ('changing-flat-replace.docx', changed_details, check_changed),
                                    ('local-summary.docx', local_summary, check_local_summary),
+                                   ('summary-repair.docx', local_summary, check_local_summary),
                                    ('summary-remove.docx', local_summary, check_local_summary),
                                    ('summary-replace.docx', local_summary, check_local_summary),
                                    ('flat.docx', flat, check_tables),
@@ -538,7 +548,7 @@ def verify(args):
                 compare(pdf, expected)
             else:
                 positions.append(check_merge(pdf))
-        if name == 'local-summary.docx' and args.office:
+        if name in ('local-summary.docx', 'summary-repair.docx') and args.office:
             with pymupdf.open(path.with_suffix('.pdf')) as zan, pymupdf.open(pdf) as word:
                 bars = summary_chart(zan[0])
                 text = word[0].get_text().splitlines()

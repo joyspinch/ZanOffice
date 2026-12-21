@@ -346,7 +346,7 @@ def check_shapes(exe, path, office):
 
 
 def fixture(path, gap, axis=None, category_labels=False, amounts=None, invert_negative=False,
-            position=None, crossing=None, point_invert=None):
+            position=None, crossing=None, point_invert=None, outlines=False):
     ppt = path.suffix == '.pptx'
     with ZipFile(ROOT / 'examples' / ('Office-sales' + path.suffix)) as src, ZipFile(path, 'w') as dest:
         for part in src.namelist():
@@ -359,8 +359,12 @@ def fixture(path, gap, axis=None, category_labels=False, amounts=None, invert_ne
                 data = data.replace(first + second, second + first)
             if part.endswith('/charts/chart1.xml'):
                 xml = data.decode()
-                def fill(value):
-                    return f'<c:spPr><a:solidFill>{value}</a:solidFill></c:spPr>'
+                def fill(value, index=0):
+                    line = ''
+                    if outlines and index < 2:
+                        width, color = [(38100, '3B107A'), (63500, 'B83426')][index]
+                        line = f'<a:ln w="{width}"><a:solidFill><a:srgbClr val="{color}"/></a:solidFill></a:ln>'
+                    return f'<c:spPr><a:solidFill>{value}</a:solidFill>{line}</c:spPr>'
                 style = fill('<a:srgbClr val="18569D"/>')
                 if amounts is not None:
                     values = iter(amounts)
@@ -371,7 +375,7 @@ def fixture(path, gap, axis=None, category_labels=False, amounts=None, invert_ne
                 for i in (1, 2):
                     color = '<a:schemeClr val="accent2"/>' if ppt and i == 1 else f'<a:srgbClr val="{COLORS[i]}"/>'
                     override = '' if point_invert is None else f'<c:invertIfNegative val="{int(point_invert)}"/>'
-                    style += f'<c:dPt><c:idx val="{i}"/>{override}{fill(color)}</c:dPt>'
+                    style += f'<c:dPt><c:idx val="{i}"/>{override}{fill(color, i)}</c:dPt>'
                 if position:
                     xml = xml.replace('<c:crossAx val="2"/>', f'<c:tickLblPos val="{position}"/><c:crossAx val="2"/>')
                 if crossing is not None:
@@ -758,6 +762,29 @@ def check_clipping(args):
             print(f'PASS {path.name} visible geometry vs PowerPoint, maximum error {error:.3f} pt')
 
 
+def column_outlines(args):
+    for name, amounts in [('negative', (-85, -95, -90, -88)), ('mixed', (95, -25, 35, -14))]:
+        path = args.output / f'outline-{name}.pptx'
+        fixture(path, 75, amounts=amounts, invert_negative=True, outlines=True)
+        paths = [reports['export'](args.exe, path)]
+        if args.office:
+            paths.append(path.with_name(path.stem+'-office.pdf'))
+            runpy.run_path(str(TESTS / 'verify_report_pages.py'))['native'](path, paths[-1])
+        for pdf in paths:
+            with pymupdf.open(pdf) as doc:
+                bars = sorted((d for d in doc[0].get_drawings() if d['fill'] and 100 < d['rect'].width < 120),
+                              key=lambda d: d['rect'].x0)
+                assert len(bars) == 4
+                for i, (bar, width, code) in enumerate(zip(bars, (3, 5, .75, 3),
+                                                           ('3B107A', 'B83426', '000000', '3B107A'), strict=True)):
+                    if i == 2 and amounts[i] > 0:
+                        assert bar['color'] is None
+                        continue
+                    assert abs(bar['width']-width) < .01, (pdf, i, bar['width'])
+                    assert all(abs(a*255-b) < 1 for a, b in zip(bar['color'], bytes.fromhex(code), strict=True))
+            print('PASS', pdf.name, 'series and point outlines, independent positive and inverted defaults')
+
+
 def signed_columns(args):
     mixed = (95, -25, 35, -14)
     negative = (-85, -95, -90, -88)
@@ -954,6 +981,7 @@ def sheet_charts(args):
 
 def check(args):
     args.output.mkdir(parents=True)
+    column_outlines(args)
     check_clipping(args)
     signed_columns(args)
     multi_column_legends(args.exe, args.output)

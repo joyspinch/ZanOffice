@@ -636,16 +636,42 @@ def inherited_table_fixture(source, path, mode):
             dest.writestr(part, data)
 
 
-def default_table_positions(path, mode, styled=False, marked=False):
+def table_defaults_fixture(source, path, normal, edge, parent_first=False):
+    # Remove the part, override and relationship together. A physical orphan
+    # stylesWithEffects part must not affect a document without its relationship.
+    with ZipFile(source) as src, ZipFile(path, 'w') as dest:
+        for part in src.namelist():
+            if part == 'word/settings.xml':
+                continue
+            data = src.read(part)
+            if part == '[Content_Types].xml':
+                data = re.sub(rb'<Override\b[^>]*PartName="/word/settings.xml"[^>]*/>', b'', data)
+            if part == 'word/_rels/document.xml.rels':
+                data = re.sub(rb'<Relationship\b[^>]*Type="[^"]+/settings"[^>]*/>', b'', data)
+                if not normal:
+                    data, count = re.subn(rb'<Relationship\b[^>]*Type="[^"]+/stylesWithEffects"[^>]*/>', b'', data)
+                    assert count == 1
+            if part == 'word/document.xml' and edge:
+                mar = f'<w:tblCellMar><w:{edge} w:w="240" w:type="dxa"/></w:tblCellMar>'
+                data = data.replace(b'</w:tblPr>', mar.encode() + b'</w:tblPr>')
+            if part == 'word/styles.xml' and parent_first:
+                data, count = re.subn(rb'(<w:style w:type="table" w:styleId="OfficeTable">.*?</w:style>)'
+                                      rb'(<w:style w:type="table" w:styleId="BaseTable">.*?</w:style>)',
+                                      rb'\2\1', data)
+                assert count == 1
+            dest.writestr(part, data)
+
+
+def default_table_positions(path, mode, style_edges=None, marked=False, normal=True, edge=None):
     with pymupdf.open(path) as doc:
         page, = doc
         words = [w for w in page.get_text('words') if w[4].startswith('Cell')]
         assert [w[4] for w in words] == [f'Cell{i}{j}{k}' for i in range(3) for j in range(2) for k in range(2)]
         pictures = [img['bbox'] for img in page.get_image_info()]
         assert len(pictures) == 6
-        starts = (60, 70, 80) if mode == 15 else (60, 70, 92) if styled else (54.6, 70, 85.4)
-        pad_left = 12 if styled else 5.4
-        pad_right = (5 if mode == 14 else 4) if styled else 5.4
+        default = 5.4 if normal else .5
+        pad_left, pad_right = style_edges or (12 if edge == 'left' else default, 12 if edge == 'right' else default)
+        starts = (60, 70, 80) if mode == 15 else (60 if style_edges or not normal else 60-pad_left, 70, 80+pad_left)
         for i, left in enumerate(starts):
             assert abs(words[4*i][0] - left - pad_left) < .15
             assert abs(words[4*i+2][2] - (left+220-pad_right)) < .25
@@ -674,14 +700,20 @@ def table_editor(reports, exe, path, split=False):
             rows.extend((top, cells[i] | cells[i+1]) for i in range(0, len(cells), 2))
             pictures.extend((top, p['bbox']) for p in page.get_image_info())
         assert len(pictures) == 6
-        for boxes, color, inset in [(rows, '#E3E5FF', 0), (pictures, '#10685F', 4)]:
+        for boxes, colors in [(rows, ['#E3E5FF']), (pictures, ['#ECB75B', '#10685F'])]:
             for top, (x0, y0, x1, y1) in boxes:
                 x, y = round(417 + x0*2), round(top + y0*2)
                 w, h = round((x1-x0)*2), round((y1-y0)*2)
                 region = image.crop((x-8, y-8, x+w+8, y+h+8))
-                diff = ImageChops.difference(region, Image.new('RGB', region.size, color))
-                box = ImageChops.invert(diff.convert('L').point(lambda n: 255 if n else 0)).getbbox()
-                expected = (8+inset, 8, w+8, h+8)
+                # Include the gold stripe. Scaling blends its boundary into the green fill.
+                mask = Image.new('L', region.size)
+                for color in colors:
+                    diff = ImageChops.difference(region, Image.new('RGB', region.size, color))
+                    ink = diff.convert('L').point(lambda n: 0 if n else 255)
+                    assert ink.getbbox(), (name, color)
+                    mask = ImageChops.lighter(mask, ink)
+                box = mask.getbbox()
+                expected = (8, 8, w+8, h+8)
                 assert box and max(abs(a-b) for a, b in zip(box, expected)) <= 2, (name, box, expected)
     print('PASS', name, len(rows), 'table fills and six inline images within 2 px of PDF')
 
@@ -973,17 +1005,25 @@ def verify(args):
             pic = max(abs(x-y) for x, y in zip(picture_x, frame_x, strict=True))
             assert dx < .25 and pic < .1, (dx, pic)
             print(f'PASS mode {mode} asymmetric cell insets, 45 words x {dx:.3f} pt, 12 pictures x {pic:.3f} pt')
-    for mode in (None, 14, 15):
-        name = f'table-style{mode}' if mode else 'implicit'
+    cases = [('implicit', None, True, None, None), ('table-style14', 14, True, None, (12, 5)),
+             ('table-style15', 15, True, None, (12, 4))]
+    cases += [(f'no-settings-{normal}-{edge}', 0, normal, edge, None)
+              for normal in (True, False) for edge in (None, 'left', 'right')]
+    cases += [('child-first', 0, True, None, (0, 5)), ('parent-first', 0, True, None, (12, 5))]
+    for name, mode, normal, edge, style_edges in cases:
         table_doc = args.output / f'{name}.docx'
-        inherited_table_fixture(args.output / f'defaults{mode or 14}.docx', table_doc, mode)
+        if mode == 0:
+            source = args.output / ('table-style14.docx' if style_edges else 'defaults14.docx')
+            table_defaults_fixture(source, table_doc, normal, edge, parent_first=name == 'parent-first')
+        else:
+            inherited_table_fixture(args.output / f'defaults{mode or 14}.docx', table_doc, mode)
         exported = reports['export'](args.exe, table_doc)
-        points = default_table_positions(exported, mode, styled=bool(mode))
+        points = default_table_positions(exported, mode, style_edges, normal=normal, edge=edge)
         table_editor(reports, args.exe, table_doc)
         if args.office:
             reference_path = args.output / f'{name}-word.pdf'
             runpy.run_path(str(TESTS / 'verify_report_pages.py'))['native'](table_doc, reference_path)
-            reference = default_table_positions(reference_path, mode, styled=bool(mode))
+            reference = default_table_positions(reference_path, mode, style_edges, normal=normal, edge=edge)
             dx, dy = [max(abs(a[k]-b[k]) for a, b in zip(points, reference, strict=True)) for k in (0, 1)]
             assert dx < .25 and dy < .4, (name, dx, dy)
             print(f'PASS {name} table margins, x {dx:.3f} pt, y {dy:.3f} pt')
