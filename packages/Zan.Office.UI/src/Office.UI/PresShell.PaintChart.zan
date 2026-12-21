@@ -70,6 +70,52 @@ public partial class PresShell {
         xs.Clear(); ys.Clear();
     }
 
+    // 先在数据空间求折线与手工轴的交点，防止超界坐标转整数溢出或被压成水平线。
+    // 两端同时越界也可能穿过整个绘图区。交点仅用于描线，不生成标记和标签。
+    private static void PaintLineSeries(OfficePlotSurface c, PresShapeView view, CartesianCoord plot,
+        PptChartSeries series, int si, int ink, bool thumb, int width, double scale, ChartLabelLayout labels,
+        int font, double low, double high) {
+        List<double> values = series.values;
+        List<int> xs = new List<int>();
+        List<int> ys = new List<int>();
+        bool connected = false;
+        int prevX = 0; int prevY = 0;
+        double prev = 0.0;
+        for (int i = 0; i < values.Count; i++) {
+            if (view.MissingPoint(si, i)) {
+                PaintSeriesSegment(c, xs, ys, ink, thumb, width, view.chartStyle, si, i, scale);
+                connected = false;
+                continue;
+            }
+            double value = values[i];
+            double bound = Math.Max(low, Math.Min(high, value));
+            int x; int y;
+            plot.Project(i, bound, out x, out y);
+            if (connected && Math.Min(prev, value) <= high && Math.Max(prev, value) >= low) {
+                int left = prevX; int right = x;
+                double first = Math.Max(low, Math.Min(high, prev));
+                if (prev != first || value != bound) {
+                    // 异号极值相减可能溢出。只在必要时同步缩放分子和分母。
+                    double span = value - prev;
+                    double factor = span - span == 0.0 ? 1.0 : 0.5;
+                    span = value * factor - prev * factor;
+                    left += ChartOption.RoundOff((x - prevX) * ((first * factor - prev * factor) / span));
+                    right = prevX + ChartOption.RoundOff((x - prevX) * ((bound * factor - prev * factor) / span));
+                    if (right > left || prevY != y) { c.DrawLine(left, prevY, right, y, ink, width); }
+                }
+                if (labels != null) { labels.Segment(left, prevY, right, y); }
+            }
+            if (value == bound) {
+                if (labels != null) { PointLabel(labels, view, series, si, i, x, y, font, scale); }
+                xs.Add(x); ys.Add(y);
+            } else {
+                PaintSeriesSegment(c, xs, ys, ink, thumb, width, view.chartStyle, si, i, scale);
+            }
+            prevX = x; prevY = y; prev = value; connected = true;
+        }
+        PaintSeriesSegment(c, xs, ys, ink, thumb, width, view.chartStyle, si, values.Count, scale);
+    }
+
     private static void PaintMarker(OfficePlotSurface c, int x, int y, int r, string shape, int color) {
         if (shape == "square") {
             c.FillRect(x - r, y - r, 2 * r, 2 * r, color);
@@ -186,12 +232,21 @@ public partial class PresShell {
         if (delta == 0.0) { return; }
         int h = Math.Max(2, Math.Abs(valueY - originY));
         if (delta > 0.0) {
-            c.FillRoundRectIn(x, originY - h, width, h, radius, Corner.Top(), color);
+            if (h <= radius * 2) {
+                c.FillRect(x, originY - h, width, h, color);
+            } else {
+                c.FillRoundRectIn(x, originY - h, width, h, radius, Corner.Top(), color);
+            }
             return;
         }
         // PowerPoint 反色柱为白底，默认细轮廓使其在浅色背景上仍可辨识。
         bool inverted = style.InvertNegative(series, point);
-        c.FillRoundRectIn(x, originY, width, h, radius, Corner.Bottom(), inverted ? 0xFFFFFFFF : color);
+        int fill = inverted ? 0xFFFFFFFF : color;
+        if (h <= radius * 2) {
+            c.FillRect(x, originY, width, h, fill);
+        } else {
+            c.FillRoundRectIn(x, originY, width, h, radius, Corner.Bottom(), fill);
+        }
         if (inverted) {
             int outline = style.InvertedOutline(series, point);
             if (outline != 0) {
@@ -510,8 +565,10 @@ public partial class PresShell {
         }
         if (!autoColumns) { step = PresShell.ChartStep(yMax - yMin); }
         int intervals = 4;
+        bool columns = v.chartKind == PptChartKind.Bar || v.chartKind == PptChartKind.Combo;
         bool manual = hasVal && v.chartKind != PptChartKind.Scatter && v.chartKind != PptChartKind.Radar &&
-            v.chartStyle.ManualScale(minV, maxV, ref yMin, ref yMax, ref step, ref intervals);
+            v.chartStyle.ManualScale(minV, maxV, ref yMin, ref yMax, ref step, ref intervals,
+                columns || v.chartKind == PptChartKind.Line);
         if (!manual && step > 0.0) {
             if (!autoColumns) {
                 yMax = Math.Ceiling(yMax / step) * step;
@@ -541,7 +598,6 @@ public partial class PresShell {
             int extra = Math.Max(0, Math.Min(need, limit) - leftAxisW);
             px += extra; pw -= extra; leftAxisW += extra;
         }
-        bool columns = v.chartKind == PptChartKind.Bar || v.chartKind == PptChartKind.Combo;
         double baseline = columns ? style.CategoryBaseline(yMin, yMax) : Math.Max(yMin, Math.Min(0.0, yMax));
         int categoryLabelH = Canvas.FontHeight(categoryFont);
         bool topLabels = style.slideAxes && columns && (style.categoryPosition == "high" ||
@@ -760,116 +816,40 @@ public partial class PresShell {
                     }
                 }
             }
-        } else if (v.chartKind == PptChartKind.Line) {
-            for (int si = 0; si < serList.Count; si = si + 1) {
-                List<double> sv = serList[si].values;
-                List<int> ptsX = new List<int>();
-                List<int> ptsY = new List<int>();
-                for (int i = 0; i < sv.Count && i < n; i = i + 1) {
-                    if (v.MissingPoint(si, i)) {
-                        PaintSeriesSegment(c, ptsX, ptsY, pal[si % 11], isThumb, curveWidth, v.chartStyle, si, i, scale); continue;
-                    }
-                    int ptX; int ptY;
-                    plot.Project(i, sv[i], out ptX, out ptY);
-                    if (ptY < py) { ptY = py; }
-                    if (ptY > py + ph) { ptY = py + ph; }
-                    if (valuesLayout != null) {
-                        int last = ptsX.Count - 1;
-                        if (last >= 0) { valuesLayout.Segment(ptsX[last], ptsY[last], ptX, ptY); }
-                        PointLabel(valuesLayout, v, serList[si], si, i, ptX, ptY, axisFont, scale);
-                    }
-                    ptsX.Add(ptX);
-                    ptsY.Add(ptY);
-                }
-                PaintSeriesSegment(c, ptsX, ptsY, pal[si % 11], isThumb, curveWidth, v.chartStyle, si, Math.Min(n, sv.Count), scale);
-            }
-            if (!isThumb) {
-                for (int i = 0; i < n; i = i + 1) {
-                    if (i % labelStride == 0) {
-                        int ptX = px + (int)Math.Round(bands.Normalize(i) * pw);
-                        string label = CategoryText(cats, i, categoryWidth, categoryFont);
-                        categories.Offer(label, ptX, 0, Canvas.MeasureText(label, categoryFont) + 2, Canvas.FontHeight(categoryFont), false);
-                    }
-                }
-            }
-        } else if (v.chartKind == PptChartKind.Combo) {
-            double slotW = (double)pw / n;
-            int sc = serList.Count;
-            int barCnt = v.chartStyle.ComboBars(sc);
-            double barStep = slotW / (barCnt + v.chartStyle.gapWidth / 100.0);
-            int barW = Math.Max(1, (int)Math.Floor(barStep));
-            double inset = (slotW - barStep * barCnt) * 0.5;
-            for (int si = 0; si < barCnt; si = si + 1) {
-                List<double> sv = serList[si].values;
-                for (int i = 0; i < n && i < sv.Count; i = i + 1) {
-                    if (v.MissingPoint(si, i)) { continue; }
-                    double val = sv[i];
-                    int center; int valY;
-                    plot.Project(i, val, out center, out valY);
-                    if (valY < py) { valY = py; }
-                    if (valY > py + ph) { valY = py + ph; }
-                    int bx2 = Math.Max(px, Math.Min(px + pw - barW, center + (int)Math.Round(inset + si * barStep - slotW * 0.5)));
-                    if (valuesLayout != null) {
-                        valuesLayout.Block(bx2, Math.Min(valY, zeroY), barW, Math.Abs(valY - zeroY));
-                        ValueLabel(valuesLayout, v, serList[si], si, i, bx2 + barW / 2, valY, axisFont, false);
-                    }
-                    PaintColumn(c, style, si, i, bx2, valY, zeroY, barW, barRadius,
-                        style.BarColor(serList[si], si, i, false, pal), val - baseline, scale);
-                }
-            }
-            for (int lsi = barCnt; lsi < sc; lsi++) {
-                List<double> lsv = serList[lsi].values;
-                List<int> lxs = new List<int>();
-                List<int> lys = new List<int>();
-                for (int i = 0; i < n && i < lsv.Count; i = i + 1) {
-                    if (v.MissingPoint(lsi, i)) {
-                        PaintSeriesSegment(c, lxs, lys, pal[lsi % 11], isThumb, curveWidth, v.chartStyle, lsi, i, scale); continue;
-                    }
-                    int cx; int cy;
-                    plot.Project(i, lsv[i], out cx, out cy);
-                    if (cy < py) { cy = py; }
-                    if (cy > py + ph) { cy = py + ph; }
-                    if (valuesLayout != null) {
-                        int last = lxs.Count - 1;
-                        if (last >= 0) { valuesLayout.Segment(lxs[last], lys[last], cx, cy); }
-                        PointLabel(valuesLayout, v, serList[lsi], lsi, i, cx, cy, axisFont, scale);
-                    }
-                    lxs.Add(cx); lys.Add(cy);
-                }
-                PaintSeriesSegment(c, lxs, lys, pal[lsi % 11], isThumb, curveWidth, v.chartStyle, lsi, Math.Min(n, lsv.Count), scale);
-            }
-            if (!isThumb) {
-                for (int i = 0; i < n; i = i + 1) {
-                    if (i % labelStride == 0) {
-                        string label = CategoryText(cats, i, categoryWidth, categoryFont);
-                        categories.Offer(label, px + (int)Math.Round(bands.Normalize(i) * pw), 0, Canvas.MeasureText(label, categoryFont) + 2, Canvas.FontHeight(categoryFont), false);
-                    }
-                }
-            }
         } else {
             double slotW = (double)pw / n;
             int sc = serList.Count;
-            double barStep = slotW / (sc + v.chartStyle.gapWidth / 100.0);
-            int barW = Math.Max(1, (int)Math.Floor(barStep));
-            double inset = (slotW - barStep * sc) * 0.5;
-            for (int si = 0; si < sc; si = si + 1) {
-                List<double> sv = serList[si].values;
-                for (int i = 0; i < n && i < sv.Count; i = i + 1) {
-                    if (v.MissingPoint(si, i)) { continue; }
-                    double val = sv[i];
-                    int center; int valY;
-                    plot.Project(i, val, out center, out valY);
-                    if (valY < py) { valY = py; }
-                    if (valY > py + ph) { valY = py + ph; }
-                    int bx2 = Math.Max(px, Math.Min(px + pw - barW, center + (int)Math.Round(inset + si * barStep - slotW * 0.5)));
-                    PptChartSeries series = serList[si];
-                    PaintColumn(c, style, si, i, bx2, valY, zeroY, barW, barRadius,
-                        style.BarColor(series, si, i, sc == 1, pal), val - baseline, scale);
-                    if (valuesLayout != null) {
-                        valuesLayout.Block(bx2, Math.Min(valY, zeroY), barW, Math.Abs(valY - zeroY));
-                        ValueLabel(valuesLayout, v, series, si, i, bx2 + barW / 2, valY, axisFont, n <= 8 && sc <= 2);
+            int barCnt = v.chartKind == PptChartKind.Line ? 0 : (v.chartKind == PptChartKind.Combo ? style.ComboBars(sc) : sc);
+            if (barCnt > 0) {
+                double barStep = slotW / (barCnt + v.chartStyle.gapWidth / 100.0);
+                int barW = Math.Max(1, (int)Math.Floor(barStep));
+                double inset = (slotW - barStep * barCnt) * 0.5;
+                for (int si = 0; si < barCnt; si = si + 1) {
+                    List<double> sv = serList[si].values;
+                    for (int i = 0; i < n && i < sv.Count; i = i + 1) {
+                        if (v.MissingPoint(si, i)) { continue; }
+                        double val = sv[i];
+                        int center; int valY;
+                        double visible = Math.Max(yMin, Math.Min(yMax, val));
+                        plot.Project(i, visible, out center, out valY);
+                        int bx2 = Math.Max(px, Math.Min(px + pw - barW, center + (int)Math.Round(inset + si * barStep - slotW * 0.5)));
+                        if (visible != baseline) {
+                            PaintColumn(c, style, si, i, bx2, valY, zeroY, barW, barRadius,
+                                style.BarColor(serList[si], si, i, v.chartKind == PptChartKind.Bar && sc == 1, pal), visible - baseline, scale);
+                        }
+                        if (valuesLayout != null) {
+                            valuesLayout.Block(bx2, Math.Min(valY, zeroY), barW, Math.Abs(valY - zeroY));
+                            if (val == visible) {
+                                ValueLabel(valuesLayout, v, serList[si], si, i, bx2 + barW / 2, valY, axisFont,
+                                    v.chartKind == PptChartKind.Bar && n <= 8 && sc <= 2);
+                            }
+                        }
                     }
                 }
+            }
+            for (int si = barCnt; si < sc; si++) {
+                PaintLineSeries(c, v, plot, serList[si], si, pal[si % 11], isThumb, curveWidth, scale,
+                    valuesLayout, axisFont, yMin, yMax);
             }
             if (!isThumb) {
                 for (int i = 0; i < n; i = i + 1) {

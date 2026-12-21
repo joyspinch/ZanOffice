@@ -112,14 +112,21 @@ def narrow(path):
 
 
 def local_summary(path):
-    with ZipFile(path) as archive, ZipFile(GATES / 'report-local-summary-again.docx') as again:
+    with ZipFile(path) as archive, ZipFile(GATES / f'report-{path.stem}-again.docx') as again:
         report['check_parts'](archive)
         xml = archive.read('word/document.xml')
         assert xml == again.read('word/document.xml')
     tables = ET.fromstring(xml).findall('.//{*}tbl')
-    values = [[f'区域{i}', f'{i}.00', f'{200+i}.00'] for i in range(1, 13)]
-    values.append(['合计', '78.00', '2,478.00'])
-    for page, (table, rows) in enumerate(zip(tables, (values[:7], values[7:10], values[10:]), strict=True)):
+    keys = list(range(1, 13))
+    if path.stem != 'local-summary':
+        keys.remove(4)
+    if path.stem == 'summary-replace':
+        keys.append(13)
+    values = [[f'区域{i}', f'{i}.00', f'{200+i}.00'] for i in keys]
+    values.append(['合计', f'{sum(keys)}.00', f'{200*len(keys)+sum(keys):,}.00'])
+    first = keys.index(8)
+    last = keys.index(11)
+    for page, (table, rows) in enumerate(zip(tables, (values[:first], values[first:last], values[last:]), strict=True)):
         width = table.find('{*}tblGrid/{*}gridCol').get(W+'w')
         assert width == ('640' if page == 1 else '3092')
         if page == 1:
@@ -174,12 +181,19 @@ def check_local_summary(path, pages):
     refresh['check_pdf'](path, pages)
     with pymupdf.open(path) as doc:
         box, = [b for b in fills(doc[-1], 'F7D59B') if b.height > 30]
-        assert doc[-1].get_text('text', clip=box).strip() == '78.00'
-        assert '区域12' in ''.join(doc[-1].get_text().split())
+        name = path.stem.removeprefix('office-')
+        total = {'local-summary': '78.00', 'summary-remove': '74.00', 'summary-replace': '87.00'}[name]
+        assert doc[-1].get_text('text', clip=box).strip() == total
+        last = '区域13' if name == 'summary-replace' else '区域12'
+        assert last in ''.join(doc[-1].get_text().split())
+        if name != 'local-summary':
+            # Word paints both the full cell and a second rectangle behind the text.
+            anchor, = [b for b in fills(doc[1], 'DEED92') if b.height > 30]
+            assert doc[1].get_text('text', clip=anchor).strip() == '7.00'
         if path.stem == 'local-summary':
             summary_chart(doc[0])
             print('PASS 12 distinct category labels, rounded frame and eight ticks from 0 to 14')
-        print('PASS', path.name, '12 categories, repeated headers, final total and highlight after two refreshes')
+        print('PASS', path.name, 'category boundaries, repeated headers, final total and highlight after two refreshes')
 
 
 def amount_positions(path):
@@ -503,6 +517,8 @@ def verify(args):
                                    ('changing-flat-remove.docx', changed_details, check_changed),
                                    ('changing-flat-replace.docx', changed_details, check_changed),
                                    ('local-summary.docx', local_summary, check_local_summary),
+                                   ('summary-remove.docx', local_summary, check_local_summary),
+                                   ('summary-replace.docx', local_summary, check_local_summary),
                                    ('flat.docx', flat, check_tables),
                                    ('variants.docx', variants, check_tables),
                                    ('margins-flat.docx', page_margins, check_margins),
@@ -522,7 +538,7 @@ def verify(args):
                 compare(pdf, expected)
             else:
                 positions.append(check_merge(pdf))
-        if inspect == local_summary and args.office:
+        if name == 'local-summary.docx' and args.office:
             with pymupdf.open(path.with_suffix('.pdf')) as zan, pymupdf.open(pdf) as word:
                 bars = summary_chart(zan[0])
                 text = word[0].get_text().splitlines()
@@ -535,7 +551,8 @@ def verify(args):
                 print(f'PASS 12 bar outlines, maximum displacement from Word {delta:.3f} pt')
         if args.office and inspect in (local_summary, local_flat, local_groups, changed_details):
             changed_count = (78 if '-add.' in name else 76 if '-replace.' in name else 74) + (4 if 'groups' in name else 0)
-            count = {local_summary: 26, local_flat: 76, local_groups: 80, changed_details: changed_count}[inspect]
+            count = {local_summary: 24 if name == 'summary-remove.docx' else 26,
+                     local_flat: 76, local_groups: 80, changed_details: changed_count}[inspect]
             actual = amount_positions(path.with_suffix('.pdf'))
             reference = amount_positions(pdf)
             assert len(actual) == len(reference) == count

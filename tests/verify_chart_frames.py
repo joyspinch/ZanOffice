@@ -16,7 +16,7 @@ COLORS = ('18569D', 'ED7D31', '007E64', '18569D')
 MARKERS = ('893EDF', 'E92689', '18BE5A')
 
 
-def line_fixture(path, combo=False, shaped=False, position='b'):
+def line_fixture(path, combo=False, shaped=False, position='b', clipped=False):
     with ZipFile(ROOT / 'examples' / ('Office-sales' + path.suffix)) as src, ZipFile(path, 'w') as dest:
         for part in src.namelist():
             data = src.read(part)
@@ -56,8 +56,13 @@ def line_fixture(path, combo=False, shaped=False, position='b'):
                 xml = xml.replace('<c:legendPos val="b"/>', f'<c:legendPos val="{position}"/>')
                 if shaped:
                     xml = xml.replace('<c:chart>', '<c:roundedCorners val="0"/><c:chart>')
-                xml = re.sub(r'(<c:legend><c:legendPos [^>]*/>)',
-                             r'\1<c:legendEntry><c:idx val="0"/><c:delete val="1"/></c:legendEntry>', xml)
+                if clipped:
+                    left, sep, right = xml.partition('<c:valAx>')
+                    right = right.replace('</c:scaling>', '<c:max val="25000"/><c:min val="15000"/></c:scaling>', 1)
+                    xml = left + sep + right.replace('</c:valAx>', '<c:majorUnit val="2500"/></c:valAx>')
+                else:
+                    xml = re.sub(r'(<c:legend><c:legendPos [^>]*/>)',
+                                 r'\1<c:legendEntry><c:idx val="0"/><c:delete val="1"/></c:legendEntry>', xml)
                 data = xml.encode()
             dest.writestr(part, data)
 
@@ -690,6 +695,69 @@ def check_scale(args, ext, upper=60000):
     print(f'PASS {path.name} manual scale, relative height error {error:.4f}')
 
 
+def clipped_bars(page, low, high, amounts):
+    ticks = [t[4] for t in page.get_text('words') if t[0] < 120 and re.fullmatch(r'-?\d+\.\d{2}', t[4])]
+    assert ticks == [f'{v}.00' for v in range(low, high+1, 20)], ticks
+    # PowerPoint writes the entire rectangle under a PDF clipping path. Sample
+    # visible ink away from the axis ticks, including the space outside the plot.
+    pix = page.get_pixmap(matrix=pymupdf.Matrix(3, 3), alpha=False)
+    image = Image.frombytes('RGB', (pix.width, pix.height), pix.samples)
+    result = []
+    origin = max(low, min(high, 0))
+    for x, code, value in zip((225, 420, 620, 815), COLORS, amounts, strict=True):
+        rgb = bytes.fromhex(code)
+        pixels = [y/3 for y in range(3*80, 3*460)
+                  if all(abs(a-b) < 4 for a, b in zip(image.getpixel((x*3, y)), rgb))]
+        end = max(low, min(high, value))
+        if end == origin:
+            assert len(pixels) <= 3, pixels
+            continue
+        assert pixels and min(pixels) >= 186 and max(pixels) <= 445, (value, pixels[:2], pixels[-2:])
+        expected = (444 if low < 0 else 424.7) - 187.2
+        assert abs(max(pixels)-min(pixels) - expected*abs(end-origin)/(high-low)) < 1.5
+        result.extend((min(pixels), max(pixels)))
+    return result
+
+
+def clipped_line(page, native):
+    ticks = [t[4] for t in page.get_text('words') if t[0] < 120 and t[4].isdigit()]
+    assert ticks == [str(i) for i in range(15000, 25001, 2500)], ticks
+    lines = [d['rect'] for d in page.get_drawings() if d['color'] and d['rect'].width > 40 and d['rect'].height > 40]
+    line, = lines
+    # Only categories 2 and 3 are connected. The first is above the chart.
+    # The visible segment starts about 31% of the way to category 3.
+    top = 187.2
+    x = line.x0
+    if native:
+        x += (top-line.y0)*line.width/line.height
+    else:
+        assert abs(line.y0-top) < .5
+    assert 650 < x < 660 and 785 < line.x1 < 795 and abs(line.y1-292.14) < 1, line
+    return x, line.x1, line.y1
+
+
+def check_clipping(args):
+    cases = [('mixed', -40, 60, (90, -60, 30, -15)), ('positive', 20, 100, (160, 10, 30, 75)),
+             ('negative', -100, -20, (-110, -5, -45, -55)), ('line', 0, 0, None), ('combo', 0, 0, None)]
+    for name, low, high, amounts in cases:
+        path = args.output / f'clip-{name}.pptx'
+        if amounts:
+            fixture(path, 75, axis=(low, high, 20), amounts=amounts, point_invert=False)
+        else:
+            line_fixture(path, combo=name == 'combo', clipped=True)
+        pdf = reports['export'](args.exe, path)
+        with pymupdf.open(pdf) as doc:
+            actual = clipped_bars(doc[0], low, high, amounts) if amounts else clipped_line(doc[0], False)
+        if args.office:
+            ref = path.with_name(path.stem + '-office.pdf')
+            runpy.run_path(str(TESTS / 'verify_report_pages.py'))['native'](path, ref)
+            with pymupdf.open(ref) as doc:
+                expected = clipped_bars(doc[0], low, high, amounts) if amounts else clipped_line(doc[0], True)
+            error = max(abs(x-y) for x, y in zip(actual, expected, strict=True))
+            assert error < (1 if amounts else 2), (path, actual, expected)
+            print(f'PASS {path.name} visible geometry vs PowerPoint, maximum error {error:.3f} pt')
+
+
 def signed_columns(args):
     mixed = (95, -25, 35, -14)
     negative = (-85, -95, -90, -88)
@@ -886,6 +954,7 @@ def sheet_charts(args):
 
 def check(args):
     args.output.mkdir(parents=True)
+    check_clipping(args)
     signed_columns(args)
     multi_column_legends(args.exe, args.output)
     if args.office:

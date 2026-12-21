@@ -445,7 +445,7 @@ def cell_fixture(source, path):
             dest.writestr(part, data)
 
 
-def default_table_fixture(source, path, mode, marked=False, short=False, keep=False, minimum=0):
+def default_table_fixture(source, path, mode, marked=False, short=False, keep=False, minimum=0, keep_col=None):
     """No table style, horizontal cell margins or line spacing in the file."""
     with ZipFile(source) as src, ZipFile(path, 'w') as dest:
         for part in src.namelist():
@@ -469,8 +469,9 @@ def default_table_fixture(source, path, mode, marked=False, short=False, keep=Fa
                         body.append(f'<w:trPr><w:trHeight w:val="{minimum*20}" w:hRule="atLeast"/></w:trPr>')
                     for j, just in enumerate(('left', 'right')):
                         pic = image.replace('wp:docPr id="1"', f'wp:docPr id="{1+i*2+j}"')
+                        keep_next = '<w:keepNext/>' if i == 2 and j == keep_col else ''
                         body.append('<w:tc><w:tcPr><w:tcW w:w="2200" w:type="dxa"/><w:shd w:fill="E3E5FF"/></w:tcPr>'
-                                    f'<w:p><w:pPr><w:jc w:val="{just}"/></w:pPr><w:r><w:t>Cell{i}{j}0</w:t></w:r></w:p>'
+                                    f'<w:p><w:pPr>{keep_next}<w:jc w:val="{just}"/></w:pPr><w:r><w:t>Cell{i}{j}0</w:t></w:r></w:p>'
                                     f'<w:p><w:pPr><w:jc w:val="center"/></w:pPr><w:r><w:t>Cell{i}{j}1</w:t></w:r>'
                                     + pic + '</w:p></w:tc>')
                     body.append('</w:tr></w:tbl>')
@@ -491,12 +492,14 @@ def tall_cell_fixture(source, path, kind):
             if part == 'word/document.xml':
                 xml = data.decode()
                 pic = re.search('<w:r><w:drawing>.*?</w:drawing></w:r>', xml).group()
+                height = '<w:trPr><w:trHeight w:val="4600" w:hRule="atLeast"/></w:trPr>' if kind == 'oversize' else ''
+                keep = '<w:keepNext/>' if kind == 'keep' else ''
                 body = [xml.partition('<w:body>')[0],
                         '<w:body><w:tbl><w:tblPr><w:tblW w:w="4600" w:type="dxa"/>'
                         '<w:tblLayout w:type="fixed"/></w:tblPr><w:tblGrid>'
                         '<w:gridCol w:w="3200"/><w:gridCol w:w="1400"/></w:tblGrid>'
-                        '<w:tr><w:tc><w:tcPr><w:tcW w:w="3200" w:type="dxa"/>'
-                        '<w:shd w:fill="E3E5FF"/></w:tcPr><w:p><w:pPr><w:widowControl w:val="0"/>'
+                        f'<w:tr>{height}<w:tc><w:tcPr><w:tcW w:w="3200" w:type="dxa"/>'
+                        f'<w:shd w:fill="E3E5FF"/></w:tcPr><w:p><w:pPr>{keep}<w:widowControl w:val="0"/>'
                         '<w:spacing w:before="0" w:after="0" w:line="240" w:lineRule="auto"/></w:pPr>']
                 for i in range(9):
                     image = pic.replace('wp:docPr id="1"', f'wp:docPr id="{i+1}"')
@@ -507,29 +510,40 @@ def tall_cell_fixture(source, path, kind):
                     if kind == 'prefix':
                         body.append(label)
                     body.append(image)
-                    if kind in ('auto', 'break'):
+                    if kind not in ('prefix', 'images'):
                         body.append(label)
+                if keep:
+                    body.append('</w:p><w:p><w:r><w:t>Tail</w:t></w:r>')
                 body.append('</w:p></w:tc><w:tc><w:tcPr><w:tcW w:w="1400" w:type="dxa"/></w:tcPr>'
                             '<w:p><w:r><w:t>Side</w:t></w:r></w:p></w:tc></w:tr></w:tbl>'
                             '<w:p><w:r><w:t>End</w:t></w:r></w:p><w:sectPr><w:pgSz w:w="7200" w:h="5100"/>'
                             '<w:pgMar w:top="1200" w:left="1200" w:right="1200" w:bottom="1200"/>'
                             '</w:sectPr></w:body></w:document>')
                 data = ''.join(body).encode()
+                if keep:
+                    data = data.replace(b'w:h="5100"', b'w:h="4800"')
             dest.writestr(part, data)
 
 
 def tall_cell_positions(path, kind):
     frames, labels = [], []
     with pymupdf.open(path) as doc:
-        assert len(doc) == 3, (path, len(doc))
+        assert len(doc) == (4 if kind in ('keep', 'oversize') else 3), (path, len(doc))
         for page in doc:
             images = [im['bbox'] for im in page.get_image_info()]
+            if page.number == 3:
+                tail = ['Tail', 'End'] if kind == 'keep' else ['End']
+                assert not images and [w[4] for w in page.get_text('words')] == tail
+                continue
+            if kind == 'oversize':
+                fills = [d['rect'] for d in page.get_drawings() if d['fill'] and d['rect'].height > 100]
+                assert len(fills) == 1 and abs(fills[0].height - 135) < .15, fills
             assert len(images) == 3, (path, page.number, images)
             words = page.get_text('words')
             expected = [] if kind == 'images' else [f'A{3*page.number+i}' for i in range(3)]
             if page.number == 0:
                 expected.append('Side')
-            if page.number == 2:
+            if page.number == len(doc) - 1:
                 expected.append('End')
             assert [w[4] for w in words] == expected, (path, words)
             top = 60
@@ -561,20 +575,24 @@ def tall_cell_editor(reports, exe, path, frames):
     print('PASS two continuation pages, six inline pictures within 2 px of PDF')
 
 
-def check_mark_pages(args, reports, source, keep, minimum=0):
+def check_mark_pages(args, reports, source, keep, minimum=0, keep_col=None):
     path = args.output / ('mark-keep-row.docx' if keep else 'mark-split-row.docx')
     if minimum:
         path = args.output / f'mark-min-{minimum}.docx'
-    default_table_fixture(source, path, 14, marked=True, short=True, keep=keep, minimum=minimum)
-    together = keep or minimum > 46
+    if keep_col is not None:
+        path = args.output / f'mark-keep-col-{keep_col}.docx'
+    default_table_fixture(source, path, 14, marked=True, short=True, keep=keep, minimum=minimum, keep_col=keep_col)
+    together = keep or minimum > 46 or keep_col == 0
     targets = [reports['export'](args.exe, path)]
     if args.office:
         targets.append(args.output / (path.stem + '-word.pdf'))
         runpy.run_path(str(TESTS / 'verify_report_pages.py'))['native'](path, targets[-1])
     for target in targets:
         with pymupdf.open(target) as doc:
-            assert len(doc) == 2
-            for page, rows, origins in zip(doc, ((0, 1), (2,)), ((73.43, 147.78), (73.43 if together else 60,)), strict=True):
+            assert len(doc) == (3 if minimum > 195 else 2)
+            if len(doc) == 3:
+                assert not doc[2].get_text('words') and not doc[2].get_image_info()
+            for page, rows, origins in zip((doc[0], doc[1]), ((0, 1), (2,)), ((73.43, 147.78), (73.43 if together else 60,)), strict=True):
                 words = [w[4] for w in page.get_text('words') if w[4].startswith('Cell')]
                 expected = [f'Cell{i}{j}{k}' for i in rows for j in range(2) for k in range(2)]
                 if not together:
@@ -586,7 +604,7 @@ def check_mark_pages(args, reports, source, keep, minimum=0):
             if minimum:
                 page = doc[int(together)]
                 fills = [d['rect'] for d in page.get_drawings() if d['fill'] and d['rect'].width > 85]
-                assert sum(abs(box.height-minimum) < .2 for box in fills) >= 2, fills
+                assert sum(abs(box.height-min(minimum, 195)) < .2 for box in fills) >= 2, fills
         print('PASS', target.name, '18 pt marks, third row', 'kept together' if together else 'split at picture paragraphs')
     if not together:
         table_editor(reports, args.exe, path, split=True)
@@ -850,7 +868,7 @@ def verify(args):
     blank = args.output / 'blank.docx'
     blank_fixture(broken, blank)
     cases = [(broken, breaks_positions), (blank, blank_positions)]
-    for kind in ('auto', 'break', 'prefix', 'images'):
+    for kind in ('auto', 'break', 'prefix', 'images', 'oversize', 'keep'):
         tall = args.output / f'tall-{kind}.docx'
         tall_cell_fixture(path, tall, kind)
         cases.append((tall, lambda pdf, mode=kind: tall_cell_positions(pdf, mode)))
@@ -918,8 +936,10 @@ def verify(args):
         print(f'PASS 18 pt paragraph marks between tables, maximum y error {dy:.3f} pt')
     for keep in (True, False):
         check_mark_pages(args, reports, path, keep)
-    for minimum in (20, 66):
+    for minimum in (20, 66, 230):
         check_mark_pages(args, reports, path, False, minimum)
+    for column in (0, 1):
+        check_mark_pages(args, reports, path, False, keep_col=column)
     for mode in (14, 15):
         plain = args.output / f'defaults{mode}.docx'
         default_table_fixture(path, plain, mode)
