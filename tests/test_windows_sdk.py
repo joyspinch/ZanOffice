@@ -61,6 +61,19 @@ class WindowsSdkTests(unittest.TestCase):
             self.assertEqual(set(checks), set(new.split()) - {"--publish", "--no-strict-null"})
             self.assertEqual(probe.call_count, 2)
 
+    def test_release_preflight_preserves_requested_diagnostics_without_linking(self):
+        for extra, expected in [([], []), (["--publish"], ["--publish"]), (["--oz"], ["--publish"]),
+                                (["--publish", "--strict-null"], ["--publish", "--strict-null"])]:
+            args = ["build_windows.py", "--sdk", str(self.sdk), "--check-only", *extra]
+            with self.subTest(args=extra), patch("sys.argv", args), patch("subprocess.run") as compiler, \
+                    patch("subprocess.check_output", return_value="--publish --strict-null"):
+                compiler.return_value.returncode = 0
+                self.assertEqual(build["main"](), 0)
+                cmd = compiler.call_args.args[0]
+                self.assertEqual(cmd[cmd.index("--check-only")+1:], expected)
+                self.assertNotIn("-o", cmd)
+                self.assertNotIn("--embed", cmd)
+
     def test_explicit_candidate_does_not_change_baseline(self):
         candidate = self.sdk / "proposed.json"
         accepted = build["read_lock"]()

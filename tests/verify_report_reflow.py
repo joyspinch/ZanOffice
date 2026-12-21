@@ -458,11 +458,15 @@ def check_margins(path, expected):
 
 def slides(path):
     pages = []
+    expanded = path.stem == 'expanded'
+    count = 11 if expanded else 10
     with ZipFile(path) as z:
         report['check_parts'](z)
-        size = ET.fromstring(z.read('ppt/presentation.xml')).find('{*}sldSz')
+        presentation = ET.fromstring(z.read('ppt/presentation.xml'))
+        assert len(presentation.findall('{*}sldIdLst/{*}sldId')) == count
+        size = presentation.find('{*}sldSz')
         width, height = int(size.get('cx')), int(size.get('cy'))
-        for i in range(1, 11):
+        for i in range(1, count+1):
             tree = ET.fromstring(z.read(f'ppt/slides/slide{i}.xml')).find('.//{*}spTree')
             boxes = []
             for shape in tree:
@@ -484,6 +488,7 @@ def slides(path):
                     assert sum(int(r.get('h')) for r in table.findall('{*}tr')) == h
                     if i == 3:
                         assert b'F7D59B' in ET.tostring(table)
+                    if i == 3 and not expanded:
                         rows = table.findall('{*}tr')
                         heading = rows[0].findall('{*}tc')[1].find('.//{*}p')
                         assert [r.tag.split('}')[-1] for r in heading if not r.tag.endswith('}pPr')] == ['r', 'br', 'r']
@@ -499,22 +504,35 @@ def slides(path):
                         assert rows[2].findall('{*}tc')[1].find('.//{*}rPr').get('sz') == '1500'
                     if i == 4:
                         assert x == 840000
+                        if expanded:
+                            assert b'CFE5FC' in ET.tostring(table.findall('{*}tr')[1].findall('{*}tc')[1])
             pages.append(compact(tree))
-    assert len(pages) == 10 and '合计741.008,341.00' in pages[2]
+    if expanded:
+        assert '合计990.009,790.00' in pages[2] and '合计741.00' not in pages[2]
+        assert '明细记录8/8' in pages[-1] and '华南44.00244.00' in pages[-1]
+        assert all(pages[i].endswith(f'{i}/10') for i in range(1, count))
+    else:
+        assert '合计741.008,341.00' in pages[2]
     print('PASS all slide boxes, table dimensions, retained color and valid manual position')
     return pages
 
 
 def check_slides(path, pages):
+    expanded = len(pages) == 11
     with pymupdf.open(path) as pdf:
         assert len(pdf) == len(pages)
         for i, page in enumerate(pdf):
             text = ''.join(page.get_text().split())
             if i == 1:
-                assert all(label in text for label in ['净销售额合计741.00', '595.00', '146.00', '1/9']), text
+                labels = (['净销售额合计990.00', '595.00', '395.00', '1/10'] if expanded else
+                          ['净销售额合计741.00', '595.00', '146.00', '1/9'])
+                assert all(label in text for label in labels), text
                 continue
             if i == 2:
                 assert any(b.width > 270 and b.height > 45 for b in fills(page, 'F7D59B'))
+            if expanded and i == 3:
+                assert any(b.width > 270 and b.height > 45 for b in fills(page, 'CFE5FC'))
+            if i == 2 and not expanded:
                 labels = {w[4]: w[0] for w in page.get_text('words')}
                 heading = {w[4]: w[:4] for w in page.get_text('words') if w[4] in ('净', '销售额')}
                 first, second = heading['净'], heading['销售额']
@@ -535,11 +553,11 @@ def check_slides(path, pages):
                 for other in words[j+1:]:
                     if word[5:7] == other[5:7]:
                         continue
-                    if i == 2 and {word[4], other[4]} == {'净', '销售额'}:
+                    if not expanded and i == 2 and {word[4], other[4]} == {'净', '销售额'}:
                         continue  # Ink separation checked above.
                     assert (word[2] <= other[0]+0.5 or other[2] <= word[0]+0.5 or
                             word[3] <= other[1]+0.5 or other[3] <= word[1]+0.5), (path, i, word, other)
-    print('PASS', path.name, '10 slides, chart labels, summary and details, no title/table text overlap')
+    print('PASS', path.name, len(pages), 'slides, chart labels, summary and details, no title/table text overlap')
 
 
 def merge(path):
@@ -617,7 +635,8 @@ def verify(args):
                                    ('variants.docx', variants, check_tables),
                                    ('margins-flat.docx', page_margins, check_margins),
                                    ('margins-groups.docx', page_margins, check_margins),
-                                   ('repaired.pptx', slides, check_slides), ('merge.docx', merge, None)]:
+                                   ('repaired.pptx', slides, check_slides),
+                                   ('expanded.pptx', slides, check_slides), ('merge.docx', merge, None)]:
         path = args.output / name
         if inspect != merge:
             copyfile(GATES / ('report-' + name), path)

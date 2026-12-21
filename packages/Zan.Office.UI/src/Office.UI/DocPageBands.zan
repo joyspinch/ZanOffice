@@ -265,6 +265,36 @@ public class DocPageBands {
     Dictionary<string, DocTableInsets> tableStyles;
     Dictionary<int, DocParagraph> markOwners;
     Dictionary<int, DocRunFormat> markFormats;
+    Dictionary<int, DocParagraph> tabOwners;
+    Dictionary<int, Dictionary<int, string>> tabKinds;
+
+    // SDK 只保留制表位的缇数。用位置而非 XML 顺序关联对齐方式，避免排序、去重后错配。
+    private void ReadTabs(int block, DocParagraph p, XmlNode tabs) {
+        List<XmlNode> stops = tabs.Elements("tab");
+        Dictionary<int, string> kinds = null;
+        for (int i = 0; i < stops.Count; i++) {
+            XmlNode stop = stops[i];
+            int pos;
+            if (!int.TryParse(stop.AttrOr("pos", ""), out pos) || pos <= 0) { continue; }
+            string kind = stop.AttrOr("val", "");
+            if (kind != "center" && kind != "decimal" && kind != "right" && kind != "end") { continue; }
+            if (kinds == null) { kinds = new Dictionary<int, string>(); }
+            kinds[pos] = kind;
+        }
+        if (kinds == null) { return; }
+        if (this.tabOwners == null) {
+            this.tabOwners = new Dictionary<int, DocParagraph>();
+            this.tabKinds = new Dictionary<int, Dictionary<int, string>>();
+        }
+        this.tabOwners[block] = p;
+        this.tabKinds[block] = kinds;
+    }
+
+    public Dictionary<int, string> AlignedTabs(int block, DocParagraph p) {
+        if (this.tabOwners == null || !this.tabOwners.ContainsKey(block) || this.tabOwners[block] != p ||
+            p.paraFormat.tabStopsTwips == null) { return null; }
+        return this.tabKinds[block];
+    }
 
     // SDK 的段落格式尚未携带 w:pPr/w:rPr。仅在正文块一一对应时关联，不能把
     // 内容控件展开前的下标或编辑前的标记套用到其他段落。
@@ -280,8 +310,15 @@ public class DocPageBands {
         }
         for (int i = 0; i < n; i++) {
             DocParagraph p = doc.blocks[i] as DocParagraph;
-            if (p == null || p.runs.Count != 0) { continue; }
+            if (p == null) { continue; }
             XmlNode props = blocks[i].Element("pPr");
+            if (p.runs.Count != 0) {
+                if (props != null && p.paraFormat.tabStopsTwips != null) {
+                    XmlNode tabs = props.Element("tabs");
+                    if (tabs != null) { this.ReadTabs(i, p, tabs); }
+                }
+                continue;
+            }
             XmlNode mark = props == null ? null : props.Element("rPr");
             if (mark == null) { continue; }
             DocRunFormat fmt = new DocRunFormat();
@@ -625,18 +662,18 @@ public class DocPageBands {
         bands.wordTables = true;
         bands.ReadTableStyles(doc, pkg, effects);
         bool refsPresent = doc.page.extraHead.Contains("footerReference") || doc.page.extraHead.Contains("headerReference");
-        bool empty = false;
+        bool paragraphExtras = false;
         for (int i = 0; i < doc.blocks.Count; i++) {
             DocParagraph p = doc.blocks[i] as DocParagraph;
-            if (p != null && p.runs.Count == 0) { empty = true; break; }
+            if (p != null && (p.runs.Count == 0 || p.paraFormat.tabStopsTwips != null)) { paragraphExtras = true; break; }
         }
-        if (!refsPresent && !empty) { return bands; }
+        if (!refsPresent && !paragraphExtras) { return bands; }
         try {
             byte[] xml = pkg.PartBytes(pkg.documentPath);
             if (xml == null || xml.Length > 8388608) { return bands; }
             XmlNode root = XmlDocument.Parse(Encoding.GetString(xml)).RootElement();
             XmlNode body = root == null ? null : root.Element("body");
-            if (empty && body != null) { bands.ReadMarks(doc, body); }
+            if (paragraphExtras && body != null) { bands.ReadMarks(doc, body); }
             if (!refsPresent) { return bands; }
             XmlNode section = body == null ? null : body.Element("sectPr");
             if (section == null) { return bands; }

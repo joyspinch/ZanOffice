@@ -154,6 +154,45 @@ public class DocInlineWrap {
     int offset;
     int cpOffset;
     bool continuesWord;
+    Dictionary<int, string> tabKinds;
+
+    // 预量当前制表符之后的同一字段。图片没有文本偏移，必须按 run 顺序累加，
+    // 文字沿用断行时的字面和字偶距。下一个制表符、换行或小数点终止预量。
+    double FieldWidth(DocDocument doc, DocParagraph p, int runIndex, int span, int start, bool decimalTab) {
+        double width = 0.0;
+        for (int i = runIndex; i < p.runs.Count; i++) {
+            DocRun run = p.runs[i];
+            if (i != runIndex && run.brType != DocBreakKind.None) { break; }
+            if (run.imageRid != null && run.imageRid != "") {
+                DocImageAsset asset = doc.FindImageByRid(run.imageRid);
+                if (asset == null) { return 0.0; }
+                width += (run.imgCxEmu > 0 ? run.imgCxEmu : asset.cxEmu) / 12700.0;
+                continue;
+            }
+            string text = run.text;
+            if (text == null || text.Length == 0) { continue; }
+            if (span >= this.segment.spans.Count) { return 0.0; }
+            DocRunFormat fmt = this.segment.spans[span].fmt;
+            span++;
+            int begin = i == runIndex ? start : 0;
+            int end = begin;
+            while (end < text.Length && text[end] != 9 && (!decimalTab || text[end] != 46)) { end++; }
+            if (end > begin) {
+                double pt = fmt.szHalf > 0 ? fmt.szHalf / 2.0 : this.size;
+                bool bold = fmt.bold == DocTriState.On;
+                bool italic = fmt.italic == DocTriState.On;
+                PdfFontMetrics fm = new PdfFontMetrics(pt, bold, fmt.fontName, fmt.eastAsia);
+                PdfTtfRunResolver resolver = PdfTtfRegistry.CreateResolver(fmt.fontName, fmt.eastAsia, bold, italic);
+                int stop;
+                double part = MeasureWord(text, begin, end, pt, fmt.fontName, bold, italic, fm, resolver,
+                    new int[1], new List<double>(), new List<int>(), new List<int>(), 0.0, out stop);
+                if (part < 0.0) { return 0.0; }
+                width += part;
+            }
+            if (end < text.Length) { break; }
+        }
+        return width;
+    }
 
     void Begin() {
         this.row = new DocInlineLine();
@@ -305,18 +344,25 @@ public class DocInlineWrap {
     }
 
     // 制表位相对栏左边界计算，已放置的图片参与推进。自定义制表位用尽后回到半英寸网格。
-    double NextTab() {
+    double NextTab(DocDocument doc, DocParagraph p, int runIndex, int span, int start) {
         double x = this.row.left + this.row.width;
         if (this.segment.tabStops != null) {
             for (int i = 0; i < this.segment.tabStops.Count; i++) {
                 double stop = this.segment.tabStops[i];
-                if (stop > x + 0.001) { return stop - x; }
+                if (stop <= x + 0.001) { continue; }
+                string kind;
+                if (this.tabKinds == null || !this.tabKinds.TryGetValue(this.format.tabStopsTwips[i], out kind)) {
+                    return stop - x;
+                }
+                double width = this.FieldWidth(doc, p, runIndex, span, start, kind == "decimal");
+                return Math.Max(0.0, stop - x - (kind == "center" ? width * 0.5 : width));
             }
         }
         return 36.0 * (Math.Floor((x + 0.001) / 36.0) + 1.0) - x;
     }
 
-    bool Text(string text, int index, double tail) {
+    bool Text(DocDocument doc, DocParagraph p, int runIndex, int index, double tail) {
+        string text = p.runs[runIndex].text;
         if (index >= this.segment.spans.Count) { return false; }
         DocPdfRunSpan sp = this.segment.spans[index];
         if (sp.byteStart != this.offset || sp.byteEnd - sp.byteStart != text.Length) { return false; }
@@ -339,7 +385,8 @@ public class DocInlineWrap {
             Tok token = tokens[t];
             if (token.kind == 2) {
                 this.row.AddPiece(sp.byteStart + start, this.offset, origin);
-                double gap = this.NextTab();
+                double gap = this.NextTab(doc, p, runIndex, index, token.byteEnd);
+                this.continuesWord = false;
                 if (this.row.textXs.Count == 0) { this.row.firstSpan = index; }
                 if (this.row.firstSpan + this.row.textXs.Count == index) { this.row.textXs.Add(this.row.width); }
                 this.row.caretXs.Add(this.row.width);
@@ -405,11 +452,13 @@ public class DocInlineWrap {
         return true;
     }
 
-    public static DocInlineWrap Build(DocDocument doc, DocParagraph p, DocParaFormat pf, double colW, double pageH, bool cell) {
+    public static DocInlineWrap Build(DocDocument doc, DocParagraph p, DocParaFormat pf, double colW, double pageH, bool cell,
+        Dictionary<int, string> tabs = null) {
         if (p == null || p.tocRole != 0 || pf.numId > 0) { return null; }
         bool image = false;
         bool text = false;
         bool breaks = false;
+        bool aligned = false;
         for (int i = 0; i < p.runs.Count; i++) {
             DocRun r = p.runs[i];
             if (r.brType == DocBreakKind.Line) { breaks = true; }
@@ -420,10 +469,11 @@ public class DocInlineWrap {
                 image = true;
             } else if (r.text != null && r.text != "") {
                 if (r.text.IndexOf("{") >= 0 || r.text.IndexOf("\n") >= 0) { return null; }
+                if (tabs != null && r.text.Contains("\t")) { aligned = true; }
                 text = true;
             } else if (r.rawXml != "") { return null; }
         }
-        if (!image) { return null; }
+        if (!image && !aligned) { return null; }
         double indent = Math.Max(0, pf.indLeft + (pf.hanging > 0 ? -pf.hanging : pf.firstLine)) / 20.0;
         double area = colW - indent - Math.Max(0, pf.indRight) / 20.0;
         if (area <= 0.0) { return null; }
@@ -431,6 +481,7 @@ public class DocInlineWrap {
         if (!text && parts.Count == 0) { parts.Add(new DocPdfParaSegment(false)); }
         if (parts.Count != 1) { return null; }
         DocInlineWrap wrap = new DocInlineWrap();
+        wrap.tabKinds = tabs;
         wrap.segment = parts[0];
         if (breaks) {
             // PDF 为换行单独建 span，编辑器仅计入正文偏移。统一到 DocText 的坐标，
@@ -490,7 +541,7 @@ public class DocInlineWrap {
                 line.height = Math.Max(line.height, h);
                 line.width += w;
             } else if (r.text != null && r.text != "") {
-                if (!wrap.Text(r.text, span, tail[i])) { return null; }
+                if (!wrap.Text(doc, p, i, span, tail[i])) { return null; }
                 span++;
             }
         }
@@ -693,8 +744,8 @@ public static class DocInlinePdf {
                         line.advance = metrics.Advance(pf);
                         line.height = line.advance;
                     }
-                } else if (doc.images.Count > 0) {
-                    wrap = DocInlineWrap.Build(doc, p, pf, width, flow.contentBottom - flow.mTop, false);
+                } else if (doc.images.Count > 0 || p.paraFormat.tabStopsTwips != null) {
+                    wrap = DocInlineWrap.Build(doc, p, pf, width, flow.contentBottom - flow.mTop, false, bands.AlignedTabs(b, p));
                     if (wrap == null && DocInlineLine.Eligible(p)) {
                         line = DocInlineLine.Measure(doc, p, pf, width, flow.contentBottom - flow.mTop);
                     }

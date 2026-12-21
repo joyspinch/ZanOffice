@@ -365,7 +365,8 @@ def main():
     parser.add_argument("--console", action="store_true", help="use Windows CUI console subsystem instead of GUI windows")
     parser.add_argument("--icon", type=Path, default=ROOT / "app/ZanOffice/ZanOffice.ico", help="Windows executable .ico path")
     parser.add_argument("--timings", action="store_true", help="print compiler phase timings and output size")
-    parser.add_argument("--check-only", action="store_true", help="type-check all sources without codegen/link")
+    parser.add_argument("--check-only", action="store_true",
+                        help="type-check without codegen/link; add --publish for release diagnostics")
     parser.add_argument("--sign-pfx", type=Path, help="optional Authenticode .pfx certificate path for signtool.exe")
     parser.add_argument("--sign-sha1", help="optional Authenticode certificate SHA-1 thumbprint in Windows store")
     parser.add_argument("--timestamp-url", default="", help="optional RFC 3161 Authenticode timestamp server URL")
@@ -413,12 +414,14 @@ def main():
         response = temp / "office.rsp"
         response.write_text("\n".join(f'"{path.as_posix()}"' for path in sorted(files)), encoding="utf-8")
 
-        if args.check_only:
+        if args.check_only and not (args.publish or args.oz or args.strict_null):
             build_flags = []
-        elif args.dev and not args.publish and not args.oz:
+        elif args.dev and not args.publish and not args.oz and not args.check_only:
             build_flags = ["-O0", "--strip"]
         else:
-            build_flags = publish_flags(compiler, args.strict_null) + (["-Oz"] if args.oz else [])
+            build_flags = publish_flags(compiler, args.strict_null)
+            if args.oz and not args.check_only:
+                build_flags.append("-Oz")
 
         subsystem = "console" if args.console else "windows"
         icon_flags = ["--icon", str(args.icon.resolve())] if args.icon and args.icon.is_file() else ["--default-icon"]
@@ -431,7 +434,7 @@ def main():
         else:
             cmd.extend(["--pkg-dir", str(packages)])
         if args.check_only:
-            cmd.append("--check-only")
+            cmd.extend(["--check-only", *build_flags])
         else:
             cmd.extend([
                 "--embed", str(skins) + "=skins",

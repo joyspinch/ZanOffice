@@ -7,7 +7,7 @@ import runpy
 from zipfile import ZipFile
 
 import pymupdf
-from PIL import Image, ImageChops
+from PIL import Image, ImageChops, ImageFilter
 
 ROOT = Path(__file__).resolve().parents[1]
 TESTS = ROOT / 'tests'
@@ -217,6 +217,75 @@ def check_scatter_curves(args):
         print('PASS', path.name, len(lines), 'visible segments')
 
 
+def area_fixture(path, values, cross):
+    with ZipFile(ROOT / 'examples/Office-sales.pptx') as src, ZipFile(path, 'w') as dest:
+        for part in src.namelist():
+            data = src.read(part)
+            if part == 'ppt/presentation.xml':
+                a, b = b'<p:sldId id="256" r:id="rId2"/>', b'<p:sldId id="257" r:id="rId3"/>'
+                data = data.replace(a+b, b+a)
+            if part.endswith('/charts/chart1.xml'):
+                nums = iter(values)
+                xml = re.sub(r'<c:v>[0-9.]+</c:v>', lambda _: f'<c:v>{next(nums)}</c:v>', data.decode())
+                xml = xml.replace('<c:barChart><c:barDir val="col"/><c:grouping val="clustered"/>',
+                                  '<c:areaChart><c:grouping val="standard"/>').replace('</c:barChart>', '</c:areaChart>')
+                xml = xml.replace('<c:cat>', '<c:spPr><a:solidFill><a:srgbClr val="18569D"/></a:solidFill>'
+                                  '<a:ln><a:noFill/></a:ln></c:spPr><c:cat>')
+                xml = xml.replace('<c:crossAx val="2"/>', '<c:tickLblPos val="low"/><c:crossAx val="2"/>'
+                                  '<c:crosses val="autoZero"/>')
+                axis = '<c:valAx><c:axId val="2"/><c:scaling>'
+                xml = xml.replace(axis, axis + '<c:max val="80"/><c:min val="-20"/>')
+                data = xml.replace('</c:valAx>', f'<c:crossBetween val="{cross}"/><c:majorUnit val="20"/></c:valAx>').encode()
+            dest.writestr(part, data)
+
+
+def area_mask(path, case, native=False):
+    with pymupdf.open(path) as doc:
+        page = doc[0]
+        words = {w[4] for w in page.get_text('words')}
+        assert {'华东', '华北', '华南', '西南', '-20', '0', '20', '40', '60', '80'} <= words, words
+        if not native:
+            assert not page.get_images()
+            fill, = [d for d in page.get_drawings() if d['fill'] and d['rect'].width > 500 and
+                     all(abs(c*255-v) < 2 for c, v in zip(d['fill'], bytes.fromhex('18569D')))]
+            edges = fill['items']
+            assert edges[0][1] == edges[-1][2] and len(edges) == {'area': 9, 'band': 11, 'simple': 6}[case]
+            assert 187 <= fill['rect'].y0 < fill['rect'].y1 <= 425
+        # PowerPoint clips its path at paint time. Compare visible ink including the
+        # two opposite axis crossings, not the unclipped control polygon.
+        pix = page.get_pixmap(matrix=pymupdf.Matrix(2, 2), clip=pymupdf.Rect(60, 170, 900, 440))
+        image = Image.frombytes('RGB', (pix.width, pix.height), pix.samples)
+        diff = ImageChops.difference(image, Image.new('RGB', image.size, '#18569D'))
+        mask = diff.convert('L').point(lambda p: 255 if p < 4 else 0)
+        left, top, right, bottom = mask.getbbox()
+        assert right-left > 1150 and bottom-top > 285, (case, mask.getbbox())
+        return mask
+
+
+def check_area(args):
+    for case, values, cross in [('area', [130, 40, -60, 60], 'midCat'), ('band', [130, -70, 120, 30], 'between'),
+                                ('simple', [45, 16, 62, 10], 'midCat')]:
+        path = args.output / (case + '.pptx')
+        area_fixture(path, values, cross)
+        mask = area_mask(reports['export'](args.exe, path), case)
+        if case != 'simple':
+            image = capture(args.exe, path)
+            for y, expected in [(184, (63, 249)), (475, (586, 833))] if case == 'area' else [
+                    (184, (188, 252, 634, 802)), (475, (374, 505))]:
+                row = bytes(int(image.getpixel((x, y)) == (24, 86, 157)) for x in range(image.width))
+                ends = [v for m in re.finditer(b'\x01+', row) for v in (m.start(), m.end()-1)]
+                assert max(abs(a-b) for a, b in zip(ends, expected, strict=True)) <= 4, (case, y, ends)
+        if args.office:
+            ref = path.with_suffix('.office.pdf')
+            runpy.run_path(str(TESTS / 'verify_report_pages.py'))['native'](path, ref)
+            native = area_mask(ref, case, True)
+            for first, second in ((mask, native), (native, mask)):
+                excess = ImageChops.subtract(first, second.filter(ImageFilter.MaxFilter(7)))
+                assert not excess.getbbox(), (case, excess.getbbox())
+            print('PASS', path.name, 'visible fill within 1.5 pt per axis of PowerPoint at 2x')
+        print('PASS', path.name, 'closed vector area, axis bounds and labels')
+
+
 def radar_labels(path, style):
     names = ('华东', '华北', '华南', '西南')
     with ZipFile(ROOT / 'examples/Office-sales.pptx') as src, ZipFile(path, 'w') as dest:
@@ -237,7 +306,7 @@ def radar_labels(path, style):
 
 
 def check_radar(args):
-    for style in ('standard', 'marker'):
+    for style in ('standard', 'marker', 'filled'):
         path = args.output / f'radar-{style}.pptx'
         names = radar_labels(path, style)
         expected = names + [str(x) for x in range(0, 45001, 5000)] + ['净销售额（按区域汇总）', '净销售额']
@@ -246,6 +315,7 @@ def check_radar(args):
             pdfs.append(path.with_suffix('.office.pdf'))
             runpy.run_path(str(TESTS / 'verify_report_pages.py'))['native'](path, pdfs[-1])
         positions = []
+        outlines = []
         for pdf in pdfs:
             with pymupdf.open(pdf) as doc:
                 page = doc[0]
@@ -256,6 +326,13 @@ def check_radar(args):
                     for b in expected[:i]:
                         assert not boxes[a].intersects(boxes[b]), (pdf, a, b)
                 assert all(boxes[str(y)].y0 < boxes[str(y-5000)].y0 for y in range(5000, 45001, 5000))
+                if style == 'filled':
+                    paths = [d for d in page.get_drawings() if d['fill'] and
+                             all(abs(c*255-v) < 2 for c, v in zip(d['fill'], bytes.fromhex('0D766E')))]
+                    polygon, = [d for d in paths if d['rect'].width > 80 and d['rect'].height > 150]
+                    assert len(polygon['items']) == 4 and not page.get_images()
+                    assert any(d['rect'].y0 > 450 and 3 <= d['rect'].height < 8 for d in paths)
+                    outlines.append(polygon['rect'])
                 if pdf == pdfs[0]:
                     ends = [boxes[str(y)].x1 for y in range(0, 45001, 5000)]
                     assert max(ends)-min(ends) < 2, (pdf, ends)
@@ -278,6 +355,8 @@ def check_radar(args):
                 assert centers[0][1] < centers[1][1] < centers[2][1]
                 positions.append(centers)
         if args.office:
+            if style == 'filled':
+                assert max(abs(a-b) for a, b in zip(*outlines)) < 2, outlines
             delta = max(abs(a-b) for pair in zip(*positions, strict=True) for a, b in zip(*pair))
             assert delta < 6, (path, delta, positions)
             print(f'PASS {path.name} radar category centers within {delta:.3f} pt of PowerPoint')
@@ -1317,6 +1396,7 @@ def check(args):
     args.output.mkdir(parents=True)
     check_scatter(args)
     check_scatter_curves(args)
+    check_area(args)
     check_radar(args)
     column_outlines(args)
     column_label_flags(args)

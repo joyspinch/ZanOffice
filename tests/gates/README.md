@@ -55,6 +55,12 @@ python -I tools/run_gates.py --sdk $snapshot --compiler $compiler
 
 审计输出中的 `lock_to_upstream` 显示源码输入差异，`local_toolchain_changes` 单列编译器、链接器和库的变化。`locked_only_commits` 大于零时，先核对锁中独有的提交是否需要同步到上游。上游已包含原锁且有新改动时，可用 `--candidate origin/main --export-sdk <新目录>` 导出候选，再通过 `--verify-sdk --sdk-lock <新目录>/windows-sdk.lock.json` 和候选源码构建验证。
 
+`--check-only` 默认只做常规类型检查。要在链接前检查发布时的包能力声明和严格诊断，可在候选快照上显式加 `--publish`。通过后仍需运行门禁并构建整包联调。
+
+```powershell
+python -I tools/build_windows.py --sdk $snapshot --compiler $compiler --verify-sdk --sdk-lock "$snapshot/windows-sdk.lock.json" --publish --check-only
+```
+
 ### 桌面与 PDF 检查
 
 在 1920 × 1182、缩放 150% 的 Windows 桌面上使用新目录运行下列脚本。`verify_office_corpus.py` 遍历 `examples` 的 DOCX 和 PPTX，分别在隔离目录中打开副本并另存，核对正文、备注、表格行数、图片、图表缓存及嵌入工作簿部件。该脚本不比较渲染像素。`smoke_report_designer.py` 需要 Pillow，使用回环服务核对 AI 发送内容。带 `--office` 时还需 pywin32、Word 和 PowerPoint。

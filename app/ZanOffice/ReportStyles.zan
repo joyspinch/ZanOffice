@@ -6,6 +6,16 @@ using Zan.Pptx;
 
 namespace Office.App;
 
+// 同一分类可以包含数行完全相同的数值。刷新前按会话来源核对，标识不写入 PPTX。
+public class ReportSlideRow : PptTableRow {
+    public string sourceKey;
+    public ReportSlideRow(PptTableRow row, string key) {
+        this.sourceKey = key;
+        this.heightEmu = row.heightEmu;
+        this.cells = row.cells;
+    }
+}
+
 // 刷新时只迁移匹配对象的格式，不复用旧值、图表缓存、关系或外部链接。
 public static class ReportStyles {
     private static void WordText(DocParagraph src, DocParagraph dest) {
@@ -45,6 +55,18 @@ public static class ReportStyles {
         }
     }
 
+    // Word 与演示报表共用章节序号。只剥离生成器追加的合法总页数，不改动标题中的斜杠。
+    private static string SectionKey(string text) {
+        int split = text.LastIndexOf("    ");
+        int slash = text.LastIndexOf(" / ");
+        int part; int total;
+        if (split >= 0 && slash > split + 4 && int.TryParse(text.Substring(split + 4, slash - split - 4), out part) &&
+            int.TryParse(text.Substring(slash + 3), out total) && part > 0 && part <= total) {
+            return "section/" + text.Substring(0, slash);
+        }
+        return "section/" + text + "    1";
+    }
+
     // DocxWriter 的批注索引只计正文段落。章节页数变化时按章节和分片序号重定位。
     private static List<string> Anchors(DocDocument doc) {
         List<string> keys = new List<string>();
@@ -53,10 +75,7 @@ public static class ReportStyles {
             if (p == null) { continue; }
             string text = DocText.ParaText(p);
             if (i < 3) { keys.Add(i.ToString() + "/" + text); continue; }
-            int split = text.LastIndexOf("    ");
-            int slash = text.LastIndexOf(" / ");
-            if (split >= 0 && slash > split + 4) { keys.Add("section/" + text.Substring(0, slash)); }
-            else { keys.Add("section/" + text + "    1"); }
+            keys.Add(SectionKey(text));
         }
         return keys;
     }
@@ -219,11 +238,15 @@ public static class ReportStyles {
         if (src.rows.Count != dest.rows.Count || src.colWidths.Count != dest.colWidths.Count) { return false; }
         for (int r = 0; r < dest.rows.Count; r++) {
             if (src.rows[r].cells.Count != dest.rows[r].cells.Count) { return false; }
+            ReportSlideRow old = src.rows[r] as ReportSlideRow;
+            ReportSlideRow fresh = dest.rows[r] as ReportSlideRow;
+            bool unbound = fresh != null && (old == null || old.sourceKey == "" || fresh.sourceKey == "");
+            if (old != null && (fresh == null || (!unbound && old.sourceKey != fresh.sourceKey))) { return false; }
             for (int c = 0; c < dest.rows[r].cells.Count; c++) {
                 PptTableCell a = src.rows[r].cells[c];
                 PptTableCell b = dest.rows[r].cells[c];
                 if (a.gridSpan != b.gridSpan || a.rowSpan != b.rowSpan || a.hMerge != b.hMerge || a.vMerge != b.vMerge) { return false; }
-                if ((r == 0 || c == 0) && a.PlainText() != b.PlainText()) {
+                if ((r == 0 || c == 0 || unbound) && a.PlainText() != b.PlainText()) {
                     if (a.txBody == null || b.txBody == null || a.txBody.paras.Count != 1 || b.txBody.paras.Count != 1 ||
                         !OfficeFrameFit.SameText(a.txBody.paras[0], b.txBody.paras[0].PlainText())) { return false; }
                 }
@@ -253,25 +276,61 @@ public static class ReportStyles {
         return complete;
     }
 
-    public static bool Slides(Presentation src, Presentation dest) {
-        if (src == null || dest == null || src.slides.Count != dest.slides.Count) { return false; }
-        for (int i = 0; i < dest.slides.Count; i++) {
-            Slide origin = src.slides[i];
-            Slide target = dest.slides[i];
-            if (origin.shapes.Count != target.shapes.Count) { return false; }
-            for (int j = 0; j < target.shapes.Count; j++) {
-                PptShape a = origin.shapes[j];
-                PptShape b = target.shapes[j];
-                if (a.name != b.name || (a is PptTable) != (b is PptTable) || (a is PptChart) != (b is PptChart)) { return false; }
-                if (b is PptTable && !SameSlideGrid((PptTable)a, (PptTable)b)) { return false; }
-            }
+    private static bool SamePage(Slide origin, Slide target) {
+        if (origin.shapes.Count != target.shapes.Count) { return false; }
+        for (int j = 0; j < target.shapes.Count; j++) {
+            PptShape a = origin.shapes[j];
+            PptShape b = target.shapes[j];
+            if (a.name != b.name || (a is PptTable) != (b is PptTable) || (a is PptChart) != (b is PptChart)) { return false; }
+            if (b is PptTable && !SameSlideGrid((PptTable)a, (PptTable)b)) { return false; }
         }
-        bool complete = true;
+        return true;
+    }
+
+    private static string SlideKey(Slide page) {
+        if (page.shapes.Count < 4 || page.shapes[2].name != "BriefingTitle" ||
+            page.shapes[page.shapes.Count - 1].name != "BriefingCounter") { return ""; }
+        if (page.shapes.Count == 4) { return "cover"; }
+        if (page.shapes.Count != 6) { return ""; }
+        if (page.shapes[4] is PptChart) { return "overview"; }
+        if (!(page.shapes[4] is PptTable) || page.name == null || page.name == "") { return ""; }
+        return SectionKey(page.name);
+    }
+
+    private static Dictionary<string, int> PageIndex(Presentation deck) {
+        Dictionary<string, int> index = new Dictionary<string, int>();
+        for (int i = 0; i < deck.slides.Count; i++) {
+            string key = SlideKey(deck.slides[i]);
+            if (key != "") { index[key] = index.ContainsKey(key) ? -1 : i; }
+        }
+        return index;
+    }
+
+    public static bool Slides(Presentation src, Presentation dest) {
+        if (src == null || dest == null) { return false; }
+        bool complete = src.slides.Count == dest.slides.Count;
+        bool generated = dest.slides.Count > 0 && SlideKey(dest.slides[0]) == "cover";
+        if (!generated && !complete) { return false; }
+        Dictionary<string, int> before = generated ? PageIndex(src) : null;
+        Dictionary<string, int> after = generated ? PageIndex(dest) : null;
+        Slide[] matched = new Slide[dest.slides.Count];
         for (int i = 0; i < dest.slides.Count; i++) {
+            Slide target = dest.slides[i];
+            int from = i;
+            if (generated) {
+                // 页数变化只影响无法唯一匹配的页。相同分类的重复明细页不能互相借用样式。
+                string key = SlideKey(target);
+                if (key == "" || after[key] != i || !before.TryGetValue(key, out from) || from < 0 ||
+                    !SamePage(src.slides[from], target)) { complete = false; continue; }
+            } else if (!SamePage(src.slides[i], target)) { return false; }
+            matched[i] = src.slides[from];
+        }
+        for (int i = 0; i < dest.slides.Count; i++) {
+            if (matched[i] == null) { continue; }
             Slide page = dest.slides[i];
             bool report = page.shapes.Count >= 4 && page.shapes[2].name == "BriefingTitle";
             for (int j = 0; j < dest.slides[i].shapes.Count; j++) {
-                PptShape a = src.slides[i].shapes[j];
+                PptShape a = matched[i].shapes[j];
                 PptShape b = dest.slides[i].shapes[j];
                 bool text = b.name == "BriefingTitle" || b.name == "BriefingCounter";
                 if (report && !text && !(b is PptChart) && !(b is PptTable)) { continue; }

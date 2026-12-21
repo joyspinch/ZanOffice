@@ -355,8 +355,89 @@ def frames(pdf):
         return boxes
 
 
-def editor(reports, exe, path, boxes, texts=()):
-    name = 'mixed-editor' if texts else 'editor'
+def aligned_tab_fixture(source, path, text_only):
+    rows = [('left', 'ati'), ('right', 'ati'), ('center', 'ati'), ('decimal', 'ati'),
+            ('right', 'ita'), ('center', 'ita'), ('decimal', 'ita'),
+            ('right', 'aitb'), ('center', 'aitb'), ('decimal', 'aitb'), ('right', 'atib'),
+            ('right', 'atbtc'), ('decimal', 'atbtc'), ('right', 'atb'), ('center', 'atb'), ('decimal', 'atb')]
+    with ZipFile(source) as src, ZipFile(path, 'w') as dest:
+        for part in src.namelist():
+            data = src.read(part)
+            if part == 'word/document.xml':
+                xml = data.decode()
+                image = re.search('<w:r><w:drawing>.*?</w:drawing></w:r>', xml).group()
+                image = image.replace('cx="1524000"', 'cx="508000"')
+                body = [xml.partition('<w:body>')[0], '<w:body>']
+                for i, (kind, order) in enumerate(rows, 1):
+                    if text_only and 'i' in order:
+                        continue
+                    body.append(f'<w:p><w:pPr><w:tabs><w:tab w:val="{kind}" w:pos="3600"/>'
+                                '<w:tab w:val="right" w:pos="5400"/></w:tabs>'
+                                '<w:spacing w:before="0" w:after="0" w:line="240" w:lineRule="auto"/></w:pPr>')
+                    for token in order:
+                        if token == 'i':
+                            body.append(image.replace('wp:docPr id="1"', f'wp:docPr id="{i}"'))
+                        elif token == 't':
+                            body.append('<w:r><w:tab/></w:r>')
+                        else:
+                            text = {'a': 'Test', 'b': '123.45', 'c': 'End'}[token]
+                            body.append(f'<w:r><w:t>{text}</w:t></w:r>')
+                    body.append('</w:p>')
+                body.append('<w:sectPr>' + xml.partition('<w:sectPr>')[2])
+                data = ''.join(body).encode()
+            elif text_only and part == 'word/_rels/document.xml.rels':
+                data = re.sub(b'<Relationship [^>]*?/image"[^>]*/>', b'', data)
+            elif text_only and part.startswith('word/media/'):
+                continue
+            dest.writestr(part, data)
+
+
+def verify_aligned_tabs(args, reports, source):
+    for text_only in (False, True):
+        path = args.output / ('text-tabs.docx' if text_only else 'tabs.docx')
+        aligned_tab_fixture(source, path, text_only)
+        pdf = reports['export'](args.exe, path)
+        with pymupdf.open(pdf) as doc:
+            assert len(doc) == 1
+            words = doc[0].get_text('words')
+            boxes = [v['bbox'] for v in doc[0].get_image_info()]
+        expected = [] if text_only else [240, 200, 220, 200, 60, 60, 60, 77.72, 77.72, 77.72, 169.35]
+        assert len(boxes) == len(expected) and all(abs(a[0]-b) < .25 for a, b in zip(boxes, expected)), boxes
+        amounts = [w[0] for w in words if w[4] == '123.45']
+        xs = [209.45, 223.27, 209.45, 224.83, 223.27]
+        if text_only:
+            reports['ui'](args.exe, path, 'text-editor',
+                          'wait 700\nredraw full\ndump pixels text-editor.raw 0 0 1920 1182\n')
+            raw = path.with_name('text-editor.raw').read_bytes()
+            image = Image.frombytes('RGB', (1920, 1182), raw[24:], 'raw', 'BGRX')
+            for w in words:
+                if w[4] not in ('123.45', 'End'):
+                    continue
+                x, y = round(297+2*w[0]), round(349+2*w[1])
+                ink = image.crop((x-6, y, x+80, y+24)).convert('L').point(lambda n: 255 if n < 64 else 0)
+                box = ink.getbbox()
+                right = 66 if w[4] == '123.45' else 38
+                assert box and abs(box[0]-8) <= 2 and abs(box[2]-right) <= 2, (w, box)
+            print('PASS five amounts and two following tab fields in the editor at 150% DPI')
+        else:
+            xs = [209.45, 224.83, 223.27, 209.45] + xs
+            editor(reports, args.exe, path, boxes[:8], name='tabs-editor')
+        assert len(xs) == len(amounts) and all(abs(x-y) < .25 for x, y in zip(xs, amounts)), amounts
+        if args.office:
+            ref = path.with_suffix('.office.pdf')
+            runpy.run_path(str(TESTS / 'verify_report_pages.py'))['native'](path, ref)
+            with pymupdf.open(ref) as doc:
+                assert len(doc) == 1
+                other = doc[0].get_text('words')
+                pictures = [v['bbox'] for v in doc[0].get_image_info()]
+            assert [w[4] for w in words] == [w[4] for w in other]
+            delta = max(abs(a[k]-b[k]) for a, b in zip(words+boxes, other+pictures, strict=True) for k in (0, 1))
+            assert delta < .25, (pdf, delta)
+            print(f'PASS {path.name} {len(words)} words and {len(boxes)} images within {delta:.3f} pt of Word')
+
+
+def editor(reports, exe, path, boxes, texts=(), name=None):
+    name = name or ('mixed-editor' if texts else 'editor')
     reports['ui'](exe, path, name, f'wait 700\nredraw full\ndump pixels {name}.raw 0 0 1920 1182\n')
     raw = path.with_name(name + '.raw').read_bytes()
     image = Image.frombytes('RGB', (1920, 1182), raw[24:], 'raw', 'BGRX')
@@ -368,12 +449,12 @@ def editor(reports, exe, path, boxes, texts=()):
         y = round(349 + 2 * y0)
         width, height = round(2 * (x1-x0)), round(2 * (y1-y0))
         # Neighboring mixed rows are only 5.9 px apart at this zoom.
-        pad = 3 if texts else 6
+        pad = 3 if texts or name == 'tabs-editor' else 6
         region = image.crop((x-pad, y-pad, x+width+pad, y+height+pad))
         diff = ImageChops.difference(region, Image.new('RGB', region.size, '#10685F'))
         mask = ImageChops.invert(diff.convert('L').point(lambda n: 255 if n else 0))
         bounds = mask.getbbox()
-        expected = (13+pad, pad, width+pad, height+pad)
+        expected = (round(13*width/240)+pad, pad, width+pad, height+pad)
         assert bounds and max(abs(a-b) for a, b in zip(bounds, expected)) <= 2, (bounds, expected)
     for x0, y0 in texts:
         x = round(297 + 2 * x0)
@@ -1310,6 +1391,7 @@ def verify(args):
     path = args.output / 'inline.docx'
     fixture(path)
     reports = runpy.run_path(str(TESTS / 'smoke_office_reports.py'))
+    verify_aligned_tabs(args, reports, path)
     broken = args.output / 'breaks.docx'
     breaks_fixture(path, broken)
     blank = args.output / 'blank.docx'
