@@ -132,16 +132,23 @@ def local_summary(path):
     pages[max(pages)].append(['合计', f'{sum(keys)}.00', f'{200*len(keys)+sum(keys):,}.00'])
     for table, (page, rows) in zip(tables, pages.items(), strict=True):
         width = table.find('{*}tblGrid/{*}gridCol').get(W+'w')
-        assert width == ('640' if page == 1 else '3092')
+        if path.stem == 'summary-donor' and page == 2:
+            assert 3092 < int(width) < 8700
+        else:
+            assert width == ('640' if page == 1 else '3092')
         if page == 1 or dropped is not None:
             assert table.find('{*}tblPr/{*}tblCellMar/{*}right').get(W+'w') == ('100', '260', '380')[page]
         if dropped is not None:
             color = table.findall('{*}tr/{*}tc')[1].find('{*}tcPr/{*}shd').get(W+'fill')
             assert (color == '28416F') == (page == 2)
-        if path.stem == 'summary-repair':
+        if path.stem in ('summary-repair', 'summary-donor'):
             widths = [int(c.get(W+'w')) for c in table.findall('{*}tblGrid/{*}gridCol')]
-            if page == 1:
+            if page == 1 and path.stem == 'summary-donor':
+                assert widths == [640, 5751, 3209], widths
+            elif page == 1:
                 assert 450 < widths[1] < 5751 and sum(widths) == 9600, widths
+            elif path.stem == 'summary-donor' and page == 2:
+                assert min(widths[1:]) > 450 and sum(widths) == 9600, widths
             else:
                 assert widths == [3092, 3299, 3209], widths
             for row in table.findall('{*}tr'):
@@ -197,7 +204,7 @@ def check_local_summary(path, pages):
     with pymupdf.open(path) as doc:
         box, = [b for b in fills(doc[-1], 'F7D59B') if b.height > 30]
         name = path.stem.removeprefix('office-')
-        total = {'local-summary': '78.00', 'summary-repair': '78.00', 'summary-drop-page': '51.00',
+        total = {'local-summary': '78.00', 'summary-repair': '78.00', 'summary-donor': '78.00', 'summary-drop-page': '51.00',
                  'summary-drop-first': '50.00', 'summary-drop-last': '55.00',
                  'summary-remove': '74.00', 'summary-replace': '87.00'}[name]
         assert doc[-1].get_text('text', clip=box).strip() == total
@@ -572,6 +579,7 @@ def verify(args):
                                    ('changing-flat-replace.docx', changed_details, check_changed),
                                    ('local-summary.docx', local_summary, check_local_summary),
                                    ('summary-repair.docx', local_summary, check_local_summary),
+                                   ('summary-donor.docx', local_summary, check_local_summary),
                                    ('summary-drop-page.docx', local_summary, check_local_summary),
                                    ('summary-drop-first.docx', local_summary, check_local_summary),
                                    ('summary-drop-last.docx', local_summary, check_local_summary),

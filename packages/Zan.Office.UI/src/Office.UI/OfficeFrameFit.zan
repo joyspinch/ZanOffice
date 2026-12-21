@@ -1,8 +1,43 @@
 using System;
+using System.Collections.Generic;
+using System.Text;
 using Zan.Gui;
 using Zan.Pptx;
+using Zan.TextLayout;
 
 namespace Office.UI;
+
+// 在报表刷新前用原字号、字距和字面按码点断行。每个片段的度量与容器都以 EMU 计。
+class FrameTextMetrics : IFontMetrics {
+    PptRunFormat format;
+    double factor;
+    double ascent;
+    double descent;
+    bool bold;
+    bool italic;
+
+    public FrameTextMetrics(PptRunFormat fmt) {
+        this.format = fmt;
+        this.factor = fmt.sz * 127.0 / 192.0;
+        this.bold = fmt.bold == PptTriState.On;
+        this.italic = fmt.italic == PptTriState.On;
+        string family = fmt.eastAsia != null && fmt.eastAsia != "" ? fmt.eastAsia : fmt.fontName;
+        this.ascent = Canvas.FontAscentStyled(192, family, this.bold, this.italic) * this.factor;
+        double height = Canvas.FontHeightStyled(192, family, this.bold, this.italic) * this.factor;
+        this.descent = Math.Max(0.0, height - this.ascent);
+    }
+
+    public double AdvanceOf(int cp) {
+        string family = cp < 128 ? this.format.fontName : this.format.eastAsia;
+        if (family == null || family == "") { family = cp < 128 ? this.format.eastAsia : this.format.fontName; }
+        double w = Canvas.MeasureTextStyled(Encoding.Utf8FromCodePoint(cp), 192, family, this.bold, this.italic);
+        return Math.Max(0.0, w * this.factor + this.format.spc * 127.0);
+    }
+    public double Ascent() { return this.ascent; }
+    public double Descent() { return this.descent; }
+    public double LineGap() { return 0.0; }
+    public double Size() { return this.format.sz * 127.0; }
+}
 
 // 报表文字、表格和图表共用的版面检查。距离以 EMU 计，字宽测量使用高分辨率后换算。
 public static class OfficeFrameFit {
@@ -85,26 +120,36 @@ public static class OfficeFrameFit {
             string text = value.paras[i].PlainText();
             if (src.runs.Count == 0) { return false; }
             bool same = src.PlainText() == text;
-            double length = 0.0;
-            double line = 0.0;
+            List<TextMetricSpan> spans = new List<TextMetricSpan>();
+            int start = 0;
             for (int r = 0; r < (same ? src.runs.Count : 1); r++) {
                 PptRun run = src.runs[r];
                 PptRunFormat fmt = run.runFormat;
-                if (run.isBr || run.isFld || fmt.sz <= 0 || fmt.sz > 40000) { return false; }
+                if (run.isBr || run.isFld || fmt == null || fmt.sz <= 0 || fmt.sz > 40000) { return false; }
                 string part = same ? run.text : text;
-                bool bold = fmt.bold == PptTriState.On;
-                bool italic = fmt.italic == PptTriState.On;
-                double factor = fmt.sz * 127.0 / 192.0;
-                double advance = MeasureTextSplit(part, 192, fmt.fontName, fmt.eastAsia, bold, italic) * factor;
-                if (advance > width && amount) { return false; }
-                length += advance;
-                if (fmt.spc > 0) { length += fmt.spc * 127.0 * part.Length; }
-                string family = part.Length > 0 && (part[0] & 255) >= 128 ? fmt.eastAsia : fmt.fontName;
-                line = Math.Max(line, Canvas.FontHeightStyled(192, family, bold, italic) * factor);
+                if (part.Length == 0 && text != "") { continue; }
+                spans.Add(new TextMetricSpan(start, start + part.Length, new FrameTextMetrics(fmt)));
+                start += part.Length;
             }
-            if (amount && length > width) { return false; }
-            used += Math.Max(1.0, Math.Ceiling(length / width)) * line;
-            if (used > height) { return false; }
+            if (spans.Count == 0) { return false; }
+            IFontMetrics first = spans[0].metrics;
+            List<LayoutLine> lines = TextLayoutEngine.LayoutParagraphSpans(text, first, spans, new ParagraphStyle(), width);
+            if (amount && lines.Count != 1) { return false; }
+            int pos = 0;
+            for (int l = 0; l < lines.Count; l++) {
+                LayoutLine line = lines[l];
+                if (line.naturalWidth > width) { return false; }
+                while (pos + 1 < spans.Count && spans[pos].byteEnd <= line.byteStart) { pos++; }
+                double up = 0.0; double down = 0.0; double size = 0.0;
+                for (int s = pos; s < spans.Count && (s == pos || spans[s].byteStart < line.byteEnd); s++) {
+                    IFontMetrics fm = spans[s].metrics;
+                    up = Math.Max(up, fm.Ascent());
+                    down = Math.Max(down, fm.Descent());
+                    size = Math.Max(size, fm.Size());
+                }
+                used += Math.Max(up + down, size * 1.2);
+                if (used > height) { return false; }
+            }
         }
         return true;
     }

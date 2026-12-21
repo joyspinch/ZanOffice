@@ -772,17 +772,27 @@ def verify_table_chain(args, reports):
 
 def verify_collapsed_conditions(args, reports, native):
     source = args.output / 'conditional-firstRow-None.docx'
-    for rows, columns, rules, tops in [
-        (3, 1, ('firstCol', 'lastCol'), (10, 10, 10)),
-        (3, 1, ('firstRow', 'nwCell'), (15, 6, 6)),
-        (3, 1, ('lastRow', 'swCell'), (6, 6, 15)),
-        (1, 1, ('neCell', 'nwCell'), (15,)),
-        (1, 1, ('firstRow', 'lastRow'), (10,)),
-        (1, 1, ('lastCol',), (10,)),
-        (1, 2, ('firstCol', 'lastCol'), (15,)),
-        (1, 2, ('firstRow', 'nwCell'), (10,)),
+    all_rules = ('firstCol', 'lastCol', 'firstRow', 'lastRow', 'nwCell', 'neCell', 'swCell', 'seCell')
+    for rows, columns, rules, tops, merged in [
+        (3, 1, ('firstCol', 'lastCol'), (10, 10, 10), ()),
+        (3, 1, ('firstRow', 'nwCell'), (15, 6, 6), ()),
+        (3, 1, ('lastRow', 'swCell'), (6, 6, 15), ()),
+        (1, 1, ('neCell', 'nwCell'), (15,), ()),
+        (1, 1, ('firstRow', 'lastRow'), (10,), ()),
+        (1, 1, ('lastCol',), (10,), ()),
+        (1, 2, ('firstCol', 'lastCol'), (15,), ()),
+        (1, 2, ('firstRow', 'nwCell'), (10,), ()),
+        (3, 2, all_rules, (30, 15, 45), (0,)),
+        (3, 2, all_rules, (35, 10, 45), (1,)),
+        (3, 2, all_rules, (35, 15, 40), (2,)),
+        (3, 2, all_rules, (30, 10, 40), (0, 1, 2)),
+        (3, 2, ('firstRow', 'nwCell'), (15, 6, 6), (0,)),
+        (3, 2, ('lastRow', 'swCell'), (6, 6, 15), (2,)),
+        (3, 2, ('lastCol',), (10, 10, 10), (1,)),
+        (3, 2, ('neCell',), (10, 6, 6), (0,)),
     ]:
-        path = args.output / f"edge-{rows}x{columns}-{'-'.join(rules)}.docx"
+        prefix = 'span'+''.join(map(str, merged)) if merged else 'edge'
+        path = args.output / f"{prefix}-{rows}x{columns}-{'-'.join(rules)}.docx"
         with ZipFile(source) as src, ZipFile(path, 'w') as dest:
             for part in src.namelist():
                 data = src.read(part)
@@ -792,6 +802,12 @@ def verify_collapsed_conditions(args, reports, native):
                         rule.replace(b'firstRow', name.encode()).replace(b'"400"', f'"{200+i*100}"'.encode())
                         for i, name in enumerate(rules)))
                 if part == 'word/document.xml':
+                    for i, row in enumerate(re.findall(rb'<w:tr>.*?</w:tr>', data)):
+                        if i in merged:
+                            cell = row.split(b'</w:tc>')[0].replace(
+                                b'<w:tcW w:w="2200" w:type="dxa"/>',
+                                b'<w:tcW w:w="4400" w:type="dxa"/><w:gridSpan w:val="2"/>')
+                            data = data.replace(row, cell+b'</w:tc></w:tr>')
                     for row in re.findall(rb'<w:tr>.*?</w:tr>', data)[rows:]:
                         data = data.replace(row, b'')
                     if columns == 1:
@@ -809,13 +825,16 @@ def verify_collapsed_conditions(args, reports, native):
                 page, = doc
                 pictures = [p['bbox'][:2] for p in page.get_image_info()]
                 words = [w[:2] for w in page.get_text('words') if w[4].startswith('Cell')]
-                assert len(pictures) == rows*columns and len(words) == 2*rows*columns
+                assert len(pictures) == rows*columns-len(merged) and len(words) == 2*len(pictures)
                 y = 73.43
+                index = 0
                 for i, top in enumerate(tops):
                     y += top
-                    for j in range(columns):
-                        x, actual = pictures[i*columns+j]
-                        assert abs(x-(128.06 if top == 6 else 131.06)-110*j) < .1, (target, x)
+                    for j in range(1 if i in merged else columns):
+                        x, actual = pictures[index]
+                        index += 1
+                        offset = 55 if i in merged else 110*j
+                        assert abs(x-(128.06 if top == 6 else 131.06)-offset) < .1, (target, x)
                         assert abs(actual-y) < .15, (target, actual, y)
                     y += 62.38
                 measured.append(words + pictures)

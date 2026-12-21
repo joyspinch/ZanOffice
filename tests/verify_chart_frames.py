@@ -16,6 +16,73 @@ COLORS = ('18569D', 'ED7D31', '007E64', '18569D')
 MARKERS = ('893EDF', 'E92689', '18BE5A')
 
 
+def radar_labels(path, style):
+    names = ('华东', '华北', '华南', '西南')
+    with ZipFile(ROOT / 'examples/Office-sales.pptx') as src, ZipFile(path, 'w') as dest:
+        for part in src.namelist():
+            data = src.read(part)
+            if part == 'ppt/presentation.xml':
+                a, b = b'<p:sldId id="256" r:id="rId2"/>', b'<p:sldId id="257" r:id="rId3"/>'
+                data = data.replace(a+b, b+a)
+            if part.endswith('/charts/chart1.xml'):
+                xml = data.decode().replace('<c:barChart><c:barDir val="col"/><c:grouping val="clustered"/>',
+                                            f'<c:radarChart><c:radarStyle val="{style}"/>')
+                xml = xml.replace('</c:barChart>', '</c:radarChart>')
+                for label in names:
+                    xml = xml.replace(label, label+'销售中心')
+                data = xml.encode()
+            dest.writestr(part, data)
+    return [name+'销售中心' for name in names]
+
+
+def check_radar(args):
+    for style in ('standard', 'marker'):
+        path = args.output / f'radar-{style}.pptx'
+        names = radar_labels(path, style)
+        expected = names + [str(x) for x in range(0, 45001, 5000)] + ['净销售额（按区域汇总）', '净销售额']
+        pdfs = [reports['export'](args.exe, path)]
+        if args.office:
+            pdfs.append(path.with_suffix('.office.pdf'))
+            runpy.run_path(str(TESTS / 'verify_report_pages.py'))['native'](path, pdfs[-1])
+        positions = []
+        for pdf in pdfs:
+            with pymupdf.open(pdf) as doc:
+                page = doc[0]
+                words = [w for w in page.get_text('words') if 130 < w[1] < 480 and w[4] in expected]
+                assert sorted(w[4] for w in words) == sorted(expected), (pdf, words)
+                boxes = {w[4]: pymupdf.Rect(w[:4]) for w in words}
+                for i, a in enumerate(expected):
+                    for b in expected[:i]:
+                        assert not boxes[a].intersects(boxes[b]), (pdf, a, b)
+                assert all(boxes[str(y)].y0 < boxes[str(y-5000)].y0 for y in range(5000, 45001, 5000))
+                if pdf == pdfs[0]:
+                    ends = [boxes[str(y)].x1 for y in range(0, 45001, 5000)]
+                    assert max(ends)-min(ends) < 2, (pdf, ends)
+                    segments = [item[1:3] for d in page.get_drawings() if d['color'] and
+                                d['color'][1] < .75 and 175 < d['rect'].y0 < 440
+                                for item in d['items'] if item[0] == 'l']
+                    assert len(segments) == 4, (pdf, segments)
+                    for a, b in segments:
+                        if a.x > b.x:
+                            a, b = b, a
+                        assert b.x > a.x
+                        for label, box in boxes.items():
+                            left, right = max(a.x, box.x0), min(b.x, box.x1)
+                            if right < left:
+                                continue
+                            ys = [a.y+(b.y-a.y)*(x-a.x)/(b.x-a.x) for x in (left, right)]
+                            assert max(ys) < box.y0 or min(ys) > box.y1, (pdf, label, box, a, b)
+                centers = [((boxes[a].x0+boxes[a].x1)/2, (boxes[a].y0+boxes[a].y1)/2) for a in names]
+                assert centers[3][0] < centers[0][0] < centers[1][0]
+                assert centers[0][1] < centers[1][1] < centers[2][1]
+                positions.append(centers)
+        if args.office:
+            delta = max(abs(a-b) for pair in zip(*positions, strict=True) for a, b in zip(*pair))
+            assert delta < 6, (path, delta, positions)
+            print(f'PASS {path.name} radar category centers within {delta:.3f} pt of PowerPoint')
+        print('PASS', path.name, 'four categories, ten ticks, title and legend without text overlap')
+
+
 def line_fixture(path, combo=False, shaped=False, position='b', clipped=False):
     with ZipFile(ROOT / 'examples' / ('Office-sales' + path.suffix)) as src, ZipFile(path, 'w') as dest:
         for part in src.namelist():
@@ -1047,6 +1114,7 @@ def sheet_charts(args):
 
 def check(args):
     args.output.mkdir(parents=True)
+    check_radar(args)
     column_outlines(args)
     column_label_flags(args)
     check_clipping(args)

@@ -16,7 +16,7 @@ SPACING = (0, 100000, 125000, 80000, 1500, 1000)
 LARGE = (50000, 150000, 200000, 250000, 2400, 3000)
 
 
-def fixture(path, font, spacing, lines, *, mixed_east=None):
+def fixture(path, font, spacing, lines, *, mixed_east=None, tracking=False):
     with ZipFile(TESTS.parent / 'examples/Office-sales.pptx') as src, ZipFile(path, 'w', ZIP_DEFLATED) as dst:
         for part in src.namelist():
             data = src.read(part)
@@ -35,6 +35,15 @@ def fixture(path, font, spacing, lines, *, mixed_east=None):
                         for tag in ('latin', 'ea'):
                             props.find(A+tag).set('typeface', font)
                         run.find(A+'t').text = ('Test' if font.isascii() else '测试') + str(j)
+                        if tracking:
+                            props.set('sz', '1400')
+                            props.set('spc', str(i*100))
+                            run.find(A+'t').text = 'MMMMMMMM'
+                            fmt = para.find(A+'pPr')
+                            if fmt is None:
+                                fmt = ET.Element(A+'pPr')
+                                para.insert(0, fmt)
+                            fmt.set('algn', ('l', 'ctr', 'r')[j])
                         if mixed_east:
                             extra = deepcopy(run)
                             para.insert(list(para).index(run)+1, extra)
@@ -78,7 +87,7 @@ def baselines(pdf, spacing, lines):
         return ys
 
 
-def check_editor(args, ui, path, pdf):
+def check_editor(args, ui, path, pdf, *, tracking=False):
     # Select slide three at 150% DPI. Compare ink, excluding the grid and the
     # colored row backgrounds. The header has light text on a dark fill.
     raw = path.with_suffix('.raw')
@@ -91,6 +100,7 @@ def check_editor(args, ui, path, pdf):
         page = doc[2]
         pix = page.get_pixmap(matrix=pymupdf.Matrix(slide.width/page.rect.width, slide.height/page.rect.height))
         reference = Image.frombytes('RGB', (pix.width, pix.height), pix.samples)
+    horizontal = []
     for row in range(6):
         top = 212 + round(row*60.24)
         for left, right in ((80, 421), (433, 770), (782, 1123)):
@@ -101,7 +111,18 @@ def check_editor(args, ui, path, pdf):
                 box = mask.getbbox()
                 assert box, (path, row, left)
                 edges.append((box[1], box[3]))
+                if tracking and source is slide:
+                    actual = (box[0], box[2])
+                elif tracking:
+                    delta = max(abs(actual[0]-box[0]), abs(actual[1]-box[2]))
+                    if row:
+                        horizontal.append(delta)
+                    else:
+                        assert delta <= 4, (path, row, left, actual, box)
             assert max(abs(a-b) for a, b in zip(*edges)) <= 2, (path, row, left, edges)
+    if tracking:
+        assert len(horizontal) == 15 and max(horizontal) <= 2, (path, horizontal)
+        print('PASS', path.name, '15 tracked cell ink bounds, max horizontal error', max(horizontal), 'px')
     print('PASS', path.name, '18 editor cell ink bounds within 2 px of', pdf.name)
 
 
@@ -154,6 +175,13 @@ def run(args):
             assert delta < .4, (path, delta)
             print(f'PASS {path.name} 36 mixed run baselines, max difference {delta:.3f} pt')
         check_editor(args, reports['ui'], path, ref if args.office else pdf)
+
+    if args.office:
+        path = args.output / 'table-tracking.pptx'
+        fixture(path, 'Calibri', None, 1, tracking=True)
+        ref = path.with_name(path.stem+'-office.pdf')
+        native(path, ref)
+        check_editor(args, reports['ui'], path, ref, tracking=True)
 
 
 if __name__ == '__main__':
