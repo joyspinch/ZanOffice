@@ -247,7 +247,7 @@ def collect_sources_and_roots():
     sources = []
     if APP_KEY == "office":
         sources.extend(sorted(str(p) for p in (APP_REPO / "packages").rglob("*.zan")))
-        sources.extend(sorted(str(p) for p in (APP_REPO / "app" / "ZanOffice").glob("*.zan")))
+        sources.extend(sorted(str(p) for p in (APP_REPO / "app" / "ZanOffice").rglob("*.zan")))
     else:
         if APP_KEY == "mind" and (APP_REPO / "packages").is_dir():
             for pkg_src in sorted((APP_REPO / "packages").glob("*/src")):

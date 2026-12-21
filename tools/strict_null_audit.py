@@ -16,17 +16,17 @@ sdk_search_roots = _bw["sdk_search_roots"]
 
 # Core infrastructure modules required to stay 100% --strict-null clean (0 E3108 errors).
 STRICT_NULL_CLEAN_MODULES = (
-    "app/ZanOffice/OfficeCrashTelemetry.zan",
-    "app/ZanOffice/OfficeLogger.zan",
-    "app/ZanOffice/OfficeI18n.zan",
-    "app/ZanOffice/OfficeWinShell.zan",
-    "packages/Zan.Office.UI/src/Office.UI/UiI18n.zan",
-    "packages/Zan.Office.UI/src/Office.UI/ChineseWordSegmenter.zan",
-    "packages/Zan.Office.UI/src/Office.UI/OfficeCrossFormatConverter.zan",
-    "packages/Zan.Office.UI/src/Office.UI/OfficePerfBaseline.zan",
-    "packages/Zan.Office.UI/src/Office.UI/OfficeDocumentSecurity.zan",
-    "packages/Zan.Office.UI/src/Office.UI/OfficeCollabSyncEngine.zan",
-    "packages/Zan.Office.UI/src/Office.UI/OfficeFaultTolerance.zan",
+    "app/ZanOffice/Services/OfficeCrashTelemetry.zan",
+    "app/ZanOffice/Services/OfficeLogger.zan",
+    "app/ZanOffice/Services/OfficeI18n.zan",
+    "app/ZanOffice/Shell/OfficeWinShell.zan",
+    "packages/Zan.Office.UI/src/Office.UI/Platform/UiI18n.zan",
+    "packages/Zan.Office.UI/src/Office.UI/Word/ChineseWordSegmenter.zan",
+    "packages/Zan.Office.UI/src/Office.UI/Foundation/OfficeCrossFormatConverter.zan",
+    "packages/Zan.Office.UI/src/Office.UI/Foundation/OfficePerfBaseline.zan",
+    "packages/Zan.Office.UI/src/Office.UI/Foundation/OfficeDocumentSecurity.zan",
+    "packages/Zan.Office.UI/src/Office.UI/Foundation/OfficeCollabSyncEngine.zan",
+    "packages/Zan.Office.UI/src/Office.UI/Foundation/OfficeFaultTolerance.zan",
 )
 
 # Non-regressing ceiling for legacy E3108 count inside ZanOffice/** until upstream packages finish migrating.

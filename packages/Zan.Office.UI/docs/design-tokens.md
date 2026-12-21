@@ -1,6 +1,6 @@
 # Zan.Office.UI 设计令牌契约（W9b 输入）
 
-> 状态：W9b 视觉设计波的设计契约。实现落 `src/Office.UI/UiTheme.zan`（static 常量类，零 Gui 依赖：
+> 状态：W9b 视觉设计波的设计契约。实现落 `src/Office.UI/Platform/UiTheme.zan`（static 常量类，零 Gui 依赖：
 > 纯 Argb/Metric 常量，Gui 层消费）。三窗共用一套令牌，只有 `Accent` 按应用切换。
 > 观感基准：Office 365 浅色（ribbon 式）+ Excel/Word/PowerPoint 三强调色。
 > 画布能力已核实：FillRect / FillRoundRect（含逐角）/ FillVGrad / FillCircle / FillRadial /
