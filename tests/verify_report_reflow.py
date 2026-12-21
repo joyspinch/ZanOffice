@@ -288,6 +288,39 @@ def check_local(path, pages):
         print('PASS', path.name, f'page-specific widths, 38 rows, moved highlight on {value}, stable second refresh')
 
 
+def dropped_details(path):
+    with ZipFile(path) as archive, ZipFile(GATES / f'report-{path.stem}-again.docx') as again:
+        report['check_parts'](archive)
+        xml = archive.read('word/document.xml')
+        assert xml == again.read('word/document.xml'), path
+    grouped = 'groups' in path.stem
+    ranges = [(1, 12), (13, 24), (25, 34), (35, 38)] if grouped else [(1, 13), (14, 26), (27, 38)]
+    removed = {'first': 0, 'middle': 1, 'last': len(ranges)-1}[path.stem.split('-')[-1]]
+    pages = [i for i in range(len(ranges)) if i != removed]
+    tables = ET.fromstring(xml).findall('.//{*}tbl')[1:]
+    east = []
+    for table, i in zip(tables, pages, strict=True):
+        a, b = ranges[i]
+        assert table.find('{*}tblPr/{*}tblCellMar/{*}right').get(W+'w') == str(100+40*i)
+        header, *rows = table.findall('{*}tr')
+        assert b'FF00CC' not in ET.tostring(header)
+        if grouped:
+            label = rows.pop(0)
+            region = '华南' if i == 3 else '华东'
+            repeat = bool(east) and i != 3
+            assert compact(label) == '区域·'+region+('（续）' if repeat else '')
+            assert (b'FFCFAA' in ET.tostring(label)) == (i == 1 and repeat)
+            if i != 3:
+                east.extend(range(a, b+1))
+            if i >= 2:
+                numbers = east if i == 2 else range(35, 39)
+                assert compact(rows.pop()) == f'{region}·小计{sum(numbers):,.2f}{sum(n+200 for n in numbers):,.2f}'
+        for row, n in zip(rows, range(a, b+1), strict=True):
+            assert [compact(c) for c in row.findall('{*}tc')] == [
+                '华东' if n <= 34 else '华南', f'{n}.00', f'{n+200}.00']
+    return [compact(t) for t in tables]
+
+
 def changed_details(path):
     with ZipFile(path) as archive, ZipFile(GATES / f'report-{path.stem}-again.docx') as again:
         report['check_parts'](archive)
@@ -523,7 +556,9 @@ def check_merge(path):
 
 def verify(args):
     args.output.mkdir(parents=True)
-    for name, inspect, compare in [('rebuilt-flat.docx', rebuilt, check_rebuilt),
+    dropped = [(f'drop-{layout}-{side}.docx', dropped_details, refresh['check_pdf'])
+               for layout in ('flat', 'groups') for side in ('first', 'middle', 'last')]
+    for name, inspect, compare in [*dropped, ('rebuilt-flat.docx', rebuilt, check_rebuilt),
                                    ('rebuilt-groups.docx', rebuilt, check_rebuilt),
                                    ('narrow-flat.docx', narrow, check_narrow),
                                    ('narrow-groups.docx', narrow, check_narrow),
@@ -572,11 +607,11 @@ def verify(args):
                 delta = max(abs(x-y) for a, b in zip(bars, native_bars, strict=True) for x, y in zip(a, b))
                 assert delta < 1.5, (delta, bars, native_bars)
                 print(f'PASS 12 bar outlines, maximum displacement from Word {delta:.3f} pt')
-        if args.office and inspect in (local_summary, local_flat, local_groups, changed_details):
+        if args.office and inspect in (local_summary, local_flat, local_groups, changed_details, dropped_details):
             changed_count = (78 if '-add.' in name else 76 if '-replace.' in name else 74) + (4 if 'groups' in name else 0)
             summary_count = {'summary-remove.docx': 24, 'summary-drop-page.docx': 20,
                              'summary-drop-first.docx': 12, 'summary-drop-last.docx': 22}.get(name, 26)
-            count = {local_summary: summary_count,
+            count = {local_summary: summary_count, dropped_details: sum(s.count('.00') for s in expected),
                      local_flat: 76, local_groups: 80, changed_details: changed_count}[inspect]
             actual = amount_positions(path.with_suffix('.pdf'))
             reference = amount_positions(pdf)

@@ -200,11 +200,11 @@ python -I -X utf8 tests/verify_report_themes.py build/ZanOffice.exe build/verify
 python -I -X utf8 tests/verify_ppt_table_metrics.py build/ZanOffice.exe build/verify/table-metrics --office
 ```
 
-`verify_ppt_table_metrics.py` 从 `examples/Office-sales.pptx` 的第三页生成 12 份文稿，覆盖 8 种字体、9 至 28 磅字号、三种垂直对齐、单行及双行、固定行距和百分比行距。检查文字出现次数、基线顺序、居中位置及换行步长。加 `--office` 后逐项对比同一文件在 PowerPoint 与 Zan 的 234 处基线，最大偏差须小于 0.4 磅。另在 150% DPI 下选中第三页，核对单行和双行样本共 36 个单元格的编辑器文字上下边界，允许 2 像素偏差。
+`verify_ppt_table_metrics.py` 从 `examples/Office-sales.pptx` 的第三页生成 14 份文稿，覆盖 8 种字体、9 至 28 磅字号、三种垂直对齐、单行及双行、固定行距和百分比行距。两份混排样本在同一行内将 9 磅与 16、18 或 20 磅的文字组合，分别用微软雅黑、宋体与 Calibri 交替排在前后。检查文字出现次数、基线顺序、居中位置及换行步长。加 `--office` 后逐项对比同一文件在 PowerPoint 与 Zan 的 306 处文字基线，最大偏差须小于 0.4 磅。另在 150% DPI 下选中第三页，核对单行、双行和混排样本共 72 个单元格的编辑器文字上下边界，允许 2 像素偏差。
 
-`doc_layout` 检查表样式继承、条件边距、行高均分。`verify_word_inline.py` 另用 20 份 DOCX 核对祖先缩进、子样式覆盖、显式零值、四边内边距、首尾行列开关、四角规则、带状样式和单格直接格式。编辑器的底纹与图片边界相对 Zan PDF 的偏差不超过 2 像素。加 `--office` 后逐项对比 Word 的文字和图片位置，水平与垂直偏差须分别小于 0.25 和 0.4 磅。
+`doc_layout` 正反顺序交替测量正体和斜体，核对字宽、升部和行高缓存，并检查表样式继承、条件边距、行高均分。`verify_word_inline.py` 另用 20 份 DOCX 核对祖先缩进、子样式覆盖、显式零值、四边内边距、首尾行列开关、四角规则、带状样式和单格直接格式。再用八份单行、单列和单格表格核对首尾行列、四角条件同时命中时的边距优先级。编辑器的底纹与图片边界相对 Zan PDF 的偏差不超过 2 像素。加 `--office` 后逐项对比 Word 的文字和图片位置，水平与垂直偏差须分别小于 0.25 和 0.4 磅。
 
-`report_layout` 分别删除首张、中间和末张汇总表的全部分类并连续刷新两次。`verify_report_reflow.py` 复核剩余表格的列宽、右边距、表头底纹、合计格式和每页金额，检查重复刷新后正文 XML 保持一致。
+`report_layout` 分别删除首张、中间和末张汇总表的全部分类并连续刷新两次。`verify_report_reflow.py` 复核剩余表格的列宽、右边距、表头底纹、合计格式和每页金额，检查重复刷新后正文 XML 保持一致。普通和分组明细各测首张、中间和末张整页删除。核对保留页的单元格右边距、表头底纹、分组续标、小计及连续两次刷新的正文 XML，检查每页文字有无重叠。加 `--office` 后核对六份明细报表中 334 个金额的页码、横坐标和基线，位置偏差须小于 0.25 磅。
 
 `verify_report_columns.py --office` 还检查新建柱形图显式关闭负值反色。全负数样本中，Zan 预览与 Word 的两根柱子均应使用主题色，柱顶对齐，第二根向下延伸更远。`verify_chart_frames.py --office` 继续按原文档的系列及数据点设置检查缺省反色和显式开关。
 

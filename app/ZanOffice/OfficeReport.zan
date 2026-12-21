@@ -872,17 +872,20 @@ public class OfficeReport {
         int previous = 0;
         for (int i = 0; i < pages.Count; i++) {
             int start = previous;
+            bool identified = false;
             DocTable page = pages[i];
             int stop = page.rows.Count - (summary && i + 1 == pages.Count ? 1 : 0);
             for (int r = 1; r < stop; r++) {
                 string key = PageKey(page.rows[r], summary);
-                if (key == "" || !positions.ContainsKey(key)) { continue; }
+                if (key == "") { continue; }
+                identified = true;
+                if (!positions.ContainsKey(key)) { continue; }
                 int index = positions[key];
                 if (index <= previous) { return null; }
                 previous = index;
             }
             if (previous == start) {
-                if (surviving != null && summary) { continue; }
+                if (surviving != null && identified) { continue; }
                 return null;
             }
             if (surviving != null) { surviving.Add(page); }
@@ -891,6 +894,65 @@ public class OfficeReport {
         if (ends.Count == 0) { return null; }
         ends[ends.Count - 1] = count;
         return ends;
+    }
+
+    // 明细页只能根据完整的来源键判定是否已删除。手工插入、重复或换序的记录
+    // 不能作为移除页格式的依据。只替换本次排版的页列表，不改变原文档。
+    private bool RetainDetailPages(DocDocument doc, DocTable grid, List<DocTable> pages, ReportRepeats styles) {
+        if (pages.Count < 2) { return false; }
+        ReportBinding origin = this.prior == null ? this.link : this.prior;
+        if (origin == this.link) { return false; }
+        Dictionary<string, bool> pending = new Dictionary<string, bool>();
+        foreach (string name in origin.rowKeys.Keys) {
+            List<string> keys = origin.rowKeys[name];
+            for (int j = 0; j < keys.Count; j++) {
+                string key = keys[j];
+                if (key == "" || pending.ContainsKey(key)) { return false; }
+                pending[key] = true;
+            }
+        }
+        int bound = 0;
+        for (int i = 0; i < pages.Count; i++) {
+            DocTable page = pages[i];
+            for (int r = 1; r < page.rows.Count; r++) {
+                if (page.rows[r] is DocBoundRow) {
+                    string key = PageKey(page.rows[r], false);
+                    if (!pending.ContainsKey(key) || !pending[key]) { return false; }
+                    pending[key] = false;
+                    bound++;
+                } else if (styles == null) { return false; }
+            }
+        }
+        // 分组中的普通行是标题、续标或小计。旧来源记录缺少绑定时不猜测。
+        if (bound != pending.Count) { return false; }
+        List<DocTable> surviving = new List<DocTable>();
+        if (PageTargets(grid, pages, this.records.Count, false, surviving) == null ||
+            surviving.Count == pages.Count) { return false; }
+        if (pages[0] != surviving[0] && PageWidth(doc, surviving[0]) > 0) {
+            ReportStyles.WordTableFormat(surviving[0], grid);
+            ReportStyles.WordRow(surviving[0].rows[0], grid.rows[0], false);
+        }
+        pages.Clear();
+        if (styles != null) { styles.labels.Clear(); }
+        string previous = "";
+        for (int i = 0; i < surviving.Count; i++) {
+            DocTable page = surviving[i];
+            pages.Add(page);
+            if (styles == null) { continue; }
+            // 保留页的首组与前页末组相同，首行才仍然是续标。
+            bool first = true;
+            for (int r = 1; r < page.rows.Count; r++) {
+                if (!(page.rows[r] is DocBoundRow)) { continue; }
+                string label = LabelOf(page.rows[r]);
+                if (first && previous == label && page.rows[1].cells.Count == 1) {
+                    if (!styles.labels.ContainsKey(label)) { styles.labels[label] = new List<DocTableRow>(); }
+                    styles.labels[label].Add(page.rows[1]);
+                }
+                previous = label;
+                first = false;
+            }
+        }
+        return true;
     }
 
     // 旧分页只限定本页最多排到第几条明细。窄列挤出的记录按下一页实际列宽重新量，
@@ -995,6 +1057,15 @@ public class OfficeReport {
         }
         ReportRepeats styles = new ReportRepeats();
         if (old != null) { matched = this.RestoreGroups(old, grid, rows, repeats, styles, section); }
+        if (reflow && this.RetainDetailPages(doc, grid, styles.pages, styles)) {
+            matched = false;
+            for (int g = 0; g < starts.Count; g++) {
+                DocTableRow title = grid.rows[starts[g]];
+                string label = this.groups[g].label;
+                if (styles.labels.ContainsKey(label)) { title = styles.labels[label][0]; }
+                repeats[g] = this.Continuation(rows[starts[g] - 1].label, widths, title, panel.offset);
+            }
+        }
         if (reflow) { SharedWidths(doc, grid, styles.pages); }
         int total = 0;
         for (int c = 0; c < grid.grid.Count; c++) { total += grid.grid[c]; }
@@ -1306,6 +1377,7 @@ public class OfficeReport {
         if (old != null) { matched = this.RestoreFlat(old, name, summary, grid, heads); }
         List<int> targets = null;
         if (reflow && summary && RepairSummaryHeads(doc, grid, heads, out targets)) { matched = false; }
+        if (reflow && !summary && this.RetainDetailPages(doc, grid, heads, null)) { matched = false; }
         if (reflow) { SharedWidths(doc, grid, heads); }
         int room = this.TableRoom(doc, grid, name, summary);
         int capacity = room + DocShell.PlainRowTwips(doc, grid, grid.rows[0]);
