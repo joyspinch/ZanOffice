@@ -662,6 +662,28 @@ def table_defaults_fixture(source, path, normal, edge, parent_first=False):
             dest.writestr(part, data)
 
 
+def chained_table_fixture(source, path, order):
+    # A declares both edges, B overrides the right, C overrides the left.
+    def style(name, parent, edges):
+        props = ''.join(f'<w:{side} w:type="dxa" w:w="{width}"/>' for side, width in edges)
+        base = f'<w:basedOn w:val="{parent}"/>' if parent else ''
+        return (f'<w:style w:type="table" w:styleId="{name}"><w:name w:val="{name}"/>{base}'
+                f'<w:tblPr><w:tblCellMar>{props}</w:tblCellMar></w:tblPr></w:style>')
+
+    styles = {'a': style('BaseTable', '', [('left', 240), ('right', 160)]),
+              'b': style('MidTable', 'BaseTable', [('right', 80)]),
+              'c': style('OfficeTable', 'MidTable' if len(order) > 1 else '', [('left', 140)])}
+    with ZipFile(source) as src, ZipFile(path, 'w') as dest:
+        for part in src.namelist():
+            data = src.read(part)
+            if part == 'word/styles.xml':
+                data = re.sub(rb'<w:style w:type="table".*?</w:style>', b'', data)
+                data = data.replace(b'</w:styles>', ''.join(styles[i] for i in order).encode() + b'</w:styles>')
+            elif part == 'word/document.xml':
+                data = re.sub(rb'<w:tblCellMar>.*?</w:tblCellMar>', b'', data)
+            dest.writestr(part, data)
+
+
 def default_table_positions(path, mode, style_edges=None, marked=False, normal=True, edge=None):
     with pymupdf.open(path) as doc:
         page, = doc
@@ -1010,9 +1032,14 @@ def verify(args):
     cases += [(f'no-settings-{normal}-{edge}', 0, normal, edge, None)
               for normal in (True, False) for edge in (None, 'left', 'right')]
     cases += [('child-first', 0, True, None, (0, 5)), ('parent-first', 0, True, None, (12, 5))]
+    cases += [(f'chain-{mode}-{order}', mode, True, None, (7, right))
+              for mode, order, right in [(0, 'c', 0), (0, 'abc', 4), (0, 'cba', 0), (14, 'cba', 4)]]
     for name, mode, normal, edge, style_edges in cases:
         table_doc = args.output / f'{name}.docx'
-        if mode == 0:
+        if name.startswith('chain-'):
+            source = args.output / ('table-style14.docx' if mode else 'child-first.docx')
+            chained_table_fixture(source, table_doc, name.split('-')[-1])
+        elif mode == 0:
             source = args.output / ('table-style14.docx' if style_edges else 'defaults14.docx')
             table_defaults_fixture(source, table_doc, normal, edge, parent_first=name == 'parent-first')
         else:

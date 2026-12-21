@@ -122,15 +122,23 @@ def local_summary(path):
         keys.remove(4)
     if path.stem == 'summary-replace':
         keys.append(13)
+    dropped = path.stem == 'summary-drop-page'
+    if dropped:
+        del keys[7:10]
     values = [[f'区域{i}', f'{i}.00', f'{200+i}.00'] for i in keys]
     values.append(['合计', f'{sum(keys)}.00', f'{200*len(keys)+sum(keys):,}.00'])
-    first = keys.index(8)
     last = keys.index(11)
-    for page, (table, rows) in enumerate(zip(tables, (values[:first], values[first:last], values[last:]), strict=True)):
+    first = last if dropped else keys.index(8)
+    pages = [values[:first], values[last:]]
+    if not dropped:
+        pages.insert(1, values[first:last])
+    for page, (table, rows) in enumerate(zip(tables, pages, strict=True)):
         width = table.find('{*}tblGrid/{*}gridCol').get(W+'w')
-        assert width == ('640' if page == 1 else '3092')
+        assert width == ('640' if page == 1 and not dropped else '3092')
         if page == 1:
-            assert table.find('{*}tblPr/{*}tblCellMar/{*}right').get(W+'w') == '260'
+            assert table.find('{*}tblPr/{*}tblCellMar/{*}right').get(W+'w') == ('380' if dropped else '260')
+            if dropped:
+                assert table.findall('{*}tr/{*}tc')[1].find('{*}tcPr/{*}shd').get(W+'fill') == '28416F'
         if path.stem == 'summary-repair':
             widths = [int(c.get(W+'w')) for c in table.findall('{*}tblGrid/{*}gridCol')]
             if page == 1:
@@ -190,11 +198,13 @@ def check_local_summary(path, pages):
     with pymupdf.open(path) as doc:
         box, = [b for b in fills(doc[-1], 'F7D59B') if b.height > 30]
         name = path.stem.removeprefix('office-')
-        total = {'local-summary': '78.00', 'summary-repair': '78.00',
+        total = {'local-summary': '78.00', 'summary-repair': '78.00', 'summary-drop-page': '51.00',
                  'summary-remove': '74.00', 'summary-replace': '87.00'}[name]
         assert doc[-1].get_text('text', clip=box).strip() == total
         last = '区域13' if name == 'summary-replace' else '区域12'
         assert last in ''.join(doc[-1].get_text().split())
+        if name == 'summary-drop-page':
+            assert any(b.height > 25 for b in fills(doc[-1], '28416F'))
         if name != 'local-summary':
             # Word paints both the full cell and a second rectangle behind the text.
             anchor, = [b for b in fills(doc[1], 'DEED92') if b.height > 30]
@@ -527,6 +537,7 @@ def verify(args):
                                    ('changing-flat-replace.docx', changed_details, check_changed),
                                    ('local-summary.docx', local_summary, check_local_summary),
                                    ('summary-repair.docx', local_summary, check_local_summary),
+                                   ('summary-drop-page.docx', local_summary, check_local_summary),
                                    ('summary-remove.docx', local_summary, check_local_summary),
                                    ('summary-replace.docx', local_summary, check_local_summary),
                                    ('flat.docx', flat, check_tables),
@@ -561,7 +572,8 @@ def verify(args):
                 print(f'PASS 12 bar outlines, maximum displacement from Word {delta:.3f} pt')
         if args.office and inspect in (local_summary, local_flat, local_groups, changed_details):
             changed_count = (78 if '-add.' in name else 76 if '-replace.' in name else 74) + (4 if 'groups' in name else 0)
-            count = {local_summary: 24 if name == 'summary-remove.docx' else 26,
+            summary_count = {'summary-remove.docx': 24, 'summary-drop-page.docx': 20}.get(name, 26)
+            count = {local_summary: summary_count,
                      local_flat: 76, local_groups: 80, changed_details: changed_count}[inspect]
             actual = amount_positions(path.with_suffix('.pdf'))
             reference = amount_positions(pdf)

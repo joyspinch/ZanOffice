@@ -346,7 +346,7 @@ def check_shapes(exe, path, office):
 
 
 def fixture(path, gap, axis=None, category_labels=False, amounts=None, invert_negative=False,
-            position=None, crossing=None, point_invert=None, outlines=False):
+            position=None, crossing=None, point_invert=None, outlines=False, label_flags=None):
     ppt = path.suffix == '.pptx'
     with ZipFile(ROOT / 'examples' / ('Office-sales' + path.suffix)) as src, ZipFile(path, 'w') as dest:
         for part in src.namelist():
@@ -389,6 +389,8 @@ def fixture(path, gap, axis=None, category_labels=False, amounts=None, invert_ne
                               '<c:showLegendKey val="0"/><c:showVal val="1"/><c:showCatName val="1"/>'
                               '<c:showSerName val="0"/><c:showPercent val="0"/><c:showBubbleSize val="0"/>'
                               '<c:separator> / </c:separator></c:dLbls>')
+                elif label_flags is not None:
+                    style += f'<c:dLbls>{label_flags}</c:dLbls>'
                 else:
                     style += '<c:dLbls><c:showVal val="0"/></c:dLbls>'
                 xml = xml.replace('<c:cat>', style + '<c:cat>')
@@ -770,11 +772,42 @@ def column_outlines(args):
         if args.office:
             paths.append(path.with_name(path.stem+'-office.pdf'))
             runpy.run_path(str(TESTS / 'verify_report_pages.py'))['native'](path, paths[-1])
+        positions, legend_positions = [], []
         for pdf in paths:
             with pymupdf.open(pdf) as doc:
                 bars = sorted((d for d in doc[0].get_drawings() if d['fill'] and 100 < d['rect'].width < 120),
                               key=lambda d: d['rect'].x0)
                 assert len(bars) == 4
+                keys = sorted((d for d in doc[0].get_drawings() if d['fill'] and 5 < d['rect'].width < 6
+                               and 200 < d['rect'].y0 < 450), key=lambda d: d['rect'].x0)
+                assert len(keys) == 4, (pdf, keys)
+                legend = sorted((d for d in doc[0].get_drawings() if d['fill'] and 5 < d['rect'].width < 6
+                                 and d['rect'].y0 > 450), key=lambda d: d['rect'].x0)
+                names = sorted(w for w in doc[0].get_text('words') if 450 < w[1] < 480)
+                assert len(legend) == 4 and [w[4] for w in names] == list(reports['GROUPS']), (pdf, legend, names)
+                legend_positions.append([(w[0], (w[1]+w[3])/2) for w in names])
+                centers = []
+                for i, (key, bar, category) in enumerate(zip(keys, bars, reports['GROUPS'], strict=True)):
+                    text = '净销售额, ' + category
+                    assert doc[0].get_text().splitlines().count(text) == 1, (pdf, text)
+                    # PowerPoint uses different font runs for Chinese and the separator.
+                    label = pymupdf.Rect()
+                    for fragment in doc[0].search_for(text):
+                        label |= fragment
+                    box = key['rect']
+                    assert box.x1 <= label.x0 and box.y0 < label.y1 and box.y1 > label.y0, (box, label)
+                    assert abs(box.x0 + label.x1 - bar['rect'].x0 - bar['rect'].x1) < 6
+                    gap = bar['rect'].y0-label.y1 if amounts[i] > 0 else label.y0-bar['rect'].y1
+                    assert 2 < gap < 10, (pdf, gap, label)
+                    swatch, name_box = legend[i]['rect'], pymupdf.Rect(names[i][:4])
+                    assert swatch.x1 <= name_box.x0 and swatch.y0 < name_box.y1 and swatch.y1 > name_box.y0
+                    if i:
+                        assert names[i-1][2] < swatch.x0
+                    for mark in (key, legend[i]):
+                        assert mark['fill'] == bar['fill'] and mark['color'] == bar['color']
+                        assert (mark['width'] or 0) == min(4, bar['width'] or 0)
+                    centers.append(((label.x0 + label.x1)/2, (label.y0 + label.y1)/2))
+                positions.append(centers)
                 for i, (bar, width, code) in enumerate(zip(bars, (3, 5, .75, 3),
                                                            ('3B107A', 'B83426', '000000', '3B107A'), strict=True)):
                     if i == 2 and amounts[i] > 0:
@@ -783,6 +816,35 @@ def column_outlines(args):
                     assert abs(bar['width']-width) < .01, (pdf, i, bar['width'])
                     assert all(abs(a*255-b) < 1 for a, b in zip(bar['color'], bytes.fromhex(code), strict=True))
             print('PASS', pdf.name, 'series and point outlines, independent positive and inverted defaults')
+        if args.office:
+            delta = max(abs(x-y) for a, b in zip(*positions, strict=True) for x, y in zip(a, b))
+            assert delta < 3, (delta, positions)
+            offset = max(abs(x-y) for a, b in zip(*legend_positions, strict=True) for x, y in zip(a, b))
+            assert offset < 3, (offset, legend_positions)
+            print(f'PASS {name} four series/category labels and matching legend, max errors {delta:.3f}, {offset:.3f} pt')
+
+
+def column_label_flags(args):
+    amounts = (-85, -95, -90, -88)
+    for name, flags, show_values, key_count in (
+            ('values', '<c:showVal val="1"/>', True, 4),
+            ('no-key', '<c:showLegendKey val="0"/><c:showVal val="0"/>', False, 0)):
+        path = args.output / f'label-{name}.pptx'
+        fixture(path, 75, amounts=amounts, invert_negative=True, outlines=True, label_flags=flags)
+        paths = [reports['export'](args.exe, path)]
+        if args.office:
+            paths.append(path.with_name(path.stem+'-office.pdf'))
+            runpy.run_path(str(TESTS / 'verify_report_pages.py'))['native'](path, paths[-1])
+        for pdf in paths:
+            with pymupdf.open(pdf) as doc:
+                labels = [s for s in doc[0].get_text().splitlines() if s.startswith('净销售额, ')]
+                expected = ['净销售额, ' + cat + (f', {amount}' if show_values else '')
+                            for cat, amount in zip(reports['GROUPS'], amounts, strict=True)]
+                assert sorted(labels) == sorted(expected), (pdf, labels)
+                keys = [d for d in doc[0].get_drawings() if d['fill'] and 5 < d['rect'].width < 6]
+                assert sum(200 < d['rect'].y0 < 450 for d in keys) == key_count, (pdf, keys)
+                assert sum(d['rect'].y0 > 450 for d in keys) == 4
+            print('PASS', pdf.name, 'independent value, name and key flags')
 
 
 def signed_columns(args):
@@ -825,6 +887,9 @@ def signed_columns(args):
                                if item[0] == 're' and 90 < item[1].width < 120), key=lambda pair: pair[0].x0)
                 zero, edges = [], []
                 visible = [(i, a) for i, a in enumerate(amounts) if a != baseline]
+                legend = sorted((d for d in page.get_drawings() if d['fill'] and 5 < d['rect'].width < 6
+                                 and d['rect'].y0 > 450), key=lambda d: d['rect'].x0)
+                assert len(legend) == 4, (pdf, legend)
                 for (box, fill), (i, value) in zip(bars, visible, strict=True):
                     assert abs(box.height/span - abs(value-baseline)/(upper-lower)) < .005, (pdf, box, span)
                     zero.append(box.y1 if value > baseline else box.y0)
@@ -836,6 +901,7 @@ def signed_columns(args):
                         invert = options.get('invert_negative', False) is not False
                     code = 'FFFFFF' if value < baseline and invert else COLORS[i]
                     assert all(abs(c*255-v) < 2 for c, v in zip(fill, bytes.fromhex(code))), (pdf, i, code, fill)
+                    assert legend[i]['fill'] == fill, (pdf, i, baseline, legend[i]['fill'], fill)
                     if code == 'FFFFFF':
                         # A white bar on a light background must retain its visible edge.
                         strip = pymupdf.Rect(box.x0-2, box.y0+2, box.x0+2, box.y1-2)
@@ -982,6 +1048,7 @@ def sheet_charts(args):
 def check(args):
     args.output.mkdir(parents=True)
     column_outlines(args)
+    column_label_flags(args)
     check_clipping(args)
     signed_columns(args)
     multi_column_legends(args.exe, args.output)

@@ -13,12 +13,14 @@ def fixture(path, visible):
             data = src.read(part)
             if part == 'ppt/charts/chart1.xml':
                 xml = data.decode().replace('18620.15', '-12.5').replace('26999.75', '0')
+                # Ask for value-only labels. PowerPoint enables names and keys when omitted.
                 # This fixture requires the same RGB on both sides of the axis.
                 # verify_chart_frames covers the default white inversion separately.
                 style = ('<c:spPr><a:solidFill><a:srgbClr val="1962B2"/></a:solidFill></c:spPr>'
                          '<c:invertIfNegative val="0"/>'
                          '<c:dLbls><c:numFmt formatCode="#,##0.00" sourceLinked="0"/>'
-                         f'<c:showVal val="{int(visible)}"/></c:dLbls>')
+                         f'<c:showLegendKey val="0"/><c:showVal val="{int(visible)}"/>'
+                         '<c:showCatName val="0"/><c:showSerName val="0"/></c:dLbls>')
                 data = xml.replace('<c:cat>', style + '<c:cat>')
             dest.writestr(part, data)
 

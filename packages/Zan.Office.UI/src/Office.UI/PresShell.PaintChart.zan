@@ -18,6 +18,18 @@ using Zan.Gui.Backend;
 
 namespace Office.UI;
 
+// 图例先占位。待绘图区和交叉轴确定后，再按柱子的方向绘制对应色块。
+class ColumnLegendKey {
+    public int index;
+    public int left;
+    public int center;
+    public int ink;
+
+    public ColumnLegendKey(int index, int left, int center, int ink) {
+        this.index = index; this.left = left; this.center = center; this.ink = ink;
+    }
+}
+
 public partial class PresShell {
     public static string ChartValLabel(double v) {
         // XML 数值保留往返精度。只有短文本能还原同一数值时才缩短显示。
@@ -219,12 +231,33 @@ public partial class PresShell {
         return label;
     }
 
+    private static void PaintColumnKey(OfficePlotSurface c, int left, int center, int font, int fill, int outline, double stroke) {
+        int size = Math.Max(2, ChartOption.RoundOff(font * 0.55));
+        int top = center - size / 2;
+        c.FillRect(left, top, size, size, fill);
+        if (outline != 0 && stroke > 0.0) {
+            c.DrawRoundRect(left, top, size, size, 0, outline, Math.Min(stroke, (double)size));
+        }
+    }
+
     private static void ValueLabel(ChartLabelLayout labels, PresShapeView view, PptChartSeries series, int si, int index,
-        int cx, int cy, int font, bool automatic) {
+        int cx, int cy, int font, bool automatic, bool below, int ink, double scale) {
         string text = view.chartStyle.LabelText(series, view.chartCats, si, index, automatic);
         if (text == "") { return; }
-        double value = series.values[index];
-        labels.Offer(text, cx, cy, Canvas.MeasureText(text, font) + 2, Canvas.FontHeight(font), value < 0.0);
+        ChartLabelBox box = new ChartLabelBox(cx, cy, Canvas.MeasureText(text, font) + 2, Canvas.FontHeight(font));
+        box.text = text; box.below = below;
+        if (view.chartStyle.LabelKey(si, index)) {
+            // 色块和文字同框避让。反色柱的色块跟随该点的实际填充和轮廓。
+            bool inverted = below && view.chartStyle.InvertNegative(si, index);
+            box.keyFill = inverted ? 0xFFFFFFFF : ink;
+            box.keyOutline = view.chartStyle.BarOutline(si, index, inverted);
+            box.keyStroke = Math.Min(4.0, view.chartStyle.BarOutlinePt(si, index)) * scale;
+            // 前留白、色块和字前间距共同占用标签宽度，整个标签在柱中心对齐。
+            box.keySpace = ChartOption.RoundOff(font * 1.45);
+            box.w += box.keySpace;
+            box.clearance = Math.Max(6, ChartOption.RoundOff(font * 0.7));
+        }
+        labels.OfferBox(box);
     }
 
     private static void PaintColumn(OfficePlotSurface c, OfficeChartStyle style, int series, int point,
@@ -252,7 +285,11 @@ public partial class PresShell {
             ChartLabelBox item = layout.labels[i];
             // 文字已避开数据图元。只遮住框内的背景网格，避免横线穿过字面。
             if (mask != 0) { canvas.FillRect(item.x, item.y, item.w, item.h, mask); }
-            canvas.DrawTextCentered(item.x, item.y, item.w, item.h, item.text, color, font);
+            if (item.keySpace > 0) {
+                PaintColumnKey(canvas, item.x + ChartOption.RoundOff(font * 0.4), item.y + item.h / 2,
+                    font, item.keyFill, item.keyOutline, item.keyStroke);
+            }
+            canvas.DrawTextCentered(item.x + item.keySpace, item.y, item.w - item.keySpace, item.h, item.text, color, font);
         }
     }
 
@@ -330,6 +367,7 @@ public partial class PresShell {
         int legendBottom = 0;
         int legendLeft = 0;
         int legendWidth = 0;
+        List<ColumnLegendKey> pointKeys = new List<ColumnLegendKey>();
         if (v.chartKind == PptChartKind.Pie || v.chartKind == PptChartKind.Radar) { leftAxisW = 0; labelH = 0; }
         if (!isThumb && v.w >= 48 && v.h >= 40) {
             string ttl = UiText.Ellipsize(v.chartTitle, v.w - pad * 2 - 12, titleFont);
@@ -345,7 +383,13 @@ public partial class PresShell {
             } else { titleH = 6; }
             // 饼图与单系列按点着色柱图按类别生成图例。隐藏项不改变源下标和调色板。
             bool pie = v.chartKind == PptChartKind.Pie;
-            bool byCategory = pie || (v.chartKind == PptChartKind.Bar && serList.Count == 1 && serList[0].varyColors);
+            bool byCategory = pie || (v.chartKind == PptChartKind.Bar && serList.Count == 1 &&
+                (serList[0].varyColors || style.pointLegend));
+            bool columnKeys = byCategory && !pie && style.pointLegend;
+            // 逐点图例的色块和间隙随字号缩放，左右各留半个项间距。
+            int keyLeft = columnKeys ? ChartOption.RoundOff(axisFont * 0.4) : 0;
+            int textLeft = columnKeys ? keyLeft + ChartOption.RoundOff(axisFont * 0.8) : 19;
+            int itemPadding = columnKeys ? textLeft + keyLeft : 30;
             int entries = byCategory ? serList[0].values.Count : serList.Count;
             List<int> indices = new List<int>();
             for (int si = 0; si < entries; si++) {
@@ -357,7 +401,7 @@ public partial class PresShell {
             int stepY = lineH + axisFont / 2;
             int free = v.h - 2 * pad - titleH - labelH;
             int usable = v.w - 2 * pad;
-            int minItem = 30 + axisFont;
+            int minItem = itemPadding + axisFont;
             if (visible > 0 && v.w >= 120 && free >= 5 * axisFont && usable >= minItem) {
                 // 侧栏按列自上而下排满，平衡各列行数。至少给数据区留下三分之二宽度。
                 int maxRows = Math.Max(1, free / stepY);
@@ -373,8 +417,8 @@ public partial class PresShell {
                 for (int si = 0; si < visible; si++) {
                     int idx = indices[si];
                     string label = byCategory ? ((cats != null && idx < cats.Count) ? cats[idx] : ("项" + (idx + 1).ToString())) : serList[idx].name;
-                    string name = UiText.Ellipsize(label, cap - 30, axisFont);
-                    int itemW = Canvas.MeasureText(name, axisFont) + 30;
+                    string name = UiText.Ellipsize(label, cap - itemPadding, axisFont);
+                    int itemW = Canvas.MeasureText(name, axisFont) + itemPadding;
                     if (side ? si % rowsPerColumn == 0 : (si == 0 || widths[widths.Count - 1] + itemW > usable)) {
                         if (!side && widths.Count == budget) { break; }
                         starts.Add(si); widths.Add(0);
@@ -397,7 +441,7 @@ public partial class PresShell {
                 } else {
                     legendBottom = blockH;
                     labelH += blockH;
-                    if (style.slideAxes || style.wordAxes) { ly += Math.Min(pad / 3, axisFont / 5); }
+                    if (!columnKeys && (style.slideAxes || style.wordAxes)) { ly += Math.Min(pad / 3, axisFont / 5); }
                 }
                 int sideX = pos == "l" ? x + pad : x + v.w - pad - legendWidth;
                 for (int group = 0; group < widths.Count; group++) {
@@ -408,11 +452,15 @@ public partial class PresShell {
                         int ink = pal[idx % 11];
                         if (pie) { ink = v.chartStyle.PointColor(0, idx, ink); }
                         else if (byCategory) { ink = v.chartStyle.BarColor(serList[0], 0, idx, true, pal); }
-                        PaintChartLegendGlyph(c, lx, itemY + lineH / 2, idx, serList.Count, v.chartKind,
-                            v.chartStyle, ink, chartScale, lineH);
-                        c.DrawText(lx + 19, Canvas.CenterTextY(itemY, lineH, axisFont), legends[si], mutedCol, axisFont);
+                        if (columnKeys) {
+                            pointKeys.Add(new ColumnLegendKey(idx, lx + keyLeft, itemY + lineH / 2, ink));
+                        } else {
+                            PaintChartLegendGlyph(c, lx, itemY + lineH / 2, idx, serList.Count, v.chartKind,
+                                v.chartStyle, ink, chartScale, lineH);
+                        }
+                        c.DrawText(lx + textLeft, Canvas.CenterTextY(itemY, lineH, axisFont), legends[si], mutedCol, axisFont);
                         if (side) { itemY += stepY; }
-                        else { lx += Canvas.MeasureText(legends[si], axisFont) + 30; }
+                        else { lx += Canvas.MeasureText(legends[si], axisFont) + itemPadding; }
                     }
                     if (side) { sideX += widths[group]; }
                     else { ly += stepY; }
@@ -589,6 +637,12 @@ public partial class PresShell {
             px += extra; pw -= extra; leftAxisW += extra;
         }
         double baseline = columns ? style.CategoryBaseline(yMin, yMax) : Math.Max(yMin, Math.Min(0.0, yMax));
+        for (int k = 0; k < pointKeys.Count; k++) {
+            ColumnLegendKey key = pointKeys[k];
+            bool inverted = serList[0].values[key.index] < baseline && style.InvertNegative(0, key.index);
+            PaintColumnKey(c, key.left, key.center, axisFont, inverted ? 0xFFFFFFFF : key.ink,
+                style.BarOutline(0, key.index, inverted), Math.Min(4.0, style.BarOutlinePt(0, key.index)) * scale);
+        }
         int categoryLabelH = Canvas.FontHeight(categoryFont);
         bool topLabels = style.slideAxes && columns && (style.categoryPosition == "high" ||
             (style.categoryPosition == "nextTo" && style.categoryCross == "max"));
@@ -823,15 +877,15 @@ public partial class PresShell {
                         double visible = Math.Max(yMin, Math.Min(yMax, val));
                         plot.Project(i, visible, out center, out valY);
                         int bx2 = Math.Max(px, Math.Min(px + pw - barW, center + (int)Math.Round(inset + si * barStep - slotW * 0.5)));
+                        int ink = style.BarColor(serList[si], si, i, v.chartKind == PptChartKind.Bar && sc == 1, pal);
                         if (visible != baseline) {
-                            PaintColumn(c, style, si, i, bx2, valY, zeroY, barW, barRadius,
-                                style.BarColor(serList[si], si, i, v.chartKind == PptChartKind.Bar && sc == 1, pal), visible - baseline, scale);
+                            PaintColumn(c, style, si, i, bx2, valY, zeroY, barW, barRadius, ink, visible - baseline, scale);
                         }
                         if (valuesLayout != null) {
                             valuesLayout.Block(bx2, Math.Min(valY, zeroY), barW, Math.Abs(valY - zeroY));
                             if (val == visible) {
                                 ValueLabel(valuesLayout, v, serList[si], si, i, bx2 + barW / 2, valY, axisFont,
-                                    v.chartKind == PptChartKind.Bar && n <= 8 && sc <= 2);
+                                    v.chartKind == PptChartKind.Bar && n <= 8 && sc <= 2, val < baseline, ink, scale);
                             }
                         }
                     }
@@ -869,7 +923,9 @@ public partial class PresShell {
         if (valuesLayout != null) {
             // 自动柱轴不为标签扩大量程。最高柱可利用标题下的留白，顶部图例不能被盖住。
             int above = autoColumns && !topLabels && style.legendPosition != "t" ? Math.Min(axisFont, titleH) : 0;
-            PaintLabels(c, valuesLayout, px, py - above, pw, ph + above, axisFont, mutedCol, false, mask);
+            // 分类标签已移到图内时，负柱标签可使用最低刻度旁的留白，仍须避开下方图例。
+            int below = innerLabels ? Math.Min(axisFont / 2, Math.Max(0, y + v.h - pad - legendBottom - py - ph)) : 0;
+            PaintLabels(c, valuesLayout, px, py - above, pw, ph + above + below, axisFont, mutedCol, false, mask);
         }
         if (!innerLabels && !isThumb && style.categoryLabels) {
             PaintLabels(c, categories, px, categoryLabelY, pw, categoryLabelH, categoryFont, style.categoryText, true, 0);
