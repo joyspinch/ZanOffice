@@ -42,13 +42,13 @@ def run(exe, folder, server):
 
     book = copyfile(ROOT / 'examples/Office-sales-source.xlsx', folder / 'source.xlsx')
     config = folder / 'data/report-templates.json'
-    setup = designer['DESIGN'] + click(1350, 875) + OPEN
+    setup = designer['DESIGN'] + click(1350, 875) + click(950, 279) + OPEN
     # Exchange metric positions, remove sales, keep the selected profit metric and average.
     edit = click(650, 530) + click(1170, 588) + click(600, 763)
     drive(book, 'save', setup + SHOT.format('fields') + edit + click(620, 343) + 'type Margin\nwait 350\n' + SAVE + SHOT.format('saved'))
     first = config.read_bytes()
     assert json.loads(first) == {'version': 1, 'templates': [{'name': 'Margin', 'category': '区域', 'chart': 1,
-        'metric': 0, 'layout': 0, 'measures': [{'heading': '毛利额', 'mode': 1}]}]}, first
+        'metric': 0, 'layout': 0, 'theme': 1, 'measures': [{'heading': '毛利额', 'mode': 1}]}]}, first
     print('PASS named template stores one metric, no source paths, records or hidden fields')
     source = json.loads((ROOT / 'examples/Office-sales-source.zbit').read_bytes())
     table = source['tables'][0]
@@ -64,6 +64,8 @@ def run(exe, folder, server):
         chart = ET.fromstring(z.read('ppt/charts/chart1.xml'))
         assert [float(v.text) for v in chart.findall('.//{*}lineChart//{*}val//{*}pt/{*}v')] == [4350.25, 2050.25, 3143.75, 2400]
         xml = ET.fromstring(z.read('ppt/slides/slide3.xml'))
+        assert xml.find('.//{*}tcPr/{*}solidFill/{*}srgbClr').get('val') == '15376B'
+        assert chart.find('.//{*}lineChart/{*}ser/{*}spPr/{*}ln/{*}solidFill/{*}srgbClr').get('val') == '2256C4'
         assert [''.join(c.itertext()) for c in xml.findall('.//{*}tr')[-1].findall('{*}tc')] == ['平均值', '2,986.06']
         assert all(token not in z.read(part).decode() for part in z.namelist() if part.endswith('.xml')
                    for token in ['净销售额', '内部成本', '待审核区', '999999'])
@@ -92,6 +94,9 @@ def run(exe, folder, server):
     with ZipFile(folder / 'manual.docx') as z:
         reports['check_parts'](z)
         doc = ET.fromstring(z.read('word/document.xml'))
+        assert doc.find('.//{*}tcPr/{*}shd').get('{http://schemas.openxmlformats.org/wordprocessingml/2006/main}fill') == '15376B'
+        chart = ET.fromstring(z.read('word/charts/chart1.xml'))
+        assert chart.find('.//{*}lineChart/{*}ser/{*}spPr/{*}ln/{*}solidFill/{*}srgbClr').get('val') == '2256C4'
         assert [[''.join(c.itertext()) for c in r.findall('{*}tc')] for r in doc.findall('.//{*}tr')] == [
             ['片区', '利润'], ['北区', '6.25'], ['南区', '-3.50'], ['平均值', '3.00']]
         assert all(token not in z.read(part).decode() for part in z.namelist() if part.endswith('.xml')

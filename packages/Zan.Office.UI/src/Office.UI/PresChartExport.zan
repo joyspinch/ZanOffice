@@ -10,6 +10,74 @@ using Zan.Xml;
 
 namespace Office.UI;
 
+// PowerPoint 按 tcPr/@anchor 排表格。当前 SDK 只在 txBody 上建模 anchor，
+// 在桌面读写边界同步，编辑、撤销、预览和 PDF 共用同一个值。
+public class PresTableAnchors {
+    private static XmlNode Table(XmlNode frame) {
+        XmlNode graphic = frame.Element("graphic");
+        if (graphic == null) { return null; }
+        XmlNode data = graphic.Element("graphicData");
+        return data == null ? null : data.Element("tbl");
+    }
+
+    private static bool Sync(PptTable table, XmlNode node, bool write) {
+        List<XmlNode> rows = node.Elements("tr");
+        if (rows.Count != table.rows.Count) { return false; }
+        for (int r = 0; r < rows.Count; r++) {
+            List<XmlNode> cells = rows[r].Elements("tc");
+            if (cells.Count != (write ? table.ColCount() : table.rows[r].cells.Count)) { return false; }
+            for (int c = 0; c < cells.Count && c < table.rows[r].cells.Count; c++) {
+                PptTextBody body = table.rows[r].cells[c].txBody;
+                if (body == null) { continue; }
+                XmlNode props = cells[c].Element("tcPr");
+                if (!write) {
+                    body.anchor = props == null ? "" : props.AttrOr("anchor", "");
+                } else if (body.anchor != null && body.anchor != "") {
+                    if (props == null) { return false; }
+                    props.SetAttr("anchor", body.anchor);
+                }
+            }
+        }
+        return true;
+    }
+
+    public static void Restore(Presentation pres) {
+        for (int i = 0; i < pres.slides.Count; i++) {
+            List<PptShape> shapes = pres.slides[i].shapes;
+            for (int j = 0; j < shapes.Count; j++) {
+                PptTable table = shapes[j] as PptTable;
+                if (table == null || table.rawFrameXml == null || table.rawFrameXml == "") { continue; }
+                XmlDocument doc = XmlDocument.Parse(table.rawFrameXml);
+                XmlNode frame = doc.RootElement();
+                if (frame == null) { continue; }
+                XmlNode node = Table(frame);
+                if (node != null) { Sync(table, node, false); }
+            }
+        }
+    }
+
+    public static bool Rebuilt(PptTable table, PptxPackage source) {
+        return source == null || table.dirty || table.rawFrameXml == null || table.rawFrameXml == "";
+    }
+
+    public static bool Write(Slide slide, PptxPackage source, XmlNode root) {
+        XmlNode content = root.Element("cSld");
+        if (content == null) { return false; }
+        XmlNode tree = content.Element("spTree");
+        if (tree == null) { return false; }
+        List<XmlNode> frames = tree.Elements("graphicFrame");
+        int index = 0;
+        for (int i = 0; i < slide.shapes.Count; i++) {
+            PptTable table = slide.shapes[i] as PptTable;
+            if (table == null) { continue; }
+            XmlNode node = null;
+            while (index < frames.Count && node == null) { node = Table(frames[index]); index++; }
+            if (node == null || (Rebuilt(table, source) && !Sync(table, node, true))) { return false; }
+        }
+        return true;
+    }
+}
+
 // 桌面保存和恢复共用。仅为本次由 SDK 重建的图表绑定工作簿，透传的图表不改写。
 public class PresChartExport {
     private const string PackageType = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/package";
@@ -44,7 +112,7 @@ public class PresChartExport {
             byte[] bytes = generated.PartBytes("ppt/" + part);
             if (bytes == null) { return null; }
             export.Put("word/" + part, bytes);
-            if (!export.Link("word/" + part, types, drawings[i])) { return null; }
+            if (!export.Link("word/" + part, types, drawings[i], true)) { return null; }
             XmlNode item = XmlNode.NewElement("Override");
             item.SetAttr("PartName", "/word/" + part);
             item.SetAttr("ContentType", "application/vnd.openxmlformats-officedocument.drawingml.chart+xml");
@@ -72,10 +140,13 @@ public class PresChartExport {
         message = writer.error;
         if (data == null) { return null; }
         Dictionary<string, bool> edits = new Dictionary<string, bool>();
+        Dictionary<int, bool> tables = new Dictionary<int, bool>();
         bool changed = false;
         for (int i = 0; i < pres.slides.Count; i++) {
             List<PptShape> shapes = pres.slides[i].shapes;
             for (int j = 0; j < shapes.Count; j++) {
+                PptTable table = shapes[j] as PptTable;
+                if (table != null && PresTableAnchors.Rebuilt(table, source)) { tables[i] = true; }
                 PptChart chart = shapes[j] as PptChart;
                 if (chart == null) { continue; }
                 string path = chart.chartPartPath;
@@ -83,16 +154,17 @@ public class PresChartExport {
                 else if (chart.dirty) { changed = true; edits[path] = true; }
             }
         }
-        if (changed) {
+        if (changed || tables.Count > 0) {
             PresChartExport export = new PresChartExport();
-            data = export.Embed(data, source, edits);
+            data = export.Embed(data, source, edits, pres, tables, changed);
             if (data == null) { message = export.error; return null; }
         }
         if (password == null || password == "") { return data; }
         return OoxmlAgileCrypto.Encrypt(data, password, out message);
     }
 
-    private byte[] Embed(byte[] data, PptxPackage source, Dictionary<string, bool> edits) {
+    private byte[] Embed(byte[] data, PptxPackage source, Dictionary<string, bool> edits,
+                         Presentation pres, Dictionary<int, bool> tables, bool charts) {
         this.error = "无法读取演示文稿中的图表部件";
         this.entries = Zip.Read(data);
         if (this.entries == null || this.entries.Count > OoxmlPackage.MaxZipEntries) { return null; }
@@ -112,15 +184,34 @@ public class PresChartExport {
         XmlNode root = types.RootElement();
         if (root == null) { return null; }
         List<XmlNode> overrides = root.Elements("Override");
+        int slide = 0;
+        int written = 0;
         for (int i = 0; i < overrides.Count; i++) {
             XmlNode node = overrides[i];
-            if (node.AttrOr("ContentType", "") != "application/vnd.openxmlformats-officedocument.drawingml.chart+xml") { continue; }
+            string type = node.AttrOr("ContentType", "");
             string path = node.AttrOr("PartName", "");
             if (path.StartsWith("/")) { path = path.Substring(1); }
+            // SDK 按保存后的页序生成 Override，重排和复制后文件名不一定连续。
+            if (type == "application/vnd.openxmlformats-officedocument.presentationml.slide+xml") {
+                int index = slide;
+                slide++;
+                if (!tables.ContainsKey(index)) { continue; }
+                this.error = "无法写入演示表格的垂直对齐";
+                if (!this.parts.ContainsKey(path)) { return null; }
+                XmlDocument page = XmlDocument.Parse(Encoding.GetString(this.parts[path].data));
+                XmlNode body = page.RootElement();
+                if (body == null || !PresTableAnchors.Write(pres.slides[index], source, body)) { return null; }
+                this.Put(path, Encoding.GetBytes(page.ToXml()));
+                written++;
+                continue;
+            }
+            if (!charts || type != "application/vnd.openxmlformats-officedocument.drawingml.chart+xml") { continue; }
+            this.error = "无法读取演示文稿中的图表部件";
             if (source != null && source.HasPart(path) && !edits.ContainsKey(path)) { continue; }
-            if (!this.parts.ContainsKey(path) || !this.Link(path, root, null)) { return null; }
+            if (!this.parts.ContainsKey(path) || !this.Link(path, root, null, source == null || !source.HasPart(path))) { return null; }
         }
-        ct.data = Encoding.GetBytes(types.ToXml());
+        if (written != tables.Count) { this.error = "演示表格所在页缺失"; return null; }
+        if (charts) { ct.data = Encoding.GetBytes(types.ToXml()); }
         if (this.entries.Count > OoxmlPackage.MaxZipEntries || total + this.addedBytes > OoxmlPackage.MaxTotalUncompressedBytes) {
             this.error = "嵌入工作簿后文件过大，请拆分演示文稿"; return null;
         }
@@ -244,14 +335,37 @@ public class PresChartExport {
         }
     }
 
-    private static void PlotOptions(XmlNode chart, XmlNode plot) {
+    // 新建图表的预览给正负柱使用同一系列色。缺省时 Office 会把负柱反色为白色。
+    // CT_BarSer 中 invertIfNegative 紧跟 spPr，已有文档及逐点设置不改写。
+    private static void KeepBarColor(XmlNode series) {
+        XmlNode props = series.Element("spPr");
+        if (props == null || props.Element("solidFill") == null || series.Element("invertIfNegative") != null) { return; }
+        List<XmlNode> elements = series.ElementChildren();
+        series.children = new List<XmlNode>();
+        for (int i = 0; i < elements.Count; i++) {
+            series.AddChild(elements[i]);
+            if (elements[i].LocalName() == "spPr") {
+                XmlNode flag = XmlNode.NewElement("c:invertIfNegative");
+                flag.SetAttr("val", "0");
+                series.AddChild(flag);
+            }
+        }
+    }
+
+    private static void PlotOptions(XmlNode chart, XmlNode plot, bool created) {
         if (chart.Element("dispBlanksAs") == null) {
             XmlNode gaps = XmlNode.NewElement("c:dispBlanksAs");
             gaps.SetAttr("val", "gap");
             chart.AddChild(gaps);
         }
         XmlNode bar = plot.Element("barChart");
-        if (bar != null) { PresChartExport.SeriesColors(bar); }
+        if (bar != null) {
+            PresChartExport.SeriesColors(bar);
+            if (created) {
+                List<XmlNode> series = bar.Elements("ser");
+                for (int i = 0; i < series.Count; i++) { PresChartExport.KeepBarColor(series[i]); }
+            }
+        }
         XmlNode line = plot.Element("lineChart");
         if (line == null) { return; }
         PresChartExport.SeriesColors(line);
@@ -261,6 +375,18 @@ public class PresChartExport {
         bool inserted = false;
         for (int i = 0; i < children.Count; i++) {
             XmlNode child = children[i];
+            // SDK 的系列填充用于本地预览，原生 Office 从 a:ln 读取折线颜色。
+            if (child.LocalName() == "ser") {
+                XmlNode props = child.Element("spPr");
+                if (props != null && props.Element("ln") == null) {
+                    XmlNode fill = props.Element("solidFill");
+                    if (fill != null) {
+                        XmlNode stroke = XmlNode.NewElement("a:ln");
+                        stroke.AddChild(fill);
+                        props.AddChild(stroke);
+                    }
+                }
+            }
             if ((child.LocalName() == "ser" && child.Element("smooth") == null) || (!hasSmooth && !inserted && child.LocalName() == "axId")) {
                 XmlNode smooth = XmlNode.NewElement("c:smooth");
                 smooth.SetAttr("val", "0");
@@ -271,7 +397,7 @@ public class PresChartExport {
         }
     }
 
-    private bool Link(string path, XmlNode types, OfficeChartData drawing) {
+    private bool Link(string path, XmlNode types, OfficeChartData drawing, bool created) {
         this.error = "无法写入图表数据：" + path;
         XmlDocument xml = XmlDocument.Parse(Encoding.GetString(this.parts[path].data));
         XmlNode root = xml.RootElement();
@@ -280,7 +406,7 @@ public class PresChartExport {
         if (chart == null) { return false; }
         XmlNode plot = chart.Element("plotArea");
         if (plot == null) { return false; }
-        PresChartExport.PlotOptions(chart, plot);
+        PresChartExport.PlotOptions(chart, plot, created);
         Workbook book = new Workbook();
         Sheet sheet = book.SheetAt(0);
         if (sheet == null) { return false; }

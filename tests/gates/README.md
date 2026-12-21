@@ -191,6 +191,16 @@ python -I -X utf8 tests/verify_office_desktop.py build/ZanOffice.exe build/verif
 python -I -X utf8 tests/verify_doc_pdf.py --desktop-dir build/verify/desktop/desktop-pdf
 ```
 
+`verify_word_inline.py --office` 还对照未设置兼容模式和兼容模式 15 的八份样本，覆盖中文“普通表格”、无边距的自定义默认表样式、默认缩进与表格直接缩进的优先级。`report_layout` 独立验证 PPT 表格顶端、居中和底端对齐在新建、修改和同页另一张表透传时的保存与重开，另检查四种报表主题刷新后保留手工底纹。桌面套件中的 `verify_report_templates.py` 验证商务蓝模板跨进程载入、重映射和折线颜色。
+
+单独运行以下专项，从同一工作簿切换四种主题，刷新后生成八份 DOCX 和 PPTX。脚本检查设计器预览、标题与封面、四根柱的颜色与高度、表头与合计底纹，以及每份 PDF 的十个金额是否相交。另在同一张 PPT 表格里混用顶端、居中、底端与缺省对齐，保持 `bodyPr` 居中，核对排版服从 `tcPr`。加 `--office` 后用原生 Word 和 PowerPoint 打开同一批文档导出 PDF，金额文字框下沿的最大偏差须分别小于 1 磅和 3 磅。
+
+```powershell
+python -I -X utf8 tests/verify_report_themes.py build/ZanOffice.exe build/verify/report-themes --office
+```
+
+`verify_report_columns.py --office` 还检查新建柱形图显式关闭负值反色。全负数样本中，Zan 预览与 Word 的两根柱子均应使用主题色，柱顶对齐，第二根向下延伸更远。`verify_chart_frames.py --office` 继续按原文档的系列及数据点设置检查缺省反色和显式开关。
+
 `report_layout` 在普通和分组明细中交换同分类的记录，再执行撤销、重做和来源换序，复核行高、底纹、字符样式与新金额是否各自跟随正确的记录。运行 `report_layout` 后，以下命令会比较第二次刷新生成的文档 XML，核对四份报表的逐页金额、表头、小计和明细文字是否相交，并采集打印预览。省略 `--office` 时只检查 Zan 的输出。使用新的输出目录。
 
 ```powershell

@@ -61,6 +61,7 @@ def check_docx(path, width, pages):
         assert chart.find('.//{*}showVal').get('val') == '0'
         assert len(chart.findall('.//{*}ser')) == 1
         assert chart.find('.//{*}ser/{*}spPr/{*}solidFill/{*}srgbClr').get('val') == '0D766E'
+        assert chart.find('.//{*}barChart/{*}ser/{*}invertIfNegative').get('val') == '0'
         numbers = [float(pt.text) for pt in chart.findall('.//{*}val/{*}numRef/{*}numCache/{*}pt/{*}v')]
         assert numbers == ([-8100000011, -8100000024.5] if 'summary' in path.stem else [205800000231, 58800000147])
         with ZipFile(BytesIO(z.read('word/embeddings/ZanChartData1.xlsx'))) as book:
@@ -178,6 +179,12 @@ def compare_overview(export, reference, width):
         frame = pymupdf.Rect(image['bbox'])
         expected = next(d['rect'] for d in word[0].get_drawings()
                         if abs(d['rect'].width - width / 20) < .2 and abs(d['rect'].height - 180) < .2)
+        bars = [item[1] for d in word[0].get_drawings() if d['fill'] and
+                all(abs(a*255-b) < 2 for a, b in zip(d['fill'], bytes.fromhex('0D766E')))
+                for item in d['items'] if item[0] == 're' and item[1].height > 10]
+        assert len(bars) == 2 and all(expected.contains(bar) for bar in bars), (export, bars)
+        if 'summary' in export.stem:
+            assert abs(bars[0].y0-bars[1].y0) < .2 and bars[0].y1 < bars[1].y1, bars
         delta = max(abs(x-y) for x, y in zip(frame, expected))
         assert delta < 1, (export, frame, expected)
         headers = [min(box.y0 for box in reflow['fills'](p, '144252')) for p in (page, word[0])]

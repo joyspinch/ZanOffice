@@ -104,6 +104,8 @@ public class DocPageBands {
     bool noSettings;
     DocTableInsets defaultInsets;
     bool normalTable;
+    bool hasDefaultIndent;
+    int defaultIndent;
     Dictionary<string, DocTableInsets> tableStyles;
     Dictionary<int, DocParagraph> markOwners;
     Dictionary<int, DocRunFormat> markFormats;
@@ -159,7 +161,17 @@ public class DocPageBands {
         }
     }
 
-    // 无默认表样式时，Word 在网格内留半磅。内置 Normal Table 另有 5.4 磅边距和零缩进。
+    static bool BuiltinTable(string name) {
+        return name != null && (name == "普通表格" || name.ToLower() == "normal table");
+    }
+
+    static bool ReadIndent(XmlNode indent, out int size) {
+        size = 0;
+        return indent != null && indent.AttrOr("type", "dxa") == "dxa" &&
+            DocxXml.TryParseInt(indent.AttrOr("w", ""), out size) && size >= -31680 && size <= 31680;
+    }
+
+    // 未定义默认样式时留半磅。自定义默认样式从零起算，内置普通表格使用 5.4 磅。
     // 样式部件可能只在 stylesWithEffects 中声明默认表样式。
     bool ReadDefaultTable(List<XmlNode> styles) {
         for (int i = 0; i < styles.Count; i++) {
@@ -168,12 +180,19 @@ public class DocPageBands {
             string flag = style.AttrOr("default", "");
             if (flag != "1" && flag != "true" && flag != "on") { continue; }
             XmlNode name = style.Element("name");
-            this.normalTable = name != null && name.AttrOr("val", "") == "Normal Table";
+            this.normalTable = name != null && BuiltinTable(name.AttrOr("val", ""));
             if (this.normalTable) {
                 this.defaultInsets.left = 108;
                 this.defaultInsets.right = 108;
             } else {
+                this.defaultInsets.left = 0;
+                this.defaultInsets.right = 0;
                 XmlNode props = style.Element("tblPr");
+                int indent = 0;
+                if (props != null && ReadIndent(props.Element("tblInd"), out indent)) {
+                    this.hasDefaultIndent = true;
+                    this.defaultIndent = indent;
+                }
                 XmlNode mar = props == null ? null : props.Element("tblCellMar");
                 if (mar != null) {
                     DocTableInsets pair = DocTableInsets.StyleEdges(mar);
@@ -248,7 +267,7 @@ public class DocPageBands {
                 DocTableInsets inherited = new DocTableInsets();
                 // 自定义表样式从自身的链根起算，不能把文档默认表的边距附加到独立样式上。
                 inherited.hasLeft = true;
-                if (chain[chain.Count - 1].name == "Normal Table") {
+                if (BuiltinTable(chain[chain.Count - 1].name)) {
                     inherited.left = 108; inherited.right = 108;
                 }
                 for (int j = chain.Count - 1; j >= 0; j--) {
@@ -343,9 +362,11 @@ public class DocPageBands {
         bool legacy = this.legacyTables;
         // 带表样式且无显式缩进时，左对齐以网格为准；右对齐仍按首格的有效左边距调整。
         bool indent = table.tblPrPostJcXml != null && table.tblPrPostJcXml.Contains("tblInd");
+        bool useDefault = !nested && !indent && this.hasDefaultIndent &&
+            (table.tblPrPreWXml == null || !table.tblPrPreWXml.Contains("tblStyle"));
         if (nested) {
             legacy = depth == 0 && (legacy || this.implicitMode) && indent;
-        } else if (this.wordTables && !indent && table.jc != "right") {
+        } else if (this.wordTables && !indent && !useDefault && table.jc != "right") {
             bool styled = this.tableStyles != null && table.tblPrPreWXml != null && this.tableStyles.ContainsKey(table.tblPrPreWXml);
             legacy = legacy && this.normalTable && !styled;
         }
@@ -356,6 +377,7 @@ public class DocPageBands {
             if (anchor.cells.Count > 0) { edge = margins.ForCell(anchor.cells[0]); }
             if (nested || edge.hasLeft) { pad = edge.left; }
         }
+        if (useDefault && table.jc != "right" && table.jc != "center") { return this.defaultIndent - pad; }
         return ResolveShift(table, pad);
     }
 
@@ -368,10 +390,7 @@ public class DocPageBands {
             XmlNode root = XmlDocument.Parse("<pr xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\">" + raw + "</pr>").RootElement();
             XmlNode indent = root == null ? null : root.Element("tblInd");
             int size = 0;
-            if (indent != null && indent.AttrOr("type", "dxa") == "dxa" &&
-                DocxXml.TryParseInt(indent.AttrOr("w", ""), out size) && size >= -31680 && size <= 31680) {
-                return size - pad;
-            }
+            if (ReadIndent(indent, out size)) { return size - pad; }
         } catch (Exception) { return -pad; }
         return -pad;
     }

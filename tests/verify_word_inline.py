@@ -684,7 +684,25 @@ def chained_table_fixture(source, path, order):
             dest.writestr(part, data)
 
 
-def default_table_positions(path, mode, style_edges=None, marked=False, normal=True, edge=None):
+def custom_default_fixture(source, path, name, indent, direct):
+    margins = ('<w:tblCellMar><w:left w:w="220" w:type="dxa"/><w:right w:w="160" w:type="dxa"/>'
+               '</w:tblCellMar>') if indent else ''
+    offset = '<w:tblInd w:w="300" w:type="dxa"/>' if indent else ''
+    # TableNormal is also a valid ID for an unrelated user-defined style.
+    style = (f'<w:style w:type="table" w:styleId="TableNormal" w:default="1"><w:name w:val="{name}"/>'
+             f'<w:tblPr>{offset}{margins}</w:tblPr></w:style>')
+    with ZipFile(source) as src, ZipFile(path, 'w') as dest:
+        for part in src.namelist():
+            data = src.read(part)
+            if part == 'word/styles.xml':
+                assert b'<w:style w:type="table"' not in data
+                data = data.replace(b'</w:styles>', style.encode() + b'</w:styles>')
+            elif part == 'word/document.xml' and direct:
+                data = data.replace(b'<w:tblLayout', b'<w:tblInd w:w="100" w:type="dxa"/><w:tblLayout')
+            dest.writestr(part, data)
+
+
+def default_table_positions(path, mode, style_edges=None, marked=False, normal=True, edge=None, indent=None):
     with pymupdf.open(path) as doc:
         page, = doc
         words = [w for w in page.get_text('words') if w[4].startswith('Cell')]
@@ -694,6 +712,8 @@ def default_table_positions(path, mode, style_edges=None, marked=False, normal=T
         default = 5.4 if normal else .5
         pad_left, pad_right = style_edges or (12 if edge == 'left' else default, 12 if edge == 'right' else default)
         starts = (60, 70, 80) if mode == 15 else (60 if style_edges or not normal else 60-pad_left, 70, 80+pad_left)
+        if indent is not None:
+            starts = (60 + indent - (0 if mode == 15 else pad_left), *starts[1:])
         for i, left in enumerate(starts):
             assert abs(words[4*i][0] - left - pad_left) < .15
             assert abs(words[4*i+2][2] - (left+220-pad_right)) < .25
@@ -1054,6 +1074,22 @@ def verify(args):
             dx, dy = [max(abs(a[k]-b[k]) for a, b in zip(points, reference, strict=True)) for k in (0, 1)]
             assert dx < .25 and dy < .4, (name, dx, dy)
             print(f'PASS {name} table margins, x {dx:.3f} pt, y {dy:.3f} pt')
+    for mode in (0, 15):
+        source = args.output / ('defaults15.docx' if mode else 'no-settings-False-None.docx')
+        for case, label, edges, indent in [('cn', '普通表格', None, None), ('empty', 'Custom', (0, 0), None),
+                                           ('style', 'Custom', (11, 8), 15), ('direct', 'Custom', (11, 8), 5)]:
+            path_default = args.output / f'default-{mode}-{case}.docx'
+            custom_default_fixture(source, path_default, label, indent is not None, case == 'direct')
+            output = reports['export'](args.exe, path_default)
+            points = default_table_positions(output, mode, edges, indent=indent)
+            table_editor(reports, args.exe, path_default)
+            if args.office:
+                ref = path_default.with_name(path_default.stem + '-word.pdf')
+                runpy.run_path(str(TESTS / 'verify_report_pages.py'))['native'](path_default, ref)
+                reference = default_table_positions(ref, mode, edges, indent=indent)
+                dx, dy = [max(abs(a[k]-b[k]) for a, b in zip(points, reference, strict=True)) for k in (0, 1)]
+                assert dx < .25 and dy < .4, (path_default, dx, dy)
+                print(f'PASS {path_default.name} default style and indent, x {dx:.3f} pt, y {dy:.3f} pt')
     for variant in ('wrap', 'cjk', 'long', 'styled', 'hanging'):
         narrow = args.output / f'{variant}.docx'
         if variant == 'styled':

@@ -657,12 +657,96 @@ class ReportLayoutGate {
         }
     }
 
+    static void CellAnchors() {
+        Presentation deck = new Presentation();
+        Slide slide = deck.AddSlide();
+        for (int i = 0; i < 2; i++) {
+            PptTable table = new PptTable();
+            PptTableRow row = new PptTableRow();
+            table.rows.Add(row);
+            for (int c = 0; c < 3; c++) {
+                table.colWidths.Add(1200000);
+                PptTableCell cell = BriefingObject.SlideCell("Item", false, 1);
+                cell.txBody.anchor = c == 0 ? "" : (c == 1 ? "ctr" : "b");
+                row.cells.Add(cell);
+            }
+            slide.shapes.Add(table);
+        }
+        string error = "";
+        PptxPackage pkg = null;
+        for (int pass = 0; pass < 2; pass++) {
+            byte[] data = PresChartExport.Save(deck, pkg, "", out error);
+            if (data == null) { Check(false, "save table anchors " + error); return; }
+            PptxReader reader = new PptxReader();
+            Presentation copy = reader.Load(data);
+            if (copy == null) { Check(false, "load table anchors " + reader.error); return; }
+            deck = copy;
+            pkg = reader.package;
+            for (int i = 0; i < 2; i++) {
+                PptTable table = (PptTable)deck.slides[0].shapes[i];
+                // 覆盖 SDK 的 bodyPr 值，确保重新取得的是 tcPr 的实际对齐。
+                for (int c = 0; c < 3; c++) { table.rows[0].cells[c].txBody.anchor = "t"; }
+            }
+            PresTableAnchors.Restore(deck);
+            for (int i = 0; i < 2; i++) {
+                PptTable table = (PptTable)deck.slides[0].shapes[i];
+                List<PptTableCell> cells = table.rows[0].cells;
+                Check(cells[0].txBody.anchor == "" && cells[1].txBody.anchor == "ctr" &&
+                      cells[2].txBody.anchor == (pass == 1 && i == 1 ? "t" : "b"), "cell anchor round trip");
+                if (i == 1) { cells[2].txBody.anchor = "t"; table.dirty = true; }
+            }
+        }
+    }
+
+    static void ThemeChecks(OfficeTabHost host) {
+        OfficeReport design = new OfficeReport();
+        if (design.Read(host, null) != "") { Check(false, "theme source"); return; }
+        design.link.grouped = true;
+        for (int i = 0; i < 4; i++) {
+            ReportTemplate draft = design.Template();
+            OfficeReport source = new OfficeReport();
+            if (draft.theme != i || source.Bind(host, null, draft) != "") { Check(false, "theme binding"); return; }
+            ReportTheme theme = source.link.theme;
+            DocxPackage pkg = null; bool kept = false;
+            DocDocument doc = source.Word(null, out pkg, out kept);
+            string error = "";
+            Presentation deck = source.Slides(out error);
+            if (doc == null || deck == null) { Check(false, "theme output " + error); return; }
+            DocTable grid = (DocTable)doc.blocks[4];
+            PptChart chart = (PptChart)deck.slides[1].shapes[4];
+            PptTable slides = (PptTable)deck.slides[2].shapes[4];
+            Check(theme.id == i && grid.rows[0].cells[0].shading.value == Argb.Parse(theme.header).value &&
+                  chart.series[0].color == Argb.Parse(theme.accent).value &&
+                  slides.rows[slides.rows.Count - 1].cells[1].fillColor.value == Argb.Parse(theme.total).value,
+                  "theme reaches Word, PowerPoint and chart");
+            grid.rows[1].cells[1].shading = Argb.Parse("FFD679");
+            slides.rows[1].cells[1].fillColor = Argb.Parse("FFD679");
+            slides.rows[1].cells[1].txBody.anchor = "b";
+            slides.rows[2].cells[1].txBody.anchor = "";
+            OfficeReport fresh = new OfficeReport();
+            if (fresh.Read(host, source.link) != "") { Check(false, "theme refresh"); return; }
+            DocDocument next = fresh.Word(doc, out pkg, out kept);
+            Presentation again = fresh.Slides(out error);
+            if (next == null || again == null) { Check(false, "theme refresh output"); return; }
+            PptTable refreshed = (PptTable)again.slides[2].shapes[4];
+            Check(kept && fresh.link.theme.id == i && ((DocTable)next.blocks[4]).rows[1].cells[1].shading.value == Argb.Parse("FFD679").value &&
+                  ReportStyles.Slides(deck, again) && refreshed.rows[1].cells[1].fillColor.value == Argb.Parse("FFD679").value &&
+                  refreshed.rows[1].cells[1].txBody.anchor == "b" && refreshed.rows[2].cells[1].txBody.anchor == "",
+                  "theme refresh retains manual overrides " + i.ToString());
+            design.NextTheme();
+            Check(source.link.theme.id == i && draft.theme == i, "theme independent of designer");
+        }
+        Check(design.Template().theme == ReportTheme.Classic, "theme cycle");
+    }
+
     static int Main() {
+        CellAnchors();
         ColumnChecks();
         LocalSummaryChecks();
         Plans();
         OfficeTabHost host = new OfficeTabHost(1, OfficeTabItem.KindBitable);
         host.bitableShell = new BitableShell("examples/Office-sales-source.zbit");
+        ThemeChecks(host);
         BitableTable table = host.bitableShell.model.ActiveTable();
         if (table == null) { Console.WriteLine("FAIL table"); return 1; }
         table.records.Clear(); table.RebuildIndexes();
