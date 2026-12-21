@@ -144,6 +144,13 @@ class WindowsSdkTests(unittest.TestCase):
                 snapshot(self.sdk, staged, self.sdk)
         self.assertFalse((staged / "packages").exists())
 
+    def test_desktop_collaboration_uses_office_packages_without_server(self):
+        self.assertIn("sdk/Zan.Office.Collab", self.inputs)
+        self.assertIn("sdk/Zan.Office.Collab.Net", self.inputs)
+        self.assertNotIn("sdk/Zan.Collab", self.inputs)
+        self.assertIn("sdk/Zan.Account", self.inputs)
+        self.assertIn("sdk/Zan.Account.UI", self.inputs)
+
     def test_split_fallback_uses_pinned_commit_not_developer_head(self):
         repo = self.sdk / "lang"
         staged = self.sdk / "snapshot"

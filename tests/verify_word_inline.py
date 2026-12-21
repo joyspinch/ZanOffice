@@ -482,6 +482,85 @@ def default_table_fixture(source, path, mode, marked=False, short=False, keep=Fa
             dest.writestr(part, data)
 
 
+def tall_cell_fixture(source, path, kind):
+    # Nine instances share one relationship. Vary their heights so a constant
+    # line step, or a fragment rebuilt from the asset size, cannot pass.
+    with ZipFile(source) as src, ZipFile(path, 'w') as dest:
+        for part in src.namelist():
+            data = src.read(part)
+            if part == 'word/document.xml':
+                xml = data.decode()
+                pic = re.search('<w:r><w:drawing>.*?</w:drawing></w:r>', xml).group()
+                body = [xml.partition('<w:body>')[0],
+                        '<w:body><w:tbl><w:tblPr><w:tblW w:w="4600" w:type="dxa"/>'
+                        '<w:tblLayout w:type="fixed"/></w:tblPr><w:tblGrid>'
+                        '<w:gridCol w:w="3200"/><w:gridCol w:w="1400"/></w:tblGrid>'
+                        '<w:tr><w:tc><w:tcPr><w:tcW w:w="3200" w:type="dxa"/>'
+                        '<w:shd w:fill="E3E5FF"/></w:tcPr><w:p><w:pPr><w:widowControl w:val="0"/>'
+                        '<w:spacing w:before="0" w:after="0" w:line="240" w:lineRule="auto"/></w:pPr>']
+                for i in range(9):
+                    image = pic.replace('wp:docPr id="1"', f'wp:docPr id="{i+1}"')
+                    image = image.replace('cy="457200"', f'cy="{(32 + 4*(i%3))*12700}"')
+                    if kind in ('break', 'prefix') and i:
+                        body.append('<w:r><w:br/></w:r>')
+                    label = f'<w:r><w:t>A{i}</w:t></w:r>'
+                    if kind == 'prefix':
+                        body.append(label)
+                    body.append(image)
+                    if kind in ('auto', 'break'):
+                        body.append(label)
+                body.append('</w:p></w:tc><w:tc><w:tcPr><w:tcW w:w="1400" w:type="dxa"/></w:tcPr>'
+                            '<w:p><w:r><w:t>Side</w:t></w:r></w:p></w:tc></w:tr></w:tbl>'
+                            '<w:p><w:r><w:t>End</w:t></w:r></w:p><w:sectPr><w:pgSz w:w="7200" w:h="5100"/>'
+                            '<w:pgMar w:top="1200" w:left="1200" w:right="1200" w:bottom="1200"/>'
+                            '</w:sectPr></w:body></w:document>')
+                data = ''.join(body).encode()
+            dest.writestr(part, data)
+
+
+def tall_cell_positions(path, kind):
+    frames, labels = [], []
+    with pymupdf.open(path) as doc:
+        assert len(doc) == 3, (path, len(doc))
+        for page in doc:
+            images = [im['bbox'] for im in page.get_image_info()]
+            assert len(images) == 3, (path, page.number, images)
+            words = page.get_text('words')
+            expected = [] if kind == 'images' else [f'A{3*page.number+i}' for i in range(3)]
+            if page.number == 0:
+                expected.append('Side')
+            if page.number == 2:
+                expected.append('End')
+            assert [w[4] for w in words] == expected, (path, words)
+            top = 60
+            for i, (x, y, right, bottom) in enumerate(images):
+                assert abs(y-top) < .15 and abs(right-x-120) < .1 and abs(bottom-y-32-4*i) < .1, images
+                assert abs(x-(72 if kind == 'prefix' else 60)) < .1, images
+                if kind != 'images':
+                    text_x = 60 if kind == 'prefix' else right
+                    assert abs(words[i][0]-text_x) < .1 and abs(words[i][3]-bottom-2.8) < .3, words
+                    labels.append(words[i][:2])
+                top = bottom + (0 if kind == 'images' else 2.95)
+            frames.extend(images)
+    return frames, labels
+
+
+def tall_cell_editor(reports, exe, path, frames):
+    # Ctrl+End leaves both continuation pages visible. Compare every coloured
+    # scanline, including the blank gap where a duplicate would otherwise land.
+    name = path.stem + '-editor'
+    reports['ui'](exe, path, name, 'wait 700\nkeydown 35 1\nkeyup 35 1\n'
+                  f'wait 700\nredraw full\ndump pixels {name}.raw 0 0 1920 1182\n')
+    raw = path.with_name(name + '.raw').read_bytes()
+    image = Image.frombytes('RGB', (1920, 1182), raw[24:], 'raw', 'BGRX')
+    stripe = [image.getpixel((620, y)) == (16, 104, 95) for y in range(image.height)]
+    edges = [y for y in range(1, len(stripe)) if stripe[y] != stripe[y-1]]
+    expected = [origin + 2*box[k] for origin, page in ((270, frames[3:6]), (804, frames[6:]))
+                for box in page for k in (1, 3)]
+    assert len(edges) == len(expected) and all(abs(a-b) <= 2 for a, b in zip(edges, expected)), (edges, expected)
+    print('PASS two continuation pages, six inline pictures within 2 px of PDF')
+
+
 def check_mark_pages(args, reports, source, keep, minimum=0):
     path = args.output / ('mark-keep-row.docx' if keep else 'mark-split-row.docx')
     if minimum:
@@ -770,15 +849,22 @@ def verify(args):
     breaks_fixture(path, broken)
     blank = args.output / 'blank.docx'
     blank_fixture(broken, blank)
-    for source, positions_for in [(broken, breaks_positions), (blank, blank_positions)]:
+    cases = [(broken, breaks_positions), (blank, blank_positions)]
+    for kind in ('auto', 'break', 'prefix', 'images'):
+        tall = args.output / f'tall-{kind}.docx'
+        tall_cell_fixture(path, tall, kind)
+        cases.append((tall, lambda pdf, mode=kind: tall_cell_positions(pdf, mode)))
+    for source, positions_for in cases:
         boxes, words = positions_for(reports['export'](args.exe, source))
+        if source.stem == 'tall-auto':
+            tall_cell_editor(reports, args.exe, source, boxes)
         if not args.office:
             continue
         reference = args.output / f'{source.stem}-word.pdf'
         runpy.run_path(str(TESTS / 'verify_report_pages.py'))['native'](source, reference)
         expected, text = positions_for(reference)
         shift = max(abs(a-b) for x, y in zip(boxes, expected, strict=True) for a, b in zip(x, y))
-        delta = max(abs(a-b) for x, y in zip(words, text, strict=True) for a, b in zip(x, y))
+        delta = max((abs(a-b) for x, y in zip(words, text, strict=True) for a, b in zip(x, y)), default=0)
         assert shift < .1 and delta < .25, (shift, delta)
         print(f'PASS Word {source.stem} maximum displacement pictures {shift:.3f} pt, words {delta:.3f} pt')
     actual = frames(reports['export'](args.exe, path))
