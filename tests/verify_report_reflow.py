@@ -485,6 +485,10 @@ def slides(path):
                     if i == 3:
                         assert b'F7D59B' in ET.tostring(table)
                         rows = table.findall('{*}tr')
+                        heading = rows[0].findall('{*}tc')[1].find('.//{*}p')
+                        assert [r.tag.split('}')[-1] for r in heading if not r.tag.endswith('}pPr')] == ['r', 'br', 'r']
+                        assert [(r.find('{*}t').text, r.find('{*}rPr').get('sz')) for r in heading.findall('{*}r')] == [
+                            ('净', '1200'), ('销售额', '1300')]
                         label, amount = rows[1].findall('{*}tc')[:2]
                         fmt = label.find('.//{*}pPr')
                         assert (fmt.get('marL'), fmt.get('indent')) == ('190500', '-63500')
@@ -512,6 +516,16 @@ def check_slides(path, pages):
             if i == 2:
                 assert any(b.width > 270 and b.height > 45 for b in fills(page, 'F7D59B'))
                 labels = {w[4]: w[0] for w in page.get_text('words')}
+                heading = {w[4]: w[:4] for w in page.get_text('words') if w[4] in ('净', '销售额')}
+                first, second = heading['净'], heading['销售额']
+                assert 13 < second[1]-first[1] < 17 and abs(first[2]-second[2]) < 2, (path, heading)
+                # Both engines include font leading in the CJK boxes. Check the actual ink
+                # across the two lines, requiring at least 2 pt of unbroken dark background.
+                clip = pymupdf.Rect(second[0]-1, first[1]+5, first[2]+1, second[1]+9)
+                pix = page.get_pixmap(matrix=pymupdf.Matrix(4, 4), clip=clip)
+                ink = ''.join('1' if any(min(pix.pixel(x, y)) > 180 for x in range(pix.width)) else '0'
+                              for y in range(pix.height)).strip('0')
+                assert '0'*8 in ink, (path, ink)
                 assert abs(labels['华东']-labels['华南']-10) < .15, (path, labels)
                 assert abs(labels['595.00']-labels['146.00']) < .15, (path, labels)
             assert text == pages[i], (path, i, text, pages[i])
@@ -521,6 +535,8 @@ def check_slides(path, pages):
                 for other in words[j+1:]:
                     if word[5:7] == other[5:7]:
                         continue
+                    if i == 2 and {word[4], other[4]} == {'净', '销售额'}:
+                        continue  # Ink separation checked above.
                     assert (word[2] <= other[0]+0.5 or other[2] <= word[0]+0.5 or
                             word[3] <= other[1]+0.5 or other[3] <= word[1]+0.5), (path, i, word, other)
     print('PASS', path.name, '10 slides, chart labels, summary and details, no title/table text overlap')

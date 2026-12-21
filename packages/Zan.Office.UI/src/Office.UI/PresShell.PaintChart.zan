@@ -150,6 +150,59 @@ public partial class PresShell {
         return true;
     }
 
+    private static void ScatterSegment(OfficePlotSurface c, CartesianCoord plot, ChartLabelLayout labels,
+        int stroke, int width, double a, double u, double b, double v) {
+        if (!ClipAxis(ref a, ref b, ref u, ref v, plot.xScale.DomainMin(), plot.xScale.DomainMax()) ||
+            !ClipAxis(ref u, ref v, ref a, ref b, plot.yScale.DomainMin(), plot.yScale.DomainMax())) { return; }
+        int x0; int y0; int x1; int y1;
+        plot.Project(a, u, out x0, out y0);
+        plot.Project(b, v, out x1, out y1);
+        if (x0 == x1 && y0 == y1) { return; }
+        c.DrawLine(x0, y0, x1, y1, stroke, width);
+        if (labels != null) { labels.Segment(x0, y0, x1, y1); }
+    }
+
+    private static double PlotLength(double dx, double dy, double sx, double sy) {
+        double x = dx * sx; double y = dy * sy;
+        return Math.Sqrt(x * x + y * y);
+    }
+
+    // 以相邻数据点的中心差分建立三次贝塞尔切线。短弦的两端同比例收短，
+    // 在图框像素坐标下限制控制柄长度。先求曲线再裁切，不能先截掉框外的邻点。
+    private static void ScatterCurve(OfficePlotSurface c, CartesianCoord plot, ChartLabelLayout labels,
+        int stroke, int width, double a, double u, double b, double v,
+        double ax, double ay, double bx, double by, int limit) {
+        double sx = plot.plotW / (plot.xScale.DomainMax() - plot.xScale.DomainMin());
+        double sy = plot.plotH / (plot.yScale.DomainMax() - plot.yScale.DomainMin());
+        double dx = b - a; double dy = v - u;
+        double length = PlotLength(dx, dy, sx, sy);
+        double start = PlotLength(ax, ay, sx, sy);
+        double end = PlotLength(bx, by, sx, sy);
+        if (!(length + start + end < 1e100) || length < 0.5 || limit <= 1) {
+            ScatterSegment(c, plot, labels, stroke, width, a, u, b, v);
+            return;
+        }
+        double longest = Math.Max(start, end);
+        if (longest > length / 2.0) {
+            double k = length / (2.0 * longest);
+            ax *= k; ay *= k; bx *= k; by *= k;
+        }
+        // 二阶差分给出线性插值的误差上界，目标小于 0.35 像素。
+        double bend = Math.Max(PlotLength(dx - bx - 2.0 * ax, dy - by - 2.0 * ay, sx, sy),
+            PlotLength(dx - ax - 2.0 * bx, dy - ay - 2.0 * by, sx, sy));
+        int steps = Math.Max(1, (int)Math.Min((double)limit, Math.Ceiling(Math.Sqrt(bend * 0.75 / 0.35))));
+        double x = a; double y = u;
+        for (int j = 1; j <= steps; j++) {
+            double t = (double)j / steps;
+            double s = 1.0 - t;
+            double k = t * t * (3.0 - 2.0 * t);
+            double nx = a * (1.0 - k) + b * k + 3.0 * s * t * (s * ax - t * bx);
+            double ny = u * (1.0 - k) + v * k + 3.0 * s * t * (s * ay - t * by);
+            ScatterSegment(c, plot, labels, stroke, width, x, y, nx, ny);
+            x = nx; y = ny;
+        }
+    }
+
     private static void ScatterSeries(OfficePlotSurface c, PresShapeView view, CartesianCoord plot,
         PptChartSeries series, double[] xs, int si, int ink, bool thumb, double scale, ChartLabelLayout labels, int font) {
         OfficeChartStyle style = view.chartStyle;
@@ -158,18 +211,23 @@ public partial class PresShell {
         int count = Math.Min(series.values.Count, xs.Length);
         double left = plot.xScale.DomainMin(); double right = plot.xScale.DomainMax();
         double low = plot.yScale.DomainMin(); double high = plot.yScale.DomainMax();
+        bool smooth = style.ScatterSmooth(si);
+        int limit = Math.Min(64, (thumb ? 512 : 4096) / Math.Max(1, count));
         for (int i = 1; stroke != 0 && i < count; i++) {
             if (view.MissingPoint(si, i - 1) || view.MissingPoint(si, i)) { continue; }
             double a = xs[i - 1]; double b = xs[i];
             double u = series.values[i - 1]; double v = series.values[i];
-            if (!ClipAxis(ref a, ref b, ref u, ref v, left, right) ||
-                !ClipAxis(ref u, ref v, ref a, ref b, low, high)) { continue; }
-            int x0; int y0; int x1; int y1;
-            plot.Project(a, u, out x0, out y0);
-            plot.Project(b, v, out x1, out y1);
-            if (x0 == x1 && y0 == y1) { continue; }
-            c.DrawLine(x0, y0, x1, y1, stroke, width);
-            if (labels != null) { labels.Segment(x0, y0, x1, y1); }
+            bool prev = smooth && i > 1 && !view.MissingPoint(si, i - 2);
+            bool next = smooth && i + 1 < count && !view.MissingPoint(si, i + 1);
+            if (!prev && !next) {
+                ScatterSegment(c, plot, labels, stroke, width, a, u, b, v);
+                continue;
+            }
+            double ax = prev ? (b - xs[i - 2]) / 6.0 : (b - a) / 3.0;
+            double ay = prev ? (v - series.values[i - 2]) / 6.0 : (v - u) / 3.0;
+            double bx = next ? (xs[i + 1] - a) / 6.0 : (b - a) / 3.0;
+            double by = next ? (series.values[i + 1] - u) / 6.0 : (v - u) / 3.0;
+            ScatterCurve(c, plot, labels, stroke, width, a, u, b, v, ax, ay, bx, by, limit);
         }
         // 标记和标签只取原始可见数据点。缩略图中的纯散点系列也要可见。
         if (thumb && stroke != 0) { return; }
@@ -848,9 +906,66 @@ public partial class PresShell {
             return;
         }
 
+        List<double[]> seriesX = null;
+        double minX = 1.0; double maxX = (double)n;
+        double xStep = 0.0; int xCount = 0; int insetX = 0;
+        LinearScale scatterX = null;
+        int axisX = px;
+        if (v.chartKind == PptChartKind.Scatter) {
+            seriesX = new List<double[]>();
+            bool anyNum = false;
+            bool seen = false;
+            for (int si = 0; si < serList.Count; si++) {
+                List<string> source = v.SeriesX(si);
+                double[] xs = new double[serList[si].values.Count];
+                for (int i = 0; i < xs.Length; i++) {
+                    if (v.MissingPoint(si, i)) { continue; }
+                    double xv = (double)(i + 1);
+                    if (source != null && i < source.Count) {
+                        double pv = 0.0;
+                        if (NumText.TryParse(source[i], out pv)) { xv = pv; anyNum = true; }
+                    }
+                    xs[i] = xv;
+                    if (!seen || xv < minX) { minX = xv; }
+                    if (!seen || xv > maxX) { maxX = xv; }
+                    seen = true;
+                }
+                seriesX.Add(xs);
+            }
+            if (!anyNum) { minX = 0.5; maxX = (double)n + 0.5; }
+            if (minX == maxX) { minX -= 0.5; maxX += 0.5; }
+            if (style.scatterX != null) {
+                double lo = minX; double hi = maxX;
+                bool automatic = OfficeChartStyle.ColumnScale(lo, hi, ref minX, ref maxX, ref xStep);
+                if (!style.scatterX.ManualScale(lo, hi, ref minX, ref maxX, ref xStep, ref xCount, true) && automatic) {
+                    xCount = (int)Math.Round((maxX - minX) / xStep);
+                }
+            }
+            if (!(maxX > minX) || maxX - minX > 1.79e308) { c.PopClip(); return; }
+            insetX = xCount > 0 ? 0 : Math.Min(6, pw / 4);
+            scatterX = new LinearScale(minX, maxX);
+            if (xCount > 0) {
+                axisX += ChartOption.RoundOff(pw * scatterX.Normalize(style.ScatterBaseline(minX, maxX)));
+            }
+        }
         if (style.plotFill != 0) { c.FillRect(px, py, pw, ph, style.plotFill); }
         if (!isThumb) {
             double gap = (tickSpan / ySpan) * ph / intervals;
+            if (scatterPlot && style.verticalGrid != 0 && xCount > 0) {
+                int last = px - 3;
+                for (int i = 0; i <= xCount; i++) {
+                    int sx = px + ChartOption.RoundOff(pw * (i * xStep / (maxX - minX)));
+                    if (sx - last < 3) { continue; }
+                    last = sx;
+                    if (sx != axisX) { c.DrawLine(sx, py, sx, py + ph, style.verticalGrid, 1); }
+                }
+            }
+            if (style.horizontalGrid != 0) {
+                for (int g = 0; g <= intervals; g++) {
+                    int gy = py + ph - ChartOption.RoundOff(gap * g);
+                    if (!scatterPlot || gy != zeroY) { c.DrawLine(px, gy, px + pw, gy, style.horizontalGrid, 1); }
+                }
+            }
             int stride = Math.Max(1, (int)Math.Ceiling(Canvas.FontHeight(valueFont) / gap));
             int inside = style.valueTicks == "in" || style.valueTicks == "cross" ? tickLength : 0;
             // 次刻度自轴下限独立递增，包含末尾不足一个主间隔的区域。过密或非有限步长不生成图元。
@@ -861,15 +976,14 @@ public partial class PresShell {
                 minorCount <= Math.Min(1024, ph / 2)) {
                 for (int k = 0; k <= (int)Math.Floor(minorCount + 1e-9); k++) {
                     int my = py + ph - (int)Math.Round(ph * (double)k / minorCount);
-                    c.DrawLine(px - minorOut, my, px + minorInside, my, style.valueAxis, 1);
+                    c.DrawLine(axisX - minorOut, my, axisX + minorInside, my, style.valueAxis, 1);
                 }
             }
-            if (style.valueAxis != 0) { c.DrawLine(px, py, px, py + ph, style.valueAxis, 1); }
+            if (style.valueAxis != 0) { c.DrawLine(axisX, py, axisX, py + ph, style.valueAxis, 1); }
             for (int g = 0; g <= intervals; g++) {
                 int gy = py + ph - ChartOption.RoundOff(gap * g);
-                if (style.horizontalGrid != 0) { c.DrawLine(px, gy, px + pw, gy, style.horizontalGrid, 1); }
                 if (style.valueAxis != 0 && inside + valueOut > 0) {
-                    c.DrawLine(px - valueOut, gy, px + inside, gy, style.valueAxis, 1);
+                    c.DrawLine(axisX - valueOut, gy, axisX + inside, gy, style.valueAxis, 1);
                 }
                 if (g % stride != 0) { continue; }
                 if (ticks == null) { continue; }
@@ -912,44 +1026,17 @@ public partial class PresShell {
         int categoryWidth = Math.Max(1, pw / Math.Min(n, capacity) - 5);
         int barRadius = style.wordAxes || style.slideAxes ? 0 : (isThumb ? 1 : 3);
         if (v.chartKind == PptChartKind.Scatter) {
-            List<double[]> seriesX = new List<double[]>();
-            double minX = 1.0;
-            double maxX = (double)n;
-            bool anyNum = false;
-            bool seen = false;
-            for (int si = 0; si < serList.Count; si++) {
-                List<string> source = v.SeriesX(si);
-                double[] xs = new double[serList[si].values.Count];
-                for (int i = 0; i < xs.Length; i++) {
-                    if (v.MissingPoint(si, i)) { continue; }
-                    double xv = (double)(i + 1);
-                    if (source != null && i < source.Count) {
-                        double pv = 0.0;
-                        if (NumText.TryParse(source[i], out pv)) { xv = pv; anyNum = true; }
-                    }
-                    xs[i] = xv;
-                    if (!seen || xv < minX) { minX = xv; }
-                    if (!seen || xv > maxX) { maxX = xv; }
-                    seen = true;
-                }
-                seriesX.Add(xs);
-            }
-            if (!anyNum) { minX = 0.5; maxX = (double)n + 0.5; }
-            if (minX == maxX) { minX -= 0.5; maxX += 0.5; }
-            double xStep = 0.0;
-            int xCount = 0;
-            if (style.scatterX != null) {
-                double lo = minX; double hi = maxX;
-                bool automatic = OfficeChartStyle.ColumnScale(lo, hi, ref minX, ref maxX, ref xStep);
-                if (!style.scatterX.ManualScale(lo, hi, ref minX, ref maxX, ref xStep, ref xCount, true) && automatic) {
-                    xCount = (int)Math.Round((maxX - minX) / xStep);
-                }
-            }
-            if (!(maxX > minX) || maxX - minX > 1.79e308) { c.PopClip(); return; }
-            int insetX = xCount > 0 ? 0 : Math.Min(6, pw / 4);
-            LinearScale scatterX = new LinearScale(minX, maxX);
             plot = new CartesianCoord(px + insetX, py, pw - 2 * insetX, ph, scatterX, valueScale);
             if (!isThumb && xCount > 0 && style.scatterX != null) {
+                int minorIn = style.categoryMinorTicks == "in" || style.categoryMinorTicks == "cross" ? catMinorLength : 0;
+                double unit = style.scatterX.minorUnit > 0.0 ? style.scatterX.minorUnit : xStep / 5.0;
+                double countX = unit > 0.0 ? (maxX - minX) / unit : 0.0;
+                if (style.categoryAxis != 0 && minorIn + catMinorOut > 0 && countX >= 1.0 && countX <= Math.Min(1024, pw / 2)) {
+                    for (int k = 0; k <= (int)Math.Floor(countX + 1e-9); k++) {
+                        int mx = px + ChartOption.RoundOff(pw * (double)k / countX);
+                        c.DrawLine(mx, zeroY - minorIn, mx, zeroY + catMinorOut, style.categoryAxis, 1);
+                    }
+                }
                 List<string> xTicks = ChartTicks(style.scatterX.format, minX, xStep * xCount, xStep, xCount, categoryFont, pw / 3);
                 int inside = style.categoryTicks == "in" || style.categoryTicks == "cross" ? catLength : 0;
                 int last = px - 3;
@@ -957,7 +1044,6 @@ public partial class PresShell {
                     int sx = px + ChartOption.RoundOff(pw * (i * xStep / (maxX - minX)));
                     if (sx - last < 3) { continue; }
                     last = sx;
-                    if (style.verticalGrid != 0 && sx > px) { c.DrawLine(sx, py, sx, py + ph, style.verticalGrid, 1); }
                     if (style.categoryAxis != 0 && inside + categoryOut > 0) {
                         c.DrawLine(sx, zeroY - inside, sx, zeroY + categoryOut, style.categoryAxis, 1);
                     }

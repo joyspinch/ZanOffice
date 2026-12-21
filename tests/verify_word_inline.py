@@ -822,6 +822,10 @@ def verify_inherited_conditions(args, reports, native):
         if args.office:
             targets.append(path.with_suffix('.word.pdf'))
             native(path, targets[-1])
+        samples = {'vleft': [(195, 'E3E5FF'), (205, 'FFE5D0'), (215, 'E3E5FF')],
+                   'vboth': [(125, 'E3E5FF'), (137, 'FFE5D0'), (155, 'E3E5FF')]}.get(case)
+        if samples:
+            check_merge_editor(reports, args.exe, path, 349, samples)
         measured = []
         for target in targets:
             with pymupdf.open(target) as doc:
@@ -829,8 +833,8 @@ def verify_inherited_conditions(args, reports, native):
                 images = [p['bbox'][:2] for p in page.get_image_info()]
                 words = [w[:2] for w in page.get_text('words') if w[4].startswith('Cell')]
                 assert len(images) == 6-len(merge) and len(words) == 2*len(images)
-                if case == 'vleft':
-                    check_merge_fill(page, [(195, 'E3E5FF'), (205, 'FFE5D0'), (215, 'E3E5FF')])
+                if samples:
+                    check_merge_fill(page, samples)
                 index = 0
                 y = 73.43
                 for i in range(3):
@@ -858,17 +862,41 @@ def check_merge_fill(page, samples):
         assert max(abs(a-b) for a, b in zip(pixel, bytes.fromhex(color))) <= 2, (y, pixel, color)
 
 
+def check_merge_editor(reports, exe, path, top, samples, *, last_page=False):
+    name = path.stem + '-editor'
+    scroll = 'wait 700\nkeydown 35 1\nkeyup 35 1\n' if last_page else ''
+    reports['ui'](exe, path, name, scroll + f'wait 700\nredraw full\ndump pixels {name}.raw 0 0 1920 1182\n')
+    raw = path.with_name(name + '.raw').read_bytes()
+    image = Image.frombytes('RGB', (1920, 1182), raw[24:], 'raw', 'BGRX')
+    if last_page:
+        for x, y in [(150, 110), (260, 110), (258, 178), (148, 246), (258, 246)]:
+            pixel = image.getpixel((417 + 2*x, top + 2*y))
+            assert bytes(pixel).hex().upper() == '10685F', (name, x, y, pixel)
+    for y, color in samples:
+        for dy in (0, 1):
+            pixel = image.getpixel((417 + 2*80, top + 2*y + dy))
+            assert bytes(pixel).hex().upper() == color, (name, y, pixel, color)
+    print('PASS', name, 'merged fill at both insets and across the body')
+
+
 def verify_merge_pages(args, reports, native):
     # Same table, first with the break just after the merged area, then through it.
-    for height, counts in [(6100, [3, 2]), (4800, [2, 1, 2])]:
-        path = args.output / f'merged-pages-{height}.docx'
+    for height, counts, header in [(6100, [3, 2], False), (4800, [2, 1, 2], False),
+                                   (14000, [5], True), (6100, [3, 2], True), (4800, [2, 1, 2], True)]:
+        prefix = 'merged-header' if header else 'merged-pages'
+        path = args.output / f'{prefix}-{height}.docx'
         with ZipFile(args.output / 'inherit-vleft.docx') as src, ZipFile(path, 'w') as dest:
             for part in src.namelist():
                 data = src.read(part)
                 if part == 'word/document.xml':
                     data = data.replace(b'w:h="14000"', f'w:h="{height}"'.encode())
                     data = data.replace(b'<w:tr>', b'<w:tr><w:trPr><w:cantSplit/></w:trPr>')
+                    if header:
+                        data = data.replace(b'<w:cantSplit/>', b'<w:cantSplit/><w:tblHeader/>', 1)
                 dest.writestr(part, data)
+        samples = [(62, 'FFE5D0'), (85, 'E3E5FF'), (123, 'FFE5D0')]
+        if height == 4800:
+            check_merge_editor(reports, args.exe, path, 853, samples)
         targets = [reports['export'](args.exe, path)]
         if args.office:
             targets.append(path.with_suffix('.word.pdf'))
@@ -877,18 +905,71 @@ def verify_merge_pages(args, reports, native):
         for target in targets:
             points = []
             with pymupdf.open(target) as doc:
-                assert len(doc) == len(counts), (target, len(doc))
+                # Word sometimes adds a blank final page after the table when a merge crosses the header.
+                if header and target != targets[0] and len(doc) == len(counts)+1:
+                    assert not doc[-1].get_text().strip() and not doc[-1].get_image_info()
+                else:
+                    assert len(doc) == len(counts), (target, len(doc))
                 labels = []
-                for i, page in enumerate(doc):
+                for i in range(len(counts)):
+                    page = doc[i]
                     images = [p['bbox'][:2] for p in page.get_image_info()]
                     words = [w for w in page.get_text('words') if w[4].startswith('Cell')]
                     assert len(images) == counts[i] and len(words) == counts[i]*2, (target, i, words)
                     labels.extend(w[4] for w in words)
                     points.extend(images + [w[:2] for w in words])
                     if height == 4800 and i == 1:
-                        check_merge_fill(page, [(62, 'FFE5D0'), (85, 'E3E5FF'), (123, 'FFE5D0')])
+                        check_merge_fill(page, samples)
                 assert labels == [f'Cell{i}{j}{k}' for i in range(3) for j in range(2)
                                   if (i, j) != (1, 0) for k in range(2)]
+            measured.append(points)
+        if args.office:
+            compare_chain(path, *measured)
+    verify_merged_headers(args, reports, native)
+
+
+def verify_merged_headers(args, reports, native):
+    # A merge from the first (header) row into the second row causes Word to
+    # repeat both rows, provided the pair and a body row fit on a fresh page.
+    for height, capacity in [(8000, 1), (10000, 3)]:
+        path = args.output / f'merged-long-{height}.docx'
+        with ZipFile(args.output / 'merged-header-6100.docx') as src, ZipFile(path, 'w') as dest:
+            for part in src.namelist():
+                data = src.read(part)
+                if part == 'word/document.xml':
+                    data = data.replace(b'w:h="6100"', f'w:h="{height}"'.encode())
+                    last = re.findall(rb'<w:tr>.*?</w:tr>', data)[-1]
+                    copies = []
+                    for i in range(3, 9):
+                        row = last.replace(b'Cell2', f'Cell{i}'.encode())
+                        for j in (1, 2):
+                            row = row.replace(f'wp:docPr id="{4+j}"'.encode(), f'wp:docPr id="{2*i+j}"'.encode())
+                        copies.append(row)
+                    data = data.replace(last, last+b''.join(copies))
+                dest.writestr(part, data)
+        # After Ctrl+End the last table row is anchored at the same screen position
+        # for both heights. The repeated header must still contain its two pictures
+        # in the first row and a third beside the continuation.
+        check_merge_editor(reports, args.exe, path, 600,
+                           [(65, 'E3E5FF'), (195, 'E3E5FF'), (205, 'FFE5D0'), (215, 'E3E5FF'),
+                            (270, 'E3E5FF'), (281, 'FFFFFF')], last_page=True)
+        targets = [reports['export'](args.exe, path)]
+        if args.office:
+            targets.append(path.with_suffix('.word.pdf'))
+            native(path, targets[-1])
+        measured = []
+        for target in targets:
+            points = []
+            with pymupdf.open(target) as doc:
+                for page, first in zip(doc, range(2, 9, capacity), strict=True):
+                    check_merge_fill(page, [(195, 'E3E5FF'), (205, 'FFE5D0'), (215, 'E3E5FF')])
+                    rows = [0, 1, *range(first, min(9, first+capacity))]
+                    words = [w for w in page.get_text('words') if w[4].startswith('Cell')]
+                    expected = [f'Cell{i}{j}{k}' for i in rows for j in range(2) if (i, j) != (1, 0) for k in range(2)]
+                    assert [w[4] for w in words] == expected, (target, page.number, words)
+                    images = [p['bbox'][:2] for p in page.get_image_info()]
+                    assert 2*len(images) == len(words), (target, page.number, images)
+                    points.extend(images+[w[:2] for w in words])
             measured.append(points)
         if args.office:
             compare_chain(path, *measured)

@@ -16,21 +16,24 @@ COLORS = ('18569D', 'ED7D31', '007E64', '18569D')
 MARKERS = ('893EDF', 'E92689', '18BE5A')
 
 
-def scatter(path, kind, reverse, multiple):
+def scatter(path, kind, reverse, multiple, *, xs=None, ys=None, smooth=False, crossing=False):
     def values(axis, nums):
-        pts = ''.join(f'<c:pt idx="{i}"><c:v>{n}</c:v></c:pt>' for i, n in enumerate(nums))
+        pts = ''.join(f'<c:pt idx="{i}"><c:v>{n}</c:v></c:pt>' for i, n in enumerate(nums) if n is not None)
         return (f'<c:{axis}Val><c:numLit><c:formatCode>General</c:formatCode>'
                 f'<c:ptCount val="{len(nums)}"/>{pts}</c:numLit></c:{axis}Val>')
 
     def axis(index, pos, low, high, step, fmt):
+        cross = f'<c:crossesAt val="{40 if index == 1 else 3}"/>' if crossing else '<c:crosses val="min"/>'
+        minor = crossing and index == 1
+        unit = '<c:minorUnit val="0.5"/>' if minor else ''
         return (f'<c:valAx><c:axId val="{index}"/><c:scaling><c:orientation val="minMax"/>'
                 f'<c:max val="{high}"/><c:min val="{low}"/></c:scaling><c:delete val="0"/>'
                 f'<c:axPos val="{pos}"/><c:majorGridlines/><c:numFmt formatCode="{fmt}" sourceLinked="0"/>'
-                '<c:majorTickMark val="out"/><c:minorTickMark val="none"/><c:tickLblPos val="low"/>'
-                f'<c:crossAx val="{3-index}"/><c:crosses val="min"/><c:majorUnit val="{step}"/></c:valAx>')
+                f'<c:majorTickMark val="out"/><c:minorTickMark val="{"in" if minor else "none"}"/><c:tickLblPos val="low"/>'
+                f'<c:crossAx val="{3-index}"/>{cross}<c:majorUnit val="{step}"/>{unit}</c:valAx>')
 
-    x = values('x', [-2, 2, 4, 6, 8, 12])
-    y = values('y', [30, 50, 110, 10, 40, 80])
+    x = values('x', xs or [-2, 2, 4, 6, 8, 12])
+    y = values('y', ys or [30, 50, 110, 10, 40, 80])
     axes = [axis(1, 'b', 0, 10, 2, '0.0'), axis(2, 'l', 20, 90, 10, '0')]
     if reverse:
         axes.reverse()
@@ -45,7 +48,7 @@ def scatter(path, kind, reverse, multiple):
             '<c:ser><c:idx val="0"/><c:order val="0"/><c:tx><c:v>Test</c:v></c:tx>'
             f'<c:spPr><a:ln w="25400">{ink}</a:ln></c:spPr>'
             f'<c:marker><c:symbol val="circle"/><c:size val="6"/></c:marker>{x}{y}'
-            f'<c:smooth val="0"/></c:ser>{extra}<c:axId val="1"/><c:axId val="2"/></c:scatterChart>'+''.join(axes))
+            f'<c:smooth val="{int(smooth)}"/></c:ser>{extra}<c:axId val="1"/><c:axId val="2"/></c:scatterChart>'+''.join(axes))
     with ZipFile(ROOT / 'examples/Office-sales.pptx') as src, ZipFile(path, 'w') as dest:
         for part in src.namelist():
             data = src.read(part)
@@ -107,6 +110,111 @@ def check_scatter(args):
             assert delta < 3, (path, delta, samples)
             print(f'PASS {path.name} 14 ticks and {len(marks)} markers within {delta:.3f} pt of PowerPoint')
         print('PASS', path.name, 'axis order, independent scales and clipped series')
+
+
+def scatter_path(pdf):
+    with pymupdf.open(pdf) as doc:
+        return [item for d in doc[0].get_drawings() if d['color'] and d['color'][2]-d['color'][0] > .4
+                and d['rect'].y0 < 440 for item in d['items']]
+
+
+def scatter_distance(lines, curves):
+    # PowerPoint emits unclipped cubic control points inside a PDF clip. Sample the visible
+    # path in both directions to catch extra straight chords as well as missing portions.
+    def points(items):
+        for kind, *p in items:
+            n = max(1, math.ceil(4*sum(math.dist(a, b) for a, b in zip(p, p[1:]))))
+            for i in range(n+1):
+                t = i/n
+                s = 1-t
+                weights = (s, t) if kind == 'l' else (s**3, 3*t*s*s, 3*t*t*s, t**3)
+                x, y = (sum(w*q[k] for w, q in zip(weights, p, strict=True)) for k in range(2))
+                if kind == 'l' or (87.2 <= x <= 879.5 and 187.1 <= y <= 429.7):
+                    yield complex(x, y)
+
+    def distance(src, dest):
+        # Index by x, using distance to the current nearest point as the search radius.
+        import bisect
+        dest.sort(key=lambda q: q.real)
+        xs = [q.real for q in dest]
+        worst = 0
+        for p in src:
+            nearest = abs(p-dest[min(len(dest)-1, bisect.bisect_left(xs, p.real))])
+            if nearest <= worst:
+                continue
+            for i in range(bisect.bisect_left(xs, p.real-nearest), bisect.bisect_right(xs, p.real+nearest)):
+                nearest = min(nearest, abs(p-dest[i]))
+                if nearest <= worst:
+                    break
+            worst = max(worst, nearest)
+        return worst
+
+    actual, reference = list(points(lines)), list(points(curves))
+    assert actual and reference
+    return max(distance(actual, reference), distance(reference, actual))
+
+
+def scatter_axes(pdf):
+    with pymupdf.open(pdf) as doc:
+        lines = [(min(a.x, b.x), min(a.y, b.y), max(a.x, b.x), max(a.y, b.y))
+                 for d in doc[0].get_drawings() if d['color'] and max(d['color']) < .4
+                 for kind, a, b, *rest in d['items'] if kind == 'l' and 180 < a.y < 435]
+    vertical = [x for x, y, u, v in lines if x == u and v-y > 200 and abs(x-325) < 1]
+    horizontal = [y for x, y, u, v in lines if y == v and u-x > 750 and abs(y-360) < 1]
+    assert len(vertical) == len(horizontal) == 1, (pdf, lines)
+    ticks = sorted(x for x, y, u, v in lines if x == u and abs(v-horizontal[0]) < .1 and 1.5 < v-y < 3)
+    assert len(ticks) == 21 and all(abs(x-(87.36+39.6*i)) < 1 for i, x in enumerate(ticks)), (pdf, ticks)
+    assert sum(1 for x, y, u, v in lines if y == v and abs(u-vertical[0]) < .1 and 2 < u-x < 4) == 8
+    return vertical+horizontal+ticks
+
+
+def check_scatter_editor(exe, path):
+    # The two points with x=5 line up vertically. On the isolated desktop the
+    # cubic bows about 31 pixels to their right at mid-height.
+    image = capture(exe, path)
+    ink = tuple(bytes.fromhex('18569D'))
+    for y in range(283, 296):
+        xs = [x for x in range(540, 615) if image.getpixel((x, y)) == ink]
+        assert xs and min(xs) > 581 and max(xs) < 595, (path, y, xs)
+    print('PASS', path.name, 'editor renders the return curve between equal X values')
+
+
+def check_scatter_curves(args):
+    for case, xs, ys in [
+        ('clipped', None, None),
+        ('smooth', None, [40, 60, 80, 30, 40, 60]),
+        ('unequal', [0, 1, 2, 6, 7, 9], [60, 50, 40, 60, 40, 80]),
+        ('turn', [0, 3, 5, 5, 2, 9], [30, 60, 80, 50, 45, 40]),
+        ('flat', None, [60]*6),
+        ('off', None, [40, 60, 80, 30, 40, 60]),
+        ('two', [0, 10], [25, 80]),
+        ('gap', [0, 2, 4, 6, 8], [30, 50, None, 30, 80]),
+    ]:
+        path = args.output / f'scatter-{case}.pptx'
+        xs = xs or (None if case == 'clipped' else [0, 2, 4, 6, 8, 10])
+        scatter(path, 'smoothMarker', False, False, xs=xs, ys=ys, smooth=case != 'off', crossing=case == 'turn')
+        pdf = reports['export'](args.exe, path)
+        lines = scatter_path(pdf)
+        assert all(kind == 'l' and all(86.8 <= p.x <= 880 and 187 <= p.y <= 430 for p in (a, b))
+                   for kind, a, b in lines), (case, lines)
+        if case in ('flat', 'off', 'two', 'gap'):
+            assert len(lines) == {'flat': 5, 'off': 5, 'two': 1, 'gap': 2}[case], (path, lines)
+        else:
+            assert 10 < len(lines) <= 320, (path, len(lines))
+        if case == 'turn':
+            axes = scatter_axes(pdf)
+            check_scatter_editor(args.exe, path)
+        if args.office and case not in ('off', 'two', 'gap'):
+            ref = path.with_suffix('.office.pdf')
+            runpy.run_path(str(TESTS / 'verify_report_pages.py'))['native'](path, ref)
+            if case == 'turn':
+                assert max(abs(a-b) for a, b in zip(axes, scatter_axes(ref), strict=True)) < 1
+            curves = scatter_path(ref)
+            assert len(curves) == 5 and all(c[0] == 'c' for c in curves)
+            delta = scatter_distance(lines, curves)
+            assert delta < 1.6, (case, delta)
+            print(f'PASS {case} visible curve within {delta:.3f} pt of PowerPoint')
+        print('PASS', path.name, len(lines), 'visible segments')
 
 
 def radar_labels(path, style):
@@ -1208,6 +1316,7 @@ def sheet_charts(args):
 def check(args):
     args.output.mkdir(parents=True)
     check_scatter(args)
+    check_scatter_curves(args)
     check_radar(args)
     column_outlines(args)
     column_label_flags(args)
