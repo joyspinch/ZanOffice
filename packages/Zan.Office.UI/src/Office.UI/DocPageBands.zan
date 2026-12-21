@@ -8,13 +8,122 @@ using Zan.Xml;
 
 namespace Office.UI;
 
-// 水平内边距以缇保存。SDK 的 cellMarginX 只保存正的左边距，左右覆盖值仍在原始 XML 中。
+// 四边内边距和缩进以缇保存。样式中 -1 表示未指定的边，显式零必须覆盖父样式。
 public class DocTableInsets {
     public int left;
     public int right;
     public bool hasLeft;
+    public int top;
+    public int bottom;
+    public string styleId;
+    public bool hasIndent;
+    public int indent;
+    DocTableInsets[] rowEdges;
+    DocTable vertical;
+
+    public void Apply(DocTableInsets patch) {
+        if (patch == null) { return; }
+        if (patch.left >= 0) { this.left = patch.left; this.hasLeft = true; }
+        if (patch.right >= 0) { this.right = patch.right; }
+        if (patch.top >= 0) { this.top = patch.top; }
+        if (patch.bottom >= 0) { this.bottom = patch.bottom; }
+        if (patch.hasIndent) { this.hasIndent = true; this.indent = patch.indent; }
+    }
+
+    DocTableInsets Copy() {
+        DocTableInsets copy = new DocTableInsets();
+        copy.Apply(this);
+        copy.hasLeft = this.hasLeft;
+        return copy;
+    }
+
+    // 共享 SDK 的行高与逐格覆盖规则。视图只提供默认值，不改变源表或写回格式。
+    public DocTable RowMetrics(DocTable table) {
+        if (this.top == table.cellMarginY && this.bottom == table.BottomTwips()) { return table; }
+        if (this.vertical == null) {
+            this.vertical = new DocTable();
+            this.vertical.cellMarginY = this.top;
+            this.vertical.cellMarginBottom = this.bottom;
+        }
+        return this.vertical;
+    }
+
+    public DocTableInsets ForRow(int index, int count) {
+        if (this.rowEdges == null) { return this; }
+        if (index == 0 && this.rowEdges[0] != null) { return this.rowEdges[0]; }
+        if (index == count - 1 && this.rowEdges[1] != null) { return this.rowEdges[1]; }
+        return this;
+    }
+
+    static bool Enabled(XmlNode look, string name, int mask, int bit) {
+        string flag = look == null ? "" : look.AttrOr(name, "");
+        if (flag == "") { return (mask & bit) != 0; }
+        return flag == "1" || flag == "true" || flag == "on";
+    }
+
+    static int LookMask(XmlNode look) {
+        if (look == null) { return 0x04A0; }
+        string raw = look.AttrOr("val", "").ToLower();
+        if (raw.Length != 4) { return 0; }
+        int mask = 0;
+        for (int i = 0; i < 4; i++) {
+            int digit = "0123456789abcdef".IndexOf(raw.Substring(i, 1));
+            if (digit < 0) { return 0; }
+            mask = mask * 16 + digit;
+        }
+        return mask;
+    }
+
+    // Word 将表样式 tcMar 作为整行默认值。按列从左至右解析，末列的行条件
+    // 可覆盖左角，右角又覆盖末列的行条件。单格直接格式在 ForCell 中应用。
+    DocTableInsets ConditionalRow(Dictionary<string, DocTableInsets> rules, bool first, bool last,
+        string row, string west, string east) {
+        DocTableInsets leftCorner = null;
+        DocTableInsets rightCorner = null;
+        DocTableInsets rowRule = null;
+        if (first) { rules.TryGetValue(west, out leftCorner); }
+        if (last) { rules.TryGetValue(east, out rightCorner); }
+        rules.TryGetValue(row, out rowRule);
+        if (leftCorner == null && rightCorner == null && rowRule == null) { return null; }
+        DocTableInsets result = this.Copy();
+        result.Apply(leftCorner);
+        DocTableInsets lastColumn = null;
+        if (last && rules.TryGetValue("lastCol", out lastColumn)) { result.Apply(lastColumn); }
+        result.Apply(rowRule);
+        result.Apply(rightCorner);
+        return result;
+    }
+
+    public DocTableInsets WithConditions(DocTable table, Dictionary<string, DocTableInsets> rules) {
+        if (rules == null) { return this; }
+        XmlNode look = null;
+        string raw = table.tblPrTailXml;
+        if (raw != null && raw.Contains("tblLook") && raw.Length <= 65536) {
+            try {
+                XmlNode pr = XmlDocument.Parse("<pr xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\">" + raw + "</pr>").RootElement();
+                if (pr != null) { look = pr.Element("tblLook"); }
+            } catch (Exception) { return this; }
+        }
+        int mask = LookMask(look);
+        DocTableInsets result = this.Copy();
+        DocTableInsets patch = null;
+        if (rules.TryGetValue("cell", out patch)) { result.Apply(patch); }
+        bool first = Enabled(look, "firstColumn", mask, 128);
+        bool last = Enabled(look, "lastColumn", mask, 256);
+        if (first && rules.TryGetValue("firstCol", out patch)) { result.Apply(patch); }
+        result.rowEdges = new DocTableInsets[2];
+        if (Enabled(look, "firstRow", mask, 32)) {
+            result.rowEdges[0] = result.ConditionalRow(rules, first, last, "firstRow", "nwCell", "neCell");
+        }
+        if (Enabled(look, "lastRow", mask, 64)) {
+            result.rowEdges[1] = result.ConditionalRow(rules, first, last, "lastRow", "swCell", "seCell");
+        }
+        if (last && rules.TryGetValue("lastCol", out patch)) { result.Apply(patch); }
+        return result;
+    }
 
     static int Edge(XmlNode node, string side, string alias, int inherited) {
+        if (node == null) { return inherited; }
         XmlNode edge = node.Element(side);
         if (edge == null) { edge = node.Element(alias); }
         if (edge == null) { return inherited; }
@@ -27,6 +136,8 @@ public class DocTableInsets {
 
     public static DocTableInsets StyleEdges(XmlNode node) {
         DocTableInsets pair = new DocTableInsets();
+        pair.top = Edge(node, "top", "top", -1);
+        pair.bottom = Edge(node, "bottom", "bottom", -1);
         pair.left = Edge(node, "left", "start", -1);
         pair.right = Edge(node, "right", "end", -1);
         return pair;
@@ -36,23 +147,25 @@ public class DocTableInsets {
         if (table.tblCellMarXml != null && table.tblCellMarXml != "") {
             return Read(table.tblCellMarXml, "tblCellMar", this);
         }
-        return table.cellMarginX > 0 ? ForTable(table, false) : this;
+        if (table.cellMarginX <= 0 && table.cellMarginY == 0 && table.cellMarginBottom < 0) { return this; }
+        DocTableInsets result = this.Copy();
+        if (table.cellMarginX > 0) { result.left = table.cellMarginX; result.right = table.cellMarginX; result.hasLeft = true; }
+        if (table.cellMarginY > 0 || table.cellMarginBottom >= 0) {
+            result.top = table.cellMarginY; result.bottom = table.BottomTwips();
+        }
+        return result;
     }
 
     static DocTableInsets Read(string raw, string tag, DocTableInsets inherited) {
-        if (raw == null || raw.Length == 0 || raw.Length > 65536 ||
-            (!raw.Contains("left") && !raw.Contains("right") && !raw.Contains("start") && !raw.Contains("end"))) {
+        if (raw == null || raw.Length == 0 || raw.Length > 65536) {
             return inherited;
         }
         try {
             XmlNode root = XmlDocument.Parse("<pr xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\">" + raw + "</pr>").RootElement();
             XmlNode node = root == null ? null : root.Element(tag);
             if (node != null) {
-                DocTableInsets result = new DocTableInsets();
-                int left = Edge(node, "left", "start", -1);
-                result.left = left >= 0 ? left : inherited.left;
-                result.hasLeft = left >= 0 || inherited.hasLeft;
-                result.right = Edge(node, "right", "end", inherited.right);
+                DocTableInsets result = inherited.Copy();
+                result.Apply(StyleEdges(node));
                 return result;
             }
         } catch (Exception) { return inherited; }
@@ -64,6 +177,7 @@ public class DocTableInsets {
         defaults.left = table.cellMarginX > 0 ? table.cellMarginX : (nested ? 10 : 80);
         defaults.hasLeft = table.cellMarginX > 0;
         defaults.right = defaults.left;
+        defaults.top = table.cellMarginY; defaults.bottom = table.BottomTwips();
         return Read(table.tblCellMarXml, "tblCellMar", defaults);
     }
 
@@ -104,8 +218,7 @@ public class DocPageBands {
     bool noSettings;
     DocTableInsets defaultInsets;
     bool normalTable;
-    bool hasDefaultIndent;
-    int defaultIndent;
+    Dictionary<string, Dictionary<string, DocTableInsets>> tableRules;
     Dictionary<string, DocTableInsets> tableStyles;
     Dictionary<int, DocParagraph> markOwners;
     Dictionary<int, DocRunFormat> markFormats;
@@ -190,14 +303,12 @@ public class DocPageBands {
                 XmlNode props = style.Element("tblPr");
                 int indent = 0;
                 if (props != null && ReadIndent(props.Element("tblInd"), out indent)) {
-                    this.hasDefaultIndent = true;
-                    this.defaultIndent = indent;
+                    this.defaultInsets.hasIndent = true;
+                    this.defaultInsets.indent = indent;
                 }
                 XmlNode mar = props == null ? null : props.Element("tblCellMar");
                 if (mar != null) {
-                    DocTableInsets pair = DocTableInsets.StyleEdges(mar);
-                    if (pair.left >= 0) { this.defaultInsets.left = pair.left; }
-                    if (pair.right >= 0) { this.defaultInsets.right = pair.right; }
+                    this.defaultInsets.Apply(DocTableInsets.StyleEdges(mar));
                 }
             }
             return true;
@@ -216,7 +327,24 @@ public class DocPageBands {
         return null;
     }
 
-    // SDK 保留 basedOn 和样式 ID，但未建模表样式的 tblCellMar。加载时只提取水平边距，
+    static Dictionary<string, DocTableInsets> Conditions(XmlNode style) {
+        Dictionary<string, DocTableInsets> rules = null;
+        List<XmlNode> conditions = style.Elements("tblStylePr");
+        for (int i = -1; i < conditions.Count; i++) {
+            XmlNode item = i < 0 ? style : conditions[i];
+            string kind = i < 0 ? "cell" : item.AttrOr("type", "");
+            if (i >= 0 && kind != "firstRow" && kind != "lastRow" && kind != "firstCol" && kind != "lastCol" &&
+                kind != "nwCell" && kind != "neCell" && kind != "swCell" && kind != "seCell") { continue; }
+            XmlNode props = item.Element("tcPr");
+            XmlNode mar = props == null ? null : props.Element("tcMar");
+            if (mar == null) { continue; }
+            if (rules == null) { rules = new Dictionary<string, DocTableInsets>(); }
+            rules[kind] = DocTableInsets.StyleEdges(mar);
+        }
+        return rules;
+    }
+
+    // SDK 保留 basedOn 和样式 ID，但未建模表样式的 tblCellMar 和 tblInd。加载时只提取布局值，
     // 不保留 XML 树。每条边沿 SDK 已截断环的继承链独立取值，显式零不参与回退。
     void ReadTableStyles(DocDocument doc, DocxPackage pkg, string effects) {
         List<DocTable> tables = new List<DocTable>();
@@ -235,6 +363,7 @@ public class DocPageBands {
         if (styles == null || doc.styles == null) { return; }
         try {
             Dictionary<string, DocTableInsets> edges = new Dictionary<string, DocTableInsets>();
+            this.tableRules = new Dictionary<string, Dictionary<string, DocTableInsets>>();
             Dictionary<string, bool> declared = new Dictionary<string, bool>();
             for (int i = 0; i < styles.Count; i++) {
                 XmlNode style = styles[i];
@@ -243,14 +372,20 @@ public class DocPageBands {
                 if (this.noSettings) { declared[id] = true; }
                 XmlNode props = style.Element("tblPr");
                 XmlNode mar = props == null ? null : props.Element("tblCellMar");
-                if (mar == null) { continue; }
+                Dictionary<string, DocTableInsets> rules = Conditions(style);
+                if (rules != null) { this.tableRules[id] = rules; }
+                int indent = 0;
+                bool hasIndent = props != null && ReadIndent(props.Element("tblInd"), out indent);
+                if (mar == null && !hasIndent) { continue; }
                 DocTableInsets pair = DocTableInsets.StyleEdges(mar);
+                pair.hasIndent = hasIndent; pair.indent = indent;
                 // 无 settings 时，Word 遇到前向引用会把当前 tblCellMar 缺少的边置零。
                 // 未声明 tblCellMar 的子样式仍沿完整继承链查找。
                 XmlNode parent = style.Element("basedOn");
-                if (this.noSettings && parent != null && !declared.ContainsKey(parent.AttrOr("val", ""))) {
+                if (mar != null && this.noSettings && parent != null && !declared.ContainsKey(parent.AttrOr("val", ""))) {
                     pair.left = Math.Max(0, pair.left);
                     pair.right = Math.Max(0, pair.right);
+                    pair.top = Math.Max(0, pair.top); pair.bottom = Math.Max(0, pair.bottom);
                 }
                 edges[id] = pair;
             }
@@ -273,9 +408,9 @@ public class DocPageBands {
                 for (int j = chain.Count - 1; j >= 0; j--) {
                     DocTableInsets item = null;
                     if (!edges.TryGetValue(chain[j].styleId, out item)) { continue; }
-                    if (item.left >= 0) { inherited.left = item.left; }
-                    if (item.right >= 0) { inherited.right = item.right; }
+                    inherited.Apply(item);
                 }
+                inherited.styleId = chain[0].styleId;
                 this.tableStyles[raw] = inherited;
             }
         } catch (Exception) { return; }
@@ -285,7 +420,9 @@ public class DocPageBands {
         DocTableInsets inherited = null;
         if (this.tableStyles != null && table.tblPrPreWXml != null &&
             this.tableStyles.TryGetValue(table.tblPrPreWXml, out inherited)) {
-            return inherited.WithDirectMargins(table);
+            Dictionary<string, DocTableInsets> rules = null;
+            this.tableRules.TryGetValue(inherited.styleId, out rules);
+            return inherited.WithDirectMargins(table).WithConditions(table, rules);
         }
         if (this.defaultInsets != null && !nested &&
             (table.tblPrPreWXml == null || !table.tblPrPreWXml.Contains("tblStyle"))) {
@@ -362,22 +499,21 @@ public class DocPageBands {
         bool legacy = this.legacyTables;
         // 带表样式且无显式缩进时，左对齐以网格为准；右对齐仍按首格的有效左边距调整。
         bool indent = table.tblPrPostJcXml != null && table.tblPrPostJcXml.Contains("tblInd");
-        bool useDefault = !nested && !indent && this.hasDefaultIndent &&
-            (table.tblPrPreWXml == null || !table.tblPrPreWXml.Contains("tblStyle"));
+        bool useStyle = !indent && margins.hasIndent;
         if (nested) {
-            legacy = depth == 0 && (legacy || this.implicitMode) && indent;
-        } else if (this.wordTables && !indent && !useDefault && table.jc != "right") {
+            legacy = depth == 0 && (legacy || this.implicitMode) && (indent || useStyle);
+        } else if (this.wordTables && !indent && !useStyle && table.jc != "right") {
             bool styled = this.tableStyles != null && table.tblPrPreWXml != null && this.tableStyles.ContainsKey(table.tblPrPreWXml);
             legacy = legacy && this.normalTable && !styled;
         }
         int pad = 0;
         if (legacy && table.jc != "center" && table.rows.Count > 0) {
             DocTableRow anchor = table.rows[table.jc == "right" ? row : 0];
-            DocTableInsets edge = margins;
-            if (anchor.cells.Count > 0) { edge = margins.ForCell(anchor.cells[0]); }
+            DocTableInsets edge = table.jc == "right" ? margins.ForRow(row, table.rows.Count) : margins;
+            if (anchor.cells.Count > 0) { edge = edge.ForCell(anchor.cells[0]); }
             if (nested || edge.hasLeft) { pad = edge.left; }
         }
-        if (useDefault && table.jc != "right" && table.jc != "center") { return this.defaultIndent - pad; }
+        if (useStyle && table.jc != "right" && table.jc != "center") { return margins.indent - pad; }
         return ResolveShift(table, pad);
     }
 

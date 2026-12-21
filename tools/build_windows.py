@@ -66,16 +66,6 @@ def sdk_package_src(sdk: Path, pkg_name: str) -> Path:
     return resolve_sdk_package(sdk, pkg_name) / "src"
 
 
-def pdf_metrics_sources(sdk):
-    # Unmodified MIT source from joyspinch/zan-office-pdf at
-    # 3d0c78f6a6ab223773cef27aaa2088c856fb3ee0. Remove when the toolchain
-    # package lock includes that revision. Never edit the exported SDK.
-    filename = "PdfCanonicalMetrics.zan"
-    if (sdk_package_src(sdk, "Zan.Office.Pdf") / "Zan/Office/Pdf" / filename).is_file():
-        return []
-    return [ROOT / "tools/compat/zan-office-pdf" / filename]
-
-
 def sdk_search_roots(sdk: Path) -> list[Path]:
     roots = []
     for name in SDK_PACKAGES:
@@ -419,7 +409,7 @@ def main():
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="zan-office-") as directory:
         temp = Path(directory)
-        files = sources(ROOT / "packages") + sources(ROOT / "app/ZanOffice") + pdf_metrics_sources(sdk)
+        files = sources(ROOT / "packages") + sources(ROOT / "app/ZanOffice")
         response = temp / "office.rsp"
         response.write_text("\n".join(f'"{path.as_posix()}"' for path in sorted(files)), encoding="utf-8")
 

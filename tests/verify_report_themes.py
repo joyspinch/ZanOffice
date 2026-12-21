@@ -122,7 +122,7 @@ def mixed_anchors(args, source, centered):
         native(path, ref)
         expected = check_pdf(ref, 0, False)
         delta = max(abs(a.y1-b.y1) for a, b in zip(boxes, expected, strict=True))
-        assert delta < 3, delta
+        assert delta < .4, delta
         print(f'PASS mixed anchors, max bottom edge difference {delta:.3f} pt')
 
 
@@ -152,7 +152,7 @@ def run(args):
                 native(path, ref)
                 expected = check_pdf(ref, index, ext == 'docx')
                 delta = max(abs(a.y1-b.y1) for a, b in zip(boxes, expected, strict=True))
-                assert delta < (1 if ext == 'docx' else 3), (path, delta)
+                assert delta < (1 if ext == 'docx' else .4), (path, delta)
                 print(f'PASS {path.name} ten amounts, max bottom edge difference {delta:.3f} pt')
             print('PASS', path.name, 'theme, chart and summary after refresh')
             if index == 0 and ext == 'pptx':

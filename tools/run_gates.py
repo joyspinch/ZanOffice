@@ -133,12 +133,12 @@ def main():
         (
             "report_layout",
             [ROOT / "packages", *[path for path in (ROOT / "app/ZanOffice").glob("*.zan")
-                                  if path.name != "ZanOffice.zan"], ROOT / "tests/gates/report_layout_gate.zan"] + _bw["pdf_metrics_sources"](sdk),
+                                  if path.name != "ZanOffice.zan"], ROOT / "tests/gates/report_layout_gate.zan"],
             [[gate_bin("report_layout")]],
         ),
         (
             "doc_layout",
-            [ui, ROOT / "tests/gates/doc_layout_gate.zan"] + _bw["pdf_metrics_sources"](sdk),
+            [ui, ROOT / "tests/gates/doc_layout_gate.zan"],
             [[gate_bin("doc_layout")]],
         ),
         (

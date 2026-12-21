@@ -122,23 +122,22 @@ def local_summary(path):
         keys.remove(4)
     if path.stem == 'summary-replace':
         keys.append(13)
-    dropped = path.stem == 'summary-drop-page'
-    if dropped:
-        del keys[7:10]
-    values = [[f'区域{i}', f'{i}.00', f'{200+i}.00'] for i in keys]
-    values.append(['合计', f'{sum(keys)}.00', f'{200*len(keys)+sum(keys):,}.00'])
-    last = keys.index(11)
-    first = last if dropped else keys.index(8)
-    pages = [values[:first], values[last:]]
-    if not dropped:
-        pages.insert(1, values[first:last])
-    for page, (table, rows) in enumerate(zip(tables, pages, strict=True)):
+    dropped = {'summary-drop-first': 0, 'summary-drop-page': 1, 'summary-drop-last': 2}.get(path.stem)
+    def original_page(i):
+        return 0 if i <= 7 else 1 if i <= 10 else 2
+    keys = [i for i in keys if original_page(i) != dropped]
+    pages = {p: [] for p in range(3) if p != dropped}
+    for i in keys:
+        pages[original_page(i)].append([f'区域{i}', f'{i}.00', f'{200+i}.00'])
+    pages[max(pages)].append(['合计', f'{sum(keys)}.00', f'{200*len(keys)+sum(keys):,}.00'])
+    for table, (page, rows) in zip(tables, pages.items(), strict=True):
         width = table.find('{*}tblGrid/{*}gridCol').get(W+'w')
-        assert width == ('640' if page == 1 and not dropped else '3092')
-        if page == 1:
-            assert table.find('{*}tblPr/{*}tblCellMar/{*}right').get(W+'w') == ('380' if dropped else '260')
-            if dropped:
-                assert table.findall('{*}tr/{*}tc')[1].find('{*}tcPr/{*}shd').get(W+'fill') == '28416F'
+        assert width == ('640' if page == 1 else '3092')
+        if page == 1 or dropped is not None:
+            assert table.find('{*}tblPr/{*}tblCellMar/{*}right').get(W+'w') == ('100', '260', '380')[page]
+        if dropped is not None:
+            color = table.findall('{*}tr/{*}tc')[1].find('{*}tcPr/{*}shd').get(W+'fill')
+            assert (color == '28416F') == (page == 2)
         if path.stem == 'summary-repair':
             widths = [int(c.get(W+'w')) for c in table.findall('{*}tblGrid/{*}gridCol')]
             if page == 1:
@@ -199,13 +198,14 @@ def check_local_summary(path, pages):
         box, = [b for b in fills(doc[-1], 'F7D59B') if b.height > 30]
         name = path.stem.removeprefix('office-')
         total = {'local-summary': '78.00', 'summary-repair': '78.00', 'summary-drop-page': '51.00',
+                 'summary-drop-first': '50.00', 'summary-drop-last': '55.00',
                  'summary-remove': '74.00', 'summary-replace': '87.00'}[name]
         assert doc[-1].get_text('text', clip=box).strip() == total
-        last = '区域13' if name == 'summary-replace' else '区域12'
+        last = {'summary-replace': '区域13', 'summary-drop-last': '区域10'}.get(name, '区域12')
         assert last in ''.join(doc[-1].get_text().split())
-        if name == 'summary-drop-page':
+        if name in ('summary-drop-page', 'summary-drop-first'):
             assert any(b.height > 25 for b in fills(doc[-1], '28416F'))
-        if name != 'local-summary':
+        if name not in ('local-summary', 'summary-drop-first'):
             # Word paints both the full cell and a second rectangle behind the text.
             anchor, = [b for b in fills(doc[1], 'DEED92') if b.height > 30]
             assert doc[1].get_text('text', clip=anchor).strip() == '7.00'
@@ -538,6 +538,8 @@ def verify(args):
                                    ('local-summary.docx', local_summary, check_local_summary),
                                    ('summary-repair.docx', local_summary, check_local_summary),
                                    ('summary-drop-page.docx', local_summary, check_local_summary),
+                                   ('summary-drop-first.docx', local_summary, check_local_summary),
+                                   ('summary-drop-last.docx', local_summary, check_local_summary),
                                    ('summary-remove.docx', local_summary, check_local_summary),
                                    ('summary-replace.docx', local_summary, check_local_summary),
                                    ('flat.docx', flat, check_tables),
@@ -572,7 +574,8 @@ def verify(args):
                 print(f'PASS 12 bar outlines, maximum displacement from Word {delta:.3f} pt')
         if args.office and inspect in (local_summary, local_flat, local_groups, changed_details):
             changed_count = (78 if '-add.' in name else 76 if '-replace.' in name else 74) + (4 if 'groups' in name else 0)
-            summary_count = {'summary-remove.docx': 24, 'summary-drop-page.docx': 20}.get(name, 26)
+            summary_count = {'summary-remove.docx': 24, 'summary-drop-page.docx': 20,
+                             'summary-drop-first.docx': 12, 'summary-drop-last.docx': 22}.get(name, 26)
             count = {local_summary: summary_count,
                      local_flat: 76, local_groups: 80, changed_details: changed_count}[inspect]
             actual = amount_positions(path.with_suffix('.pdf'))

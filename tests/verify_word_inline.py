@@ -662,13 +662,25 @@ def table_defaults_fixture(source, path, normal, edge, parent_first=False):
             dest.writestr(part, data)
 
 
-def chained_table_fixture(source, path, order):
+def chained_table_fixture(source, path, order, *, indents=None, vertical=False, condition=None, direct=None, override=None):
     # A declares both edges, B overrides the right, C overrides the left.
     def style(name, parent, edges):
         props = ''.join(f'<w:{side} w:type="dxa" w:w="{width}"/>' for side, width in edges)
         base = f'<w:basedOn w:val="{parent}"/>' if parent else ''
+        indent = ''
+        if indents and name in indents:
+            indent = f'<w:tblInd w:w="{indents[name]}" w:type="dxa"/>'
+        if vertical and name == 'BaseTable':
+            props = '<w:top w:type="dxa" w:w="120"/><w:bottom w:type="dxa" w:w="80"/>' + props
+        if vertical and name == 'MidTable':
+            props = '<w:bottom w:type="dxa" w:w="200"/>' + props
+        rule = ''
+        if condition and name == 'OfficeTable':
+            rule = (f'<w:tblStylePr w:type="{condition}"><w:tcPr><w:tcMar>'
+                    '<w:top w:type="dxa" w:w="400"/><w:left w:type="dxa" w:w="260"/>'
+                    '</w:tcMar></w:tcPr></w:tblStylePr>')
         return (f'<w:style w:type="table" w:styleId="{name}"><w:name w:val="{name}"/>{base}'
-                f'<w:tblPr><w:tblCellMar>{props}</w:tblCellMar></w:tblPr></w:style>')
+                f'<w:tblPr>{indent}<w:tblCellMar>{props}</w:tblCellMar></w:tblPr>{rule}</w:style>')
 
     styles = {'a': style('BaseTable', '', [('left', 240), ('right', 160)]),
               'b': style('MidTable', 'BaseTable', [('right', 80)]),
@@ -681,7 +693,85 @@ def chained_table_fixture(source, path, order):
                 data = data.replace(b'</w:styles>', ''.join(styles[i] for i in order).encode() + b'</w:styles>')
             elif part == 'word/document.xml':
                 data = re.sub(rb'<w:tblCellMar>.*?</w:tblCellMar>', b'', data)
+                if direct is not None:
+                    data = data.replace(b'<w:tblLayout', f'<w:tblInd w:w="{direct}" w:type="dxa"/><w:tblLayout'.encode())
+                if override == 'bottom':
+                    data = data.replace(b'</w:tblPr>', b'<w:tblCellMar><w:bottom w:type="dxa" w:w="0"/></w:tblCellMar></w:tblPr>')
+                if override == 'cell':
+                    data = data.replace(b'</w:tcPr>', b'<w:tcMar><w:top w:type="dxa" w:w="40"/></w:tcMar></w:tcPr>')
+                if condition:
+                    # Three adjacent rows, with a contrasting middle fill so the editor
+                    # check can distinguish the shared borders at 150% DPI.
+                    rows = re.findall(rb'<w:tr>.*?</w:tr>', data)
+                    rows[1] = rows[1].replace(b'E3E5FF', b'FFE5D0')
+                    flags = {'off': b' w:firstRow="0"', 'no-last': b' w:lastColumn="0"'}
+                    look = b'<w:tblLook w:val="01E0"' + flags.get(override, b'') + b'/>'
+                    data = (data.partition(b'<w:tr>')[0].replace(b'</w:tblPr>', look + b'</w:tblPr>') + b''.join(rows)
+                            + b'</w:tbl><w:p/><w:sectPr>' + data.partition(b'<w:sectPr>')[2])
             dest.writestr(part, data)
+
+
+def verify_table_chain(args, reports):
+    native = runpy.run_path(str(TESTS / 'verify_report_pages.py'))['native']
+    for mode, case, expected, vertical in [(14, 'parent', 15, (6, 10)), (15, 'child', 6, (6, 10)),
+                                           (14, 'zero', 0, (6, 10)), (15, 'direct', 10, (6, 10)),
+                                           (0, 'bottom', 15, (6, 0)), (14, 'cell', 15, (2, 10))]:
+        path = args.output / f'indents-{mode}-{case}.docx'
+        indents = {'BaseTable': 300}
+        if case in ('child', 'zero', 'direct'):
+            indents['MidTable'] = 0 if case == 'zero' else 120
+        source = args.output / (f'table-style{mode}.docx' if mode else 'parent-first.docx')
+        chained_table_fixture(source, path, 'abc', indents=indents, vertical=True, override=case,
+                              direct=200 if case == 'direct' else None)
+        output = reports['export'](args.exe, path)
+        points = default_table_positions(output, mode, (7, 4), indent=expected, vertical=vertical)
+        table_editor(reports, args.exe, path)
+        if args.office:
+            ref = path.with_suffix('.word.pdf')
+            native(path, ref)
+            reference = default_table_positions(ref, mode, (7, 4), indent=expected, vertical=vertical)
+            compare_chain(path, points, reference)
+
+    for condition, override, active in [('firstRow', None, [0]), ('lastRow', None, [2]),
+                                        ('firstCol', None, [0, 1, 2]), ('lastCol', None, [0, 1, 2]),
+                                        ('nwCell', None, [0]), ('neCell', None, [0]),
+                                        ('swCell', None, [2]), ('seCell', None, [2]),
+                                        ('nwCell', 'off', []), ('seCell', 'no-last', []),
+                                        ('band1Horz', None, []), ('band2Vert', None, []),
+                                        ('firstRow', 'off', []), ('firstRow', 'cell', [0])]:
+        path = args.output / f'conditional-{condition}-{override}.docx'
+        chained_table_fixture(args.output / 'table-style15.docx', path, 'abc', indents={'BaseTable': 300},
+                              vertical=True, condition=condition, override=override)
+        output = reports['export'](args.exe, path)
+        table_editor(reports, args.exe, path, adjacent=True)
+        targets = [output]
+        if args.office:
+            targets.append(path.with_suffix('.word.pdf'))
+            native(path, targets[-1])
+        measured = []
+        for target in targets:
+            with pymupdf.open(target) as doc:
+                page, = doc
+                words = [w[:2] for w in page.get_text('words') if w[4].startswith('Cell')]
+                images = [p['bbox'][:2] for p in page.get_image_info()]
+                assert len(images) == 6 and len(words) == 12
+                y = 73.43
+                for i in range(3):
+                    y += 2 if override == 'cell' else 20 if i in active else 6
+                    for j in range(2):
+                        left, top = images[2*i+j]
+                        assert abs(left - (131.06 if i in active else 128.06) - j*110) < .1, (target, i, left)
+                        assert abs(top-y) < .15, (target, i, top, y)
+                    y += 62.38
+                measured.append(words + images)
+        if args.office:
+            compare_chain(path, *measured)
+
+
+def compare_chain(path, points, reference):
+    dx, dy = [max(abs(a[k]-b[k]) for a, b in zip(points, reference, strict=True)) for k in (0, 1)]
+    assert dx < .25 and dy < .4, (path, dx, dy)
+    print(f'PASS {path.name} inherited and conditional margins, x {dx:.3f} pt, y {dy:.3f} pt')
 
 
 def custom_default_fixture(source, path, name, indent, direct):
@@ -702,7 +792,7 @@ def custom_default_fixture(source, path, name, indent, direct):
             dest.writestr(part, data)
 
 
-def default_table_positions(path, mode, style_edges=None, marked=False, normal=True, edge=None, indent=None):
+def default_table_positions(path, mode, style_edges=None, marked=False, normal=True, edge=None, indent=None, vertical=(0, 0)):
     with pymupdf.open(path) as doc:
         page, = doc
         words = [w for w in page.get_text('words') if w[4].startswith('Cell')]
@@ -720,11 +810,11 @@ def default_table_positions(path, mode, style_edges=None, marked=False, normal=T
             for j in range(2):
                 x, y = pictures[2*i+j][:2]
                 assert abs(x - left - 110*j - 51.56 - (pad_left-pad_right)/2) < .1
-                assert abs(y - 73.43 - i*(74.35 if marked else 65.8)) < .35, (path, i, y)
+                assert abs(y - 73.43 - vertical[0] - i*((74.35 if marked else 65.8) + sum(vertical))) < .35, (path, i, y)
         return [w[:2] for w in words] + [box[:2] for box in pictures]
 
 
-def table_editor(reports, exe, path, split=False):
+def table_editor(reports, exe, path, split=False, adjacent=False):
     name = path.stem + '-editor'
     # Ctrl+End brings the complete second fragment into view on the short page.
     scroll = 'wait 700\nkeydown 35 1\nkeyup 35 1\n' if split else ''
@@ -742,7 +832,11 @@ def table_editor(reports, exe, path, split=False):
             rows.extend((top, cells[i] | cells[i+1]) for i in range(0, len(cells), 2))
             pictures.extend((top, p['bbox']) for p in page.get_image_info())
         assert len(pictures) == 6
-        for boxes, colors in [(rows, ['#E3E5FF']), (pictures, ['#ECB75B', '#10685F'])]:
+        groups = [(rows, ['#E3E5FF']), (pictures, ['#ECB75B', '#10685F'])]
+        if adjacent:
+            groups[0] = (rows[::2], ['#E3E5FF'])
+            groups.append((rows[1::2], ['#FFE5D0']))
+        for boxes, colors in groups:
             for top, (x0, y0, x1, y1) in boxes:
                 x, y = round(417 + x0*2), round(top + y0*2)
                 w, h = round((x1-x0)*2), round((y1-y0)*2)
@@ -757,7 +851,7 @@ def table_editor(reports, exe, path, split=False):
                 box = mask.getbbox()
                 expected = (8, 8, w+8, h+8)
                 assert box and max(abs(a-b) for a, b in zip(box, expected)) <= 2, (name, box, expected)
-    print('PASS', name, len(rows), 'table fills and six inline images within 2 px of PDF')
+    print('PASS', name, len(rows), 'table rows and six inline images within 2 px of PDF')
 
 
 def origin_fixture(source, path, mode):
@@ -1090,6 +1184,7 @@ def verify(args):
                 dx, dy = [max(abs(a[k]-b[k]) for a, b in zip(points, reference, strict=True)) for k in (0, 1)]
                 assert dx < .25 and dy < .4, (path_default, dx, dy)
                 print(f'PASS {path_default.name} default style and indent, x {dx:.3f} pt, y {dy:.3f} pt')
+    verify_table_chain(args, reports)
     for variant in ('wrap', 'cjk', 'long', 'styled', 'hanging'):
         narrow = args.output / f'{variant}.docx'
         if variant == 'styled':

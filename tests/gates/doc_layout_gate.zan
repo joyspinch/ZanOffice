@@ -11,6 +11,7 @@ using Zan.Gui;
 using Zan.Gui.Dialogs;
 using Zan.Globalization;
 using Zan.Office.Pdf;
+using Zan.IO.Compression;
 
 // 用实际编辑器和离屏打印路径验收，不启动窗口或调用 Office。
 class DocLayoutGate {
@@ -565,6 +566,57 @@ class DocLayoutGate {
         if (back == null) { Check(false, "cell margins reload"); return; }
         DocTable restored = (DocTable)back.blocks[0];
         Check(restored.RowHeightTwips(restored.rows[0]) == 900.0 && restored.rows[0].cells[0].marginsXml.Contains("left"), "effective per-side maxima and horizontal margin retention");
+    }
+
+    static void TableStyleGeometry() {
+        DocDocument doc = new DocDocument();
+        DocStyle parent = new DocStyle(DocStyleKind.Table, "Base");
+        DocStyle child = new DocStyle(DocStyleKind.Table, "Child");
+        child.basedOn = parent.styleId;
+        doc.styles.Add(parent); doc.styles.Add(child);
+        DocTable table = doc.AddTable(3600);
+        table.tblPrPreWXml = "<w:tblStyle w:val='Child'/>";
+        table.tblPrTailXml = "<w:tblLook w:val='0020'/>";
+        table.tblCellMarXml = "<w:tblCellMar><w:bottom w:type='dxa' w:w='0'/></w:tblCellMar>";
+        table.AddRow().AddCell();
+        table.AddRow().AddCell();
+        string styles = "<w:styles xmlns:w='http://schemas.openxmlformats.org/wordprocessingml/2006/main'>" +
+            "<w:style w:type='table' w:styleId='Base'><w:tblPr><w:tblInd w:type='dxa' w:w='300'/>" +
+            "<w:tblCellMar><w:top w:w='120'/><w:left w:w='140'/><w:bottom w:w='200'/></w:tblCellMar>" +
+            "</w:tblPr></w:style><w:style w:type='table' w:styleId='Child'><w:basedOn w:val='Base'/>" +
+            "<w:tblStylePr w:type='firstRow'><w:tcPr><w:tcMar><w:top w:w='400'/></w:tcMar>" +
+            "</w:tcPr></w:tblStylePr>" +
+            "<w:tblStylePr w:type='nwCell'><w:tcPr><w:tcMar><w:top w:w='320'/><w:right w:w='70'/></w:tcMar></w:tcPr></w:tblStylePr>" +
+            "<w:tblStylePr w:type='neCell'><w:tcPr><w:tcMar><w:top w:w='500'/></w:tcMar></w:tcPr></w:tblStylePr>" +
+            "<w:tblStylePr w:type='swCell'><w:tcPr><w:tcMar><w:left w:w='190'/></w:tcMar></w:tcPr></w:tblStylePr>" +
+            "</w:style></w:styles>";
+        DocxPackage pkg = new DocxPackage();
+        pkg.stylesPath = "word/styles.xml";
+        List<ZipEntry> entries = new List<ZipEntry>();
+        entries.Add(new ZipEntry(pkg.stylesPath, Encoding.GetBytes(styles)));
+        pkg.zipData = Zip.Create(entries, 6);
+        pkg.zipEntries = Zip.Read(pkg.zipData);
+        DocEditModel edit = new DocEditModel(doc);
+        edit.bands = DocPageBands.Read(doc, pkg);
+        DocTableInsets margins = edit.bands.TableInsets(table, false);
+        Check(edit.bands.TableShift(table, margins, false, 0, 0) == 160, "legacy inherited indent relative to first cell");
+        edit.bands.legacyTables = false;
+        Check(edit.bands.TableShift(table, margins, false, 0, 0) == 300, "modern inherited indent relative to grid");
+        Check(edit.EnterTableCellAt(0, 0, 0, 0, 0) && edit.EqualizeTableRows(1000) &&
+            table.rows[0].height == 600 && table.rows[1].height == 880, "equalize accounts for conditional and inherited margins");
+        table.rows[0].heightRule = "exact";
+        Check(edit.DistributeMergedRowHeights(0, 0, 1, 1800) && table.rows[0].height == 900 &&
+            table.rows[1].height == 780, "distribute exact and minimum heights with inherited insets");
+        table.tblPrTailXml = "<w:tblLook w:val='0020' w:firstRow='0'/>";
+        Check(edit.bands.TableInsets(table, false).ForRow(0, 2).top == 120 &&
+            table.cellMarginY == 0 && table.cellMarginBottom < 0, "table look flag overrides mask without modifying source");
+        table.tblPrTailXml = "<w:tblLook w:val='01E0'/>";
+        margins = edit.bands.TableInsets(table, false);
+        Check(margins.ForRow(0, 2).top == 500 && margins.ForRow(0, 2).right == 70 &&
+            margins.ForRow(1, 2).left == 190, "corner overrides only matching edges of boundary rows");
+        table.tblPrTailXml = "<w:tblLook w:val='01E0' w:lastColumn='0'/>";
+        Check(edit.bands.TableInsets(table, false).ForRow(0, 2).top == 400,
+            "disabled last column suppresses right corner and keeps the first row");
     }
 
     static void InheritedPositions() {
@@ -3642,6 +3694,7 @@ class DocLayoutGate {
             PreciseTableSizes();
             ReportLayout();
             RowMargins();
+            TableStyleGeometry();
             InheritedPositions();
             TableSizing();
             TextSelection();

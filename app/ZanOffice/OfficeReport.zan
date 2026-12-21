@@ -854,7 +854,7 @@ public class OfficeReport {
     }
 
     // 记录增删后以旧页最后一条仍存在的来源记录为界。页内新增记录随本页重测，
-    // 末页接收追加记录。允许汇总跳过已完全删除的中间页，先检查所有键的顺序，再使用保留页。
+    // 末个保留页接收追加记录。先检查所有键的顺序，再使用保留页，避免删除整页后套错格式。
     private static List<int> PageTargets(DocTable grid, List<DocTable> pages, int count, bool summary,
         List<DocTable> surviving) {
         Dictionary<string, int> positions = new Dictionary<string, int>();
@@ -882,12 +882,14 @@ public class OfficeReport {
                 previous = index;
             }
             if (previous == start) {
-                if (surviving != null && summary && i > 0 && i + 1 < pages.Count) { continue; }
+                if (surviving != null && summary) { continue; }
                 return null;
             }
             if (surviving != null) { surviving.Add(page); }
-            ends.Add(i + 1 == pages.Count ? count : previous);
+            ends.Add(previous);
         }
+        if (ends.Count == 0) { return null; }
+        ends[ends.Count - 1] = count;
         return ends;
     }
 
@@ -1196,13 +1198,17 @@ public class OfficeReport {
     }
 
     // 只改临时副本中的列宽，旧页的行仅用于读取格式与定位页界。
-    private static bool RepairSummaryHeads(DocDocument doc, DocTable grid, List<DocTable> heads) {
+    private static bool RepairSummaryHeads(DocDocument doc, DocTable grid, List<DocTable> heads, out List<int> ends) {
+        ends = null;
         if (heads.Count == 0 || grid.rows.Count < 3) { return false; }
         List<DocTable> surviving = new List<DocTable>();
-        List<int> ends = PageTargets(grid, heads, grid.rows.Count - 2, true, surviving);
+        ends = PageTargets(grid, heads, grid.rows.Count - 2, true, surviving);
         if (ends == null) { return false; }
         bool changed = surviving.Count != heads.Count;
         if (changed) {
+            if (heads[0] != surviving[0] && PageWidth(doc, surviving[0]) > 0) {
+                ReportStyles.WordTableFormat(surviving[0], grid);
+            }
             heads.Clear();
             for (int i = 0; i < surviving.Count; i++) { heads.Add(surviving[i]); }
         }
@@ -1227,7 +1233,7 @@ public class OfficeReport {
     // 逐页列宽不同的表不能用同一组行高分页。先保留原分页，溢出的记录在下一页按新宽度重测。
     // 仅预量，不改共享行。遇到无法容纳金额的列时仍由 PageWidths 单独拒绝该页的格式。
     private List<int> LocalTableBreaks(DocDocument doc, DocTable grid, List<DocTable> heads,
-        int capacity, int offset, List<int> balanced, bool summary, int occupied) {
+        int capacity, int offset, List<int> balanced, bool summary, int occupied, List<int> targets) {
         if (heads.Count < 2 || balanced.Count == 0) { return balanced; }
         // 汇总末行与合计作为一个分页单元，封面上的图表只扣一次。
         int records = grid.rows.Count - (summary ? 2 : 1);
@@ -1243,7 +1249,8 @@ public class OfficeReport {
             }
         }
         if (!varied) { return balanced; }
-        List<int> targets = PageTargets(grid, heads, records, summary, null);
+        // 原末页已删除时，保留页最后一行仍是分类，不能再按合计行丢弃。
+        if (!summary) { targets = PageTargets(grid, heads, records, false, null); }
         List<int> ends = new List<int>();
         int skip = balanced[0] == 0 ? 1 : 0;
         if (skip > 0) { ends.Add(0); }
@@ -1297,7 +1304,8 @@ public class OfficeReport {
         DocTable grid = this.Grid(summary, rows, summary, panel.widths, panel.offset);
         List<DocTable> heads = new List<DocTable>();
         if (old != null) { matched = this.RestoreFlat(old, name, summary, grid, heads); }
-        if (reflow && summary && RepairSummaryHeads(doc, grid, heads)) { matched = false; }
+        List<int> targets = null;
+        if (reflow && summary && RepairSummaryHeads(doc, grid, heads, out targets)) { matched = false; }
         if (reflow) { SharedWidths(doc, grid, heads); }
         int room = this.TableRoom(doc, grid, name, summary);
         int capacity = room + DocShell.PlainRowTwips(doc, grid, grid.rows[0]);
@@ -1311,7 +1319,7 @@ public class OfficeReport {
             else { heights.Add(h); }
         }
         List<int> ends = ReportSection.Breaks(heights, room - occupied, room);
-        if (reflow) { ends = this.LocalTableBreaks(doc, grid, heads, capacity, panel.offset, ends, summary, occupied); }
+        if (reflow) { ends = this.LocalTableBreaks(doc, grid, heads, capacity, panel.offset, ends, summary, occupied, targets); }
         if (ends.Count == 0) { return false; }
         int skip = ends[0] == 0 ? 1 : 0;
         int count = ends.Count - skip;

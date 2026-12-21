@@ -193,11 +193,18 @@ python -I -X utf8 tests/verify_doc_pdf.py --desktop-dir build/verify/desktop/des
 
 `verify_word_inline.py --office` 还对照未设置兼容模式和兼容模式 15 的八份样本，覆盖中文“普通表格”、无边距的自定义默认表样式、默认缩进与表格直接缩进的优先级。`report_layout` 独立验证 PPT 表格顶端、居中和底端对齐在新建、修改和同页另一张表透传时的保存与重开，另检查四种报表主题刷新后保留手工底纹。桌面套件中的 `verify_report_templates.py` 验证商务蓝模板跨进程载入、重映射和折线颜色。
 
-单独运行以下专项，从同一工作簿切换四种主题，刷新后生成八份 DOCX 和 PPTX。脚本检查设计器预览、标题与封面、四根柱的颜色与高度、表头与合计底纹，以及每份 PDF 的十个金额是否相交。另在同一张 PPT 表格里混用顶端、居中、底端与缺省对齐，保持 `bodyPr` 居中，核对排版服从 `tcPr`。加 `--office` 后用原生 Word 和 PowerPoint 打开同一批文档导出 PDF，金额文字框下沿的最大偏差须分别小于 1 磅和 3 磅。
+单独运行以下专项，从同一工作簿切换四种主题，刷新后生成八份 DOCX 和 PPTX。脚本检查设计器预览、标题与封面、四根柱的颜色与高度、表头与合计底纹，以及每份 PDF 的十个金额是否相交。另在同一张 PPT 表格里混用顶端、居中、底端与缺省对齐，保持 `bodyPr` 居中，核对排版服从 `tcPr`。加 `--office` 后用原生 Word 和 PowerPoint 打开同一批文档导出 PDF，金额文字框下沿的最大偏差须分别小于 1 磅和 0.4 磅。
 
 ```powershell
 python -I -X utf8 tests/verify_report_themes.py build/ZanOffice.exe build/verify/report-themes --office
+python -I -X utf8 tests/verify_ppt_table_metrics.py build/ZanOffice.exe build/verify/table-metrics --office
 ```
+
+`verify_ppt_table_metrics.py` 从 `examples/Office-sales.pptx` 的第三页生成 12 份文稿，覆盖 8 种字体、9 至 28 磅字号、三种垂直对齐、单行及双行、固定行距和百分比行距。检查文字出现次数、基线顺序、居中位置及换行步长。加 `--office` 后逐项对比同一文件在 PowerPoint 与 Zan 的 234 处基线，最大偏差须小于 0.4 磅。另在 150% DPI 下选中第三页，核对单行和双行样本共 36 个单元格的编辑器文字上下边界，允许 2 像素偏差。
+
+`doc_layout` 检查表样式继承、条件边距、行高均分。`verify_word_inline.py` 另用 20 份 DOCX 核对祖先缩进、子样式覆盖、显式零值、四边内边距、首尾行列开关、四角规则、带状样式和单格直接格式。编辑器的底纹与图片边界相对 Zan PDF 的偏差不超过 2 像素。加 `--office` 后逐项对比 Word 的文字和图片位置，水平与垂直偏差须分别小于 0.25 和 0.4 磅。
+
+`report_layout` 分别删除首张、中间和末张汇总表的全部分类并连续刷新两次。`verify_report_reflow.py` 复核剩余表格的列宽、右边距、表头底纹、合计格式和每页金额，检查重复刷新后正文 XML 保持一致。
 
 `verify_report_columns.py --office` 还检查新建柱形图显式关闭负值反色。全负数样本中，Zan 预览与 Word 的两根柱子均应使用主题色，柱顶对齐，第二根向下延伸更远。`verify_chart_frames.py --office` 继续按原文档的系列及数据点设置检查缺省反色和显式开关。
 
