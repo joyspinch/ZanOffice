@@ -119,7 +119,8 @@ public class OfficeChartData {
         return OfficeChartData.ReadPlot(plot, cats, values);
     }
 
-    public static bool ReadPlot(XmlNode plot, List<string> cats, List<List<string>> values) {
+    public static bool ReadPlot(XmlNode plot, List<string> cats, List<List<string>> values,
+        List<List<string>> scatterAxes = null) {
         // 组合图按读取器的系列次序排列，避免折线先出现时数据与列名互换。
         List<XmlNode> groups = plot.ElementChildren();
         XmlNode bars = plot.Element("barChart");
@@ -139,6 +140,12 @@ public class OfficeChartData {
                 if (axis != null) {
                     List<string> labels = OfficeChartData.CachedPoints(axis);
                     if (labels == null) { return false; }
+                    // 只读投影允许独立的 X 列。编辑和跨格式转换仍要求共享一列，避免写回时丢失数据。
+                    if (scatter && scatterAxes != null) {
+                        scatterAxes.Add(labels);
+                        values.Add(points);
+                        continue;
+                    }
                     if (cats.Count == 0) {
                         for (int k = 0; k < labels.Count; k++) { cats.Add(labels[k]); }
                     } else {
@@ -299,6 +306,68 @@ public class OfficeDataLabel {
     }
 }
 
+// 分类图只有纵轴为数值轴，散点图的两个轴各自保留量程、刻度和数字格式。
+public class OfficeValueAxis {
+    public double minorUnit;
+    public bool automatic;
+    public string format = "";
+    private bool hasLow;
+    private bool hasHigh;
+    private double axisLow;
+    private double axisHigh;
+    private double majorUnit;
+
+    public static string Format(XmlNode axis) {
+        XmlNode fmt = axis == null ? null : axis.Element("numFmt");
+        if (fmt != null) {
+            string linked = fmt.AttrOr("sourceLinked", "0");
+            if (linked != "1" && linked != "true" && linked != "on") {
+                return fmt.AttrOr("formatCode", "");
+            }
+        }
+        return "";
+    }
+
+    public static bool AxisValue(XmlNode node, out double value) {
+        value = 0.0;
+        return node != null && NumText.TryParse(node.AttrOr("val", ""), out value) && Math.Abs(value) < 1e300;
+    }
+
+    public void ReadScale(XmlNode axis) {
+        XmlNode scaling = axis.Element("scaling");
+        if (scaling != null) {
+            XmlNode orientation = scaling.Element("orientation");
+            if (scaling.Element("logBase") != null ||
+                (orientation != null && orientation.AttrOr("val", "minMax") != "minMax")) { return; }
+            double low; double high;
+            this.hasLow = AxisValue(scaling.Element("min"), out low);
+            this.hasHigh = AxisValue(scaling.Element("max"), out high);
+            this.axisLow = low; this.axisHigh = high;
+        }
+        double unit;
+        if (AxisValue(axis.Element("majorUnit"), out unit) && unit > 0.0) { this.majorUnit = unit; }
+        if (AxisValue(axis.Element("minorUnit"), out unit) && unit > 0.0) { this.minorUnit = unit; }
+        this.automatic = !this.hasLow && !this.hasHigh && this.majorUnit <= 0.0;
+    }
+
+    // 主刻度从轴下限起算。上限与末刻度不整除时保留剩余空间，不能拉伸整个序列。
+    public bool ManualScale(double dataLow, double dataHigh, ref double low, ref double high,
+        ref double step, ref int count, bool clip = false) {
+        if (!this.hasLow && !this.hasHigh && this.majorUnit <= 0.0) { return false; }
+        double a = this.hasLow ? this.axisLow : low;
+        double b = this.hasHigh ? this.axisHigh : high;
+        if (!(b > a) || (!clip && (a > dataLow || b < dataHigh))) { return false; }
+        double unit = this.majorUnit > 0.0 ? this.majorUnit : OfficeChartStyle.ChartStep(b - a);
+        if (!(unit > 0.0) || a + unit <= a) { return false; }
+        if (!this.hasLow) { a = Math.Floor(a / unit) * unit; }
+        if (!this.hasHigh) { b = a + Math.Ceiling((b - a) / unit) * unit; }
+        double n = (b - a) / unit;
+        if (!(n >= 1.0 - 1e-9 && n <= 255.0 + 1e-9)) { return false; }
+        low = a; high = b; step = unit; count = (int)Math.Floor(n + 1e-9);
+        return true;
+    }
+}
+
 // 仅供绘制使用。样式读取不重建原生图表、公式或嵌入工作簿。
 public class OfficeChartStyle {
     public bool roundedCorners = true;
@@ -331,7 +400,6 @@ public class OfficeChartStyle {
     public bool wordAxes;
     public bool autoColumns;
     public double labelPt;
-    public double minorUnit;
     public double valueLabelPt;
     public double categoryLabelPt;
     public double titlePt = 18.0;
@@ -341,11 +409,11 @@ public class OfficeChartStyle {
     public int categoryText = 0xFF475569;
     public bool titleBold;
     public string axisFormat = "";
-    private bool hasLow;
-    private bool hasHigh;
-    private double axisLow;
-    private double axisHigh;
-    private double majorUnit;
+    public OfficeValueAxis vertical = new OfficeValueAxis();
+    public OfficeValueAxis scatterX;
+    private string scatterKind = "lineMarker";
+    private Dictionary<int, int> scatterLines;
+    private Dictionary<int, int> scatterWidths;
     public bool showLegend = true;
     public string legendPosition = "b";
     public int firstSliceAngle;
@@ -358,7 +426,20 @@ public class OfficeChartStyle {
     public string SeriesSymbol(int series) {
         string symbol = "";
         if (this.symbols != null && this.symbols.TryGetValue(-1 - series, out symbol)) { return symbol; }
+        if (this.scatterKind == "line" || this.scatterKind == "smooth" || this.scatterKind == "none") { return "none"; }
         return "circle";
+    }
+
+    public int ScatterLine(int series, int ink) {
+        int line = 0;
+        if (this.scatterLines != null && this.scatterLines.TryGetValue(series, out line)) { return line; }
+        return this.scatterKind == "marker" || this.scatterKind == "none" ? 0 : ink;
+    }
+
+    public int ScatterWidth(int series, double scale) {
+        int emu = 0;
+        if (this.scatterWidths == null || !this.scatterWidths.TryGetValue(series, out emu)) { return 1; }
+        return Math.Max(1, (int)Math.Round(Math.Min(4.0, emu / 12700.0) * scale));
     }
 
     public int SeriesMarkerColor(int series, int fallback) {
@@ -510,7 +591,7 @@ public class OfficeChartStyle {
     }
 
     public string Symbol(int series, int point) {
-        if (this.symbols == null || series < 0 || series >= 256 || point < 0 || point >= 65536) { return "circle"; }
+        if (this.symbols == null || series < 0 || series >= 256 || point < 0 || point >= 65536) { return this.SeriesSymbol(series); }
         string value = "";
         if (this.symbols.TryGetValue(series * 65536 + point, out value)) { return value; }
         return this.SeriesSymbol(series);
@@ -588,43 +669,9 @@ public class OfficeChartStyle {
         return true;
     }
 
-    private static bool AxisValue(XmlNode node, out double value) {
-        value = 0.0;
-        return node != null && NumText.TryParse(node.AttrOr("val", ""), out value) && Math.Abs(value) < 1e300;
-    }
-
-    private void ReadScale(XmlNode axis) {
-        XmlNode scaling = axis.Element("scaling");
-        if (scaling != null) {
-            XmlNode orientation = scaling.Element("orientation");
-            if (scaling.Element("logBase") != null ||
-                (orientation != null && orientation.AttrOr("val", "minMax") != "minMax")) { return; }
-            double low; double high;
-            this.hasLow = AxisValue(scaling.Element("min"), out low);
-            this.hasHigh = AxisValue(scaling.Element("max"), out high);
-            this.axisLow = low; this.axisHigh = high;
-        }
-        double unit;
-        if (AxisValue(axis.Element("majorUnit"), out unit) && unit > 0.0) { this.majorUnit = unit; }
-        if (AxisValue(axis.Element("minorUnit"), out unit) && unit > 0.0) { this.minorUnit = unit; }
-        this.autoColumns = !this.hasLow && !this.hasHigh && this.majorUnit <= 0.0 && (this.slideAxes || this.wordAxes);
-    }
-
-    // 主刻度从轴下限起算。上限与末刻度不整除时保留剩余空间，不能拉伸整个序列。
     public bool ManualScale(double dataLow, double dataHigh, ref double low, ref double high,
         ref double step, ref int count, bool clip = false) {
-        if (!this.hasLow && !this.hasHigh && this.majorUnit <= 0.0) { return false; }
-        double a = this.hasLow ? this.axisLow : low;
-        double b = this.hasHigh ? this.axisHigh : high;
-        if (!(b > a) || (!clip && (a > dataLow || b < dataHigh))) { return false; }
-        double unit = this.majorUnit > 0.0 ? this.majorUnit : ChartStep(b - a);
-        if (!(unit > 0.0) || a + unit <= a) { return false; }
-        if (!this.hasLow) { a = Math.Floor(a / unit) * unit; }
-        if (!this.hasHigh) { b = a + Math.Ceiling((b - a) / unit) * unit; }
-        double n = (b - a) / unit;
-        if (!(n >= 1.0 - 1e-9 && n <= 255.0 + 1e-9)) { return false; }
-        low = a; high = b; step = unit; count = (int)Math.Floor(n + 1e-9);
-        return true;
+        return this.vertical.ManualScale(dataLow, dataHigh, ref low, ref high, ref step, ref count, clip);
     }
 
     private static int PaintColor(XmlNode props, int fallback, Presentation pres, Dictionary<string, string> map) {
@@ -679,7 +726,8 @@ public class OfficeChartStyle {
         if (flag != "") { this.titleBold = flag == "1" || flag == "true" || flag == "on"; }
     }
 
-    private void ReadFrame(XmlNode root, XmlNode main, XmlNode plot, Presentation pres, Slide slide, Dictionary<string, string> map) {
+    private void ReadFrame(XmlNode root, XmlNode main, XmlNode plot, Presentation pres, Slide slide,
+        Dictionary<string, string> map, XmlNode cat, XmlNode val) {
         // Word 未指定图表区样式时使用白底细灰框。显式透明填充和无轮廓优先。
         bool wordFrame = pres == null && root.Element("spPr") == null;
         this.roundedCorners = wordFrame;
@@ -692,15 +740,14 @@ public class OfficeChartStyle {
             this.radarStyle = kind == null ? "standard" : kind.AttrOr("val", "standard");
         }
         if (slide != null && !slide.resolvedBgColor.IsNone()) { this.backdrop = slide.resolvedBgColor.value; }
-        XmlNode val = plot.Element("valAx");
-        XmlNode cat = plot.Element("catAx");
         if (val == null || cat == null) { return; }
         this.slideAxes = pres != null;
         this.wordAxes = pres == null;
         XmlNode h = val.Element("majorGridlines");
         XmlNode v = cat.Element("majorGridlines");
-        this.horizontalGrid = h == null ? 0 : Stroke(h, 0xFFDFE5EC, pres, map);
-        this.verticalGrid = v == null ? 0 : Stroke(v, 0xFFDFE5EC, pres, map);
+        int defaultGrid = this.scatterX == null ? 0xFFDFE5EC : 0xFF898989;
+        this.horizontalGrid = h == null ? 0 : Stroke(h, defaultGrid, pres, map);
+        this.verticalGrid = v == null ? 0 : Stroke(v, defaultGrid, pres, map);
         int axisColor = this.wordAxes ? 0xFF000000 : 0xFF555555;
         this.valueAxis = AxisDeleted(val) ? 0 : Stroke(val, axisColor, pres, map);
         this.categoryAxis = AxisDeleted(cat) ? 0 : Stroke(cat, axisColor, pres, map);
@@ -710,7 +757,7 @@ public class OfficeChartStyle {
         if (pos != null) { this.categoryPosition = pos.AttrOr("val", "nextTo"); }
         XmlNode crossing = cat.Element("crosses");
         double at;
-        if (AxisValue(cat.Element("crossesAt"), out at)) {
+        if (OfficeValueAxis.AxisValue(cat.Element("crossesAt"), out at)) {
             this.categoryCross = "at";
             this.categoryCrossAt = at;
         } else if (crossing != null) { this.categoryCross = crossing.AttrOr("val", "autoZero"); }
@@ -748,7 +795,29 @@ public class OfficeChartStyle {
 
     public void Read(XmlNode root, XmlNode main, XmlNode plot, Presentation pres, Slide slide) {
         Dictionary<string, string> map = pres == null ? null : PptInherit.EffectiveClrMap(pres, slide);
-        this.ReadFrame(root, main, plot, pres, slide, map);
+        XmlNode scatter = plot.Element("scatterChart");
+        XmlNode cat = plot.Element("catAx");
+        List<XmlNode> axes = plot.Elements("valAx");
+        XmlNode axis = axes.Count == 0 ? null : axes[0];
+        if (scatter != null && cat == null && axes.Count == 2) {
+            // scatterChart 的 axId 顺序为 X、Y，plotArea 下两个 valAx 的声明顺序不固定。
+            List<XmlNode> ids = scatter.Elements("axId");
+            XmlNode a = axes[0].Element("axId");
+            XmlNode b = axes[1].Element("axId");
+            if (ids.Count == 2 && a != null && b != null) {
+                string x = ids[0].AttrOr("val", "");
+                string y = ids[1].AttrOr("val", "");
+                int first = a.AttrOr("val", "") == x ? 0 : 1;
+                if (x != "" && y != "" && x != y && a.AttrOr("val", "") == (first == 0 ? x : y) &&
+                    b.AttrOr("val", "") == (first == 0 ? y : x)) {
+                    cat = axes[first]; axis = axes[1 - first];
+                    this.scatterX = new OfficeValueAxis();
+                    this.scatterX.ReadScale(cat);
+                    this.scatterX.format = OfficeValueAxis.Format(cat);
+                }
+            }
+        }
+        this.ReadFrame(root, main, plot, pres, slide, map, cat, axis);
         XmlNode corners = root.Element("roundedCorners");
         if (corners != null) {
             string flag = corners.AttrOr("val", "1");
@@ -773,17 +842,13 @@ public class OfficeChartStyle {
                 }
             }
         }
-        XmlNode axis = plot.Element("valAx");
-        if (axis != null && plot.Elements("valAx").Count == 1) { this.ReadScale(axis); }
+        if (axis != null && (axes.Count == 1 || this.scatterX != null)) {
+            this.vertical.ReadScale(axis);
+            this.autoColumns = this.vertical.automatic && (this.slideAxes || this.wordAxes);
+        }
         XmlNode cross = axis == null ? null : axis.Element("crossBetween");
         this.betweenCategories = cross == null || cross.AttrOr("val", "between") != "midCat";
-        XmlNode fmt = axis == null ? null : axis.Element("numFmt");
-        if (fmt != null) {
-            string linked = fmt.AttrOr("sourceLinked", "0");
-            if (linked != "1" && linked != "true" && linked != "on") {
-                this.axisFormat = fmt.AttrOr("formatCode", "");
-            }
-        }
+        this.axisFormat = OfficeValueAxis.Format(axis);
         XmlNode bars = plot.Element("barChart");
         XmlNode gap = bars == null ? null : bars.Element("gapWidth");
         int percent = 0;
@@ -807,8 +872,25 @@ public class OfficeChartStyle {
             }
         } else { group = plot.Element("pie3DChart"); }
         if (group != null) { this.ReadPoints(group, 0, false, pres, map); }
-        XmlNode scatter = plot.Element("scatterChart");
-        if (scatter != null) { this.ReadPoints(scatter, 0, true, pres, map); }
+        if (scatter != null) {
+            XmlNode kind = scatter.Element("scatterStyle");
+            if (kind != null) { this.scatterKind = kind.AttrOr("val", "lineMarker"); }
+            List<XmlNode> series = scatter.Elements("ser");
+            for (int i = 0; i < series.Count && i < 256; i++) {
+                XmlNode props = series[i].Element("spPr");
+                XmlNode ln = props == null ? null : props.Element("ln");
+                if (ln == null) { continue; }
+                int emu = 0;
+                if (int.TryParse(ln.AttrOr("w", ""), out emu) && emu > 0 && emu <= 20116800) {
+                    if (this.scatterWidths == null) { this.scatterWidths = new Dictionary<int, int>(); }
+                    this.scatterWidths[i] = emu;
+                }
+                if (ln.Element("noFill") == null && ln.Element("solidFill") == null) { continue; }
+                if (this.scatterLines == null) { this.scatterLines = new Dictionary<int, int>(); }
+                this.scatterLines[i] = Stroke(series[i], 0, pres, map);
+            }
+            this.ReadPoints(scatter, 0, true, pres, map);
+        }
     }
 
     private void ReadPoints(XmlNode group, int offset, bool markers, Presentation pres, Dictionary<string, string> map) {

@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Text;
 using Zan.Gui;
+using Zan.Office.Pdf;
 using Zan.Pptx;
 using Zan.TextLayout;
 
@@ -119,26 +120,41 @@ public static class OfficeFrameFit {
             PptParagraph src = style.paras[i];
             string text = value.paras[i].PlainText();
             if (src.runs.Count == 0) { return false; }
+            PptParaFormat pf = src.paraFormat;
+            double firstLeft = (double)pf.marL + pf.indent;
+            if (pf.marL < 0 || pf.marL >= width || firstLeft < 0.0 || firstLeft >= width ||
+                pf.lnSpcPct < 0 || pf.lnSpcPts < 0 || pf.spcBefPts < 0 || pf.spcAftPts < 0) { return false; }
+            ParagraphStyle paragraph = new ParagraphStyle();
+            paragraph.leftIndent = pf.marL;
+            paragraph.firstLineIndent = pf.indent;
             bool same = src.PlainText() == text;
             List<TextMetricSpan> spans = new List<TextMetricSpan>();
             int start = 0;
-            for (int r = 0; r < (same ? src.runs.Count : 1); r++) {
+            double largest = 0.0;
+            for (int r = 0; r < src.runs.Count; r++) {
                 PptRun run = src.runs[r];
+                if (run.isBr || run.isFld) { return false; }
+                if (!same && r > 0) { continue; }
                 PptRunFormat fmt = run.runFormat;
-                if (run.isBr || run.isFld || fmt == null || fmt.sz <= 0 || fmt.sz > 40000) { return false; }
+                if (fmt == null || fmt.sz <= 0 || fmt.sz > 40000) { return false; }
                 string part = same ? run.text : text;
                 if (part.Length == 0 && text != "") { continue; }
+                largest = Math.Max(largest, fmt.sz * 127.0);
                 spans.Add(new TextMetricSpan(start, start + part.Length, new FrameTextMetrics(fmt)));
                 start += part.Length;
             }
             if (spans.Count == 0) { return false; }
             IFontMetrics first = spans[0].metrics;
-            List<LayoutLine> lines = TextLayoutEngine.LayoutParagraphSpans(text, first, spans, new ParagraphStyle(), width);
+            List<LayoutLine> lines = TextLayoutEngine.LayoutParagraphSpans(text, first, spans, paragraph, width);
             if (amount && lines.Count != 1) { return false; }
+            double natural = PptTableLineMetrics.Advance(largest);
+            double advance = PptTableLineMetrics.LineStep(largest, pf.lnSpcPct, pf.lnSpcPts * 127.0);
+            if (advance < largest || (lines.Count > 1 && advance < natural)) { return false; }
+            if (i > 0) { used += pf.spcBefPct >= 0 ? natural * pf.spcBefPct / 100000.0 : pf.spcBefPts * 127.0; }
             int pos = 0;
             for (int l = 0; l < lines.Count; l++) {
                 LayoutLine line = lines[l];
-                if (line.naturalWidth > width) { return false; }
+                if (line.startX + line.naturalWidth > width) { return false; }
                 while (pos + 1 < spans.Count && spans[pos].byteEnd <= line.byteStart) { pos++; }
                 double up = 0.0; double down = 0.0; double size = 0.0;
                 for (int s = pos; s < spans.Count && (s == pos || spans[s].byteStart < line.byteEnd); s++) {
@@ -147,24 +163,31 @@ public static class OfficeFrameFit {
                     down = Math.Max(down, fm.Descent());
                     size = Math.Max(size, fm.Size());
                 }
-                used += Math.Max(up + down, size * 1.2);
+                used += Math.Max(advance, Math.Max(up + down, size * 1.2));
                 if (used > height) { return false; }
             }
+            if (lines.Count == 0) { used += Math.Max(natural, advance); }
+            used += pf.spcAftPct >= 0 ? natural * pf.spcAftPct / 100000.0 : pf.spcAftPts * 127.0;
+            if (used > height) { return false; }
         }
         return true;
+    }
+
+    public static bool Cell(PptTextBody style, PptTableCell cell, PptTable sizes, int r, int c) {
+        if (cell.hMerge || cell.vMerge) { return true; }
+        if (cell.gridSpan < 1 || cell.gridSpan > sizes.colWidths.Count - c) { return false; }
+        int width = 0;
+        for (int k = 0; k < cell.gridSpan; k++) { width += sizes.colWidths[c + k]; }
+        return Text(style, cell.txBody, width - cell.marL - cell.marR,
+            sizes.rows[r].heightEmu - cell.marT - cell.marB, c > 0 && r > 0);
     }
 
     public static bool Cells(PptTable style, PptTable value, PptTable sizes) {
         for (int r = 0; r < value.rows.Count; r++) {
             for (int c = 0; c < value.rows[r].cells.Count; c++) {
                 PptTableCell cell = value.rows[r].cells[c];
-                if (cell.hMerge || cell.vMerge) { continue; }
-                int width = 0;
-                if (cell.gridSpan < 1 || cell.gridSpan > sizes.colWidths.Count - c) { return false; }
-                for (int k = 0; k < cell.gridSpan; k++) { width += sizes.colWidths[c + k]; }
-                bool numeric = c > 0 && r > 0;
-                if (!Text(style.rows[r].cells[c].txBody, cell.txBody, width - cell.marL - cell.marR,
-                    sizes.rows[r].heightEmu - cell.marT - cell.marB, numeric)) { return false; }
+                if (!Cell(style.rows[r].cells[c].txBody, cell, sizes, r, c) &&
+                    !Cell(cell.txBody, cell, sizes, r, c)) { return false; }
             }
         }
         return true;

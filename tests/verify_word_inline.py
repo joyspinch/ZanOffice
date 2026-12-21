@@ -768,6 +768,130 @@ def verify_table_chain(args, reports):
             compare_chain(path, *measured)
 
     verify_collapsed_conditions(args, reports, native)
+    verify_inherited_conditions(args, reports, native)
+
+
+def verify_inherited_conditions(args, reports, native):
+    source = args.output / 'conditional-firstRow-None.docx'
+    # Each entry gives the active rows, top inset and x coordinate of the first picture.
+    for case, condition, active, top, x, merge in [
+        ('base', 'firstRow', (0,), 20, 131.06, ()),
+        ('mid', 'firstRow', (0,), 20, 131.06, ()),
+        ('mixed', 'firstRow', (0, 2), 20, 131.06, ()),
+        ('same', 'firstRow', (0,), 30, 131.06, ()),
+        ('both', 'firstRow', (0,), 20, 135.06, ()),
+        ('vleft', 'firstRow', (0,), 20, 131.06, (0,)),
+        ('vright', 'firstRow', (0,), 20, 131.06, (1,)),
+        ('vfirst', 'firstCol', (0, 1, 2), 20, 131.06, (0,)),
+        ('vlast', 'lastCol', (0, 1, 2), 20, 131.06, (1,)),
+        ('vbot', 'lastRow', (2,), 20, 131.06, (1,)),
+        ('vboth', 'firstRow', (0,), 20, 131.06, (0, 1)),
+        ('vne', 'neCell', (0,), 20, 131.06, (1,)),
+        ('vse', 'seCell', (2,), 20, 131.06, (1,)),
+    ]:
+        path = args.output / f'inherit-{case}.docx'
+        start = 1 if condition in ('lastRow', 'seCell') else 0
+        with ZipFile(source) as src, ZipFile(path, 'w') as dest:
+            for part in src.namelist():
+                data = src.read(part)
+                if part == 'word/styles.xml':
+                    rule = re.search(rb'<w:tblStylePr.*?</w:tblStylePr>', data).group()
+                    if merge:
+                        data = data.replace(rule, rule.replace(b'firstRow', condition.encode()))
+                    else:
+                        child = {'mixed': rule.replace(b'firstRow', b'lastRow'),
+                                 'same': rule.replace(b'"400"', b'"600"'),
+                                 'both': re.sub(rb'<w:top [^>]*/>', b'', rule).replace(b'"260"', b'"420"')}
+                        data = data.replace(rule, child.get(case, b''))
+                        name = b'MidTable' if case == 'mid' else b'BaseTable'
+                        pos = data.index(b'</w:style>', data.index(b'w:styleId="'+name+b'"'))
+                        data = data[:pos]+rule+data[pos:]
+                if part == 'word/document.xml' and merge:
+                    rows = re.findall(rb'<w:tr>.*?</w:tr>', data)
+                    for i, row in enumerate(rows[start:start+2]):
+                        cells = re.findall(rb'<w:tc>.*?</w:tc>', row)
+                        updated = row
+                        for k in merge:
+                            before, _, after = cells[k].partition(b'</w:tcPr>')
+                            replacement = (b'<w:vMerge/></w:tcPr><w:p/></w:tc>' if i else
+                                           b'<w:vMerge w:val="restart"/></w:tcPr>'+after)
+                            updated = updated.replace(cells[k], before+replacement)
+                        data = data.replace(row, updated)
+                dest.writestr(part, data)
+        targets = [reports['export'](args.exe, path)]
+        if args.office:
+            targets.append(path.with_suffix('.word.pdf'))
+            native(path, targets[-1])
+        measured = []
+        for target in targets:
+            with pymupdf.open(target) as doc:
+                page, = doc
+                images = [p['bbox'][:2] for p in page.get_image_info()]
+                words = [w[:2] for w in page.get_text('words') if w[4].startswith('Cell')]
+                assert len(images) == 6-len(merge) and len(words) == 2*len(images)
+                if case == 'vleft':
+                    check_merge_fill(page, [(195, 'E3E5FF'), (205, 'FFE5D0'), (215, 'E3E5FF')])
+                index = 0
+                y = 73.43
+                for i in range(3):
+                    if len(merge) == 2 and i == start+1:
+                        continue
+                    y += top if i in active else 6
+                    for j in range(2):
+                        if i == start+1 and j in merge:
+                            continue
+                        left, actual = images[index]
+                        index += 1
+                        assert abs(left-(x if i in active else 128.06)-110*j) < .1, (target, left)
+                        assert abs(actual-y) < .15, (target, actual, y)
+                    y += 62.38
+                measured.append(words+images)
+        if args.office:
+            compare_chain(path, *measured)
+    verify_merge_pages(args, reports, native)
+
+
+def check_merge_fill(page, samples):
+    pixmap = page.get_pixmap()
+    for y, color in samples:
+        pixel = pixmap.pixel(80, y)
+        assert max(abs(a-b) for a, b in zip(pixel, bytes.fromhex(color))) <= 2, (y, pixel, color)
+
+
+def verify_merge_pages(args, reports, native):
+    # Same table, first with the break just after the merged area, then through it.
+    for height, counts in [(6100, [3, 2]), (4800, [2, 1, 2])]:
+        path = args.output / f'merged-pages-{height}.docx'
+        with ZipFile(args.output / 'inherit-vleft.docx') as src, ZipFile(path, 'w') as dest:
+            for part in src.namelist():
+                data = src.read(part)
+                if part == 'word/document.xml':
+                    data = data.replace(b'w:h="14000"', f'w:h="{height}"'.encode())
+                    data = data.replace(b'<w:tr>', b'<w:tr><w:trPr><w:cantSplit/></w:trPr>')
+                dest.writestr(part, data)
+        targets = [reports['export'](args.exe, path)]
+        if args.office:
+            targets.append(path.with_suffix('.word.pdf'))
+            native(path, targets[-1])
+        measured = []
+        for target in targets:
+            points = []
+            with pymupdf.open(target) as doc:
+                assert len(doc) == len(counts), (target, len(doc))
+                labels = []
+                for i, page in enumerate(doc):
+                    images = [p['bbox'][:2] for p in page.get_image_info()]
+                    words = [w for w in page.get_text('words') if w[4].startswith('Cell')]
+                    assert len(images) == counts[i] and len(words) == counts[i]*2, (target, i, words)
+                    labels.extend(w[4] for w in words)
+                    points.extend(images + [w[:2] for w in words])
+                    if height == 4800 and i == 1:
+                        check_merge_fill(page, [(62, 'FFE5D0'), (85, 'E3E5FF'), (123, 'FFE5D0')])
+                assert labels == [f'Cell{i}{j}{k}' for i in range(3) for j in range(2)
+                                  if (i, j) != (1, 0) for k in range(2)]
+            measured.append(points)
+        if args.office:
+            compare_chain(path, *measured)
 
 
 def verify_collapsed_conditions(args, reports, native):

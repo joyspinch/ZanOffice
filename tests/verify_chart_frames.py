@@ -16,6 +16,99 @@ COLORS = ('18569D', 'ED7D31', '007E64', '18569D')
 MARKERS = ('893EDF', 'E92689', '18BE5A')
 
 
+def scatter(path, kind, reverse, multiple):
+    def values(axis, nums):
+        pts = ''.join(f'<c:pt idx="{i}"><c:v>{n}</c:v></c:pt>' for i, n in enumerate(nums))
+        return (f'<c:{axis}Val><c:numLit><c:formatCode>General</c:formatCode>'
+                f'<c:ptCount val="{len(nums)}"/>{pts}</c:numLit></c:{axis}Val>')
+
+    def axis(index, pos, low, high, step, fmt):
+        return (f'<c:valAx><c:axId val="{index}"/><c:scaling><c:orientation val="minMax"/>'
+                f'<c:max val="{high}"/><c:min val="{low}"/></c:scaling><c:delete val="0"/>'
+                f'<c:axPos val="{pos}"/><c:majorGridlines/><c:numFmt formatCode="{fmt}" sourceLinked="0"/>'
+                '<c:majorTickMark val="out"/><c:minorTickMark val="none"/><c:tickLblPos val="low"/>'
+                f'<c:crossAx val="{3-index}"/><c:crosses val="min"/><c:majorUnit val="{step}"/></c:valAx>')
+
+    x = values('x', [-2, 2, 4, 6, 8, 12])
+    y = values('y', [30, 50, 110, 10, 40, 80])
+    axes = [axis(1, 'b', 0, 10, 2, '0.0'), axis(2, 'l', 20, 90, 10, '0')]
+    if reverse:
+        axes.reverse()
+    extra = ''
+    if multiple:
+        extra = ('<c:ser><c:idx val="1"/><c:order val="1"/><c:tx><c:v>Other</c:v></c:tx>'
+                 '<c:spPr><a:ln><a:noFill/></a:ln></c:spPr>'
+                 '<c:marker><c:symbol val="circle"/><c:size val="6"/></c:marker>'
+                 + values('x', [9, 1, 5]) + values('y', [60, 70, 80]) + '</c:ser>')
+    ink = '<a:noFill/>' if kind == 'marker' else '<a:solidFill><a:srgbClr val="18569D"/></a:solidFill>'
+    plot = (f'<c:scatterChart><c:scatterStyle val="{kind}"/><c:varyColors val="0"/>'
+            '<c:ser><c:idx val="0"/><c:order val="0"/><c:tx><c:v>Test</c:v></c:tx>'
+            f'<c:spPr><a:ln w="25400">{ink}</a:ln></c:spPr>'
+            f'<c:marker><c:symbol val="circle"/><c:size val="6"/></c:marker>{x}{y}'
+            f'<c:smooth val="0"/></c:ser>{extra}<c:axId val="1"/><c:axId val="2"/></c:scatterChart>'+''.join(axes))
+    with ZipFile(ROOT / 'examples/Office-sales.pptx') as src, ZipFile(path, 'w') as dest:
+        for part in src.namelist():
+            data = src.read(part)
+            if part == 'ppt/presentation.xml':
+                a, b = b'<p:sldId id="256" r:id="rId2"/>', b'<p:sldId id="257" r:id="rId3"/>'
+                data = data.replace(a+b, b+a)
+            if part.endswith('/charts/chart1.xml'):
+                data = re.sub(r'<c:barChart>.*?</c:valAx>', plot, data.decode()).encode()
+            dest.writestr(part, data)
+
+
+def check_scatter(args):
+    for kind, reverse, multiple in [('lineMarker', False, False), ('marker', True, False), ('marker', False, True)]:
+        path = args.output / f'scatter-{kind}-{multiple}.pptx'
+        scatter(path, kind, reverse, multiple)
+        pdfs = [reports['export'](args.exe, path)]
+        if args.office:
+            pdfs.append(path.with_suffix('.office.pdf'))
+            runpy.run_path(str(TESTS / 'verify_report_pages.py'))['native'](path, pdfs[-1])
+        samples = []
+        for pdf in pdfs:
+            with pymupdf.open(pdf) as doc:
+                page = doc[0]
+                words = [w for w in page.get_text('words') if 175 < w[1] < 450]
+                labels = [f'{i}.0' for i in range(0, 11, 2)] + [str(i) for i in range(20, 91, 10)]
+                assert sorted(w[4] for w in words) == sorted(labels), (pdf, words)
+                boxes = {w[4]: pymupdf.Rect(w[:4]) for w in words}
+                assert all(not boxes[a].intersects(boxes[b]) for i, a in enumerate(labels) for b in labels[:i])
+                centers = [((boxes[t].x0+boxes[t].x1)/2, (boxes[t].y0+boxes[t].y1)/2) for t in labels]
+                drawings = page.get_drawings()
+                marks = sorted(((r.x0+r.x1)/2, (r.y0+r.y1)/2) for d in drawings
+                               if d['fill'] and min(d['fill']) < .75 and 175 < (r := d['rect']).y0 < 425
+                               and abs(r.width-6) < .1 and abs(r.height-6) < .1)
+                expected = [(2, 50), (8, 40)] + ([(9, 60), (1, 70), (5, 80)] if multiple else [])
+                assert len(marks) == len(expected), (pdf, marks)
+                samples.append(centers+marks)
+                if pdf != pdfs[0]:
+                    continue
+                left, right = centers[0][0], centers[5][0]
+                bottom, top = centers[6][1], centers[-1][1]
+
+                def project(x, y):
+                    return left+(right-left)*x/10, bottom+(top-bottom)*(y-20)/70
+
+                for mark, point in zip(marks, sorted(expected), strict=True):
+                    assert math.dist(mark, project(*point)) < 2.2, (path, mark, point)
+                lines = [d for d in drawings if d['color'] and d['color'][2]-d['color'][0] > .4
+                         and 175 < d['rect'].y0 < 430]
+                segments = [((0, 40), (2, 50)), ((2, 50), (10/3, 90)), ((4.4, 90), (5.8, 20)),
+                            ((20/3, 20), (8, 40)), ((8, 40), (10, 60))] if kind == 'lineMarker' else []
+                assert len(lines) == len(segments), (path, lines)
+                for line, ends in zip(lines, segments, strict=True):
+                    assert abs(line['width']-2) < .01
+                    points = sorted(line['items'][0][1:3], key=lambda p: p.x)
+                    for point, xy in zip(points, ends, strict=True):
+                        assert math.dist(point, project(*xy)) < 2.2, (path, point, xy)
+        if args.office:
+            delta = max(abs(x-y) for a, b in zip(*samples, strict=True) for x, y in zip(a, b))
+            assert delta < 3, (path, delta, samples)
+            print(f'PASS {path.name} 14 ticks and {len(marks)} markers within {delta:.3f} pt of PowerPoint')
+        print('PASS', path.name, 'axis order, independent scales and clipped series')
+
+
 def radar_labels(path, style):
     names = ('华东', '华北', '华南', '西南')
     with ZipFile(ROOT / 'examples/Office-sales.pptx') as src, ZipFile(path, 'w') as dest:
@@ -1114,6 +1207,7 @@ def sheet_charts(args):
 
 def check(args):
     args.output.mkdir(parents=True)
+    check_scatter(args)
     check_radar(args)
     column_outlines(args)
     column_label_flags(args)

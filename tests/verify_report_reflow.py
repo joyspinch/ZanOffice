@@ -484,6 +484,15 @@ def slides(path):
                     assert sum(int(r.get('h')) for r in table.findall('{*}tr')) == h
                     if i == 3:
                         assert b'F7D59B' in ET.tostring(table)
+                        rows = table.findall('{*}tr')
+                        label, amount = rows[1].findall('{*}tc')[:2]
+                        fmt = label.find('.//{*}pPr')
+                        assert (fmt.get('marL'), fmt.get('indent')) == ('190500', '-63500')
+                        assert fmt.find('{*}lnSpc/{*}spcPct').get('val') == '120000'
+                        assert fmt.find('{*}spcAft/{*}spcPts').get('val') == '100'
+                        assert label.find('.//{*}rPr').get('sz') == '1600'
+                        assert amount.find('.//{*}pPr').get('marL', '0') == '0'
+                        assert rows[2].findall('{*}tc')[1].find('.//{*}rPr').get('sz') == '1500'
                     if i == 4:
                         assert x == 840000
             pages.append(compact(tree))
@@ -502,6 +511,9 @@ def check_slides(path, pages):
                 continue
             if i == 2:
                 assert any(b.width > 270 and b.height > 45 for b in fills(page, 'F7D59B'))
+                labels = {w[4]: w[0] for w in page.get_text('words')}
+                assert abs(labels['华东']-labels['华南']-10) < .15, (path, labels)
+                assert abs(labels['595.00']-labels['146.00']) < .15, (path, labels)
             assert text == pages[i], (path, i, text, pages[i])
             words = page.get_text('words')
             for j, word in enumerate(words):

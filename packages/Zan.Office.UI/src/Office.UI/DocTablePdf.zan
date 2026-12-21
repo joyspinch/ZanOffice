@@ -1,10 +1,44 @@
 using System;
 using System.Collections.Generic;
 using Zan.Docx;
+using Zan.Office.Core;
 using Zan.Office.Pdf;
+using Zan.Pdf;
 using Zan.TextLayout;
 
 namespace Office.UI;
+
+// 跨页合并格只在首片绘制内容。各片主体沿用首格底纹，上下留白取该页首尾行的颜色。
+class DocMergeBand {
+    public DocPdfCellLayout cell;
+    public Argb body;
+    public Argb upper;
+    public Argb lower;
+    public double top;
+    public double bottom;
+
+    public void Paint(PdfCanvas canvas, double x, double y) {
+        double h = this.cell.spanH;
+        double first = Math.Min(this.top, h);
+        double last = Math.Min(this.bottom, h - first);
+        double left = x + this.cell.x;
+        double width = this.cell.w;
+        PdfColor white = PdfColor.FromRgb(255, 255, 255);
+        if (this.upper.value == this.body.value && this.body.value == this.lower.value) {
+            if (!this.body.IsNone()) { canvas.FillRect(left, y, width, h, PdfCanvas.ColorFromArgb(this.body, white)); }
+            return;
+        }
+        if (first > 0.0 && !this.upper.IsNone()) {
+            canvas.FillRect(left, y, width, first, PdfCanvas.ColorFromArgb(this.upper, white));
+        }
+        if (h > first + last && !this.body.IsNone()) {
+            canvas.FillRect(left, y + first, width, h - first - last, PdfCanvas.ColorFromArgb(this.body, white));
+        }
+        if (last > 0.0 && !this.lower.IsNone()) {
+            canvas.FillRect(left, y + h - last, width, last, PdfCanvas.ColorFromArgb(this.lower, white));
+        }
+    }
+}
 
 // 固定行距图文要在单元格边界和段落行框两层裁切。重复表头可将同一行放到不同页。
 class DocCellContent {
@@ -56,6 +90,8 @@ public class DocTablePdf {
     List<List<List<DocCellContent>>> children = new List<List<List<DocCellContent>>>();
     DocPageBands bands;
     public bool nested;
+    bool hasOuterMerge;
+    Dictionary<int, List<DocMergeBand>> fills;
 
     // 跨页单元格按磅断行，避免缩放后整数像素字宽的累计误差改变断页。
     public static List<LayoutLine> TextLines(DocDocument doc, DocParaFormat pf, DocPdfParaSegment seg, double width) {
@@ -210,9 +246,64 @@ public class DocTablePdf {
 
     void Paint(PdfCanvas canvas, DocPdfCellNestedTable grid, int row, DocPdfFlowState flow,
         int total, string day, string clock, List<DocCellContent> clipped) {
+        List<DocMergeBand> items = null;
+        if (this.fills != null && this.fills.TryGetValue(row, out items)) {
+            for (int i = 0; i < items.Count; i++) { items[i].Paint(canvas, flow.ColX(), flow.curY); }
+        }
         this.PaintRow(canvas, grid, row, flow.ColX(), flow.curY, total, day, clock, clipped);
         flow.curY += grid.rowHs[row];
         flow.RecordUsage(canvas.PageCount() - 1, flow.curY);
+    }
+
+    // 预量得到的 spanH 跨越整组合并行。按实际分页重算每片高度，不复用含正文的首格。
+    bool SplitMerges(DocTable table, DocPdfCellNestedTable grid, bool[] breaks, int headers) {
+        DocMergeBand[] active = new DocMergeBand[table.grid.Count];
+        this.fills = new Dictionary<int, List<DocMergeBand>>();
+        DocTableInsets margins = this.bands.TableInsets(table, this.nested);
+        for (int r = 0; r < grid.rows.Count; r++) {
+            DocTableRow row = table.rows[r];
+            DocTable metrics = margins.ForTableRow(table, r).RowMetrics(table);
+            double top = metrics.RowMargin(row, false) / 20.0;
+            double bottom = metrics.RowMargin(row, true) / 20.0;
+            for (int c = 0; c < grid.rows[r].Count; c++) {
+                DocPdfCellLayout cell = grid.rows[r][c];
+                int col = cell.colIdx;
+                DocMergeBand band = active[col];
+                if (cell.suppressMerged) {
+                    if (r == headers || band == null) { return false; }
+                    if (!breaks[r]) {
+                        band.cell.spanH += grid.rowHs[r];
+                        band.bottom = bottom;
+                        band.lower = cell.shading;
+                        continue;
+                    }
+                    DocPdfCellLayout prev = band.cell;
+                    if (prev.vAlign == "center" || prev.vAlign == "bottom" ||
+                        prev.contentHeight + band.top + band.bottom > prev.spanH + 0.001) { return false; }
+                    // 续格只画边框和底纹，段落、图片和子表都不重复。
+                    cell.suppressMerged = false;
+                    cell.paraLines.Clear(); cell.cellImages.Clear(); cell.nestedTableIds.Clear();
+                    cell.contentHeight = 0.0;
+                    cell.vAlign = "";
+                    cell.hasBotB = prev.hasBotB; cell.botCol = prev.botCol;
+                    cell.botPt = prev.botPt; cell.botDash = prev.botDash;
+                } else if (cell.spanH <= 0.0) {
+                    active[col] = null;
+                    continue;
+                } else { band = null; }
+                DocMergeBand part = new DocMergeBand();
+                part.cell = cell;
+                part.body = band == null ? cell.shading : band.body;
+                part.upper = cell.shading; part.lower = cell.shading;
+                part.top = top; part.bottom = bottom;
+                cell.spanH = grid.rowHs[r];
+                cell.shading = Argb.None();
+                active[col] = part;
+                if (!this.fills.ContainsKey(r)) { this.fills[r] = new List<DocMergeBand>(); }
+                this.fills[r].Add(part);
+            }
+        }
+        return true;
     }
 
     bool MeasureGrid(DocDocument doc, DocTable table, DocPdfCellNestedTable grid, double available, double full,
@@ -247,10 +338,10 @@ public class DocTablePdf {
             double h = Math.Max(1.0, metrics.RowHeightTwips(row) / 20.0);
             double top = metrics.RowMargin(row, false) / 20.0;
             double padding = top + metrics.RowMargin(row, true) / 20.0;
+            bool fixedHeight = row.heightRule == "exact" && row.height > 0;
             int columns = 0;
             for (int ci = 0; ci < row.cells.Count; ci++) {
                 DocTableCell cell = row.cells[ci];
-                if (depth == 0 && cell.vMerge != DocVMerge.None) { return false; }
                 columns += Math.Max(1, cell.span);
                 if (columns > table.grid.Count) { return false; }
                 DocPdfCellLayout cl = grid.rows[ri][ci];
@@ -259,8 +350,17 @@ public class DocTablePdf {
                     cl.w = edges[columns] - cl.x;
                 }
                 cl.x += shift;
-                // 续页首行可能只包含上页合并组的最后一个空续格。保留边框，不重复测量标签。
-                if (cell.vMerge == DocVMerge.Continue) { continue; }
+                // 与编辑器相同，合并内容只在末行补足剩余高度，底边距取末行。
+                if (depth == 0 && cell.vMerge != DocVMerge.None) { this.hasOuterMerge = true; }
+                if (cell.vMerge == DocVMerge.Continue) {
+                    DocPdfCellLayout root = roots[cl.colIdx];
+                    if (root == null || !cl.suppressMerged || Math.Abs(root.w - cl.w) > 0.001) { return false; }
+                    if (depth == 0 && !DocxPdfExporter.HasVMergeContinueBelow(table, ri, cl.colIdx)) {
+                        root.totalHeight = root.contentHeight + root.topInset + padding - top;
+                        if (!fixedHeight) { h = Math.Max(h, root.totalHeight - root.spanH); }
+                    }
+                    continue;
+                }
                 cl.topInset = top;
                 cl.totalHeight = cl.contentHeight + padding;
                 DocTableInsets inset = rowMargins.ForCell(cell);
@@ -274,7 +374,7 @@ public class DocTablePdf {
                     clipped[ri][j].left = left;
                     clipped[ri][j].width = width;
                 }
-                if (row.heightRule != "exact" || row.height <= 0) { h = Math.Max(h, cl.totalHeight); }
+                if (!fixedHeight && (depth > 0 || cl.spanH <= 0.0)) { h = Math.Max(h, cl.totalHeight); }
             }
             if (columns != table.grid.Count) { return false; }
             // 重算行高后同步更新合并格的裁切和垂直对齐范围。
@@ -296,7 +396,7 @@ public class DocTablePdf {
 
     public static bool Draw(PdfCanvas canvas, DocDocument doc, DocTable table, DocPdfFootnoteTracker notes,
         DocPdfFlowState flow, int total, string day, string clock, DocPageBands bands) {
-        // 外层跨行合并和脚注仍使用 SDK 原有的跨页状态机。校验完全部行后才落笔。
+        // 先完成分页预检。合并区内容需拆分或横跨重复表头边界时，整表交回 SDK，避免重复落笔。
         if (doc.footnotes.Count > 0 || table.grid.Count < 1 || table.grid.Count > 32) { return false; }
         DocTablePdf plan = new DocTablePdf();
         plan.bands = bands;
@@ -322,14 +422,26 @@ public class DocTablePdf {
         while (headers < table.rows.Count && table.rows[headers].isHeader) {
             headH += grid.rowHs[headers]; headers++;
         }
+        bool[] breaks = new bool[grid.rows.Count];
+        double cursor = flow.curY;
         for (int ri = 0; ri < grid.rows.Count; ri++) {
             double h = grid.rowHs[ri];
             if (ri == 0 && headers > 0 && headers < grid.rows.Count && headH + grid.rowHs[headers] <= full) {
                 h = headH + grid.rowHs[headers];
             }
-            if (flow.curY + h > flow.contentBottom && flow.curY > flow.mTop + 0.5) {
+            breaks[ri] = cursor + h > flow.contentBottom && cursor > flow.mTop + 0.5;
+            if (breaks[ri]) {
+                cursor = flow.mTop;
+                if (ri >= headers && headH + h <= full) { cursor += headH; }
+            }
+            cursor += grid.rowHs[ri];
+            if (plan.hasOuterMerge && cursor > flow.contentBottom) { return false; }
+        }
+        if (plan.hasOuterMerge && !plan.SplitMerges(table, grid, breaks, headers)) { return false; }
+        for (int ri = 0; ri < grid.rows.Count; ri++) {
+            if (breaks[ri]) {
                 flow.AdvanceColumnOrPage(canvas, notes);
-                if (ri >= headers && headH + h <= full) {
+                if (ri >= headers && headH + grid.rowHs[ri] <= full) {
                     for (int j = 0; j < headers; j++) { plan.Paint(canvas, grid, j, flow, total, day, clock, clipped[j]); }
                 }
             }
