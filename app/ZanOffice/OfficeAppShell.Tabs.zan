@@ -3,6 +3,9 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Text;
+using System.Threading;
+using Zan.Account;
+using Zan.AppUpdate;
 using Zan.Office.Core;
 using Zan.Bitable.Core;
 using Office.Bitable.UI;
@@ -1530,10 +1533,15 @@ public partial class OfficeAppShell {
         this.helpModalOpen = false;
         App app = this.App;
         this.settingsSnapshot = this.settings.Clone();
+        AccountReleaseConfig rel = AccountReleaseConfig.Current();
+        string effCollab = (this.settings.collabServerUrl != null && this.settings.collabServerUrl.Trim() != "")
+            ? this.settings.collabServerUrl : rel.ResolveCollabServerUrl("");
+        string effUpdate = (this.settings.updateFeedUrl != null && this.settings.updateFeedUrl.Trim() != "")
+            ? this.settings.updateFeedUrl : rel.ResolveUpdateServerUrl("");
         this.settingsAuthorInput.SetText(this.settings.defaultAuthor == null ? "" : this.settings.defaultAuthor);
         this.settingsCollabUserInput.SetText(this.settings.collabUserName == null ? "" : this.settings.collabUserName);
-        this.settingsCollabUrlInput.SetText(this.settings.collabServerUrl == null ? "" : this.settings.collabServerUrl);
-        this.settingsUpdateUrlInput.SetText(this.settings.updateFeedUrl == null ? "" : this.settings.updateFeedUrl);
+        this.settingsCollabUrlInput.SetText(effCollab == null ? "" : effCollab);
+        this.settingsUpdateUrlInput.SetText(effUpdate == null ? "" : effUpdate);
         this.tabBar.settingsOpen = true;
         if (app != null) { app.RequestRedraw(); }
     }
@@ -1626,6 +1634,8 @@ public partial class OfficeAppShell {
         this.OpenHelpModalAt(0);
     }
 
+    bool updateActionBusy = false;
+
     public void OpenHelpModalAt(int tabIdx) {
         this.collabPopoverOpen = false;
         this.tabCtxOpen = false;
@@ -1635,7 +1645,10 @@ public partial class OfficeAppShell {
         this.helpModalOpen = true;
         this.hmHoverClose = false;
         this.hmHoverBtn = 0 - 1;
-        this.helpFeedInput.SetText(this.settings.updateFeedUrl == null ? "" : this.settings.updateFeedUrl);
+        string effFeed = (this.settings.updateFeedUrl != null && this.settings.updateFeedUrl.Trim() != "")
+            ? this.settings.updateFeedUrl.Trim()
+            : AccountReleaseConfig.Current().ResolveUpdateServerUrl("");
+        this.helpFeedInput.SetText(effFeed == null ? "" : effFeed);
         this.RefreshDiagnostics();
         if (app != null) { app.RequestRedraw(); }
     }
@@ -1655,11 +1668,33 @@ public partial class OfficeAppShell {
         this.diagSummary = OfficeDiagnosticsSummary.Collect(this.settings, this.configPath, this.draftDir);
     }
 
+    void ApplyUpdateCheckResultOnUi(UpdateCheckResult r) {
+        this.updateActionBusy = false;
+        this.lastUpdateCheck = r;
+        if (r == null || !r.ok) {
+            this.updateStatusText = (r != null && r.errorMessage != "") ? r.errorMessage : "检查更新失败";
+        } else if (r.hasUpdate) {
+            string sigTag = r.signatureVerified ? "（RSA 签名已验证）" : "（签名未验证，禁止安装）";
+            this.updateStatusText = "发现新版本 v" + r.remoteVersion + " " + sigTag;
+        } else {
+            this.updateStatusText = "当前已是最新版本 v" + r.currentVersion
+                + (r.signatureVerified ? "（签名已验证）" : "");
+        }
+        this.RefreshDiagnostics();
+        App app = this.App;
+        if (app != null) { app.RequestRedraw(); }
+    }
+
     public void TriggerCheckUpdates() {
+        if (this.updateActionBusy) { return; }
         string feed = this.helpFeedInput.GetText();
         if (feed == null) { feed = ""; }
         feed = feed.Trim();
-        if (feed != this.settings.updateFeedUrl) {
+        if (feed == "") {
+            feed = AccountReleaseConfig.Current().ResolveUpdateServerUrl("");
+            if (feed != "") { this.helpFeedInput.SetText(feed); }
+        }
+        if (feed != "" && feed != this.settings.updateFeedUrl && !AccountReleaseConfig.Current().IsUpdateServerLocked()) {
             this.settings.updateFeedUrl = feed;
             this.settings.Save(this.configPath);
         }
@@ -1682,23 +1717,28 @@ public partial class OfficeAppShell {
             if (appNoKey != null) { appNoKey.RequestRedraw(); }
             return;
         }
-        UpdateCheckResult r = OfficeUpdateService.CheckForUpdates(feed, OfficeBuildInfo.AppVersion, true);
-        this.lastUpdateCheck = r;
-        if (!r.ok) {
-            this.updateStatusText = r.errorMessage;
-        } else if (r.hasUpdate) {
-            string sigTag = r.signatureVerified ? "（RSA 签名已验证）" : "（签名未验证，禁止安装）";
-            this.updateStatusText = "发现新版本 v" + r.remoteVersion + " " + sigTag;
-        } else {
-            this.updateStatusText = "当前已是最新版本 v" + r.currentVersion
-                + (r.signatureVerified ? "（签名已验证）" : "");
-        }
-        this.RefreshDiagnostics();
         App app = this.App;
-        if (app != null) { app.RequestRedraw(); }
+        if (app == null) {
+            UpdateCheckResult syncRes = OfficeUpdateService.CheckForUpdates(feed, OfficeBuildInfo.AppVersion, true);
+            this.ApplyUpdateCheckResultOnUi(syncRes);
+            return;
+        }
+        this.updateActionBusy = true;
+        this.updateStatusText = "正在后台连接更新源并校验 RSA 签名清单...";
+        app.RequestRedraw();
+        string targetFeed = feed;
+        string curVer = OfficeBuildInfo.AppVersion;
+        string ch = AccountReleaseConfig.Current().ResolveReleaseChannel(OfficeBuildInfo.ReleaseChannel);
+        Thread.Start(() => {
+            UpdateCheckResult r = OfficeUpdateService.CheckForUpdatesForChannel(targetFeed, curVer, ch, true);
+            app.Post(() => {
+                this.ApplyUpdateCheckResultOnUi(r);
+            });
+        });
     }
 
     public void TriggerApplyUpdates() {
+        if (this.updateActionBusy) { return; }
         if (this.lastUpdateCheck == null || !this.lastUpdateCheck.ok || !this.lastUpdateCheck.hasUpdate
             || this.lastUpdateCheck.manifest == null) {
             this.updateStatusText = "当前没有可安装的新版本";
@@ -1711,28 +1751,42 @@ public partial class OfficeAppShell {
             if (appRej != null) { appRej.RequestRedraw(); }
             return;
         }
-        bool needsRestart = false;
-        string msg = "";
-        string dataRoot = OfficeSettings.UserDataDir();
-        bool ok = OfficeUpdateService.StageAndApply(
-            this.lastUpdateCheck.manifest,
-            this.lastUpdateCheck.manifestSource,
-            OfficeBuildInfo.ExeDir(),
-            Path.Combine(dataRoot, "pending_update").Replace("\\", "/"),
-            Path.Combine(dataRoot, "update_work").Replace("\\", "/"),
-            null,
-            out needsRestart,
-            out msg);
-        this.updateStatusText = msg;
-        this.statusMessage = msg;
         App app = this.App;
-        if (ok && needsRestart && app != null) {
-            this.CloseHelpModal();
-            app.RequestClose();
+        string dataRoot = OfficeSettings.UserDataDir();
+        UpdateManifest manifest = this.lastUpdateCheck.manifest;
+        string mSrc = this.lastUpdateCheck.manifestSource;
+        string exeDir = OfficeBuildInfo.ExeDir();
+        string pendDir = Path.Combine(dataRoot, "pending_update").Replace("\\", "/");
+        string workDir = Path.Combine(dataRoot, "update_work").Replace("\\", "/");
+        if (app == null) {
+            bool needsRestartSync = false;
+            string msgSync = "";
+            OfficeUpdateService.StageAndApply(manifest, mSrc, exeDir, pendDir, workDir, null, out needsRestartSync, out msgSync);
+            this.updateStatusText = msgSync;
+            this.statusMessage = msgSync;
+            this.RefreshDiagnostics();
             return;
         }
-        this.RefreshDiagnostics();
-        if (app != null) { app.RequestRedraw(); }
+        this.updateActionBusy = true;
+        this.updateStatusText = "正在后台下载更新包并执行 SHA-256 原子备份与校验...";
+        app.RequestRedraw();
+        Thread.Start(() => {
+            bool needsRestart = false;
+            string msg = "";
+            bool ok = OfficeUpdateService.StageAndApply(manifest, mSrc, exeDir, pendDir, workDir, null, out needsRestart, out msg);
+            app.Post(() => {
+                this.updateActionBusy = false;
+                this.updateStatusText = msg;
+                this.statusMessage = msg;
+                if (ok && needsRestart) {
+                    this.CloseHelpModal();
+                    app.RequestClose();
+                    return;
+                }
+                this.RefreshDiagnostics();
+                app.RequestRedraw();
+            });
+        });
     }
 
     public void TriggerExportDiagnostics() {
