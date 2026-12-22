@@ -2,13 +2,24 @@
 import argparse
 from hashlib import sha256
 import json
+import os
 from pathlib import Path
+import sys
 from zipfile import ZIP_DEFLATED, ZipFile
 
 ROOT = Path(__file__).resolve().parents[1]
+SDK_DIR = Path(os.environ.get('ZAN_SDK', str(ROOT.parent / 'zan-lang')))
+if (SDK_DIR / 'scripts').is_dir():
+    sys.path.insert(0, str(SDK_DIR / 'scripts'))
+    from zan_release_pipeline import verify_pe_bundle_integrity
+else:
+    verify_pe_bundle_integrity = None
 
 
 def package(exe, extras, output):
+    if verify_pe_bundle_integrity is not None and exe.is_file() and exe.read_bytes()[:2] == b'MZ':
+        rep = verify_pe_bundle_integrity(exe, expected_arch='win-x64')
+        print(f'PASS PE32+ import-table check ({rep["binaryCount"]} binary/DLL verified)')
     lock = ROOT / 'tools/windows-sdk.lock.json'
     files = {'ZanOffice.exe': exe, 'verification/windows-sdk.lock.json': lock,
              'AI.md': ROOT / 'AI.md', '报表制作指南.md': ROOT / 'REPORT.md',
