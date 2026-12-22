@@ -17,6 +17,7 @@ sdk_search_roots = _bw["sdk_search_roots"]
 # Core infrastructure modules required to stay 100% --strict-null clean (0 E3108 errors).
 STRICT_NULL_CLEAN_MODULES = (
     "app/ZanOffice/Services/OfficeCrashTelemetry.zan",
+    "app/ZanOffice/Services/OfficeLicense.zan",
     "app/ZanOffice/Services/OfficeLogger.zan",
     "app/ZanOffice/Services/OfficeI18n.zan",
     "app/ZanOffice/Shell/OfficeWinShell.zan",

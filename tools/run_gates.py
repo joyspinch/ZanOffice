@@ -108,7 +108,7 @@ def main():
 
     sdk_base = [sdk_package_src(sdk, f"Zan.{p}") for p in ("IO", "Xml", "Security", "Json", "Text")]
     sdk_net = sdk_base + [sdk_package_src(sdk, "Zan.Net"), sdk_package_src(sdk, "Zan.Diagnostics")]
-    sdk_comm = sdk_net + [sdk_package_src(sdk, f"Zan.{p}") for p in ("Account", "Drawing", "Globalization", "AppUpdate", "Pdf")]
+    sdk_comm = sdk_net + [sdk_package_src(sdk, f"Zan.{p}") for p in ("Desktop", "Keychain", "Commercial", "Account", "Drawing", "Globalization", "AppUpdate", "Pdf")]
     sdk_wf = sdk_comm + [sdk_package_src(sdk, "Zan.Workflow")]
     engine_all = [
         pkg_src("Zan.Office.Core"),
@@ -237,7 +237,7 @@ def main():
         if not compile_gate(compiler, sdk, paths, exe, check_leaks=args.check_leaks,
                             publish=not args.no_publish,
                             strict_null=args.strict_null,
-                            use_sdk_roots=name in ("ai", "doc_layout", "report_layout")):
+                            use_sdk_roots=name in ("ai", "doc_layout", "report_layout", "commercial")):
             print(f"[gate] {name}: BUILD FAILED")
             failed += 1
             continue

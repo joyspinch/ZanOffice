@@ -1,13 +1,17 @@
 using System;
 using System.IO;
 using Zan.Account;
+using Zan.Commercial;
 using Zan.Json;
+using Zan.Keychain;
+using Zan.Security.Cryptography;
 
 namespace Office.App;
 
 // 商业授权、订阅状态与特性分级模型（headless，零 Gui 依赖）：
 //   - 支持 community / trial / pro / enterprise 四个版本档位；
-//   - 离线解析并校验 license.json 结构、席位、有效期与 7 天宽限期（grace），超期后自动降级为只读模式；
+//   - 对接 Zan.Account 会话、Zan.Commercial RS256 离线证书（Zan.Keychain 托管会话令牌）与 license.json RS256 验签；
+//   - 离线解析并校验席位、有效期与 7 天宽限期（grace），超期或签名伪造自动 fail-closed 降级为只读模式；
 //   - 诊断输出仅暴露脱敏摘要（档位、状态、剩余天数），绝不回显原始签名。
 public class OfficeLicenseState {
     public string edition;        // "community" | "trial" | "pro" | "enterprise"
@@ -41,7 +45,7 @@ public class OfficeLicenseState {
             && (this.status == "active" || this.status == "grace");
     }
 
-    public bool AllowsFeature(string feature) {
+    public bool AllowsFeature(string? feature) {
         if (feature == null || feature == "") { return false; }
         string f = feature.Trim().ToLower();
         if (this.readOnlyMode) {
@@ -64,10 +68,88 @@ public class OfficeLicenseState {
 }
 
 public static class OfficeLicenseManager {
+    public const string ProductId = "zan_office";
     public const long GracePeriodSeconds = 7L * 86400L;
 
-    public static string ResolveLicensePath(string dataDir) {
-        string envPath = Environment.GetEnvironmentVariable("ZAN_OFFICE_LICENSE_FILE");
+    private static string customTrustedPem = "";
+    private static bool hasCustomTrustedPem = false;
+
+    public static void SetTrustedPublicKeyPem(string? pem) {
+        if (pem == null || pem.Trim() == "") {
+            OfficeLicenseManager.customTrustedPem = "";
+            OfficeLicenseManager.hasCustomTrustedPem = false;
+            return;
+        }
+        OfficeLicenseManager.customTrustedPem = pem.Trim();
+        OfficeLicenseManager.hasCustomTrustedPem = true;
+    }
+
+    static string ResolveConfiguredPublicKeyPem() {
+        if (OfficeLicenseManager.hasCustomTrustedPem) {
+            return OfficeLicenseManager.customTrustedPem;
+        }
+        AccountReleaseConfig rel = AccountReleaseConfig.Current();
+        if (rel.entitlementPublicKeyPem != null && rel.entitlementPublicKeyPem.Trim() != "") {
+            return rel.entitlementPublicKeyPem.Trim();
+        }
+        string? envPem = Environment.GetEnvironmentVariable("ZAN_OFFICE_LICENSE_PUBKEY_PEM");
+        if (envPem != null && envPem.Trim() != "") {
+            return envPem.Replace("\\n", "\n").Trim();
+        }
+        return "";
+    }
+
+    public static string CanonicalLicensePayload(string licenseId, string edition, string customer, int seats, long issuedUnix, long expiresUnix) {
+        return "zan-office-lic-v1|" + licenseId + "|" + edition + "|" + customer + "|"
+            + Convert.ToString(seats) + "|" + Convert.ToString(issuedUnix) + "|" + Convert.ToString(expiresUnix);
+    }
+
+    public static string SignLicensePayloadHex(RsaKey? privateKey, string licenseId, string edition, string customer, int seats, long issuedUnix, long expiresUnix) {
+        if (privateKey == null || !privateKey.HasPrivateKey()) { return ""; }
+        string payload = OfficeLicenseManager.CanonicalLicensePayload(licenseId, edition, customer, seats, issuedUnix, expiresUnix);
+        byte[]? sig = Rsa.SignPkcs1Sha256(
+            payload, payload.Length,
+            privateKey.modulus, privateKey.modulusLength,
+            privateKey.privateExponent, privateKey.privateExponentLength);
+        if (sig == null) { return ""; }
+        return Hex.Encode(sig, privateKey.modulusLength);
+    }
+
+    static bool VerifyCommercialSignature(string sig, string licenseId, string edition, string customer, int seats, long issuedUnix, long expiresUnix) {
+        string pem = OfficeLicenseManager.ResolveConfiguredPublicKeyPem();
+        if (pem != "") {
+            string anchors = TrustedRsaKeys.FromPemBundle(pem);
+            if (anchors == "") { return false; }
+            string payload = OfficeLicenseManager.CanonicalLicensePayload(licenseId, edition, customer, seats, issuedUnix, expiresUnix);
+            return TrustedRsaKeys.VerifyHex(anchors, payload, sig)
+                || TrustedRsaKeys.VerifyBase64(anchors, payload, sig);
+        }
+        AccountReleaseConfig rel = AccountReleaseConfig.Current();
+        if (rel.fromEmbedded) {
+            return false;
+        }
+        return OfficeLicenseManager.IsPlausibleSignature(sig);
+    }
+
+    public static LicenseClient CreateCommercialClient(string? dataDir, Keychain? customKc = null) {
+        string root = (dataDir != null && dataDir != "") ? dataDir : OfficeSettings.UserDataDir();
+        AccountReleaseConfig rel = AccountReleaseConfig.Current();
+        LicenseClient cli = new LicenseClient();
+        cli.Server(rel.ResolveAccountServerUrl(""), rel.ResolveVendorName("Zan Software"));
+        cli.Product(OfficeLicenseManager.ProductId);
+        if (root != "") {
+            cli.WithStateDir(Path.Combine(root, "commercial_license"));
+        }
+        cli.WithKeychain(customKc != null ? customKc : Keychain.Shared());
+        string pem = OfficeLicenseManager.ResolveConfiguredPublicKeyPem();
+        if (pem != "") {
+            cli.VendorPublicKeyPemBundle(pem);
+        }
+        return cli;
+    }
+
+    public static string ResolveLicensePath(string? dataDir) {
+        string? envPath = Environment.GetEnvironmentVariable("ZAN_OFFICE_LICENSE_FILE");
         if (envPath != null && envPath.Trim() != "") {
             return envPath.Trim().Replace("\\", "/");
         }
@@ -79,7 +161,7 @@ public static class OfficeLicenseManager {
         return ed == "community" || ed == "trial" || ed == "pro" || ed == "enterprise";
     }
 
-    static bool IsPlausibleSignature(string sig) {
+    static bool IsPlausibleSignature(string? sig) {
         if (sig == null) { return false; }
         string s = sig.Trim();
         if (s.Length < 32 || s.Length > 2048) { return false; }
@@ -92,9 +174,9 @@ public static class OfficeLicenseManager {
         return true;
     }
 
-    public static OfficeLicenseState FromAccountSession(AccountSession session, long nowUnix) {
+    public static OfficeLicenseState? FromAccountSession(AccountSession? session, long nowUnix) {
         if (session == null || !session.IsAuthenticated()) { return null; }
-        AccountEntitlement ent = session.EffectiveEntitlementVerified("zan_office", nowUnix, null, false);
+        AccountEntitlement ent = session.EffectiveEntitlementVerified(OfficeLicenseManager.ProductId, nowUnix, null, false);
         OfficeLicenseState st = new OfficeLicenseState();
         st.edition = ent.edition;
         st.status = ent.status;
@@ -111,32 +193,59 @@ public static class OfficeLicenseManager {
 
     // 商业功能服务端强校验入口（基础编辑/阅读/导出 PDF 免登录离线可用；collab/ai/workflow 等商业能力走服务端校验+签名宽限）。
     public static async AccountEntitlementVerifyResult VerifyCommercialFeatureAsync(
-        string dataDir, string featureKey, bool requireOnline) {
+        string? dataDir, string featureKey, bool requireOnline) {
         string root = (dataDir != null && dataDir != "") ? dataDir : OfficeSettings.UserDataDir();
-        AccountSession sess = AccountSessionStore.Load(root);
+        AccountSession? sess = AccountSessionStore.Load(root);
+        if (!requireOnline && (sess == null || !sess.IsAuthenticated())) {
+            OfficeLicenseState cur = OfficeLicenseManager.LoadCurrent(root);
+            if (cur.IsCommercialPaid() && cur.AllowsFeature(featureKey)) {
+                return AccountEntitlementVerifyResult.AllowOfflineGrace(
+                    OfficeLicenseManager.ProductId, featureKey, cur.edition, "企业 RS256 离线授权证书已验签放行", cur.expiresUnix);
+            }
+        }
         return await AccountEntitlementGuard.CheckCommercialFeatureAsync(
-            sess, "zan_office", featureKey, root, null, requireOnline);
+            sess, OfficeLicenseManager.ProductId, featureKey, root, null, requireOnline);
     }
 
-    public static string ResolveCollabJwt(string dataDir) {
+    public static string ResolveCollabJwt(string? dataDir) {
         string root = (dataDir != null && dataDir != "") ? dataDir : OfficeSettings.UserDataDir();
-        AccountSession sess = AccountSessionStore.Load(root);
+        AccountSession? sess = AccountSessionStore.Load(root);
         if (sess == null || !sess.IsAuthenticated()) { return ""; }
         return sess.ResolveCollabBearer();
     }
 
-    public static OfficeLicenseState LoadCurrent(string dataDir) {
+    public static OfficeLicenseState LoadCurrent(string? dataDir) {
         long nowUnix = DateTime.GetCurrentUnixMilliseconds() / 1000L;
         string root = (dataDir != null && dataDir != "") ? dataDir : OfficeSettings.UserDataDir();
-        AccountSession sess = AccountSessionStore.Load(root);
+        AccountSession? sess = AccountSessionStore.Load(root);
         if (sess != null && sess.IsAuthenticated()) {
-            OfficeLicenseState fromAcct = OfficeLicenseManager.FromAccountSession(sess, nowUnix);
+            OfficeLicenseState? fromAcct = OfficeLicenseManager.FromAccountSession(sess, nowUnix);
             if (fromAcct != null) { return fromAcct; }
+        }
+        LicenseClient comm = OfficeLicenseManager.CreateCommercialClient(root);
+        comm.EnsureLoaded();
+        LicenseState? cst = comm.state;
+        if (cst != null && cst.mode == "signed" && cst.product == OfficeLicenseManager.ProductId
+            && (cst.expiresAt == 0L || cst.expiresAt > nowUnix)
+            && (cst.deviceFp == "" || cst.deviceFp == comm.DeviceFp())
+            && comm.StateAuthOk() && comm.SignedCertOk()) {
+            OfficeLicenseState certSt = new OfficeLicenseState();
+            certSt.edition = "enterprise";
+            certSt.status = "active";
+            certSt.customer = cst.subject != "" ? cst.subject : "Enterprise";
+            certSt.licenseId = cst.subject != "" ? cst.subject : "ZAN-COMMERCIAL-CERT";
+            certSt.seats = 1;
+            certSt.issuedUnix = cst.lastHeartbeat > 0L ? cst.lastHeartbeat : nowUnix;
+            certSt.expiresUnix = cst.expiresAt;
+            certSt.readOnlyMode = false;
+            certSt.daysRemaining = cst.expiresAt > nowUnix ? (int)(((cst.expiresAt - nowUnix) + 86399L) / 86400L) : 0;
+            certSt.sourcePath = "zan-commercial";
+            return certSt;
         }
         return OfficeLicenseManager.LoadAndEvaluate(OfficeLicenseManager.ResolveLicensePath(root), nowUnix);
     }
 
-    public static OfficeLicenseState LoadAndEvaluate(string licensePath, long nowUnix) {
+    public static OfficeLicenseState LoadAndEvaluate(string? licensePath, long nowUnix) {
         OfficeLicenseState st = new OfficeLicenseState();
         st.sourcePath = licensePath == null ? "" : licensePath;
         if (st.sourcePath == "" || !File.Exists(st.sourcePath)) {
@@ -159,7 +268,7 @@ public static class OfficeLicenseManager {
             return st;
         }
 
-        JsonValue root = null;
+        JsonValue? root = null;
         try {
             root = JsonValue.Parse(raw);
         } catch (Exception) {
@@ -186,13 +295,14 @@ public static class OfficeLicenseManager {
             st.errorMessage = "授权元数据缺失或非法";
             return st;
         }
-        if ((ed == "pro" || ed == "enterprise") && !OfficeLicenseManager.IsPlausibleSignature(sig)) {
+        if ((ed == "pro" || ed == "enterprise")
+            && !OfficeLicenseManager.VerifyCommercialSignature(sig, licId, ed, cust, seats, issued, expires)) {
             st.edition = ed;
             st.licenseId = licId;
             st.customer = cust;
             st.status = "invalid";
             st.readOnlyMode = true;
-            st.errorMessage = "商业授权缺少有效签名";
+            st.errorMessage = "商业授权签名校验失败";
             return st;
         }
 
@@ -226,7 +336,7 @@ public static class OfficeLicenseManager {
         return st;
     }
 
-    public static string SummaryLine(OfficeLicenseState st) {
+    public static string SummaryLine(OfficeLicenseState? st) {
         if (st == null) { return "community (active)"; }
         string line = st.edition + " (" + st.status + ")";
         if (st.seats > 1) {
