@@ -3,7 +3,7 @@
 Zan Office incorporates or depends on the following third-party software, standards, and assets. All runtime dependencies are under permissive licenses (MIT / Apache-2.0 / BSD). No GPL or AGPL code is linked or incorporated into this product.
 
 ## 1. Zan Language Standard Library & SDK Packages
-- **Components**: `Zan.IO`, `Zan.Xml`, `Zan.Json`, `Zan.Text`, `Zan.Security`, `Zan.Net`, `Zan.Data`, `Zan.Drawing`, `Zan.Diagnostics`, `Zan.Globalization`, `Zan.Gui`, `Zan.Gui.Charts`, `Zan.DataFrame`, `Zan.Gui.DataTable`, `Zan.Gui.Markup`, `Zan.Gui.Workplace`, `Zan.AppUpdate`, `Zan.Pdf`, `Zan.Barcode`, `Zan.Linq`, `Zan.Formats`
+- **Components**: `Zan.Account`, `Zan.Account.UI`, `Zan.Ai`, `Zan.AppUpdate`, `Zan.Barcode`, `Zan.Bitable.Core`, `Zan.Commercial`, `Zan.Data`, `Zan.DataFrame`, `Zan.Diagnostics`, `Zan.Docx`, `Zan.Drawing`, `Zan.Formats`, `Zan.Globalization`, `Zan.Gui`, `Zan.Gui.Charts`, `Zan.Gui.DataTable`, `Zan.Gui.Markup`, `Zan.Gui.Testing`, `Zan.Gui.Workplace`, `Zan.IO`, `Zan.Json`, `Zan.Keychain`, `Zan.Linq`, `Zan.Net`, `Zan.Office`, `Zan.Pdf`, `Zan.Pptx`, `Zan.Security`, `Zan.Text`, `Zan.TextLayout`, `Zan.Workflow`, `Zan.Xlsx`, `Zan.Xml`
 - **License**: MIT License
 
 ## 2. Tabler Icons
