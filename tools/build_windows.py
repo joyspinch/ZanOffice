@@ -19,8 +19,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 LOCK = Path(__file__).with_name("windows-sdk.lock.json")
 SDK_PACKAGES = (
-    "Account Account.UI Ai AppUpdate Barcode Bitable.Core Data DataFrame Desktop Diagnostics Docx Drawing Formats Globalization "
-    "Gui Gui.Charts Gui.DataTable Gui.Markup Gui.Testing Gui.Workflow Gui.Workplace IO Json Linq Net "
+    "Account Account.UI Ai AppUpdate Barcode Bitable.Core Commercial Data DataFrame Desktop Diagnostics Docx Drawing Formats Globalization "
+    "Gui Gui.Charts Gui.DataTable Gui.Markup Gui.Testing Gui.Workflow Gui.Workplace IO Json Keychain Linq Net "
     "Office.Collab Office.Collab.Net Office.Core Office.Format Office.Pdf Office.Workflow "
     "Pdf Pptx Security Text TextLayout Workflow Xml Xlsx"
 ).split()

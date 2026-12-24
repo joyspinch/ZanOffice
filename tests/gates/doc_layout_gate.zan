@@ -8,6 +8,7 @@ using Zan.Office.Core;
 using Zan.Xlsx;
 using Zan.Pptx;
 using Zan.Gui;
+using Zan.Gui.Backend;
 using Zan.Gui.Dialogs;
 using Zan.Globalization;
 using Zan.Office.Pdf;
@@ -579,9 +580,9 @@ class DocLayoutGate {
                     Near(DocCanvasMetrics.CachedAdvanceStyled(px, 102, family, bold, italic),
                         (double)Canvas.MeasureTextStyled("f", px, family, bold, italic), "italic cache advance");
                     Check(DocCanvasMetrics.CachedAscentStyled(px, family, bold, italic) ==
-                        Canvas.FontAscentStyled(px, family, bold, italic), "italic cache ascent");
+                        GuiRuntime.FontAscentEx(px, family, bold, italic), "italic cache ascent");
                     Check(DocCanvasMetrics.CachedHeightStyled(px, family, bold, italic) ==
-                        Canvas.FontHeightStyled(px, family, bold, italic), "italic cache height");
+                        GuiRuntime.FontHeightEx(px, family, bold, italic), "italic cache height");
                 }
             }
         }
@@ -3701,8 +3702,257 @@ class DocLayoutGate {
         Console.WriteLine("PASS VersionHistorySidecarPersistence");
     }
 
+    static void WordPdfUnifiedLineMetricsParity() {
+        // 1. DocWordLineMetrics (SDK) vs DocLineMetrics (Desktop) 逐项度量一致（误差 < 0.001 pt）
+        string[] latinFonts = new string[] { "Calibri", "Times New Roman", "Calibri", "Calibri", "Calibri" };
+        string[] eaFonts = new string[] { "微软雅黑", "微软雅黑", "微软雅黑", "宋体", "微软雅黑" };
+        int[] szHalves = new int[] { 22, 24, 22, 21, 22 };
+        bool[] italics = new bool[] { false, true, false, false, true };
+        string[] samples = new string[] { "Hello World", "Italic Metrics", "中文排版度量验收", "宋体行高基准", "Hello 中文 2026" };
+
+        string[] rules = new string[] { "auto", "auto", "auto", "atLeast", "exact" };
+        int[] lines = new int[] { 240, 276, 360, 480, 300 };
+
+        for (int i = 0; i < samples.Length; i++) {
+            DocRunFormat rf = new DocRunFormat();
+            rf.fontName = latinFonts[i];
+            rf.eastAsia = eaFonts[i];
+            rf.szHalf = szHalves[i];
+            if (italics[i]) { rf.italic = DocTriState.On; }
+
+            DocWordLineMetrics wm = new DocWordLineMetrics();
+            wm.Include(rf, samples[i], 11.0);
+            DocLineMetrics dm = new DocLineMetrics();
+            dm.Include(rf, samples[i], 11.0);
+
+            Check(wm.ascent > 0.0 && wm.descent > 0.0, "word line metrics positive for sample " + i.ToString());
+            Check(Math.Abs(wm.ascent - dm.ascent) < 0.001 && Math.Abs(wm.descent - dm.descent) < 0.001,
+                "sdk/desktop ascent & descent parity sample " + i.ToString());
+
+            for (int ri = 0; ri < rules.Length; ri++) {
+                DocParaFormat pf = new DocParaFormat();
+                pf.lineRule = rules[ri];
+                pf.line = lines[ri];
+                double wAdv = wm.Advance(pf, 14.0);
+                double dAdv = dm.Advance(pf);
+                double wBase = wm.Baseline(pf, 10.0);
+                double dBase = dm.Baseline(pf, 10.0);
+                Check(Math.Abs(wAdv - dAdv) < 0.001 && Math.Abs(wBase - dBase) < 0.001,
+                    "sdk/desktop advance & baseline parity sample=" + i.ToString() + " rule=" + rules[ri]);
+            }
+        }
+
+        // 2. PdfFontMetrics 斜体构造与 MeasureStringEx 6 参接口
+        PdfFontMetrics italicFm = new PdfFontMetrics(12.0, false, true, "Times New Roman", "微软雅黑");
+        double italicW1 = italicFm.Measure("Italic Width");
+        double italicW2 = PdfFontMetrics.MeasureStringEx("Italic Width", 12.0, false, true, "Times New Roman", "微软雅黑");
+        Check(italicFm.italic && italicW1 > 0.0 && Math.Abs(italicW1 - italicW2) < 0.001,
+            "PdfFontMetrics italic constructor & MeasureStringEx parity");
+
+        // 3. 合成多段落（Calibri + 斜体 + 微软雅黑 + 混排）+ 多行表格：在自然行高边界处三路分页完全一致
+        DocDocument doc = new DocDocument();
+        doc.page.pageW = 11906;
+        doc.page.pageH = 16838;
+        doc.page.marginLeft = 1440;
+        doc.page.marginRight = 1440;
+        doc.page.marginTop = 1440;
+        doc.page.marginBottom = 1440;
+
+        DocParagraph p1 = doc.AddText("");
+        p1.paraFormat.lineRule = "auto"; p1.paraFormat.line = 276;
+        p1.paraFormat.before = 0; p1.paraFormat.after = 120;
+        DocRun p1a = p1.AddRun("Quarterly layout parity verification with ");
+        p1a.runFormat.fontName = "Calibri"; p1a.runFormat.szHalf = 22;
+        DocRun p1b = p1.AddRun("italic serif metrics");
+        p1b.runFormat.fontName = "Times New Roman"; p1b.runFormat.szHalf = 22; p1b.runFormat.italic = DocTriState.On;
+
+        DocParagraph p2 = doc.AddText("");
+        p2.paraFormat.lineRule = "auto"; p2.paraFormat.line = 276;
+        p2.paraFormat.before = 0; p2.paraFormat.after = 120;
+        DocRun p2a = p2.AddRun("中文自然行高与基线度量在桌面排版与独立 PDF 导出间保持严格一致。");
+        p2a.runFormat.fontName = "Calibri"; p2a.runFormat.eastAsia = "微软雅黑"; p2a.runFormat.szHalf = 22;
+
+        DocParagraph p3 = doc.AddText("");
+        p3.paraFormat.lineRule = "auto"; p3.paraFormat.line = 276;
+        p3.paraFormat.before = 0; p3.paraFormat.after = 120;
+        DocRun p3a = p3.AddRun("Mixed Latin 2026 与中文混排段落验证，包含 Calibri 与微软雅黑度量融合。");
+        p3a.runFormat.fontName = "Calibri"; p3a.runFormat.eastAsia = "微软雅黑"; p3a.runFormat.szHalf = 22;
+
+        DocTable tbl = doc.AddTable(4200, 4200);
+        tbl.cellMarginY = 60;
+        for (int r = 0; r < 4; r++) {
+            DocTableRow row = tbl.AddRow();
+            DocTableCell c0 = row.AddCell();
+            DocParagraph cp0 = (DocParagraph)c0.blocks[0];
+            cp0.paraFormat.lineRule = "auto"; cp0.paraFormat.line = 276;
+            cp0.paraFormat.before = 0; cp0.paraFormat.after = 0;
+            DocRun r0 = cp0.AddRun("Item " + (r + 1).ToString() + " 指标");
+            r0.runFormat.fontName = "Calibri"; r0.runFormat.eastAsia = "微软雅黑"; r0.runFormat.szHalf = 22;
+
+            DocTableCell c1 = row.AddCell();
+            DocParagraph cp1 = (DocParagraph)c1.blocks[0];
+            cp1.paraFormat.lineRule = "auto"; cp1.paraFormat.line = 276;
+            cp1.paraFormat.before = 0; cp1.paraFormat.after = 0;
+            DocRun r1 = cp1.AddRun("Value " + ((r + 1) * 100).ToString());
+            r1.runFormat.fontName = "Calibri"; r1.runFormat.szHalf = 22;
+            if (r % 2 == 1) { r1.runFormat.italic = DocTriState.On; }
+        }
+
+        DocShell shell = new DocShell("");
+        shell.state.doc = doc;
+        shell.layoutRenderScale = 1.0;
+        shell.RecomputeLayout(16);
+        if (shell.tableRows.Count != 4) { Check(false, "unified parity synthetic table rows"); return; }
+        DocScreenTableRow lastRow = shell.tableRows[shell.tableRows.Count - 1];
+        double contentBottomPt = (lastRow.y + lastRow.rowH) * 0.75;
+
+        // 边界 1：刚好容纳（+2 pt 裕量）-> 三路均为 1 页
+        doc.page.pageH = doc.page.marginTop + doc.page.marginBottom + (int)Math.Ceiling(contentBottomPt * 20.0) + 40;
+        shell.RecomputeLayout(16);
+        PdfExportResult inlineFit;
+        byte[] inlineFitBytes = DocInlinePdf.Bytes(doc, shell.state.bands, out inlineFit);
+        PdfExportResult sdkFit;
+        byte[] sdkFitBytes = DocxPdfExporter.ExportToBytes(doc, out sdkFit);
+        Check(shell.pages.Count == 1
+            && inlineFit.ok && inlineFit.pageCount == 1 && IsPdfBytes(inlineFitBytes)
+            && sdkFit.ok && sdkFit.pageCount == 1 && IsPdfBytes(sdkFitBytes),
+            "unified metrics boundary fit (1 page): shell=" + shell.pages.Count.ToString()
+            + " inline=" + inlineFit.pageCount.ToString() + " sdk=" + sdkFit.pageCount.ToString());
+
+        // 边界 2：收紧至略小于总高（-2 pt）-> 三路同步断为 2 页
+        doc.page.pageH = doc.page.marginTop + doc.page.marginBottom + (int)Math.Floor(contentBottomPt * 20.0) - 40;
+        shell.RecomputeLayout(16);
+        PdfExportResult inlineBreak;
+        byte[] inlineBreakBytes = DocInlinePdf.Bytes(doc, shell.state.bands, out inlineBreak);
+        PdfExportResult sdkBreak;
+        byte[] sdkBreakBytes = DocxPdfExporter.ExportToBytes(doc, out sdkBreak);
+        Check(shell.pages.Count == 2
+            && inlineBreak.ok && inlineBreak.pageCount == 2 && IsPdfBytes(inlineBreakBytes)
+            && sdkBreak.ok && sdkBreak.pageCount == 2 && IsPdfBytes(sdkBreakBytes),
+            "unified metrics boundary break (2 pages): shell=" + shell.pages.Count.ToString()
+            + " inline=" + inlineBreak.pageCount.ToString() + " sdk=" + sdkBreak.pageCount.ToString());
+
+        Console.WriteLine("PASS WordPdfUnifiedLineMetricsParity");
+    }
+
+    static void PptAndXlsxPdfItalicAndWatermarkParity() {
+        // 1. PptxPdfExporter：斜体段落 + 混排斜体/字体 + 高亮背景宽度精确度量
+        Presentation pres = new Presentation();
+        Slide sl = pres.AddSlide();
+        PptShape tb = sl.AddTextBox(360000, 360000, 5400000, 1800000, "Regular prefix ");
+        if (tb.txBody != null && tb.txBody.paras.Count > 0) {
+            PptParagraph pp = tb.txBody.paras[0];
+            if (pp.runs.Count > 0) {
+                pp.runs[0].runFormat.fontName = "Calibri";
+                pp.runs[0].runFormat.sz = 1800;
+            }
+            PptRun ir = pp.AddRun("italic highlighted segment ");
+            ir.runFormat.fontName = "Times New Roman";
+            ir.runFormat.sz = 1800;
+            ir.runFormat.italic = PptTriState.On;
+            ir.runFormat.highlight = Argb.Parse("FFFF00");
+            PptRun tr = pp.AddRun("and bold-italic tail for wrap parity.");
+            tr.runFormat.fontName = "Times New Roman";
+            tr.runFormat.sz = 1800;
+            tr.runFormat.bold = PptTriState.On;
+            tr.runFormat.italic = PptTriState.On;
+        }
+        PdfExportResult pptRes;
+        byte[] pptBytes = PptxPdfExporter.ExportToBytes(pres, out pptRes);
+        Check(pptRes.ok && pptRes.pageCount == 1 && IsPdfBytes(pptBytes),
+            "pptx pdf export with italic runs and highlight succeeds");
+
+        // 2. XlsxPdfExporter：斜体自动换行 + 富文本斜体 + 矢量合规水印（含空工作簿兜底页）
+        Workbook wb = new Workbook();
+        Sheet? ws = wb.SheetAt(0);
+        if (ws == null) { Check(false, "p11 xlsx missing sheet"); return; }
+        CellStyle st = new CellStyle();
+        st.fontName = "Times New Roman";
+        st.fontSize = 11.0;
+        st.italic = true;
+        st.wrapText = true;
+        int italicSid = wb.styles.Intern(st);
+        ws.SetCellText(0, 0, "Quarterly italic wrapped summary line for automatic row height parity.");
+        ws.SetCellStyleCore(0, 0, italicSid);
+
+        List<CellRichRun> runs = new List<CellRichRun>();
+        CellRichRun rr0 = new CellRichRun("Plain ");
+        rr0.fontName = "Calibri";
+        rr0.fontSizePt = 11.0;
+        runs.Add(rr0);
+        CellRichRun rr1 = new CellRichRun("Italic Serif ");
+        rr1.fontName = "Times New Roman";
+        rr1.fontSizePt = 11.0;
+        rr1.italic = true;
+        runs.Add(rr1);
+        CellRichRun rr2 = new CellRichRun("BoldItalic");
+        rr2.fontName = "Times New Roman";
+        rr2.fontSizePt = 11.0;
+        rr2.bold = true;
+        rr2.italic = true;
+        runs.Add(rr2);
+        ws.SetCellRichRuns(1, 0, runs);
+
+        PdfExportResult xPlainRes;
+        byte[] xPlainBytes = XlsxPdfExporter.ExportToBytes(wb, out xPlainRes);
+        PdfExportResult xWmRes;
+        byte[] xWmBytes = XlsxPdfExporter.ExportToBytesWithWatermark(wb, "机密 · 内部受控", out xWmRes);
+        Check(xPlainRes.ok && xPlainRes.pageCount >= 1 && IsPdfBytes(xPlainBytes)
+            && xWmRes.ok && xWmRes.pageCount == xPlainRes.pageCount && IsPdfBytes(xWmBytes)
+            && xWmBytes.Length > xPlainBytes.Length,
+            "xlsx pdf export with italic wrap/rich runs and compliance watermark");
+
+        Workbook emptyWb = new Workbook();
+        PdfExportResult emptyPlainRes;
+        byte[] emptyPlainBytes = XlsxPdfExporter.ExportToBytes(emptyWb, out emptyPlainRes);
+        PdfExportResult emptyWmRes;
+        byte[] emptyWmBytes = XlsxPdfExporter.ExportToBytesWithWatermark(emptyWb, "机密 · 内部受控", out emptyWmRes);
+        Check(emptyPlainRes.ok && emptyWmRes.ok && emptyWmRes.pageCount == 1
+            && IsPdfBytes(emptyWmBytes) && emptyWmBytes.Length > emptyPlainBytes.Length,
+            "xlsx empty workbook pdf export retains compliance watermark");
+
+        // 3. XlsxPrintPageSource.BuildVectorPdf：矢量打印透传合规水印
+        XlsxPrintPageSource srcPlain = new XlsxPrintPageSource(wb);
+        XlsxPrintPageSource srcWm = new XlsxPrintPageSource(wb);
+        srcWm.watermarkText = "机密 · 内部受控";
+        int vpPlain = 0; string vePlain = "";
+        int vpWm = 0; string veWm = "";
+        byte[] vecPlain = srcPlain.BuildVectorPdf(out vpPlain, out vePlain);
+        byte[] vecWm = srcWm.BuildVectorPdf(out vpWm, out veWm);
+        Check(vpPlain >= 1 && vpWm == vpPlain && IsPdfBytes(vecPlain) && IsPdfBytes(vecWm)
+            && vecPlain != null && vecWm != null && vecWm.Length > vecPlain.Length,
+            "XlsxPrintPageSource.BuildVectorPdf propagates compliance watermark");
+
+        // 4. ShellCommandCenter.ExportPdfToPath：桌面导出 PDF 自动透传合规水印
+        string plainPdfPath = "build/gates/p11-sheet-plain.pdf";
+        string wmPdfPath = "build/gates/p11-sheet-wm.pdf";
+        if (File.Exists(plainPdfPath)) { File.Delete(plainPdfPath); }
+        if (File.Exists(wmPdfPath)) { File.Delete(wmPdfPath); }
+        EditorDoc ed = new EditorDoc();
+        Sheet? ews = ed.ActiveSheet();
+        if (ews != null) { ews.SetCellText(0, 0, "合规水印导出验证"); }
+        GridModel gm = new GridModel(ed);
+        ShellCommandCenter scc = new ShellCommandCenter(ed, gm);
+        CmdResult expPlain = scc.ExportPdfToPath(plainPdfPath);
+        Check(expPlain.ok && File.Exists(plainPdfPath), "shell export plain xlsx pdf: " + expPlain.status);
+        CmdResult wmApply = scc.ApplyComplianceWatermark();
+        Check(wmApply.ok && ed.complianceWatermark == "机密 · 内部受控", "shell apply compliance watermark");
+        CmdResult expWm = scc.ExportPdfToPath(wmPdfPath);
+        Check(expWm.ok && File.Exists(wmPdfPath), "shell export watermarked xlsx pdf: " + expWm.status);
+        if (File.Exists(plainPdfPath) && File.Exists(wmPdfPath)) {
+            byte[] fPlain = File.ReadAllBytes(plainPdfPath);
+            byte[] fWm = File.ReadAllBytes(wmPdfPath);
+            Check(IsPdfBytes(fPlain) && IsPdfBytes(fWm) && fWm.Length > fPlain.Length,
+                "shell ExportPdfToPath embeds compliance watermark into PDF");
+        }
+
+        Console.WriteLine("PASS PptAndXlsxPdfItalicAndWatermarkParity");
+    }
+
     static int Main() {
         try {
+            PptAndXlsxPdfItalicAndWatermarkParity();
+            WordPdfUnifiedLineMetricsParity();
             PresComplianceWatermarkAndAtomicPng();
             SignatureSidecarAndTargetedSanitize();
             VersionHistorySidecarPersistence();

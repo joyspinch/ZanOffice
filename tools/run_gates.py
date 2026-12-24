@@ -44,6 +44,8 @@ def compile_gate(compiler, sdk, paths, out_exe, check_leaks=False, publish=True,
             # Resolve transitive imports only from the selected SDK (including split package repos).
             for source in sdk_search_roots(sdk):
                 cmd.extend(["--search-root", str(source)])
+            # Allow CPU fallback in headless/CI/sandboxed gate runs when Metal/D3D12 is unavailable.
+            cmd.extend(["-D", "ZAN_GUI_WITH_CPU"])
         if publish:
             cmd.extend(publish_flags(compiler, strict_null, gui_gate=use_sdk_roots))
         if check_leaks:
@@ -125,7 +127,12 @@ def main():
             "ai",
             [ui / "Foundation/OfficeFrameFit.zan", ui / "Slide/ChartLabelLayout.zan", ui / "Foundation/OfficeChartData.zan", ui / "Slide/PresChartExport.zan", ui / "WordUi/DocChartEdit.zan",
              ROOT / "app/ZanOffice/Reporting/ReportStyles.zan",
-             ROOT / "app/ZanOffice/Reporting/ReportSection.zan", ROOT / "app/ZanOffice/Reporting/ReportTemplate.zan", ROOT / "app/ZanOffice/Services/OfficeAi.zan", ROOT / "app/ZanOffice/Reporting/OfficeBriefing.zan",
+             ROOT / "app/ZanOffice/Reporting/ReportSection.zan", ROOT / "app/ZanOffice/Reporting/ReportTemplate.zan",
+             ROOT / "app/ZanOffice/Services/OfficeCrashTelemetry.zan", ROOT / "app/ZanOffice/Services/OfficeI18n.zan",
+             ROOT / "app/ZanOffice/Services/OfficeLicense.zan", ROOT / "app/ZanOffice/Services/OfficeLogger.zan",
+             ROOT / "app/ZanOffice/Services/OfficeRecovery.zan", ROOT / "app/ZanOffice/Shell/OfficeSettings.zan",
+             ROOT / "app/ZanOffice/Shell/OfficeTabModel.zan", ROOT / "app/ZanOffice/Services/OfficeUpdater.zan", ROOT / "app/ZanOffice/Shell/OfficeWinShell.zan",
+             ROOT / "app/ZanOffice/Services/OfficeAi.zan", ROOT / "app/ZanOffice/Reporting/OfficeBriefing.zan",
              ROOT / "packages/Zan.Workflow.UI/src/Office.Workflow.UI/WorkflowAiRunner.zan",
              ROOT / "packages/Zan.Workflow.UI/src/Office.Workflow.UI/WorkflowRunHistory.zan", ROOT / "tests/gates/ai_gate.zan"],
             [[gate_bin("ai")]],

@@ -16,6 +16,7 @@ sdk_search_roots = _bw["sdk_search_roots"]
 
 # Core infrastructure modules required to stay 100% --strict-null clean (0 E3108 errors).
 STRICT_NULL_CLEAN_MODULES = (
+    "app/ZanOffice/Services/OfficeAi.zan",
     "app/ZanOffice/Services/OfficeCrashTelemetry.zan",
     "app/ZanOffice/Services/OfficeLicense.zan",
     "app/ZanOffice/Services/OfficeLogger.zan",
@@ -31,7 +32,7 @@ STRICT_NULL_CLEAN_MODULES = (
 )
 
 # Non-regressing ceiling for legacy E3108 count inside ZanOffice/** until upstream packages finish migrating.
-DEFAULT_ZANOFFICE_E3108_CEILING = 955
+DEFAULT_ZANOFFICE_E3108_CEILING = 930
 
 
 def resolve_compiler(sdk: Path, explicit: Path | None) -> Path:
@@ -102,7 +103,7 @@ def main():
     compiler = resolve_compiler(sdk, args.compiler)
 
     # 1. Verify ALL 7 non-null --publish strict checks (bounds, arithmetic, parse, throws, string-throws, tasks, sendable)
-    _, pub_out = run_check(compiler, sdk, ["--no-strict-null"])
+    pub_rc, pub_out = run_check(compiler, sdk, ["--no-strict-null"])
     zo_pub_errs, up_pub_counts = parse_errors(pub_out)
     print(f"[publish-strict] ZanOffice errors (bounds/arith/parse/throws/tasks/sendable): {len(zo_pub_errs)}")
     if zo_pub_errs:
@@ -111,12 +112,24 @@ def main():
         return 1
     if up_pub_counts:
         print(f"[publish-strict] upstream non-ZanOffice errors: {sum(up_pub_counts.values())} ({dict(up_pub_counts)})")
+    if pub_rc != 0 and not zo_pub_errs and not up_pub_counts:
+        print(f"FAIL: [publish-strict] compiler exited {pub_rc} without file diagnostics:")
+        print("\n".join(pub_out.strip().splitlines()[-20:]))
+        return 1
 
     # 2. Verify --strict-null clean modules & non-regressing ratchet ceiling in ZanOffice
-    _, null_out = run_check(compiler, sdk, [])
+    null_rc, null_out = run_check(compiler, sdk, [])
     zo_null_errs, up_null_counts = parse_errors(null_out)
+    if null_rc != 0 and not zo_null_errs and not up_null_counts:
+        print(f"FAIL: [strict-null] compiler exited {null_rc} without file diagnostics:")
+        print("\n".join(null_out.strip().splitlines()[-20:]))
+        return 1
     non_e3108 = [e for e in zo_null_errs if e[2] != "E3108"]
     e3108 = [e for e in zo_null_errs if e[2] == "E3108"]
+    pass1_e3108 = [
+        e for e in e3108
+        if "dereference of possibly null" in e[3] or "possible null reference assignment" in e[3]
+    ]
     clean_violations = [e for e in e3108 if e[0] in STRICT_NULL_CLEAN_MODULES]
 
     print(f"[strict-null] ZanOffice E3108 count: {len(e3108)} (ceiling: {args.ceiling})")
@@ -126,6 +139,11 @@ def main():
     if non_e3108:
         print("FAIL: non-E3108 errors in ZanOffice:")
         for rel, lno, code, msg in non_e3108[:20]:
+            print(f"  {rel}:{lno} [{code}] {msg}")
+        return 1
+    if pass1_e3108:
+        print("FAIL: Pass-1 E3108 errors aborted Pass-2 MIR strict-null audit:")
+        for rel, lno, code, msg in pass1_e3108[:20]:
             print(f"  {rel}:{lno} [{code}] {msg}")
         return 1
     if clean_violations:
