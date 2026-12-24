@@ -5,6 +5,7 @@ using Zan.Docx;
 using Zan.Pptx;
 using Zan.Bitable.Core;
 using Zan.Office.Core;
+using Zan.Office.Pdf;
 using Zan.Xlsx;
 using Office.App;
 using Office.Bitable.UI;
@@ -1399,12 +1400,92 @@ class ReportLayoutGate {
         shell.ShutdownCollab();
     }
 
+    static void PptHiddenSlideParityChecks() {
+        OfficeAppShell shell = new OfficeAppShell("build/gates/p26_test_cfg.json");
+        int tabIdx = shell.NewDocumentTab(OfficeTabItem.KindPres);
+        OfficeTabHost h = shell.ActiveHost();
+        if (tabIdx < 1 || h == null || h.presShell == null || h.presShell.edit == null
+            || h.presShell.state == null || h.presShell.state.pres == null) {
+            Check(false, "p26 create pres tab");
+            shell.ShutdownCollab();
+            return;
+        }
+        PresShell ps = h.presShell;
+        PresEditModel ed = ps.edit;
+        ed.AddSlide();
+        ed.AddSlide();
+        Check(ed.SlideCount() == 3, "p26 presentation has 3 slides");
+
+        // 1. 隐藏第 2 页 + Undo/Redo + DuplicateSlide 复制隐藏状态
+        ed.SelectSlide(1);
+        CmdResult rHide = ps.commands.ToggleHideSlide();
+        Check(rHide.ok && ed.IsSlideHidden(1) && !ed.IsSlideHidden(0) && !ed.IsSlideHidden(2),
+            "p26 ToggleHideSlide marks slide 2 hidden");
+        ed.Undo();
+        Check(!ed.IsSlideHidden(1), "p26 Undo clears slide 2 hidden flag");
+        ed.Redo();
+        Check(ed.IsSlideHidden(1), "p26 Redo restores slide 2 hidden flag");
+
+        int dupIdx = ed.DuplicateSlide(1);
+        Check(dupIdx == 2 && ed.IsSlideHidden(2), "p26 DuplicateSlide copies hidden flag");
+        ed.DeleteSlide(2);
+        Check(ed.SlideCount() == 3 && ed.IsSlideHidden(1), "p26 delete duplicate leaves 3 slides with slide 2 hidden");
+
+        // 2. ECMA-376 <p:sld show="0"> 新建与透传 round-trip 保真
+        PptxWriter writer1 = new PptxWriter();
+        byte[] pptBytes1 = writer1.Save(ps.state.pres);
+        PptxReader reader1 = new PptxReader();
+        Presentation rt1 = reader1.Load(pptBytes1);
+        Check(rt1 != null && rt1.slides.Count == 3
+            && !rt1.slides[0].hidden && rt1.slides[1].hidden && !rt1.slides[2].hidden,
+            "p26 PPTX fresh round-trip preserves p:sld show=0");
+
+        if (rt1 != null && rt1.slides.Count == 3) {
+            rt1.slides[1].hidden = false;
+            PptxWriter writer2 = new PptxWriter();
+            byte[] pptBytes2 = writer2.Save(rt1);
+            PptxReader reader2 = new PptxReader();
+            Presentation rt2 = reader2.Load(pptBytes2);
+            Check(rt2 != null && rt2.slides.Count == 3 && !rt2.slides[1].hidden,
+                "p26 PPTX passthrough unhide clears p:sld show=0");
+        }
+
+        // 3. PptxPdfExporter 默认跳过隐藏页（2 页），显式包含隐藏页时导出 3 页
+        PdfExportResult resSkip;
+        byte[] pdfSkip = PptxPdfExporter.ExportToBytes(ps.state.pres, false, out resSkip);
+        Check(resSkip != null && resSkip.ok && resSkip.pageCount == 2
+            && pdfSkip != null && BytesContainAscii(pdfSkip, "/Count 2"),
+            "p26 PptxPdfExporter skips hidden slide by default (2 pages)");
+
+        PdfExportResult resAll;
+        byte[] pdfAll = PptxPdfExporter.ExportToBytesRangeEx(ps.state.pres, false, true, 0, 0, out resAll);
+        Check(resAll != null && resAll.ok && resAll.pageCount == 3
+            && pdfAll != null && BytesContainAscii(pdfAll, "/Count 3"),
+            "p26 PptxPdfExporter includeHidden=true exports all 3 slides");
+
+        // 4. 放映导航自动跳过隐藏页（0 -> 2 -> 0）
+        CmdResult rShow = ps.commands.StartShow(false);
+        Check(rShow.ok && ps.view.showMode && ps.view.showIndex == 0,
+            "p26 StartShow begins on visible slide 0");
+        ps.AdvanceShow();
+        Check(ps.view.showIndex == 2 && !ps.view.showEnd,
+            "p26 AdvanceShow skips hidden slide 1 and lands on slide 2");
+        ps.StepPrevShow();
+        Check(ps.view.showIndex == 0 && !ps.view.showEnd,
+            "p26 StepPrevShow skips hidden slide 1 backwards and lands on slide 0");
+        ps.view.showMode = false;
+
+        shell.CloseTab(tabIdx);
+        shell.ShutdownCollab();
+    }
+
     static int Main() {
         PrintPreviewNotesChecks();
         PrintPreviewExcelWordParityChecks();
         PrintHeaderFooterParityChecks();
         PageSetupHeaderFooterUiChecks();
         PrintPreviewCurrentPagePdfChecks();
+        PptHiddenSlideParityChecks();
         CellAnchors();
         ColumnChecks();
         LocalSummaryChecks();
