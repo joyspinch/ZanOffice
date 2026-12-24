@@ -62,29 +62,51 @@ public class XlsxPrintPageSource : IPrintPageSource, IVectorPdfPrintSource {
     const double MarginTop = 36.0;
     const double MarginBottom = 34.0;
     const double HeaderGap = 16.0;
+    const double FooterGap = 14.0;
 
     Workbook wb;
     List<XlsxPrintTile> tiles;
     public bool defaultLandscape;
     public string watermarkText;
     int orientOverride; // -1=跟随工作表, 0=横向, 1=纵向
+    int fitWidthOverride; // -1=跟随工作表, 0=实际大小, 1=适应一页宽
 
     public XlsxPrintPageSource(Workbook workbook) {
         this.wb = workbook;
         this.tiles = new List<XlsxPrintTile>();
-        this.defaultLandscape = true;
+        this.defaultLandscape = false;
         this.watermarkText = "";
         this.orientOverride = 0 - 1;
+        this.fitWidthOverride = 0 - 1;
         this.BuildPlan();
     }
 
     public XlsxPrintPageSource(Workbook workbook, int orientOverrideVal) {
         this.wb = workbook;
         this.tiles = new List<XlsxPrintTile>();
-        this.defaultLandscape = true;
+        this.defaultLandscape = false;
         this.watermarkText = "";
         this.orientOverride = orientOverrideVal;
+        this.fitWidthOverride = 0 - 1;
         this.BuildPlan();
+    }
+
+    public XlsxPrintPageSource(Workbook workbook, int orientOverrideVal, int fitWidthOverrideVal) {
+        this.wb = workbook;
+        this.tiles = new List<XlsxPrintTile>();
+        this.defaultLandscape = false;
+        this.watermarkText = "";
+        this.orientOverride = orientOverrideVal;
+        this.fitWidthOverride = fitWidthOverrideVal;
+        this.BuildPlan();
+    }
+
+    public int OrientOverride() {
+        return this.orientOverride;
+    }
+
+    public int FitWidthOverride() {
+        return this.fitWidthOverride;
     }
 
     public int PageCount() {
@@ -100,19 +122,25 @@ public class XlsxPrintPageSource : IPrintPageSource, IVectorPdfPrintSource {
         }
         PdfExportResult res;
         byte[] data = new byte[0];
-        if (this.orientOverride == 0 || this.orientOverride == 1) {
+        bool ovOrient = this.orientOverride == 0 || this.orientOverride == 1;
+        bool ovFitW = this.fitWidthOverride == 0 || this.fitWidthOverride == 1;
+        if (ovOrient || ovFitW) {
             int n = this.wb.sheets != null ? this.wb.sheets.Count : 0;
-            int[] saved = new int[n];
+            int[] savedOrient = new int[n];
+            int[] savedFitW = new int[n];
             int targetOrient = this.orientOverride == 0 ? 2 : 1;
             for (int i = 0; i < n; i = i + 1) {
-                saved[i] = this.wb.sheets[i].pageOrientation;
-                this.wb.sheets[i].pageOrientation = targetOrient;
+                savedOrient[i] = this.wb.sheets[i].pageOrientation;
+                savedFitW[i] = this.wb.sheets[i].fitToWidth;
+                if (ovOrient) { this.wb.sheets[i].pageOrientation = targetOrient; }
+                if (ovFitW) { this.wb.sheets[i].fitToWidth = this.fitWidthOverride; }
             }
             try {
                 data = XlsxPdfExporter.ExportToBytesWithWatermark(this.wb, this.watermarkText, out res);
             } finally {
                 for (int i = 0; i < n; i = i + 1) {
-                    this.wb.sheets[i].pageOrientation = saved[i];
+                    this.wb.sheets[i].pageOrientation = savedOrient[i];
+                    this.wb.sheets[i].fitToWidth = savedFitW[i];
                 }
             }
         } else {
@@ -138,7 +166,7 @@ public class XlsxPrintPageSource : IPrintPageSource, IVectorPdfPrintSource {
             ? PdfPageSize.Letter() : PdfPageSize.A4();
         if (orientOverrideVal == 0) { landscape = true; }
         else if (orientOverrideVal == 1) { landscape = false; }
-        else { landscape = sh == null || sh.pageOrientation != 1; }
+        else { landscape = sh != null && sh.pageOrientation == 2; }
         double ptW = landscape ? ps.Height : ps.Width;
         double ptH = landscape ? ps.Width : ps.Height;
         double mlPt;
@@ -207,8 +235,10 @@ public class XlsxPrintPageSource : IPrintPageSource, IVectorPdfPrintSource {
             int pw; int ph; int mL; int mR; int mT; int mB; bool land;
             XlsxPrintPageSource.ResolveSheetMetrics(sh, this.orientOverride, out pw, out ph, out mL, out mR, out mT, out mB, out land);
             if (renderedSheets == 1) { this.defaultLandscape = land; }
+            int footerGapPx = (sh.printFooter != null && sh.printFooter != "")
+                ? Units.RoundHalfUp(XlsxPrintPageSource.FooterGap * XlsxPrintPageSource.DpiScale) : 0;
             int cw = pw - mL - mR;
-            int ch = ph - mT - mB - gapPx;
+            int ch = ph - mT - mB - gapPx - footerGapPx;
             if (cw < 40) { cw = 40; }
             if (ch < 40) { ch = 40; }
 
@@ -386,8 +416,9 @@ public class XlsxPrintPageSource : IPrintPageSource, IVectorPdfPrintSource {
             if (hasRepRows && ar.minRow > repR1) {
                 for (int r = repR0; r <= repR1; r = r + 1) { totalRowH = totalRowH + rowH[r]; }
             }
+            int effFitW = this.fitWidthOverride >= 0 ? this.fitWidthOverride : sh.fitToWidth;
             double fontScale = 1.0;
-            if (sh.fitToWidth == 1 && totalColW > contentW && totalColW > 1.0) {
+            if (effFitW == 1 && totalColW > contentW && totalColW > 1.0) {
                 double hScale = (double)contentW / totalColW;
                 if (hScale < fontScale) { fontScale = hScale; }
             }
@@ -420,7 +451,7 @@ public class XlsxPrintPageSource : IPrintPageSource, IVectorPdfPrintSource {
 
             List<int> colStarts = new List<int>();
             List<int> colEnds = new List<int>();
-            bool forceSinglePageW = sh.fitToWidth == 1 && (totalColW * fontScale <= (double)contentW + 1.0);
+            bool forceSinglePageW = effFitW == 1 && (totalColW * fontScale <= (double)contentW + 1.0);
             int cCur = ar.minCol;
             while (cCur <= ar.maxCol) {
                 while (cCur <= ar.maxCol && colW[cCur] <= 0.0) { cCur = cCur + 1; }
@@ -573,13 +604,33 @@ public class XlsxPrintPageSource : IPrintPageSource, IVectorPdfPrintSource {
         int gapPx = Units.RoundHalfUp(XlsxPrintPageSource.HeaderGap * XlsxPrintPageSource.DpiScale);
         int gridY = t.marginT + gapPx;
 
-        int hdrFont = Units.RoundHalfUp(10.5 * XlsxPrintPageSource.DpiScale);
-        int pgFont = Units.RoundHalfUp(9.0 * XlsxPrintPageSource.DpiScale);
         int hdrY = t.marginT;
-        c.DrawTextBold(gridX, hdrY, sh.name, 0xFF282828, hdrFont);
-        string pgLabel = "第 " + t.seq.ToString() + " / " + t.totalSheetPages.ToString() + " 页";
-        int pgLabelW = Canvas.MeasureText(pgLabel, pgFont);
-        c.DrawText(t.pageW - t.marginR - pgLabelW, hdrY + 2, pgLabel, 0xFF737373, pgFont);
+        if (sh.printHeader != null && sh.printHeader != "") {
+            string hL = "";
+            string hC = "";
+            string hR = "";
+            SheetHeaderFooter.ParseAndExpand(sh.printHeader, t.seq, t.totalSheetPages, sh.name, "", "", "",
+                out hL, out hC, out hR);
+            int customHdrFont = Units.RoundHalfUp(9.0 * XlsxPrintPageSource.DpiScale);
+            if (hL.Length > 0) {
+                c.DrawText(gridX, hdrY, hL, 0xFF282828, customHdrFont);
+            }
+            if (hC.Length > 0) {
+                int cw = Canvas.MeasureText(hC, customHdrFont);
+                c.DrawText(gridX + (t.contentW - cw) / 2, hdrY, hC, 0xFF282828, customHdrFont);
+            }
+            if (hR.Length > 0) {
+                int rw = Canvas.MeasureText(hR, customHdrFont);
+                c.DrawText(t.pageW - t.marginR - rw, hdrY, hR, 0xFF282828, customHdrFont);
+            }
+        } else {
+            int hdrFont = Units.RoundHalfUp(10.5 * XlsxPrintPageSource.DpiScale);
+            int pgFont = Units.RoundHalfUp(9.0 * XlsxPrintPageSource.DpiScale);
+            c.DrawTextBold(gridX, hdrY, sh.name, 0xFF282828, hdrFont);
+            string pgLabel = "第 " + t.seq.ToString() + " / " + t.totalSheetPages.ToString() + " 页";
+            int pgLabelW = Canvas.MeasureText(pgLabel, pgFont);
+            c.DrawText(t.pageW - t.marginR - pgLabelW, hdrY + 2, pgLabel, 0xFF737373, pgFont);
+        }
 
         int nBodyCols = t.c1 - t.c0 + 1;
         int nCols = t.repColCount + nBodyCols;
@@ -892,6 +943,27 @@ public class XlsxPrintPageSource : IPrintPageSource, IVectorPdfPrintSource {
                         Canvas.EvictImage(pKey);
                     }
                 }
+            }
+        }
+
+        if (sh.printFooter != null && sh.printFooter != "") {
+            string fL = "";
+            string fC = "";
+            string fR = "";
+            SheetHeaderFooter.ParseAndExpand(sh.printFooter, t.seq, t.totalSheetPages, sh.name, "", "", "",
+                out fL, out fC, out fR);
+            int ftrFont = Units.RoundHalfUp(8.5 * XlsxPrintPageSource.DpiScale);
+            int ftrY = gridY + t.contentH + Units.RoundHalfUp(2.0 * XlsxPrintPageSource.DpiScale);
+            if (fL.Length > 0) {
+                c.DrawText(gridX, ftrY, fL, 0xFF6B6B6B, ftrFont);
+            }
+            if (fC.Length > 0) {
+                int fcw = Canvas.MeasureText(fC, ftrFont);
+                c.DrawText(gridX + (t.contentW - fcw) / 2, ftrY, fC, 0xFF6B6B6B, ftrFont);
+            }
+            if (fR.Length > 0) {
+                int frw = Canvas.MeasureText(fR, ftrFont);
+                c.DrawText(t.pageW - t.marginR - frw, ftrY, fR, 0xFF6B6B6B, ftrFont);
             }
         }
     }

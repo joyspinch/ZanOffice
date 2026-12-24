@@ -5,6 +5,7 @@ using Zan.Docx;
 using Zan.Pptx;
 using Zan.Bitable.Core;
 using Zan.Office.Core;
+using Zan.Xlsx;
 using Office.App;
 using Office.Bitable.UI;
 using Office.UI;
@@ -951,7 +952,291 @@ class ReportLayoutGate {
         Check(design.Template().theme == ReportTheme.Classic, "theme cycle");
     }
 
+    static void PrintPreviewNotesChecks() {
+        OfficeAppShell shell = new OfficeAppShell("build/gates/p21_test_cfg.json");
+        int tabIdx = shell.NewDocumentTab(OfficeTabItem.KindPres);
+        OfficeTabHost h = shell.ActiveHost();
+        if (tabIdx < 1 || h == null || h.presShell == null || h.presShell.edit == null) {
+            Check(false, "p21 create pres tab");
+            shell.ShutdownCollab();
+            return;
+        }
+        h.presShell.edit.SetActiveSlideNotes("Q4 核心汇报备注");
+        shell.OpenPrintPreviewTab(tabIdx);
+        int hSlides = shell.PrintPreviewCanvasHeight();
+        Check(shell.printPreviewOpen && shell.ppCanNotes && !shell.ppCanOrient && !shell.ppIncludeNotes && hSlides > 0,
+            "p21 open pres print preview defaults to slides-only");
+
+        shell.TogglePrintPreviewNotes();
+        int hNotes = shell.PrintPreviewCanvasHeight();
+        PresPrintPageSource src = shell.ActivePrintPreviewSource() as PresPrintPageSource;
+        Check(shell.ppIncludeNotes && hNotes > hSlides && src != null && src.includeNotes,
+            "p21 toggle notes expands preview height and updates PresPrintPageSource");
+
+        if (src != null) {
+            int pdfPages = 0;
+            string pdfErr = "";
+            byte[] pdfBytes = src.BuildVectorPdf(out pdfPages, out pdfErr);
+            Check(pdfErr == "" && pdfPages >= 1 && pdfBytes != null && pdfBytes.Length > 64
+                && pdfBytes[0] == 37 && pdfBytes[1] == 80 && pdfBytes[2] == 68 && pdfBytes[3] == 70,
+                "p21 PresPrintPageSource notes vector pdf build");
+        }
+
+        shell.ExportPdfFromPreview();
+        Check(!shell.printPreviewOpen && !shell.ppIncludeNotes && shell.PrintPreviewCanvasHeight() == 0,
+            "p21 export from preview closes preview and destroys canvas");
+        Check(h.presShell.filePanel.visible && h.presShell.filePanel.title == "导出备注讲义 PDF"
+            && h.presShell.filePanel.model.fileName.EndsWith("_备注讲义.pdf"),
+            "p21 export from notes preview routes to notes handout pdf picker");
+        h.presShell.filePanel.Close();
+
+        shell.OpenPrintPreviewTab(tabIdx);
+        Check(shell.printPreviewOpen && !shell.ppIncludeNotes, "p21 reopen preview resets notes toggle");
+        shell.ExportPdfFromPreview();
+        Check(!shell.printPreviewOpen && h.presShell.filePanel.visible
+            && h.presShell.filePanel.title == "导出 PDF"
+            && !h.presShell.filePanel.model.fileName.EndsWith("_备注讲义.pdf"),
+            "p21 export from slides-only preview routes to standard pdf picker");
+        h.presShell.filePanel.Close();
+
+        shell.CloseTab(tabIdx);
+        shell.ShutdownCollab();
+    }
+
+    static bool BytesContainAscii(byte[] data, string needle) {
+        if (data == null || needle == null || needle.Length == 0 || data.Length < needle.Length) {
+            return false;
+        }
+        int limit = data.Length - needle.Length;
+        for (int i = 0; i <= limit; i = i + 1) {
+            bool ok = true;
+            for (int j = 0; j < needle.Length; j = j + 1) {
+                if (data[i + j] != (byte)needle[j]) { ok = false; break; }
+            }
+            if (ok) { return true; }
+        }
+        return false;
+    }
+
+    static void PrintPreviewExcelWordParityChecks() {
+        OfficeAppShell shell = new OfficeAppShell("build/gates/p22_test_cfg.json");
+
+        // 1. Excel 默认纵向（与 XlsxPdfExporter 对齐）+ 缩放一页宽 + 预览参数透传到 PDF 导出
+        int tabIdx = shell.NewDocumentTab(OfficeTabItem.KindTable);
+        OfficeTabHost h = shell.ActiveHost();
+        if (tabIdx < 1 || h == null || h.tableShell == null || h.tableShell.doc == null
+            || h.tableShell.doc.wb == null || h.tableShell.doc.wb.sheets.Count == 0) {
+            Check(false, "p22 create table tab");
+            shell.ShutdownCollab();
+            return;
+        }
+        Sheet sh = h.tableShell.doc.wb.sheets[0];
+        for (int c = 0; c < 14; c = c + 1) {
+            sh.SetColWidthCore(c, 16.0);
+            for (int r = 0; r < 4; r = r + 1) {
+                sh.SetCellText(r, c, "R" + r.ToString() + "C" + c.ToString() + " 123456");
+            }
+        }
+        shell.OpenPrintPreviewTab(tabIdx);
+        Check(shell.printPreviewOpen && shell.ppOrient == 1
+            && shell.PrintPreviewCanvasHeight() > shell.PrintPreviewCanvasWidth()
+            && shell.ppCanFitWidth && !shell.ppFitWidth && shell.PrintPreviewPageCount() >= 2,
+            "p22 excel preview defaults to portrait and splits wide columns across pages");
+
+        shell.TogglePrintPreviewFitWidth();
+        XlsxPrintPageSource xsrc = shell.ActivePrintPreviewSource() as XlsxPrintPageSource;
+        Check(shell.ppFitWidth && shell.PrintPreviewPageCount() == 1
+            && xsrc != null && xsrc.FitWidthOverride() == 1,
+            "p22 excel fit-to-width collapses wide sheet to 1 page");
+        if (xsrc != null) {
+            int xPages = 0;
+            string xErr = "";
+            byte[] xPdf = xsrc.BuildVectorPdf(out xPages, out xErr);
+            Check(xErr == "" && xPages == 1 && xPdf != null && xPdf.Length > 64
+                && xPdf[0] == 37 && xPdf[1] == 80 && xPdf[2] == 68 && xPdf[3] == 70
+                && sh.fitToWidth == 0,
+                "p22 XlsxPrintPageSource fitWidthOverride builds 1-page vector PDF without mutating sheet");
+        }
+
+        shell.TogglePrintPreviewOrient();
+        Check(shell.ppOrient == 0 && shell.PrintPreviewCanvasWidth() > shell.PrintPreviewCanvasHeight(),
+            "p22 excel toggle orientation switches preview canvas to landscape");
+
+        shell.ExportPdfFromPreview();
+        Check(!shell.printPreviewOpen && shell.startFilePanel.visible
+            && shell.pendingPdfExportOrient == 0 && shell.pendingPdfExportFitWidth == 1,
+            "p22 excel export from preview preserves orient and fitWidth overrides");
+        string xlPdfPath = "build/gates/p22_excel_preview.pdf";
+        if (File.Exists(xlPdfPath)) { File.Delete(xlPdfPath); }
+        shell.OnStartFilePicked(xlPdfPath);
+        Check(!shell.startFilePanel.visible && File.Exists(xlPdfPath),
+            "p22 excel preview export writes target PDF file");
+        if (File.Exists(xlPdfPath)) {
+            byte[] xlBytes = File.ReadAllBytes(xlPdfPath);
+            Check(xlBytes != null && xlBytes.Length > 64
+                && xlBytes[0] == 37 && xlBytes[1] == 80 && xlBytes[2] == 68 && xlBytes[3] == 70
+                && BytesContainAscii(xlBytes, "/MediaBox [0 0 84")
+                && sh.pageOrientation == 0 && sh.fitToWidth == 0,
+                "p22 excel exported PDF is landscape and leaves original sheet settings intact");
+        }
+
+        // 2. Word 打印预览切横向后导出 PDF 保持横向，不修改原文档页面设置
+        int docIdx = shell.NewDocumentTab(OfficeTabItem.KindDoc);
+        OfficeTabHost hDoc = shell.ActiveHost();
+        if (docIdx < 1 || hDoc == null || hDoc.docShell == null || hDoc.docShell.state == null
+            || hDoc.docShell.state.doc == null) {
+            Check(false, "p22 create doc tab");
+            shell.CloseTab(tabIdx);
+            shell.ShutdownCollab();
+            return;
+        }
+        shell.OpenPrintPreviewTab(docIdx);
+        Check(shell.printPreviewOpen && shell.ppOrient == 1 && !shell.ppCanFitWidth,
+            "p22 word preview defaults to portrait without fit-width toggle");
+        shell.TogglePrintPreviewOrient();
+        Check(shell.ppOrient == 0 && shell.PrintPreviewCanvasWidth() > shell.PrintPreviewCanvasHeight(),
+            "p22 word preview switches to landscape");
+        shell.ExportPdfFromPreview();
+        Check(!shell.printPreviewOpen && shell.startFilePanel.visible && shell.pendingPdfExportOrient == 0,
+            "p22 word export from preview preserves landscape override");
+        string docPdfPath = "build/gates/p22_word_preview.pdf";
+        if (File.Exists(docPdfPath)) { File.Delete(docPdfPath); }
+        shell.OnStartFilePicked(docPdfPath);
+        Check(!shell.startFilePanel.visible && File.Exists(docPdfPath),
+            "p22 word preview export writes target PDF file");
+        if (File.Exists(docPdfPath)) {
+            byte[] docBytes = File.ReadAllBytes(docPdfPath);
+            Check(docBytes != null && docBytes.Length > 64
+                && docBytes[0] == 37 && docBytes[1] == 80 && docBytes[2] == 68 && docBytes[3] == 70
+                && BytesContainAscii(docBytes, "/MediaBox [0 0 84")
+                && hDoc.docShell.state.doc.page.pageW < hDoc.docShell.state.doc.page.pageH,
+                "p22 word exported PDF is landscape and leaves original document portrait");
+        }
+
+        shell.CloseTab(docIdx);
+        shell.CloseTab(tabIdx);
+        shell.ShutdownCollab();
+    }
+
+    static void PrintHeaderFooterParityChecks() {
+        // 1. ECMA-376 页眉/页脚解析与宏展开（含分区、字体/字号/颜色剥离、&& 与默认居中）
+        string pL = "";
+        string pC = "";
+        string pR = "";
+        SheetHeaderFooter.ParseAndExpand(
+            "&L&\"Arial,Bold\"&12&KFF0000HDR-L &A&C&BPage &P/&N&R&F &D &T && Co",
+            2, 5, "Q4-Sheet", "Book.xlsx", "2026-12-24", "09:30",
+            out pL, out pC, out pR);
+        Check(pL == "HDR-L Q4-Sheet" && pC == "Page 2/5" && pR == "Book.xlsx 2026-12-24 09:30 & Co",
+            "p23 SheetHeaderFooter expands L/C/R macros and strips style codes");
+
+        string dL = "";
+        string dC = "";
+        string dR = "";
+        SheetHeaderFooter.ParseAndExpand("Plain Center &P", 1, 3, "S1", "", "", "",
+            out dL, out dC, out dR);
+        Check(dL == "" && dC == "Plain Center 1" && dR == "",
+            "p23 SheetHeaderFooter defaults unprefixed text to center section");
+
+        // 2. Workbook.DuplicateSheet 复制页眉页脚
+        Workbook wb = new Workbook();
+        Sheet sh = wb.sheets[0];
+        wb.RenameSheet(sh.id, "Q4-Sheet");
+        sh.printHeader = "&LHDR-L&C&A&RP&P/&N";
+        sh.printFooter = "&LA&&B&RFTR-R";
+        sh.headerFooterModified = true;
+        for (int c = 0; c < 14; c = c + 1) {
+            sh.SetColWidthCore(c, 16.0);
+            for (int r = 0; r < 6; r = r + 1) {
+                sh.SetCellText(r, c, "R" + r.ToString() + "C" + c.ToString() + " 123456");
+            }
+        }
+        Sheet dup = wb.DuplicateSheet(sh.id, "Q4-Copy");
+        Check(dup != null && dup.printHeader == sh.printHeader
+            && dup.printFooter == sh.printFooter && dup.headerFooterModified,
+            "p23 DuplicateSheet preserves printHeader and printFooter");
+        if (dup != null) {
+            wb.RemoveSheet(dup.id);
+        }
+
+        // 3. 新建写盘 -> 读回 round-trip 保真
+        string wErr = "";
+        byte[] xlsxBytes = XlsxWriter.WriteBytes(wb, out wErr);
+        Check(wErr == "" && xlsxBytes != null && xlsxBytes.Length > 128,
+            "p23 XlsxWriter fresh write with headerFooter succeeds");
+        string rErr = "";
+        Workbook wbRt = XlsxReader.LoadBytes(xlsxBytes, out rErr);
+        Check(rErr == "" && wbRt != null && wbRt.sheets.Count == 1
+            && wbRt.sheets[0].printHeader == "&LHDR-L&C&A&RP&P/&N"
+            && wbRt.sheets[0].printFooter == "&LA&&B&RFTR-R",
+            "p23 XlsxReader round-trip restores printHeader and printFooter");
+
+        // 4. 透传编辑模式：更新与清空 <headerFooter> round-trip
+        if (wbRt != null && wbRt.sheets.Count > 0) {
+            Sheet rtSh = wbRt.sheets[0];
+            rtSh.printHeader = "&LUPDATED-HDR&RP&P/&N";
+            rtSh.printFooter = "&CUPDATED-FTR";
+            rtSh.headerFooterModified = true;
+            string wErr2 = "";
+            byte[] xlsxBytes2 = XlsxWriter.WriteBytes(wbRt, out wErr2);
+            string rErr2 = "";
+            Workbook wbRt2 = XlsxReader.LoadBytes(xlsxBytes2, out rErr2);
+            Check(wErr2 == "" && rErr2 == "" && wbRt2 != null && wbRt2.sheets.Count == 1
+                && wbRt2.sheets[0].printHeader == "&LUPDATED-HDR&RP&P/&N"
+                && wbRt2.sheets[0].printFooter == "&CUPDATED-FTR",
+                "p23 passthrough update headerFooter round-trip preserves updated strings");
+
+            if (wbRt2 != null && wbRt2.sheets.Count > 0) {
+                wbRt2.sheets[0].printHeader = "";
+                wbRt2.sheets[0].printFooter = "";
+                wbRt2.sheets[0].headerFooterModified = true;
+                string wErr3 = "";
+                byte[] xlsxBytes3 = XlsxWriter.WriteBytes(wbRt2, out wErr3);
+                string rErr3 = "";
+                Workbook wbRt3 = XlsxReader.LoadBytes(xlsxBytes3, out rErr3);
+                Check(wErr3 == "" && rErr3 == "" && wbRt3 != null && wbRt3.sheets.Count == 1
+                    && wbRt3.sheets[0].printHeader == "" && wbRt3.sheets[0].printFooter == "",
+                    "p23 passthrough clear headerFooter removes oddHeader and oddFooter");
+            }
+        }
+
+        // 5. 多页 300 DPI 打印预览与矢量 PDF 导出页眉页脚一致性
+        XlsxPrintPageSource psrc = new XlsxPrintPageSource(wb);
+        int pCount = psrc.PageCount();
+        Check(pCount >= 2, "p23 wide sheet with headerFooter spans at least 2 preview pages");
+        bool allPagesOk = pCount >= 2;
+        for (int pi = 0; pi < pCount; pi = pi + 1) {
+            bool isLand = false;
+            Canvas pgCanvas = psrc.RenderPage(pi, out isLand);
+            if (pgCanvas == null || pgCanvas.Width() <= 0 || pgCanvas.Height() <= 0) {
+                allPagesOk = false;
+            }
+        }
+        Check(allPagesOk, "p23 XlsxPrintPageSource renders every page cleanly with custom header and footer");
+
+        int pdfPages = 0;
+        string pdfErr = "";
+        byte[] pdfBytes = psrc.BuildVectorPdf(out pdfPages, out pdfErr);
+        Check(pdfErr == "" && pdfPages == pCount && pdfBytes != null && pdfBytes.Length > 128
+            && pdfBytes[0] == 37 && pdfBytes[1] == 80 && pdfBytes[2] == 68 && pdfBytes[3] == 70,
+            "p23 BuildVectorPdf page count matches preview page count with footer gap");
+
+        // 清空页眉页脚后对比矢量 PDF 体积，确认自定义页眉/页脚文本流真实写入
+        sh.printHeader = "";
+        sh.printFooter = "";
+        XlsxPrintPageSource psrcPlain = new XlsxPrintPageSource(wb);
+        int plainPdfPages = 0;
+        string plainPdfErr = "";
+        byte[] plainPdfBytes = psrcPlain.BuildVectorPdf(out plainPdfPages, out plainPdfErr);
+        Check(plainPdfErr == "" && plainPdfPages == psrcPlain.PageCount()
+            && plainPdfBytes != null && pdfBytes != null && pdfBytes.Length > plainPdfBytes.Length,
+            "p23 vector PDF emits extra custom header and footer glyphs compared to default header");
+    }
+
     static int Main() {
+        PrintPreviewNotesChecks();
+        PrintPreviewExcelWordParityChecks();
+        PrintHeaderFooterParityChecks();
         CellAnchors();
         ColumnChecks();
         LocalSummaryChecks();
