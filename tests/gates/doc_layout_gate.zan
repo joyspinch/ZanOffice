@@ -4110,8 +4110,108 @@ class DocLayoutGate {
         Console.WriteLine("PASS XlsxPrintPreviewParity");
     }
 
+    static bool BytesContainAscii(byte[] data, string needle) {
+        if (data == null || needle == null || needle.Length == 0 || data.Length < needle.Length) { return false; }
+        int limit = data.Length - needle.Length;
+        for (int i = 0; i <= limit; i = i + 1) {
+            bool ok = true;
+            for (int j = 0; j < needle.Length; j = j + 1) {
+                if ((int)data[i + j] != (int)needle[j]) { ok = false; break; }
+            }
+            if (ok) { return true; }
+        }
+        return false;
+    }
+
+    static void ThreeAppPrintOrientAndNotesParity() {
+        // P1.3-1: Excel 打印源方向覆写同步到 BuildVectorPdf 且不污染原始工作表 pageOrientation
+        Workbook wb = new Workbook();
+        Sheet ws = wb.sheets[0];
+        ws.name = "Orient";
+        ws.pageOrientation = 1; // 原始纵向
+        for (int r = 0; r < 6; r = r + 1) {
+            for (int c = 0; c < 8; c = c + 1) {
+                ws.SetCellText(r, c, "C" + r.ToString() + "_" + c.ToString());
+            }
+        }
+        XlsxPrintPageSource xLand = new XlsxPrintPageSource(wb, 0);
+        XlsxPrintPageSource xPort = new XlsxPrintPageSource(wb, 1);
+        int xlp = 0; string xle = "";
+        int xpp = 0; string xpe = "";
+        byte[] xlBytes = xLand.BuildVectorPdf(out xlp, out xle);
+        byte[] xpBytes = xPort.BuildVectorPdf(out xpp, out xpe);
+        Check(IsPdfBytes(xlBytes) && IsPdfBytes(xpBytes) && xlp >= 1 && xpp >= 1,
+            "xlsx orientOverride vector pdf exports succeed: " + xle + " / " + xpe);
+        Check(BytesContainAscii(xlBytes, "/MediaBox [0 0 841") && BytesContainAscii(xpBytes, "/MediaBox [0 0 595"),
+            "xlsx BuildVectorPdf honors orientOverride (landscape vs portrait MediaBox)");
+        Check(ws.pageOrientation == 1, "xlsx BuildVectorPdf restores original sheet pageOrientation");
+
+        // P1.3-2: Word 打印源方向覆写同步到 BuildVectorPdf 且不污染文档页面尺寸
+        DocShell ds = new DocShell("");
+        ds.state.doc.page.pageW = 11906;
+        ds.state.doc.page.pageH = 16838;
+        if (ds.edit != null) {
+            ds.edit.InsertText("Word orientation override parity verification paragraph.");
+        }
+        ds.RecomputeLayout(DocShell.BASE_FONT);
+        DocPrintPageSource dLand = new DocPrintPageSource(ds, 0);
+        DocPrintPageSource dPort = new DocPrintPageSource(ds, 1);
+        int dlp = 0; string dle = "";
+        int dpp = 0; string dpe = "";
+        byte[] dlBytes = dLand.BuildVectorPdf(out dlp, out dle);
+        byte[] dpBytes = dPort.BuildVectorPdf(out dpp, out dpe);
+        Check(IsPdfBytes(dlBytes) && IsPdfBytes(dpBytes) && dlp >= 1 && dpp >= 1,
+            "word orientOverride vector pdf exports succeed: " + dle + " / " + dpe);
+        Check(BytesContainAscii(dlBytes, "/MediaBox [0 0 841") && BytesContainAscii(dpBytes, "/MediaBox [0 0 595"),
+            "word BuildVectorPdf honors orientOverride (landscape vs portrait MediaBox)");
+        Check(ds.state.doc.page.pageW == 11906 && ds.state.doc.page.pageH == 16838,
+            "word BuildVectorPdf restores original pageW/pageH");
+
+        // P1.3-3: PPT 打印预览与矢量 PDF 演讲者备注讲义模式一致性
+        PresShell ps = new PresShell("");
+        if (ps.state != null && ps.state.pres != null && ps.state.pres.slides.Count > 0) {
+            ps.state.pres.slides[0].notesText = "演讲者备注：本季度核心指标同比增长 32%，详见附表。";
+        }
+        PresPrintPageSource pSlide = new PresPrintPageSource(ps, false);
+        PresPrintPageSource pNotes = new PresPrintPageSource(ps, true);
+        Check(pSlide.PageCount() == 1 && pNotes.PageCount() == 1, "ppt print sources each 1 page");
+        bool slLand = false;
+        bool ntLand = false;
+        Canvas cSlide = pSlide.RenderPage(0, out slLand);
+        Canvas cNotes = pNotes.RenderPage(0, out ntLand);
+        try {
+            Check(cSlide != null && cNotes != null && cSlide.Width() == cNotes.Width() && cNotes.Height() > cSlide.Height(),
+                "ppt notes handout print preview expands canvas height for notes band");
+            if (cSlide != null && cNotes != null) {
+                int notesInk = 0;
+                for (int yy = cSlide.Height() + 8; yy < cNotes.Height(); yy = yy + 8) {
+                    for (int xx = 16; xx < cNotes.Width() - 16; xx = xx + 8) {
+                        int px = cNotes.GetPixel(xx, yy) & 0xFFFFFF;
+                        if (px != 0xFAFAFC && px != 0xFFFFFF) {
+                            notesInk = notesInk + 1;
+                        }
+                    }
+                }
+                Check(notesInk > 20, "ppt notes handout print preview renders speaker notes text (ink=" + notesInk.ToString() + ")");
+            }
+        } finally {
+            if (cSlide != null) { cSlide.Destroy(); }
+            if (cNotes != null) { cNotes.Destroy(); }
+        }
+        int psp = 0; string pse = "";
+        int pnp = 0; string pne = "";
+        byte[] psBytes = pSlide.BuildVectorPdf(out psp, out pse);
+        byte[] pnBytes = pNotes.BuildVectorPdf(out pnp, out pne);
+        Check(psBytes != null && pnBytes != null && IsPdfBytes(psBytes) && IsPdfBytes(pnBytes)
+            && psp == 1 && pnp == 1 && pnBytes.Length > psBytes.Length,
+            "ppt BuildVectorPdf honors includeNotes and embeds notes band");
+
+        Console.WriteLine("PASS ThreeAppPrintOrientAndNotesParity");
+    }
+
     static int Main() {
         try {
+            ThreeAppPrintOrientAndNotesParity();
             XlsxPrintPreviewParity();
             PptAndXlsxPdfItalicAndWatermarkParity();
             WordPdfUnifiedLineMetricsParity();
