@@ -99,7 +99,10 @@ def compiler_environment(sdk, strict=True):
     # zanc otherwise also searches for runtime sources next to the compiler executable.
     runtime = sdk / "src/runtime"
     accel = sdk / "src/accel"
-    for required in (runtime / "Core/CoreAbi.zan", runtime / "timer/rt_timer_abi.zan",
+    timer_abi = runtime / "timer/RtAbi.zan"
+    if not timer_abi.is_file():
+        timer_abi = runtime / "timer/rt_timer_abi.zan"
+    for required in (runtime / "Core/CoreAbi.zan", timer_abi,
                      accel / "HwCpu.zan", accel / "HwAes.zan"):
         if not required.is_file():
             raise SystemExit(f"Missing SDK runtime input: {required}")
