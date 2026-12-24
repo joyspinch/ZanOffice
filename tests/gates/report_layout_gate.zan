@@ -1288,11 +1288,123 @@ class ReportLayoutGate {
         shell.ShutdownCollab();
     }
 
+    static void PrintPreviewCurrentPagePdfChecks() {
+        OfficeAppShell shell = new OfficeAppShell("build/gates/p25_test_cfg.json");
+
+        // 1. Excel 多页预览切到第 2 页 + 范围:当前页 -> 导出 PDF 严格为 1 页
+        int xlIdx = shell.NewDocumentTab(OfficeTabItem.KindTable);
+        OfficeTabHost hXl = shell.ActiveHost();
+        if (xlIdx < 1 || hXl == null || hXl.tableShell == null || hXl.tableShell.doc == null
+            || hXl.tableShell.doc.wb == null || hXl.tableShell.doc.wb.sheets.Count == 0) {
+            Check(false, "p25 create excel tab");
+            shell.ShutdownCollab();
+            return;
+        }
+        Sheet sh = hXl.tableShell.doc.wb.sheets[0];
+        for (int c = 0; c < 14; c = c + 1) {
+            sh.SetColWidthCore(c, 16.0);
+            for (int r = 0; r < 6; r = r + 1) {
+                sh.SetCellText(r, c, "P25R" + r.ToString() + "C" + c.ToString());
+            }
+        }
+        shell.OpenPrintPreviewTab(xlIdx);
+        int xlTotal = shell.PrintPreviewPageCount();
+        Check(xlTotal >= 2 && shell.SetPrintPreviewPage(1) && shell.TogglePrintPreviewRange(),
+            "p25 excel preview navigates to page 2 and enables current-page range");
+        shell.ExportPdfFromPreview();
+        Check(!shell.printPreviewOpen && shell.startFilePanel.visible
+            && shell.pendingPdfExportFromPage == 2 && shell.pendingPdfExportToPage == 2
+            && shell.startFilePanel.title == "导出当前页 PDF",
+            "p25 excel export from current-page preview captures page 2 range");
+        string xlOut = "build/gates/p25_excel_curpage.pdf";
+        if (File.Exists(xlOut)) { File.Delete(xlOut); }
+        shell.OnStartFilePicked(xlOut);
+        Check(!shell.startFilePanel.visible && File.Exists(xlOut)
+            && shell.pendingPdfExportFromPage == 0 && shell.pendingPdfExportToPage == 0
+            && shell.statusMessage.Contains("（1 页）"),
+            "p25 excel current-page PDF export writes 1-page file and resets pending state");
+        if (File.Exists(xlOut)) {
+            byte[] xb = File.ReadAllBytes(xlOut);
+            Check(xb != null && xb.Length > 64 && xb[0] == 37 && xb[1] == 80 && xb[2] == 68 && xb[3] == 70
+                && BytesContainAscii(xb, "/Count 1"),
+                "p25 excel current-page PDF catalog has exact /Count 1");
+        }
+
+        // 2. PPT 多页含备注讲义 + 范围:当前页 -> 导出 PDF 严格为 1 页（且保留备注讲义高度）
+        int presIdx = shell.NewDocumentTab(OfficeTabItem.KindPres);
+        OfficeTabHost hPres = shell.ActiveHost();
+        if (presIdx < 1 || hPres == null || hPres.presShell == null || hPres.presShell.edit == null) {
+            Check(false, "p25 create pres tab");
+            shell.CloseTab(xlIdx);
+            shell.ShutdownCollab();
+            return;
+        }
+        hPres.presShell.edit.SetActiveSlideNotes("第一页备注");
+        hPres.presShell.edit.AddSlide();
+        hPres.presShell.edit.SetActiveSlideNotes("第二页重点备注");
+        shell.OpenPrintPreviewTab(presIdx);
+        Check(shell.PrintPreviewPageCount() == 2 && shell.TogglePrintPreviewNotes()
+            && shell.SetPrintPreviewPage(1) && shell.TogglePrintPreviewRange(),
+            "p25 pres preview enables notes, navigates to slide 2, and enables current-page range");
+        shell.ExportPdfFromPreview();
+        Check(!shell.printPreviewOpen && shell.startFilePanel.visible
+            && shell.pendingPdfExportFromPage == 2 && shell.pendingPdfExportToPage == 2
+            && shell.pendingPdfExportNotes && shell.startFilePanel.title == "导出当前页备注讲义 PDF",
+            "p25 pres current-page notes export routes to startFilePanel with page 2 and notes flag");
+        string presOut = "build/gates/p25_pres_curpage_notes.pdf";
+        if (File.Exists(presOut)) { File.Delete(presOut); }
+        shell.OnStartFilePicked(presOut);
+        Check(!shell.startFilePanel.visible && File.Exists(presOut)
+            && shell.pendingPdfExportFromPage == 0 && !shell.pendingPdfExportNotes
+            && shell.statusMessage.Contains("（1 页）"),
+            "p25 pres current-page notes PDF export writes 1-page file and resets pending state");
+        if (File.Exists(presOut)) {
+            byte[] pb = File.ReadAllBytes(presOut);
+            Check(pb != null && pb.Length > 64 && pb[0] == 37 && pb[1] == 80 && pb[2] == 68 && pb[3] == 70
+                && BytesContainAscii(pb, "/Count 1"),
+                "p25 pres current-page notes PDF catalog has exact /Count 1");
+        }
+
+        // 3. Word 多页文档范围导出（DocPrintPageSource.BuildVectorPdfRange）
+        int docIdx = shell.NewDocumentTab(OfficeTabItem.KindDoc);
+        OfficeTabHost hDoc = shell.ActiveHost();
+        if (docIdx >= 1 && hDoc != null && hDoc.docShell != null && hDoc.docShell.state != null
+            && hDoc.docShell.state.doc != null) {
+            DocDocument doc = hDoc.docShell.state.doc;
+            for (int pi = 0; pi < 55; pi = pi + 1) {
+                DocParagraph dp = new DocParagraph();
+                DocRun dr = new DocRun();
+                dr.text = "P25 Word multi-page line " + pi.ToString();
+                dp.runs.Add(dr);
+                doc.blocks.Add(dp);
+            }
+            DocPrintPageSource dsrc = new DocPrintPageSource(hDoc.docShell);
+            int allDocPages = 0;
+            string allDocErr = "";
+            byte[] allDocPdf = dsrc.BuildVectorPdf(out allDocPages, out allDocErr);
+            int oneDocPages = 0;
+            string oneDocErr = "";
+            byte[] oneDocPdf = dsrc.BuildVectorPdfRange(2, 2, out oneDocPages, out oneDocErr);
+            Check(allDocErr == "" && allDocPages >= 2 && oneDocErr == "" && oneDocPages == 1
+                && oneDocPdf != null && allDocPdf != null && oneDocPdf.Length < allDocPdf.Length
+                && BytesContainAscii(oneDocPdf, "/Count 1"),
+                "p25 Word DocPrintPageSource BuildVectorPdfRange exports single page from multi-page doc");
+            shell.CloseTab(docIdx);
+        } else {
+            Check(false, "p25 create doc tab");
+        }
+
+        shell.CloseTab(presIdx);
+        shell.CloseTab(xlIdx);
+        shell.ShutdownCollab();
+    }
+
     static int Main() {
         PrintPreviewNotesChecks();
         PrintPreviewExcelWordParityChecks();
         PrintHeaderFooterParityChecks();
         PageSetupHeaderFooterUiChecks();
+        PrintPreviewCurrentPagePdfChecks();
         CellAnchors();
         ColumnChecks();
         LocalSummaryChecks();

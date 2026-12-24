@@ -1310,6 +1310,23 @@ public partial class OfficeAppShell {
         return this.ppIncludeNotes;
     }
 
+    public bool TogglePrintPreviewRange() {
+        if (!this.printPreviewOpen) { return false; }
+        this.ppRangeOnly = !this.ppRangeOnly;
+        App app = this.App;
+        if (app != null) { app.RequestRedraw(); }
+        return this.ppRangeOnly;
+    }
+
+    public bool SetPrintPreviewPage(int pageIndex) {
+        if (!this.printPreviewOpen || this.ppPageCount <= 0) { return false; }
+        if (pageIndex < 0 || pageIndex >= this.ppPageCount) { return false; }
+        this.LoadPreviewPage(pageIndex);
+        App app = this.App;
+        if (app != null) { app.RequestRedraw(); }
+        return true;
+    }
+
     public int PrintPreviewCanvasWidth() {
         return this.ppCanvas != null ? this.ppCanvas.Width() : 0;
     }
@@ -1472,11 +1489,16 @@ public partial class OfficeAppShell {
         int orientMode = this.ppOrient;
         bool canFitW = this.ppCanFitWidth;
         bool fitWMode = this.ppFitWidth;
+        bool rangeOnly = this.ppRangeOnly;
+        int totalPages = this.ppPageCount > 0 ? this.ppPageCount : 1;
+        int curPage1 = this.ppPageIndex + 1;
+        if (curPage1 < 1) { curPage1 = 1; }
+        if (curPage1 > totalPages) { curPage1 = totalPages; }
         this.ClosePrintPreview();
         if (tabIdx <= 0 || tabIdx >= this.hosts.Count) { return; }
         OfficeTabHost h = this.hosts[tabIdx];
         if (h == null) { return; }
-        if (kind == OfficeTabItem.KindPres) {
+        if (kind == OfficeTabItem.KindPres && !rangeOnly) {
             if (notesMode && h.presShell != null) {
                 h.presShell.ShowExportNotesPicker(1);
                 return;
@@ -1484,7 +1506,8 @@ public partial class OfficeAppShell {
             this.ExportPdfTab(tabIdx);
             return;
         }
-        if (kind == OfficeTabItem.KindTable || kind == OfficeTabItem.KindDoc || kind == OfficeTabItem.KindBitable) {
+        if (kind == OfficeTabItem.KindTable || kind == OfficeTabItem.KindDoc
+            || kind == OfficeTabItem.KindBitable || kind == OfficeTabItem.KindPres) {
             string permErr = "";
             if (!h.CanExportDocument(false, out permErr)) {
                 string msg = permErr != "" ? permErr : "当前协同角色禁止导出 PDF";
@@ -1492,6 +1515,7 @@ public partial class OfficeAppShell {
                 if (h.tableShell != null) { h.tableShell.statusText = msg; }
                 else if (h.docShell != null) { h.docShell.statusText = msg; }
                 else if (h.bitableShell != null) { h.bitableShell.statusText = msg; }
+                else if (h.presShell != null) { h.presShell.statusText = msg; }
                 App appDeny = this.App;
                 if (appDeny != null) { appDeny.RequestRedraw(); }
                 return;
@@ -1499,12 +1523,19 @@ public partial class OfficeAppShell {
             this.pendingPdfExportTabId = h.tabId;
             this.pendingPdfExportOrient = canOrient ? orientMode : (0 - 1);
             this.pendingPdfExportFitWidth = canFitW ? (fitWMode ? 1 : 0) : (0 - 1);
+            this.pendingPdfExportFromPage = rangeOnly ? curPage1 : 0;
+            this.pendingPdfExportToPage = rangeOnly ? curPage1 : 0;
+            this.pendingPdfExportNotes = (kind == OfficeTabItem.KindPres) && notesMode;
             string cur = h.CurrentPath();
             string fallback = kind == OfficeTabItem.KindTable ? "workbook"
-                : (kind == OfficeTabItem.KindDoc ? "document" : "bitable");
+                : (kind == OfficeTabItem.KindDoc ? "document"
+                : (kind == OfficeTabItem.KindPres ? "presentation" : "bitable"));
             string seedDir = FilePickerModel.DefaultDirFor(cur);
             string seedName = FilePickerModel.SeedNameWithExt(cur, fallback, "pdf");
-            this.startFilePanel.OpenFor(2, "pdf", seedDir, seedName, "导出 PDF");
+            string dlgTitle = rangeOnly
+                ? (this.pendingPdfExportNotes ? "导出当前页备注讲义 PDF" : "导出当前页 PDF")
+                : "导出 PDF";
+            this.startFilePanel.OpenFor(2, "pdf", seedDir, seedName, dlgTitle);
             App appOpen = this.App;
             if (appOpen != null) { appOpen.RequestRedraw(); }
             return;
@@ -1580,6 +1611,9 @@ public partial class OfficeAppShell {
             this.pendingPdfExportTabId = h.tabId;
             this.pendingPdfExportOrient = 0 - 1;
             this.pendingPdfExportFitWidth = 0 - 1;
+            this.pendingPdfExportFromPage = 0;
+            this.pendingPdfExportToPage = 0;
+            this.pendingPdfExportNotes = false;
             string cur = h.CurrentPath();
             string seedDir = FilePickerModel.DefaultDirFor(cur);
             string seedName = FilePickerModel.SeedNameWithExt(cur, "bitable", "pdf");
@@ -1591,15 +1625,20 @@ public partial class OfficeAppShell {
     }
 
     public bool ExportTabToPdfPath(int index, string outPath) {
-        return this.ExportTabToPdfPathWithOptions(index, outPath, 0 - 1, 0 - 1);
+        return this.ExportTabToPdfPathWithOptions(index, outPath, 0 - 1, 0 - 1, 0, 0, false);
     }
 
     public bool ExportTabToPdfPathWithOptions(int index, string outPath, int orientOverride, int fitWidthOverride) {
+        return this.ExportTabToPdfPathWithOptions(index, outPath, orientOverride, fitWidthOverride, 0, 0, false);
+    }
+
+    public bool ExportTabToPdfPathWithOptions(int index, string outPath, int orientOverride, int fitWidthOverride, int fromPage1, int toPage1, bool includeNotes) {
         if (index <= 0 || index >= this.hosts.Count || outPath == null || outPath == "") {
             return false;
         }
         OfficeTabHost h = this.hosts[index];
         if (h == null) { return false; }
+        bool hasRange = fromPage1 > 0 || toPage1 > 0;
         if (h.kind == OfficeTabItem.KindBitable && h.bitableShell != null && h.bitableShell.model != null) {
             BitableBase exportBase = h.bitableShell.BuildRedactedExportBase();
             Workbook wb = BitableXlsxBridge.ExportBaseToWorkbook(exportBase);
@@ -1608,11 +1647,11 @@ public partial class OfficeAppShell {
                 h.bitableShell.statusText = this.statusMessage;
                 return false;
             }
-            if (orientOverride >= 0 || fitWidthOverride >= 0) {
+            if (orientOverride >= 0 || fitWidthOverride >= 0 || hasRange) {
                 XlsxPrintPageSource src = new XlsxPrintPageSource(wb, orientOverride, fitWidthOverride);
                 int pc = 0;
                 string err = "";
-                byte[] data = src.BuildVectorPdf(out pc, out err);
+                byte[] data = src.BuildVectorPdfRange(fromPage1, toPage1, out pc, out err);
                 if (err != "" || data == null || data.Length == 0) {
                     this.statusMessage = "导出 PDF 失败：" + (err != "" ? err : "生成矢量 PDF 为空");
                     h.bitableShell.statusText = this.statusMessage;
@@ -1639,14 +1678,14 @@ public partial class OfficeAppShell {
             return false;
         }
         if (h.kind == OfficeTabItem.KindTable && h.tableShell != null && h.tableShell.doc != null) {
-            if (orientOverride >= 0 || fitWidthOverride >= 0) {
+            if (orientOverride >= 0 || fitWidthOverride >= 0 || hasRange) {
                 XlsxPrintPageSource src = new XlsxPrintPageSource(h.tableShell.doc.wb, orientOverride, fitWidthOverride);
                 if (h.tableShell.doc.complianceWatermark != null && h.tableShell.doc.complianceWatermark != "") {
                     src.watermarkText = h.tableShell.doc.complianceWatermark;
                 }
                 int pc = 0;
                 string err = "";
-                byte[] data = src.BuildVectorPdf(out pc, out err);
+                byte[] data = src.BuildVectorPdfRange(fromPage1, toPage1, out pc, out err);
                 if (err != "" || data == null || data.Length == 0) {
                     this.statusMessage = "导出 PDF 失败：" + (err != "" ? err : "生成矢量 PDF 为空");
                     h.tableShell.statusText = this.statusMessage;
@@ -1671,11 +1710,11 @@ public partial class OfficeAppShell {
             return false;
         }
         if (h.kind == OfficeTabItem.KindDoc && h.docShell != null) {
-            if (orientOverride >= 0) {
+            if (orientOverride >= 0 || hasRange) {
                 DocPrintPageSource src = new DocPrintPageSource(h.docShell, orientOverride);
                 int pc = 0;
                 string err = "";
-                byte[] data = src.BuildVectorPdf(out pc, out err);
+                byte[] data = src.BuildVectorPdfRange(fromPage1, toPage1, out pc, out err);
                 if (err != "" || data == null || data.Length == 0) {
                     this.statusMessage = "导出 PDF 失败：" + (err != "" ? err : "生成矢量 PDF 为空");
                     h.docShell.statusText = this.statusMessage;
@@ -1696,6 +1735,26 @@ public partial class OfficeAppShell {
             return r.ok;
         }
         if (h.kind == OfficeTabItem.KindPres && h.presShell != null) {
+            if (hasRange || includeNotes) {
+                PresPrintPageSource src = new PresPrintPageSource(h.presShell, includeNotes);
+                int pc = 0;
+                string err = "";
+                byte[] data = src.BuildVectorPdfRange(fromPage1, toPage1, out pc, out err);
+                if (err != "" || data == null || data.Length == 0) {
+                    this.statusMessage = "导出 PDF 失败：" + (err != "" ? err : "生成矢量 PDF 为空");
+                    h.presShell.statusText = this.statusMessage;
+                    return false;
+                }
+                string wErr = "";
+                if (!AtomicJournalFile.WriteAtomic(outPath, data, out wErr)) {
+                    this.statusMessage = "导出 PDF 失败：" + (wErr != "" ? wErr : "写入失败");
+                    h.presShell.statusText = this.statusMessage;
+                    return false;
+                }
+                this.statusMessage = "已导出 PDF：" + outPath + "（" + pc.ToString() + " 页）";
+                h.presShell.statusText = this.statusMessage;
+                return true;
+            }
             CmdResult r = h.presShell.commands.ExportPdfToPath(h.presShell.state, outPath);
             h.presShell.statusText = r.status;
             return r.ok;
@@ -2036,6 +2095,9 @@ public partial class OfficeAppShell {
         this.pendingPdfExportTabId = 0 - 1;
         this.pendingPdfExportOrient = 0 - 1;
         this.pendingPdfExportFitWidth = 0 - 1;
+        this.pendingPdfExportFromPage = 0;
+        this.pendingPdfExportToPage = 0;
+        this.pendingPdfExportNotes = false;
         this.tabBar.OpenStartPage();
         string seedDir = Directory.GetCurrentDirectory();
         this.startFilePanel.OpenFor(0, "", seedDir, "", "打开办公文档");
@@ -2048,16 +2110,25 @@ public partial class OfficeAppShell {
             int tid = this.pendingPdfExportTabId;
             int orientOpt = this.pendingPdfExportOrient;
             int fitWOpt = this.pendingPdfExportFitWidth;
+            int fromPageOpt = this.pendingPdfExportFromPage;
+            int toPageOpt = this.pendingPdfExportToPage;
+            bool notesOpt = this.pendingPdfExportNotes;
             int tabIdx = this.tabBar.IndexOfId(tid);
             if (tabIdx <= 0) {
                 this.pendingPdfExportTabId = 0 - 1;
                 this.pendingPdfExportOrient = 0 - 1;
                 this.pendingPdfExportFitWidth = 0 - 1;
+                this.pendingPdfExportFromPage = 0;
+                this.pendingPdfExportToPage = 0;
+                this.pendingPdfExportNotes = false;
                 this.startFilePanel.model.lastError = "目标标签页已关闭";
-            } else if (this.ExportTabToPdfPathWithOptions(tabIdx, path, orientOpt, fitWOpt)) {
+            } else if (this.ExportTabToPdfPathWithOptions(tabIdx, path, orientOpt, fitWOpt, fromPageOpt, toPageOpt, notesOpt)) {
                 this.pendingPdfExportTabId = 0 - 1;
                 this.pendingPdfExportOrient = 0 - 1;
                 this.pendingPdfExportFitWidth = 0 - 1;
+                this.pendingPdfExportFromPage = 0;
+                this.pendingPdfExportToPage = 0;
+                this.pendingPdfExportNotes = false;
                 this.startFilePanel.visible = false;
             } else {
                 this.startFilePanel.model.lastError = this.statusMessage;
@@ -2080,6 +2151,9 @@ public partial class OfficeAppShell {
         this.pendingPdfExportTabId = 0 - 1;
         this.pendingPdfExportOrient = 0 - 1;
         this.pendingPdfExportFitWidth = 0 - 1;
+        this.pendingPdfExportFromPage = 0;
+        this.pendingPdfExportToPage = 0;
+        this.pendingPdfExportNotes = false;
         App app = this.App;
         if (app != null) { app.RequestRedraw(); }
     }
