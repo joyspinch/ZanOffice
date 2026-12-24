@@ -1826,6 +1826,203 @@ class ReportLayoutGate {
             "p29 Undo reverts PageBreakResetAll");
     }
 
+    static void ExcelPrintOptionsParityChecks() {
+        // 1. 新建写盘 -> 读回 round-trip + DuplicateSheet 复制 printHeadings / centerHorizontally / centerVertically
+        Workbook wb = new Workbook();
+        Sheet sh = wb.sheets[0];
+        sh.SetCellText(0, 0, "A1-Val");
+        sh.SetCellText(0, 1, "B1-Val");
+        sh.SetCellText(1, 0, "A2-Val");
+        sh.SetCellText(1, 1, "B2-Val");
+        sh.printGridlines = true;
+        sh.printHeadings = true;
+        sh.centerHorizontally = true;
+        sh.centerVertically = true;
+        sh.printOptionsModified = true;
+
+        Sheet dup = wb.DuplicateSheet(sh.id, "Sheet1Copy");
+        Check(dup != null && dup.printGridlines && dup.printHeadings
+            && dup.centerHorizontally && dup.centerVertically && dup.printOptionsModified,
+            "p210 DuplicateSheet copies all four printOptions flags");
+        if (dup != null) {
+            wb.RemoveSheet(dup.id);
+        }
+
+        string wErr = "";
+        byte[] xlsxBytes = XlsxWriter.WriteBytes(wb, out wErr);
+        Check(wErr == "" && xlsxBytes != null && xlsxBytes.Length > 128,
+            "p210 XlsxWriter fresh write with printOptions succeeds");
+        string rErr = "";
+        Workbook wbRt = XlsxReader.LoadBytes(xlsxBytes, out rErr);
+        Check(rErr == "" && wbRt != null && wbRt.sheets.Count == 1
+            && wbRt.sheets[0].printGridlines && wbRt.sheets[0].printHeadings
+            && wbRt.sheets[0].centerHorizontally && wbRt.sheets[0].centerVertically,
+            "p210 XlsxReader round-trip restores gridLines, headings, horizontalCentered, verticalCentered");
+
+        // 2. 透传编辑模式：更新与清空 <printOptions> round-trip
+        if (wbRt != null && wbRt.sheets.Count == 1) {
+            Sheet rtSh = wbRt.sheets[0];
+            rtSh.printGridlines = false;
+            rtSh.printHeadings = true;
+            rtSh.centerHorizontally = false;
+            rtSh.centerVertically = true;
+            rtSh.printOptionsModified = true;
+            string wErr2 = "";
+            byte[] xlsxBytes2 = XlsxWriter.WriteBytes(wbRt, out wErr2);
+            string rErr2 = "";
+            Workbook wbRt2 = XlsxReader.LoadBytes(xlsxBytes2, out rErr2);
+            Check(wErr2 == "" && rErr2 == "" && wbRt2 != null && wbRt2.sheets.Count == 1
+                && !wbRt2.sheets[0].printGridlines && wbRt2.sheets[0].printHeadings
+                && !wbRt2.sheets[0].centerHorizontally && wbRt2.sheets[0].centerVertically,
+                "p210 passthrough update printOptions round-trip preserves partial flags");
+
+            if (wbRt2 != null && wbRt2.sheets.Count == 1) {
+                Sheet rtSh2 = wbRt2.sheets[0];
+                rtSh2.printGridlines = false;
+                rtSh2.printHeadings = false;
+                rtSh2.centerHorizontally = false;
+                rtSh2.centerVertically = false;
+                rtSh2.printOptionsModified = true;
+                string wErr3 = "";
+                byte[] xlsxBytes3 = XlsxWriter.WriteBytes(wbRt2, out wErr3);
+                string rErr3 = "";
+                Workbook wbRt3 = XlsxReader.LoadBytes(xlsxBytes3, out rErr3);
+                Check(wErr3 == "" && rErr3 == "" && wbRt3 != null && wbRt3.sheets.Count == 1
+                    && !wbRt3.sheets[0].printGridlines && !wbRt3.sheets[0].printHeadings
+                    && !wbRt3.sheets[0].centerHorizontally && !wbRt3.sheets[0].centerVertically,
+                    "p210 passthrough clear printOptions removes all flags");
+            }
+        }
+
+        // 3. XlsxPdfExporter & XlsxPrintPageSource 像素与分页一致性验证
+        Workbook wbVis = new Workbook();
+        Sheet sVis = wbVis.sheets[0];
+        sVis.SetCellText(0, 0, "Alpha");
+        sVis.SetCellText(0, 1, "Beta");
+        sVis.SetCellText(1, 0, "100");
+        sVis.SetCellText(1, 1, "200");
+        sVis.printGridlines = true;
+        sVis.printHeadings = false;
+        sVis.centerHorizontally = false;
+        sVis.centerVertically = false;
+        sVis.printOptionsModified = true;
+
+        XlsxPrintPageSource srcPlain = new XlsxPrintPageSource(wbVis);
+        int plainPdfPages = 0;
+        string plainPdfErr = "";
+        byte[] plainPdf = srcPlain.BuildVectorPdf(out plainPdfPages, out plainPdfErr);
+        bool landPlain = false;
+        Canvas cPlain = srcPlain.RenderPage(0, out landPlain);
+
+        sVis.printHeadings = true;
+        XlsxPrintPageSource srcHead = new XlsxPrintPageSource(wbVis);
+        int headPdfPages = 0;
+        string headPdfErr = "";
+        byte[] headPdf = srcHead.BuildVectorPdf(out headPdfPages, out headPdfErr);
+        bool landHead = false;
+        Canvas cHead = srcHead.RenderPage(0, out landHead);
+
+        // 检查左上表头角块 (marginL=32pt, gridY=52pt -> ~133px, ~217px) 渲染出 0xF3F4F6 底色
+        bool foundHeadFill = false;
+        if (cHead != null) {
+            int probeX = 148;
+            int probeY = 235;
+            if (probeX < cHead.Width() && probeY < cHead.Height()) {
+                foundHeadFill = (cHead.GetPixel(probeX, probeY) & 0xFFFFFF) == 0xF3F4F6;
+            }
+        }
+        Check(plainPdfErr == "" && headPdfErr == "" && plainPdfPages == 1 && headPdfPages == 1
+            && plainPdf != null && headPdf != null && headPdf.Length > plainPdf.Length
+            && foundHeadFill,
+            "p210 printHeadings emits heading strip in both vector PDF and 300 DPI preview canvas");
+
+        // 开启水平+垂直居中：原左上表头位置变为纯白，页面中心附近出现表头灰底色
+        sVis.centerHorizontally = true;
+        sVis.centerVertically = true;
+        XlsxPrintPageSource srcCtr = new XlsxPrintPageSource(wbVis);
+        int ctrPdfPages = 0;
+        string ctrPdfErr = "";
+        byte[] ctrPdf = srcCtr.BuildVectorPdf(out ctrPdfPages, out ctrPdfErr);
+        bool landCtr = false;
+        Canvas cCtr = srcCtr.RenderPage(0, out landCtr);
+        bool topLeftWhite = false;
+        bool centerHasHeadFill = false;
+        if (cCtr != null) {
+            int w = cCtr.Width();
+            int h = cCtr.Height();
+            if (148 < w && 235 < h) {
+                topLeftWhite = (cCtr.GetPixel(148, 235) & 0xFFFFFF) == 0xFFFFFF;
+            }
+            int cx0 = w / 4;
+            int cx1 = (w * 3) / 4;
+            int cy0 = h / 4;
+            int cy1 = (h * 3) / 4;
+            for (int yy = cy0; yy < cy1 && !centerHasHeadFill; yy = yy + 10) {
+                for (int xx = cx0; xx < cx1; xx = xx + 10) {
+                    if ((cCtr.GetPixel(xx, yy) & 0xFFFFFF) == 0xF3F4F6) {
+                        centerHasHeadFill = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if (cPlain != null) { cPlain.Destroy(); }
+        if (cHead != null) { cHead.Destroy(); }
+        if (cCtr != null) { cCtr.Destroy(); }
+        Check(ctrPdfErr == "" && ctrPdfPages == 1 && ctrPdf != null && topLeftWhite && centerHasHeadFill,
+            "p210 horizontalCentered + verticalCentered shifts table from top-left corner to page center");
+
+        // 4. ShellCommandCenter PagePrintHeadings 切换 + Undo/Redo + SheetPageSetupPanel 闭环
+        OfficeAppShell appShell = new OfficeAppShell("");
+        int tabIdx = appShell.NewDocumentTab(OfficeTabItem.KindTable);
+        OfficeTabHost host = appShell.ActiveHost();
+        if (tabIdx < 1 || host == null || host.tableShell == null || host.tableShell.doc == null
+            || host.tableShell.doc.wb == null || host.tableShell.doc.wb.sheets.Count == 0) {
+            Check(false, "p210 create table tab");
+            appShell.ShutdownCollab();
+            return;
+        }
+        EditorShell es = host.tableShell;
+        Sheet esh = es.doc.wb.sheets[0];
+
+        CmdResult rHeadOn = es.commands.Run(ShellCmd.PagePrintHeadings, "");
+        Check(rHeadOn.ok && rHeadOn.changed && esh.printHeadings && esh.printOptionsModified,
+            "p210 PagePrintHeadings command turns printHeadings on");
+        es.Undo();
+        Check(!esh.printHeadings && !esh.printOptionsModified,
+            "p210 Undo reverts PagePrintHeadings");
+        es.Redo();
+        Check(esh.printHeadings && esh.printOptionsModified,
+            "p210 Redo restores PagePrintHeadings");
+
+        es.ShowPageSetupDialog();
+        Check(es.pageSetupPanel.visible && es.pageSetupPanel.printHeadings
+            && !es.pageSetupPanel.centerHorizontally && !es.pageSetupPanel.centerVertically,
+            "p210 SheetPageSetupPanel loads saved printHeadings and centering defaults");
+        es.pageSetupPanel.centerHorizontally = true;
+        es.pageSetupPanel.centerVertically = true;
+        es.pageSetupPanel.OnConfirm();
+        Check(!es.pageSetupPanel.visible && esh.printHeadings
+            && esh.centerHorizontally && esh.centerVertically
+            && es.statusText.Contains("打印行列标") && es.statusText.Contains("页面居中"),
+            "p210 SheetPageSetupPanel confirm applies headings and centering and updates status");
+
+        es.Undo();
+        Check(esh.printHeadings && !esh.centerHorizontally && !esh.centerVertically,
+            "p210 Undo reverts SheetPageSetupPanel centering changes");
+        es.Redo();
+        Check(esh.printHeadings && esh.centerHorizontally && esh.centerVertically,
+            "p210 Redo restores SheetPageSetupPanel centering changes");
+
+        es.ShowPageSetupDialog();
+        Check(es.pageSetupPanel.visible && es.pageSetupPanel.printHeadings
+            && es.pageSetupPanel.centerHorizontally && es.pageSetupPanel.centerVertically,
+            "p210 reopening SheetPageSetupPanel preserves saved printHeadings and centering");
+
+        appShell.CloseTab(tabIdx);
+        appShell.ShutdownCollab();
+    }
+
     static int Main() {
         PrintPreviewNotesChecks();
         PrintPreviewExcelWordParityChecks();
@@ -1836,6 +2033,7 @@ class ReportLayoutGate {
         PptHiddenSlidePrintPreviewChecks();
         PptHiddenSlidePolishChecks();
         ExcelManualPageBreaksChecks();
+        ExcelPrintOptionsParityChecks();
         CellAnchors();
         ColumnChecks();
         LocalSummaryChecks();
