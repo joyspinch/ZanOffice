@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Text;
+using Zan.IO.Compression;
 using Zan.Docx;
 using Zan.Pptx;
 using Zan.Bitable.Core;
@@ -1560,6 +1562,270 @@ class ReportLayoutGate {
         shell.ShutdownCollab();
     }
 
+    static void PptHiddenSlidePolishChecks() {
+        OfficeAppShell shell = new OfficeAppShell("build/gates/p28_test_cfg.json");
+        int tabIdx = shell.NewDocumentTab(OfficeTabItem.KindPres);
+        OfficeTabHost h = shell.ActiveHost();
+        if (tabIdx < 1 || h == null || h.presShell == null || h.presShell.edit == null
+            || h.presShell.state == null || h.presShell.state.pres == null) {
+            Check(false, "p28 create pres tab");
+            shell.ShutdownCollab();
+            return;
+        }
+        PresShell ps = h.presShell;
+        PresEditModel ed = ps.edit;
+        ed.AddSlide();
+        ed.AddSlide();
+
+        // 1. 无隐藏页时 HasHiddenSlides=false，打印预览不显示隐藏页切换按钮
+        Check(!ps.HasHiddenSlides() && ps.FindFirstVisibleSlide() == 0
+            && ps.FindLastVisibleSlide() == 2 && ps.FindNextVisibleSlide(0) == 1,
+            "p28 visible-slide helpers report all slides visible when none hidden");
+        shell.OpenPrintPreviewTab(tabIdx);
+        Check(shell.printPreviewOpen && !shell.ppCanHidden && !shell.ppIncludeHidden
+            && shell.PrintPreviewPageCount() == 3,
+            "p28 preview hides hidden-slide toggle when deck has no hidden slides");
+        shell.ClosePrintPreview();
+
+        // 2. 隐藏第 1 页和第 3 页 -> First/Last/Next 可见页全部精准定位到第 2 页(索引 1)
+        ed.SelectSlide(0);
+        ps.commands.ToggleHideSlide();
+        ed.SelectSlide(2);
+        ps.commands.ToggleHideSlide();
+        Check(ps.HasHiddenSlides() && ps.FindFirstVisibleSlide() == 1
+            && ps.FindLastVisibleSlide() == 1 && ps.FindNextVisibleSlide(0) == 1
+            && ps.FindNextVisibleSlide(1) < 0,
+            "p28 visible-slide helpers locate only visible middle slide");
+
+        // 恢复第 1、3 页，隐藏第 2 页 -> FindNextVisibleSlide(0)==2, First==0, Last==2
+        ed.SelectSlide(0);
+        ps.commands.ToggleHideSlide();
+        ed.SelectSlide(2);
+        ps.commands.ToggleHideSlide();
+        ed.SelectSlide(1);
+        ps.commands.ToggleHideSlide();
+        Check(ps.HasHiddenSlides() && ps.FindFirstVisibleSlide() == 0
+            && ps.FindLastVisibleSlide() == 2 && ps.FindNextVisibleSlide(0) == 2,
+            "p28 visible-slide helpers skip hidden middle slide for presenter preview");
+
+        // 3. 打印预览启用隐藏页切换按钮：默认跳过(2 页) -> 切换包含(3 页) -> 导出 PDF 3 页并重置状态
+        shell.OpenPrintPreviewTab(tabIdx);
+        Check(shell.printPreviewOpen && shell.ppCanHidden && !shell.ppIncludeHidden
+            && shell.PrintPreviewPageCount() == 2,
+            "p28 preview exposes hidden-slide toggle defaulting to skip (2 pages)");
+        shell.TogglePrintPreviewHidden();
+        PresPrintPageSource srcInc = shell.ActivePrintPreviewSource() as PresPrintPageSource;
+        Check(shell.ppIncludeHidden && shell.PrintPreviewPageCount() == 3
+            && srcInc != null && srcInc.includeHidden && srcInc.PageCount() == 3,
+            "p28 TogglePrintPreviewHidden switches preview to 3 pages including hidden slide");
+
+        shell.ExportPdfFromPreview();
+        Check(!shell.printPreviewOpen && shell.startFilePanel.visible
+            && shell.pendingPdfExportHidden && shell.startFilePanel.title == "导出 PDF（含隐藏页）",
+            "p28 ExportPdfFromPreview preserves pendingPdfExportHidden flag");
+        string outPdf = "build/gates/p28_pres_include_hidden.pdf";
+        if (File.Exists(outPdf)) { File.Delete(outPdf); }
+        shell.OnStartFilePicked(outPdf);
+        Check(!shell.startFilePanel.visible && File.Exists(outPdf)
+            && !shell.pendingPdfExportHidden && shell.statusMessage.Contains("（3 页）"),
+            "p28 OnStartFilePicked exports 3-page PDF including hidden slide and resets flag");
+        if (File.Exists(outPdf)) {
+            byte[] pdfBytes = File.ReadAllBytes(outPdf);
+            Check(pdfBytes != null && pdfBytes.Length > 64
+                && pdfBytes[0] == 37 && pdfBytes[1] == 80 && pdfBytes[2] == 68 && pdfBytes[3] == 70
+                && BytesContainAscii(pdfBytes, "/Count 3"),
+                "p28 exported PDF catalog has exact /Count 3");
+        }
+
+        shell.CloseTab(tabIdx);
+        shell.ShutdownCollab();
+    }
+
+    static void ExcelManualPageBreaksChecks() {
+        // 1. Sheet 手动分页符增删查清 + 有序性 + DuplicateSheet 深拷贝
+        Workbook wb = new Workbook();
+        Sheet sh = wb.sheets[0];
+        sh.AddRowPageBreak(5);
+        sh.AddRowPageBreak(2);
+        sh.AddRowPageBreak(5);
+        sh.AddColPageBreak(3);
+        sh.AddColPageBreak(1);
+        sh.AddRowPageBreak(0);
+        sh.AddColPageBreak(0);
+        Check(sh.rowBreaks.Count == 2 && sh.rowBreaks[0] == 2 && sh.rowBreaks[1] == 5
+            && sh.colBreaks.Count == 2 && sh.colBreaks[0] == 1 && sh.colBreaks[1] == 3
+            && sh.HasRowPageBreak(2) && sh.HasRowPageBreak(5) && !sh.HasRowPageBreak(3)
+            && sh.HasColPageBreak(1) && sh.HasColPageBreak(3) && sh.pageBreaksModified,
+            "p29 Sheet manual page break helpers maintain sorted unique positive indices");
+
+        Sheet dup = wb.DuplicateSheet(sh.id, "Sheet1Copy");
+        Check(dup != null && dup.rowBreaks.Count == 2 && dup.rowBreaks[0] == 2 && dup.rowBreaks[1] == 5
+            && dup.colBreaks.Count == 2 && dup.colBreaks[0] == 1 && dup.colBreaks[1] == 3
+            && dup.pageBreaksModified,
+            "p29 DuplicateSheet copies manual row and col page breaks");
+        if (dup != null) {
+            dup.RemoveRowPageBreak(2);
+            Check(dup.rowBreaks.Count == 1 && sh.rowBreaks.Count == 2,
+                "p29 DuplicateSheet page breaks are independent copies");
+            wb.RemoveSheet(dup.id);
+        }
+
+        // 2. 新建写盘 -> 读回 round-trip + 自动分页符(man=0)忽略 + 加载后 pageBreaksModified==false
+        sh.ClearPageBreaks();
+        for (int r = 0; r < 6; r = r + 1) {
+            for (int c = 0; c < 4; c = c + 1) {
+                sh.SetCellText(r, c, "R" + r.ToString() + "C" + c.ToString());
+            }
+        }
+        sh.AddRowPageBreak(3);
+        sh.AddColPageBreak(2);
+
+        string wErr = "";
+        byte[] xlsxBytes = XlsxWriter.WriteBytes(wb, out wErr);
+        Check(wErr == "" && xlsxBytes != null && xlsxBytes.Length > 128,
+            "p29 XlsxWriter fresh write with manual page breaks succeeds");
+        string rErr = "";
+        Workbook wbRt = XlsxReader.LoadBytes(xlsxBytes, out rErr);
+        Check(rErr == "" && wbRt != null && wbRt.sheets.Count == 1
+            && wbRt.sheets[0].rowBreaks.Count == 1 && wbRt.sheets[0].rowBreaks[0] == 3
+            && wbRt.sheets[0].colBreaks.Count == 1 && wbRt.sheets[0].colBreaks[0] == 2
+            && !wbRt.sheets[0].pageBreaksModified,
+            "p29 XlsxReader fresh round-trip restores manual page breaks without dirtying flag");
+
+        // 注入自动分页符 man="0" 到 sheet1.xml 并验证解析器忽略自动分页符
+        if (xlsxBytes != null) {
+            List<ZipEntry> zEntries = Zip.Read(xlsxBytes);
+            List<ZipEntry> rebuilt = new List<ZipEntry>();
+            bool injectedOk = false;
+            if (zEntries != null) {
+                for (int zi = 0; zi < zEntries.Count; zi = zi + 1) {
+                    ZipEntry ze = zEntries[zi];
+                    byte[] raw = Zip.Extract(xlsxBytes, ze, 16777216);
+                    if (raw == null) { continue; }
+                    if (ze.name == "xl/worksheets/sheet1.xml") {
+                        string s1Xml = Encoding.GetString(raw);
+                        if (s1Xml.Contains("<brk id=\"3\" max=\"16383\" man=\"1\"/>")) {
+                            string injected = s1Xml.Replace(
+                                "<brk id=\"3\" max=\"16383\" man=\"1\"/>",
+                                "<brk id=\"3\" max=\"16383\" man=\"1\"/><brk id=\"4\" max=\"16383\" man=\"0\"/>");
+                            rebuilt.Add(new ZipEntry(ze.name, Encoding.GetBytes(injected)));
+                            injectedOk = true;
+                        } else {
+                            rebuilt.Add(new ZipEntry(ze.name, raw));
+                        }
+                    } else {
+                        rebuilt.Add(new ZipEntry(ze.name, raw));
+                    }
+                }
+            }
+            Check(injectedOk, "p29 sheet1.xml contains expected manual rowBreak markup");
+            if (injectedOk) {
+                byte[] autoBytes = Zip.Create(rebuilt, 6);
+                string rErrAuto = "";
+                Workbook wbAuto = XlsxReader.LoadBytes(autoBytes, out rErrAuto);
+                Check(rErrAuto == "" && wbAuto != null && wbAuto.sheets.Count == 1
+                    && wbAuto.sheets[0].rowBreaks.Count == 1 && wbAuto.sheets[0].rowBreaks[0] == 3
+                    && !wbAuto.sheets[0].HasRowPageBreak(4),
+                    "p29 XlsxReader ignores automatic page breaks with man=0");
+            }
+        }
+
+        // 3. 透传编辑模式：更新与清空分页符 round-trip
+        if (wbRt != null && wbRt.sheets.Count == 1) {
+            Sheet rtSh = wbRt.sheets[0];
+            rtSh.AddRowPageBreak(4);
+            rtSh.RemoveColPageBreak(2);
+            string wErr2 = "";
+            byte[] xlsxBytes2 = XlsxWriter.WriteBytes(wbRt, out wErr2);
+            string rErr2 = "";
+            Workbook wbRt2 = XlsxReader.LoadBytes(xlsxBytes2, out rErr2);
+            Check(wErr2 == "" && rErr2 == "" && wbRt2 != null && wbRt2.sheets.Count == 1
+                && wbRt2.sheets[0].rowBreaks.Count == 2 && wbRt2.sheets[0].rowBreaks[0] == 3
+                && wbRt2.sheets[0].rowBreaks[1] == 4 && wbRt2.sheets[0].colBreaks.Count == 0,
+                "p29 passthrough update page breaks round-trip preserves updated breaks");
+
+            if (wbRt2 != null && wbRt2.sheets.Count == 1) {
+                wbRt2.sheets[0].ClearPageBreaks();
+                string wErr3 = "";
+                byte[] xlsxBytes3 = XlsxWriter.WriteBytes(wbRt2, out wErr3);
+                string rErr3 = "";
+                Workbook wbRt3 = XlsxReader.LoadBytes(xlsxBytes3, out rErr3);
+                Check(wErr3 == "" && rErr3 == "" && wbRt3 != null && wbRt3.sheets.Count == 1
+                    && wbRt3.sheets[0].rowBreaks.Count == 0 && wbRt3.sheets[0].colBreaks.Count == 0,
+                    "p29 passthrough clear page breaks removes rowBreaks and colBreaks");
+            }
+        }
+
+        // 4. XlsxPdfExporter & XlsxPrintPageSource 分页一致性：无分页符 1 页 -> 行+列分页符拆为 4 页
+        Workbook wbSplit = new Workbook();
+        Sheet sSplit = wbSplit.sheets[0];
+        for (int r = 0; r < 6; r = r + 1) {
+            for (int c = 0; c < 4; c = c + 1) {
+                sSplit.SetCellText(r, c, "V" + r.ToString() + "_" + c.ToString());
+            }
+        }
+        XlsxPrintPageSource src1 = new XlsxPrintPageSource(wbSplit);
+        int pdf1Pages = 0;
+        string pdf1Err = "";
+        byte[] pdf1Bytes = src1.BuildVectorPdf(out pdf1Pages, out pdf1Err);
+        Check(src1.PageCount() == 1 && pdf1Err == "" && pdf1Pages == 1
+            && pdf1Bytes != null && BytesContainAscii(pdf1Bytes, "/Count 1"),
+            "p29 compact 6x4 sheet fits on 1 page without manual page breaks");
+
+        sSplit.AddRowPageBreak(3);
+        sSplit.AddColPageBreak(2);
+        XlsxPrintPageSource src4 = new XlsxPrintPageSource(wbSplit);
+        int pdf4Pages = 0;
+        string pdf4Err = "";
+        byte[] pdf4Bytes = src4.BuildVectorPdf(out pdf4Pages, out pdf4Err);
+        bool land0 = false;
+        Canvas pg0 = src4.RenderPage(0, out land0);
+        bool pg0Ok = pg0 != null && pg0.Width() > 0 && pg0.Height() > 0;
+        if (pg0 != null) { pg0.Destroy(); }
+        Check(src4.PageCount() == 4 && pg0Ok && pdf4Err == "" && pdf4Pages == 4
+            && pdf4Bytes != null && BytesContainAscii(pdf4Bytes, "/Count 4"),
+            "p29 row+col manual page breaks split 6x4 sheet into 4 pages in preview and PDF");
+
+        // 5. ShellCommandCenter 命令（插入/删除/重设 + Undo/Redo + A1 保护）
+        EditorDoc edoc = new EditorDoc();
+        GridModel gmodel = new GridModel(edoc);
+        ShellCommandCenter cmd = new ShellCommandCenter(edoc, gmodel);
+        Sheet esh = edoc.ActiveSheet();
+        gmodel.JumpTo(0, 0);
+        CmdResult rA1 = cmd.Run(ShellCmd.PageBreakInsert, "");
+        Check(!rA1.ok && esh.rowBreaks.Count == 0 && esh.colBreaks.Count == 0,
+            "p29 PageBreakInsert rejects A1 cell");
+
+        gmodel.JumpTo(3, 2);
+        CmdResult rIns = cmd.Run(ShellCmd.PageBreakInsert, "");
+        Check(rIns.ok && rIns.changed && esh.HasRowPageBreak(3) && esh.HasColPageBreak(2),
+            "p29 PageBreakInsert adds row and col page breaks at C4");
+
+        cmd.Run(ShellCmd.EditUndo, "");
+        Check(!esh.HasRowPageBreak(3) && !esh.HasColPageBreak(2),
+            "p29 Undo reverts PageBreakInsert");
+
+        cmd.Run(ShellCmd.EditRedo, "");
+        Check(esh.HasRowPageBreak(3) && esh.HasColPageBreak(2),
+            "p29 Redo restores PageBreakInsert");
+
+        CmdResult rRem = cmd.Run(ShellCmd.PageBreakRemove, "");
+        Check(rRem.ok && rRem.changed && esh.rowBreaks.Count == 0 && esh.colBreaks.Count == 0,
+            "p29 PageBreakRemove removes breaks at active cell");
+
+        cmd.Run(ShellCmd.EditUndo, "");
+        Check(esh.HasRowPageBreak(3) && esh.HasColPageBreak(2),
+            "p29 Undo reverts PageBreakRemove");
+
+        CmdResult rReset = cmd.Run(ShellCmd.PageBreakResetAll, "");
+        Check(rReset.ok && rReset.changed && esh.rowBreaks.Count == 0 && esh.colBreaks.Count == 0,
+            "p29 PageBreakResetAll clears all manual page breaks");
+
+        cmd.Run(ShellCmd.EditUndo, "");
+        Check(esh.HasRowPageBreak(3) && esh.HasColPageBreak(2),
+            "p29 Undo reverts PageBreakResetAll");
+    }
+
     static int Main() {
         PrintPreviewNotesChecks();
         PrintPreviewExcelWordParityChecks();
@@ -1568,6 +1834,8 @@ class ReportLayoutGate {
         PrintPreviewCurrentPagePdfChecks();
         PptHiddenSlideParityChecks();
         PptHiddenSlidePrintPreviewChecks();
+        PptHiddenSlidePolishChecks();
+        ExcelManualPageBreaksChecks();
         CellAnchors();
         ColumnChecks();
         LocalSummaryChecks();

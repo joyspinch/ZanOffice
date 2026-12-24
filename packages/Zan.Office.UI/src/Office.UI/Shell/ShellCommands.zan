@@ -86,6 +86,44 @@ public class FreezePanesCommand : DocumentCommand {
     }
 }
 
+public class SetSheetPageBreaksCommand : DocumentCommand {
+    List<int> newRows;
+    List<int> newCols;
+    List<int> oldRows;
+    List<int> oldCols;
+    bool oldModified;
+
+    public SetSheetPageBreaksCommand(int sheetId, List<int> newRows, List<int> newCols, string label)
+        : base(label, sheetId) {
+        this.newRows = Sheet.CopyPageBreaks(newRows);
+        this.newCols = Sheet.CopyPageBreaks(newCols);
+        this.oldRows = new List<int>();
+        this.oldCols = new List<int>();
+        this.oldModified = false;
+    }
+
+    public override bool Execute(Workbook doc) {
+        Sheet s = doc.GetSheet(this.sheetId);
+        if (s == null) { return this.FailWith("sheet not found"); }
+        this.oldRows = Sheet.CopyPageBreaks(s.rowBreaks);
+        this.oldCols = Sheet.CopyPageBreaks(s.colBreaks);
+        this.oldModified = s.pageBreaksModified;
+        s.rowBreaks = Sheet.CopyPageBreaks(this.newRows);
+        s.colBreaks = Sheet.CopyPageBreaks(this.newCols);
+        s.pageBreaksModified = true;
+        this.succeeded = true;
+        return true;
+    }
+
+    public override void Undo(Workbook doc) {
+        Sheet s = doc.GetSheet(this.sheetId);
+        if (s == null) { return; }
+        s.rowBreaks = Sheet.CopyPageBreaks(this.oldRows);
+        s.colBreaks = Sheet.CopyPageBreaks(this.oldCols);
+        s.pageBreaksModified = this.oldModified;
+    }
+}
+
 public class ShellCommandCenter {
     public EditorDoc doc;
     public GridModel model;
@@ -200,6 +238,9 @@ public class ShellCommandCenter {
         if (id == ShellCmd.PagePrintArea || id == ShellCmd.PagePrintAreaSet) { return this.SetPrintArea(); }
         if (id == ShellCmd.PagePrintAreaClear) { return this.ClearPrintArea(); }
         if (id == ShellCmd.PagePrintGridlines) { return this.TogglePrintGridlines(); }
+        if (id == ShellCmd.PageBreaks || id == ShellCmd.PageBreakInsert) { return this.InsertPageBreak(); }
+        if (id == ShellCmd.PageBreakRemove) { return this.RemovePageBreak(); }
+        if (id == ShellCmd.PageBreakResetAll) { return this.ResetAllPageBreaks(); }
         if (id.StartsWith(ShellCmd.FormatFontSize + ":")) {
             return this.SetFontSizeArg(id.Substring(ShellCmd.FormatFontSize.Length + 1));
         }
@@ -1463,6 +1504,72 @@ public class ShellCommandCenter {
         }
         this.doc.SyncAfterHistory();
         CmdResult r = CmdResult.Of(true, next ? "已开启打印网格线" : "已关闭打印网格线");
+        r.changed = true;
+        return r;
+    }
+
+    public CmdResult InsertPageBreak() {
+        Sheet s = this.model.Sheet();
+        if (s == null) { return CmdResult.Of(false, "无活动工作表"); }
+        int ar = this.model.activeRow;
+        int ac = this.model.activeCol;
+        if (ar <= 0 && ac <= 0) {
+            return CmdResult.Of(false, "无法在 A1 单元格插入分页符");
+        }
+        List<int> nextR = Sheet.CopyPageBreaks(s.rowBreaks);
+        List<int> nextC = Sheet.CopyPageBreaks(s.colBreaks);
+        bool addedR = ar > 0 && ar < Sheet.MaxRows && !Sheet.ContainsBreak(nextR, ar);
+        bool addedC = ac > 0 && ac < Sheet.MaxCols && !Sheet.ContainsBreak(nextC, ac);
+        if (!addedR && !addedC) {
+            return CmdResult.Of(true, "当前位置已存在分页符");
+        }
+        if (addedR) { Sheet.InsertBreakSorted(nextR, ar, Sheet.MaxRows); }
+        if (addedC) { Sheet.InsertBreakSorted(nextC, ac, Sheet.MaxCols); }
+        if (!this.doc.history.Execute(this.doc.wb, new SetSheetPageBreaksCommand(s.id, nextR, nextC, "插入分页符"))) {
+            return CmdResult.Of(false, "插入分页符失败");
+        }
+        this.doc.SyncAfterHistory();
+        CmdResult r = CmdResult.Of(true, "已在 " + A1.CellName(ar, ac) + " 处插入分页符");
+        r.changed = true;
+        return r;
+    }
+
+    public CmdResult RemovePageBreak() {
+        Sheet s = this.model.Sheet();
+        if (s == null) { return CmdResult.Of(false, "无活动工作表"); }
+        int ar = this.model.activeRow;
+        int ac = this.model.activeCol;
+        List<int> nextR = Sheet.CopyPageBreaks(s.rowBreaks);
+        List<int> nextC = Sheet.CopyPageBreaks(s.colBreaks);
+        bool remR = ar > 0 && Sheet.RemoveBreak(nextR, ar);
+        bool remC = ac > 0 && Sheet.RemoveBreak(nextC, ac);
+        if (!remR && !remC) {
+            return CmdResult.Of(true, "当前位置无手动分页符");
+        }
+        if (!this.doc.history.Execute(this.doc.wb, new SetSheetPageBreaksCommand(s.id, nextR, nextC, "删除分页符"))) {
+            return CmdResult.Of(false, "删除分页符失败");
+        }
+        this.doc.SyncAfterHistory();
+        CmdResult r = CmdResult.Of(true, "已删除 " + A1.CellName(ar, ac) + " 处分页符");
+        r.changed = true;
+        return r;
+    }
+
+    public CmdResult ResetAllPageBreaks() {
+        Sheet s = this.model.Sheet();
+        if (s == null) { return CmdResult.Of(false, "无活动工作表"); }
+        bool hasAny = (s.rowBreaks != null && s.rowBreaks.Count > 0)
+            || (s.colBreaks != null && s.colBreaks.Count > 0);
+        if (!hasAny) {
+            return CmdResult.Of(true, "当前工作表无手动分页符");
+        }
+        List<int> emptyR = new List<int>();
+        List<int> emptyC = new List<int>();
+        if (!this.doc.history.Execute(this.doc.wb, new SetSheetPageBreaksCommand(s.id, emptyR, emptyC, "重设所有分页符"))) {
+            return CmdResult.Of(false, "重设分页符失败");
+        }
+        this.doc.SyncAfterHistory();
+        CmdResult r = CmdResult.Of(true, "已重设所有分页符");
         r.changed = true;
         return r;
     }
