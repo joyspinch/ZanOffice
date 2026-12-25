@@ -4944,8 +4944,164 @@ class DocLayoutGate {
         Console.WriteLine("PASS XlsxHeaderFooterFirstAndOddEvenParity");
     }
 
+    static void PptSlideHeaderFooterParity() {
+        // 1. 构造 3 页演示文稿，验证 Fresh/Passthrough .pptx 往返与首页抑制规则
+        Presentation p = new Presentation();
+        p.firstSlideNum = 5;
+        p.showDateTime = true;
+        p.dateTimeText = "2026-12-24";
+        p.showFooter = true;
+        p.footerText = "ZanOffice Confidential";
+        p.showSlideNumber = true;
+        p.hideFooterOnTitleSlide = true;
+        Slide s0 = p.AddSlide();
+        s0.AddTextBox(914400, 914400, 8000000, 1200000, "Cover Slide");
+        Slide s1 = p.AddSlide();
+        s1.AddTextBox(914400, 914400, 8000000, 1200000, "Agenda Slide");
+        Slide s2 = p.AddSlide();
+        s2.AddTextBox(914400, 914400, 8000000, 1200000, "Summary Slide");
+
+        Check(!p.ShouldShowFooterOnSlide(0), "title slide suppresses footer when hideFooterOnTitleSlide=true");
+        Check(p.ShouldShowFooterOnSlide(1) && p.ShouldShowFooterOnSlide(2), "body slides show footer");
+
+        PptxWriter pw = new PptxWriter();
+        byte[]? freshBytes = pw.Save(p);
+        Check(freshBytes != null && freshBytes.Length > 0, "fresh pptx save with headerFooter succeeds");
+        if (freshBytes == null) { return; }
+        string loadErr = "";
+        Presentation? reloaded = Presentation.LoadBytes(freshBytes, out loadErr);
+        Check(reloaded != null && reloaded.slides.Count == 3, "fresh pptx reload succeeds: " + loadErr);
+        if (reloaded == null) { return; }
+        Check(reloaded.firstSlideNum == 5
+            && reloaded.showDateTime && reloaded.dateTimeText == "2026-12-24"
+            && reloaded.showFooter && reloaded.footerText == "ZanOffice Confidential"
+            && reloaded.showSlideNumber && reloaded.hideFooterOnTitleSlide,
+            "fresh pptx round-trip preserves all 6 slide header/footer fields");
+
+        // Passthrough 更新后重读
+        reloaded.footerText = "Updated Footer V2";
+        byte[]? passBytes = reloaded.ToBytes();
+        Check(passBytes != null && passBytes.Length > 0, "passthrough pptx save with updated footer succeeds");
+        if (passBytes == null) { return; }
+        Presentation? passPres = Presentation.LoadBytes(passBytes, out loadErr);
+        Check(passPres != null && passPres.slides.Count == 3, "passthrough pptx reload succeeds: " + loadErr);
+        if (passPres == null) { return; }
+        Check(passPres.showDateTime && passPres.dateTimeText == "2026-12-24"
+            && passPres.showFooter && passPres.footerText == "Updated Footer V2"
+            && passPres.showSlideNumber && passPres.hideFooterOnTitleSlide,
+            "passthrough pptx round-trip preserves updated footer text without duplication");
+
+        // 2. PresLayout.ShapeViews 统一布局验证（第 0 页抑制、第 1/2 页含 3 个页脚槽且编号遵循 firstSlideNum=5）
+        List<PresShapeView> v0 = PresLayout.ShapeViews(passPres, passPres.slides[0], 0, 0, 960, 540, 8);
+        List<PresShapeView> v1 = PresLayout.ShapeViews(passPres, passPres.slides[1], 0, 0, 960, 540, 8);
+        List<PresShapeView> v2 = PresLayout.ShapeViews(passPres, passPres.slides[2], 0, 0, 960, 540, 8);
+        int ftrCnt0 = 0;
+        for (int i = 0; i < v0.Count; i = i + 1) { if (v0[i].shapeIdx < 0) { ftrCnt0 = ftrCnt0 + 1; } }
+        bool foundDt = false; bool foundFtr = false; bool foundNum6 = false; bool foundNum7 = false;
+        int ftrCnt1 = 0;
+        for (int i = 0; i < v1.Count; i = i + 1) {
+            if (v1[i].shapeIdx < 0 && v1[i].texts.Count > 0) {
+                ftrCnt1 = ftrCnt1 + 1;
+                if (v1[i].texts[0] == "2026-12-24") { foundDt = true; }
+                if (v1[i].texts[0] == "Updated Footer V2") { foundFtr = true; }
+                if (v1[i].texts[0] == "6") { foundNum6 = true; }
+            }
+        }
+        for (int i = 0; i < v2.Count; i = i + 1) {
+            if (v2[i].shapeIdx < 0 && v2[i].texts.Count > 0 && v2[i].texts[0] == "7") { foundNum7 = true; }
+        }
+        Check(ftrCnt0 == 0, "PresLayout suppresses footer views on title slide, got " + ftrCnt0.ToString());
+        Check(ftrCnt1 == 3 && foundDt && foundFtr && foundNum6 && foundNum7,
+            "PresLayout appends 3 footer slots with date/footer/dynamic slide numbers (6, 7)");
+
+        // 显式 ftr 占位符去重验证
+        PptShape explicitFtr = passPres.slides[1].AddTextBox(3000000, 6200000, 4000000, 400000, "Custom Ph Footer");
+        explicitFtr.ph = new PptPhRef();
+        explicitFtr.ph.type = "ftr";
+        List<PresShapeView> v1Dedup = PresLayout.ShapeViews(passPres, passPres.slides[1], 0, 0, 960, 540, 8);
+        int ftrCntDedup = 0;
+        for (int i = 0; i < v1Dedup.Count; i = i + 1) {
+            if (v1Dedup[i].shapeIdx < 0) { ftrCntDedup = ftrCntDedup + 1; }
+        }
+        Check(ftrCntDedup == 2, "PresLayout skips synthetic ftr slot when explicit p:ph type=ftr exists, got " + ftrCntDedup.ToString());
+        passPres.slides[1].shapes.RemoveAt(passPres.slides[1].shapes.Count - 1);
+
+        // 3. 矢量 PDF 与 300 DPI 打印预览核验
+        PdfExportResult pdfResHf;
+        byte[] pdfHf = PptxPdfExporter.ExportToBytes(passPres, out pdfResHf);
+        Check(IsPdfBytes(pdfHf) && pdfResHf.ok && pdfResHf.pageCount == 3,
+            "ppt vector pdf with headerFooter has 3 pages: " + pdfResHf.error);
+
+        PresShell ps = new PresShell("");
+        ps.state.pres = passPres;
+        PresPrintPageSource pSrc = new PresPrintPageSource(ps);
+        Check(pSrc.PageCount() == 3, "ppt print source has 3 pages");
+        Canvas? pc0 = null;
+        Canvas? pc1 = null;
+        try {
+            bool l0 = false; bool l1 = false;
+            pc0 = pSrc.RenderPage(0, out l0);
+            pc1 = pSrc.RenderPage(1, out l1);
+            Check(pc0 != null && pc1 != null, "ppt 300 DPI preview renders cover and body slides");
+            if (pc0 != null && pc1 != null) {
+                int h = pc0.Height();
+                int ftrTop = (int)((double)h * 0.91);
+                int ftrBot = (int)((double)h * 0.99);
+                int ink0 = CountNonWhitePixelsInBand(pc0, ftrTop, ftrBot);
+                int ink1 = CountNonWhitePixelsInBand(pc1, ftrTop, ftrBot);
+                Check(ink0 == 0, "ppt cover slide footer band stays blank when hideFooterOnTitleSlide=true, ink=" + ink0.ToString());
+                Check(ink1 > 20, "ppt body slide footer band renders visible ink, ink=" + ink1.ToString());
+            }
+        } finally {
+            if (pc0 != null) { pc0.Destroy(); }
+            if (pc1 != null) { pc1.Destroy(); }
+        }
+
+        // 关闭标题页隐藏后 PDF 字节应变化
+        passPres.hideFooterOnTitleSlide = false;
+        PdfExportResult pdfResAll;
+        byte[] pdfAll = PptxPdfExporter.ExportToBytes(passPres, out pdfResAll);
+        Check(IsPdfBytes(pdfAll) && pdfResAll.ok && pdfResAll.pageCount == 3 && !EqualBytes(pdfHf, pdfAll),
+            "ppt vector pdf diverges when hideFooterOnTitleSlide toggles");
+
+        // 关闭全部页脚后 PDF 字节应变化
+        passPres.showDateTime = false;
+        passPres.showFooter = false;
+        passPres.showSlideNumber = false;
+        PdfExportResult pdfResNone;
+        byte[] pdfNone = PptxPdfExporter.ExportToBytes(passPres, out pdfResNone);
+        Check(IsPdfBytes(pdfNone) && pdfResNone.ok && pdfResNone.pageCount == 3 && !EqualBytes(pdfAll, pdfNone),
+            "ppt vector pdf diverges when footer bar is disabled");
+
+        // 4. PresEditModel.SetPageSetup + PresPageSetupPanel 回显 + Undo/Redo 闭环
+        PresEditModel pem = new PresEditModel(passPres);
+        Check(pem.SetPageSetup(passPres.slideW, passPres.slideH, 3,
+            true, "2026-12-25", true, "Board Deck", true, true),
+            "PresEditModel.SetPageSetup applies header/footer fields");
+        PresPageSetupPanel pp = new PresPageSetupPanel(null);
+        pp.OpenFrom(passPres);
+        Check(pp.showDateTime && pp.dateTimeInput.GetText() == "2026-12-25"
+            && pp.showFooter && pp.footerInput.GetText() == "Board Deck"
+            && pp.showSlideNumber && pp.hideFooterOnTitleSlide,
+            "PresPageSetupPanel.OpenFrom reflects all 6 header/footer fields");
+
+        Check(pem.Undo(), "PresEditModel.Undo restores prior header/footer fields");
+        Check(!passPres.showDateTime && !passPres.showFooter && !passPres.showSlideNumber
+            && passPres.firstSlideNum == 5,
+            "Undo restores disabled header/footer state");
+        Check(pem.Redo(), "PresEditModel.Redo re-applies header/footer fields");
+        Check(passPres.showDateTime && passPres.dateTimeText == "2026-12-25"
+            && passPres.showFooter && passPres.footerText == "Board Deck"
+            && passPres.showSlideNumber && passPres.hideFooterOnTitleSlide
+            && passPres.firstSlideNum == 3,
+            "Redo restores all 6 header/footer fields and firstSlideNum");
+
+        Console.WriteLine("PASS PptSlideHeaderFooterParity");
+    }
+
     static int Main() {
         try {
+            PptSlideHeaderFooterParity();
             XlsxHeaderFooterFirstAndOddEvenParity();
             PptSlideNumFieldDynamicParity();
             PptFirstSlideNumAndCustomSizeParity();
