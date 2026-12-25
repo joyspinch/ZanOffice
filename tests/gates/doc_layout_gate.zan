@@ -5785,8 +5785,340 @@ class DocLayoutGate {
         Console.WriteLine("PASS PptSlideBackgroundColorParity");
     }
 
+    static void XlsxPrintErrorsParity() {
+        // P2.21-1: OOXML Fresh & Passthrough round-trip for <pageSetup errors="blank|dash|NA|displayed"/>
+        Workbook wb = new Workbook();
+        Sheet ws = wb.sheets[0];
+        ws.name = "ErrParity";
+        ws.pageOrientation = 1;
+        ws.pagePaperSize = 9;
+        ws.printGridlines = false;
+        ws.printHeadings = false;
+        ws.printOptionsModified = true;
+        ws.printHeader = "";
+        ws.printFooter = "";
+        ws.headerFooterModified = true;
+        ws.printErrors = 1; // blank
+        ws.pageSetupModified = true;
+        ws.SetCellValue(0, 0, CellValue.Error(CellError.Div0, ""));
+        ws.SetCellValue(1, 0, CellValue.Error(CellError.Ref, ""));
+        ws.SetCellText(0, 1, "OK");
+
+        Sheet? dup = wb.DuplicateSheet(ws.id, "ErrParityCopy");
+        Check(dup != null && dup.printErrors == 1, "DuplicateSheet preserves printErrors=1");
+        if (dup != null) { wb.RemoveSheet(dup.id); }
+
+        XlsxWriter xw = new XlsxWriter();
+        byte[]? bBlank = xw.Save(wb);
+        Check(bBlank != null && bBlank.Length > 0, "fresh xlsx save with errors=blank succeeds");
+        if (bBlank == null) { return; }
+        string xmlBlank = ReadZipEntryText(bBlank, "xl/worksheets/sheet1.xml");
+        Check(xmlBlank.Contains("errors=\"blank\""), "fresh xlsx emits pageSetup errors=\"blank\"");
+
+        XlsxReader xr = new XlsxReader();
+        Workbook? rt1 = xr.Load(bBlank);
+        Check(rt1 != null && rt1.sheets.Count == 1 && rt1.sheets[0].printErrors == 1,
+            "fresh xlsx reload preserves printErrors=1 (blank)");
+        if (rt1 == null) { return; }
+
+        // Passthrough -> dash (2)
+        rt1.sheets[0].printErrors = 2;
+        rt1.sheets[0].pageSetupModified = true;
+        byte[]? bDash = xw.Save(rt1);
+        Check(bDash != null && ReadZipEntryText(bDash, "xl/worksheets/sheet1.xml").Contains("errors=\"dash\""),
+            "passthrough xlsx emits pageSetup errors=\"dash\"");
+        Workbook? rt2 = bDash != null ? xr.Load(bDash) : null;
+        Check(rt2 != null && rt2.sheets.Count == 1 && rt2.sheets[0].printErrors == 2,
+            "passthrough xlsx reload preserves printErrors=2 (dash)");
+        if (rt2 == null) { return; }
+
+        // Passthrough -> NA (3)
+        rt2.sheets[0].printErrors = 3;
+        rt2.sheets[0].pageSetupModified = true;
+        byte[]? bNa = xw.Save(rt2);
+        Check(bNa != null && ReadZipEntryText(bNa, "xl/worksheets/sheet1.xml").Contains("errors=\"NA\""),
+            "passthrough xlsx emits pageSetup errors=\"NA\"");
+        Workbook? rt3 = bNa != null ? xr.Load(bNa) : null;
+        Check(rt3 != null && rt3.sheets.Count == 1 && rt3.sheets[0].printErrors == 3,
+            "passthrough xlsx reload preserves printErrors=3 (NA)");
+        if (rt3 == null) { return; }
+
+        // Passthrough -> displayed (0, omits errors attribute)
+        rt3.sheets[0].printErrors = 0;
+        rt3.sheets[0].pageSetupModified = true;
+        byte[]? bDisp = xw.Save(rt3);
+        Check(bDisp != null && !ReadZipEntryText(bDisp, "xl/worksheets/sheet1.xml").Contains("errors=\""),
+            "passthrough xlsx omits errors attribute when printErrors=0 (displayed)");
+        Workbook? rt4 = bDisp != null ? xr.Load(bDisp) : null;
+        Check(rt4 != null && rt4.sheets.Count == 1 && rt4.sheets[0].printErrors == 0,
+            "passthrough xlsx reload preserves printErrors=0 (displayed)");
+        if (rt4 == null) { return; }
+
+        // P2.21-2: FormatCellDisplay & Vector PDF parity across all 4 modes
+        Sheet pws = rt4.sheets[0];
+        Cell? errCell = pws.GetCell(0, 0);
+        Check(errCell != null, "error cell A1 exists after round-trip");
+        if (errCell != null) {
+            pws.printErrors = 0;
+            Check(XlsxPdfExporter.FormatCellDisplay(rt4, pws, errCell) == "#DIV/0!", "printErrors=0 formats #DIV/0!");
+            pws.printErrors = 1;
+            Check(XlsxPdfExporter.FormatCellDisplay(rt4, pws, errCell) == "", "printErrors=1 formats empty string");
+            pws.printErrors = 2;
+            Check(XlsxPdfExporter.FormatCellDisplay(rt4, pws, errCell) == "--", "printErrors=2 formats --");
+            pws.printErrors = 3;
+            Check(XlsxPdfExporter.FormatCellDisplay(rt4, pws, errCell) == "#N/A", "printErrors=3 formats #N/A");
+        }
+
+        XlsxPrintPageSource src = new XlsxPrintPageSource(rt4);
+        int pg0 = 0; string err0 = "";
+        pws.printErrors = 0;
+        byte[] pdfDisp = src.BuildVectorPdf(out pg0, out err0);
+        int pg1 = 0; string err1 = "";
+        pws.printErrors = 1;
+        byte[] pdfBlank = src.BuildVectorPdf(out pg1, out err1);
+        int pg2 = 0; string err2 = "";
+        pws.printErrors = 2;
+        byte[] pdfDash = src.BuildVectorPdf(out pg2, out err2);
+        int pg3 = 0; string err3 = "";
+        pws.printErrors = 3;
+        byte[] pdfNa = src.BuildVectorPdf(out pg3, out err3);
+        Check(IsPdfBytes(pdfDisp) && IsPdfBytes(pdfBlank) && IsPdfBytes(pdfDash) && IsPdfBytes(pdfNa)
+            && !EqualBytes(pdfDisp, pdfBlank) && !EqualBytes(pdfBlank, pdfDash) && !EqualBytes(pdfDash, pdfNa),
+            "xlsx vector pdf diverges cleanly across displayed/blank/dash/NA printErrors modes");
+
+        // P2.21-3: 300 DPI print preview pixel parity (error-only sheet: blank suppresses all ink)
+        Workbook wbOnlyErr = new Workbook();
+        Sheet sErr = wbOnlyErr.sheets[0];
+        sErr.name = "ErrPix";
+        sErr.printGridlines = false;
+        sErr.printHeadings = false;
+        sErr.printOptionsModified = true;
+        sErr.printHeader = "";
+        sErr.printFooter = "";
+        sErr.headerFooterModified = true;
+        sErr.SetCellValue(4, 0, CellValue.Error(CellError.Div0, ""));
+        sErr.SetCellValue(5, 0, CellValue.Error(CellError.Ref, ""));
+        XlsxPrintPageSource srcPix = new XlsxPrintPageSource(wbOnlyErr);
+        Canvas? cDisp = null;
+        Canvas? cBlank = null;
+        Canvas? cDash = null;
+        try {
+            bool l0 = false; bool l1 = false; bool l2 = false;
+            sErr.printErrors = 0;
+            cDisp = srcPix.RenderPage(0, out l0);
+            sErr.printErrors = 1;
+            cBlank = srcPix.RenderPage(0, out l1);
+            sErr.printErrors = 2;
+            cDash = srcPix.RenderPage(0, out l2);
+            Check(cDisp != null && cBlank != null && cDash != null, "300 DPI preview renders displayed/blank/dash error pages");
+            if (cDisp != null && cBlank != null && cDash != null) {
+                int bh0 = cDisp.Height() / 8;
+                int bh1 = cDisp.Height() * 7 / 8;
+                int inkDisp = CountNonWhitePixelsInBand(cDisp, bh0, bh1);
+                int inkBlank = CountNonWhitePixelsInBand(cBlank, bh0, bh1);
+                int inkDash = CountNonWhitePixelsInBand(cDash, bh0, bh1);
+                Check(inkDisp > 20, "displayed error mode draws visible cell ink, got " + inkDisp.ToString());
+                Check(inkBlank == 0, "blank error mode suppresses all cell error ink in body, got " + inkBlank.ToString());
+                Check(inkDash > 0 && inkDash < inkDisp, "dash error mode draws concise -- ink in body, got " + inkDash.ToString());
+            }
+        } finally {
+            if (cDisp != null) { cDisp.Destroy(); }
+            if (cBlank != null) { cBlank.Destroy(); }
+            if (cDash != null) { cDash.Destroy(); }
+        }
+
+        // P2.21-4: SheetPageSetupPanel UI echo, 4-pill click switching & SetSheetPageSetupCommand Undo/Redo
+        EditorDoc edoc = new EditorDoc();
+        Sheet? esh = edoc.wb.SheetAt(0);
+        Check(esh != null, "EditorDoc active sheet exists for printErrors");
+        if (esh != null) {
+            Check(esh.printErrors == 0, "new sheet defaults to printErrors=0");
+            SetSheetPageSetupCommand cmd = new SetSheetPageSetupCommand(esh.id,
+                1, 9, 0.75, 0.75, 0.70, 0.70, 0, false, false,
+                false, false, false,
+                100, 0, 1, false,
+                "", "",
+                false, false, "", "", "", "",
+                false, "页面设置").WithPrintErrors(2);
+            Check(edoc.history.Execute(edoc.wb, cmd) && esh.printErrors == 2,
+                "SetSheetPageSetupCommand.WithPrintErrors sets printErrors=2 (dash)");
+
+            SheetPageSetupPanel panel = new SheetPageSetupPanel();
+            panel.OpenFor(edoc.wb, esh);
+            Check(panel.printErrors == 2, "SheetPageSetupPanel.OpenFor echoes printErrors=2");
+            panel.OnContentDown(115, 714);
+            Check(panel.printErrors == 0, "SheetPageSetupPanel click selects printErrors=0 (displayed)");
+            panel.OnContentDown(195, 714);
+            Check(panel.printErrors == 1, "SheetPageSetupPanel click selects printErrors=1 (blank)");
+            panel.OnContentDown(270, 714);
+            Check(panel.printErrors == 2, "SheetPageSetupPanel click selects printErrors=2 (dash)");
+            panel.OnContentDown(345, 714);
+            Check(panel.printErrors == 3, "SheetPageSetupPanel click selects printErrors=3 (NA)");
+
+            edoc.history.Undo(edoc.wb);
+            Check(esh.printErrors == 0, "Undo restores printErrors=0");
+            edoc.history.Redo(edoc.wb);
+            Check(esh.printErrors == 2, "Redo restores printErrors=2");
+        }
+        Console.WriteLine("PASS XlsxPrintErrorsParity");
+    }
+
+    static void WordPageVAlignParity() {
+        // P2.22-1: OOXML round-trip for w:sectPr/w:vAlign
+        DocDocument doc = new DocDocument();
+        doc.page.pageW = 11906;
+        doc.page.pageH = 16838;
+        doc.page.marginTop = 1440;
+        doc.page.marginBottom = 1440;
+        doc.page.marginLeft = 1800;
+        doc.page.marginRight = 1800;
+        doc.page.vAlign = "center";
+        DocParagraph p1 = new DocParagraph();
+        p1.AddRun("Cover Page Centered Title");
+        doc.blocks.Add(p1);
+        DocParagraph p2 = new DocParagraph();
+        p2.paraFormat.pageBreakBefore = DocTriState.On;
+        p2.AddRun("Second Page Centered Line");
+        doc.blocks.Add(p2);
+
+        string tmpPath = "build/gates/p2_22_valign.docx";
+        try {
+            DocxWriter dw = new DocxWriter();
+            byte[] saved = dw.Save(doc);
+            File.WriteAllBytes(tmpPath, saved);
+            string dXml = ReadZipEntryText(saved, "word/document.xml");
+            Check(dXml.Contains("<w:vAlign w:val=\"center\"/>"),
+                "docx emits <w:vAlign w:val=\"center\"/> in w:sectPr");
+            DocxReader dr = new DocxReader();
+            DocDocument rt = dr.Load(saved);
+            Check(rt != null && rt.page != null && rt.page.vAlign == "center",
+                "docx reload preserves page.vAlign=center");
+
+            // P2.22-2: 300 DPI print preview vertical ink band parity (center / bottom / top)
+            DocShell sh = new DocShell(tmpPath);
+            Check(sh.state.loadOk && sh.GetPrintPageCount(24) == 2 && sh.state.doc.page.vAlign == "center",
+                "DocShell loads 2-page vertically centered document");
+
+            bool l0 = false; bool l1 = false;
+            Canvas cCtr0 = sh.RenderPrintPage(0, 24, out l0);
+            try {
+                int h = cCtr0.Height();
+                int topInk = CountNonWhitePixelsInBand(cCtr0, 0, h / 3);
+                int midInk = CountNonWhitePixelsInBand(cCtr0, h / 3, h * 2 / 3);
+                int botInk = CountNonWhitePixelsInBand(cCtr0, h * 2 / 3, h * 92 / 100);
+                Check(midInk > 20 && topInk == 0 && botInk == 0,
+                    "vAlign=center places page 1 text in middle third, top=" + topInk.ToString()
+                    + " mid=" + midInk.ToString() + " bot=" + botInk.ToString());
+            } finally {
+                cCtr0.Destroy();
+            }
+            Canvas cCtr1 = sh.RenderPrintPage(1, 24, out l1);
+            try {
+                int h = cCtr1.Height();
+                int topInk = CountNonWhitePixelsInBand(cCtr1, 0, h / 3);
+                int midInk = CountNonWhitePixelsInBand(cCtr1, h / 3, h * 2 / 3);
+                int botInk = CountNonWhitePixelsInBand(cCtr1, h * 2 / 3, h * 92 / 100);
+                Check(midInk > 20 && topInk == 0 && botInk == 0,
+                    "vAlign=center places page 2 text in middle third, top=" + topInk.ToString()
+                    + " mid=" + midInk.ToString() + " bot=" + botInk.ToString());
+            } finally {
+                cCtr1.Destroy();
+            }
+
+            PdfExportResult rInCtr = null;
+            byte[] bInCtr = DocInlinePdf.Bytes(sh.state.doc, sh.state.bands, out rInCtr);
+            PdfExportResult rSdkCtr = null;
+            byte[] bSdkCtr = DocxPdfExporter.ExportToBytes(sh.state.doc, out rSdkCtr);
+
+            // Switch to bottom
+            Check(sh.ApplyPageSetupWithBorders(11906, 16838, "portrait",
+                1440, 1440, 1800, 1800, "", -1,
+                "", 0, Argb.FromRgb(51, 65, 85), "allPages", "page", "", "bottom"),
+                "ApplyPageSetupWithBorders applies vAlign=bottom");
+            Canvas cBot = sh.RenderPrintPage(0, 24, out l0);
+            try {
+                int h = cBot.Height();
+                int topInk = CountNonWhitePixelsInBand(cBot, 0, h / 3);
+                int midInk = CountNonWhitePixelsInBand(cBot, h / 3, h * 2 / 3);
+                int botInk = CountNonWhitePixelsInBand(cBot, h * 2 / 3, h * 92 / 100);
+                Check(botInk > 20 && topInk == 0 && midInk == 0,
+                    "vAlign=bottom places page 1 text in bottom third, top=" + topInk.ToString()
+                    + " mid=" + midInk.ToString() + " bot=" + botInk.ToString());
+            } finally {
+                cBot.Destroy();
+            }
+            PdfExportResult rInBot = null;
+            byte[] bInBot = DocInlinePdf.Bytes(sh.state.doc, sh.state.bands, out rInBot);
+            PdfExportResult rSdkBot = null;
+            byte[] bSdkBot = DocxPdfExporter.ExportToBytes(sh.state.doc, out rSdkBot);
+
+            // Switch to top
+            Check(sh.ApplyPageSetupWithBorders(11906, 16838, "portrait",
+                1440, 1440, 1800, 1800, "", -1,
+                "", 0, Argb.FromRgb(51, 65, 85), "allPages", "page", "", "top"),
+                "ApplyPageSetupWithBorders applies vAlign=top");
+            Canvas cTop = sh.RenderPrintPage(0, 24, out l0);
+            try {
+                int h = cTop.Height();
+                int topInk = CountNonWhitePixelsInBand(cTop, 0, h / 3);
+                int midInk = CountNonWhitePixelsInBand(cTop, h / 3, h * 2 / 3);
+                int botInk = CountNonWhitePixelsInBand(cTop, h * 2 / 3, h * 92 / 100);
+                Check(topInk > 20 && midInk == 0 && botInk == 0,
+                    "vAlign=top places page 1 text in top third, top=" + topInk.ToString()
+                    + " mid=" + midInk.ToString() + " bot=" + botInk.ToString());
+            } finally {
+                cTop.Destroy();
+            }
+            PdfExportResult rInTop = null;
+            byte[] bInTop = DocInlinePdf.Bytes(sh.state.doc, sh.state.bands, out rInTop);
+            PdfExportResult rSdkTop = null;
+            byte[] bSdkTop = DocxPdfExporter.ExportToBytes(sh.state.doc, out rSdkTop);
+
+            // P2.22-3: Vector PDF parity (DocInlinePdf + DocxPdfExporter)
+            Check(rInTop.ok && rInCtr.ok && rInBot.ok
+                && rInTop.pageCount == 2 && rInCtr.pageCount == 2 && rInBot.pageCount == 2
+                && !EqualBytes(bInTop, bInCtr) && !EqualBytes(bInCtr, bInBot) && !EqualBytes(bInTop, bInBot),
+                "DocInlinePdf vector PDF diverges cleanly across top/center/bottom vAlign");
+            Check(rSdkTop.ok && rSdkCtr.ok && rSdkBot.ok
+                && rSdkTop.pageCount == 2 && rSdkCtr.pageCount == 2 && rSdkBot.pageCount == 2
+                && !EqualBytes(bSdkTop, bSdkCtr) && !EqualBytes(bSdkCtr, bSdkBot) && !EqualBytes(bSdkTop, bSdkBot),
+                "DocxPdfExporter vector PDF diverges cleanly across top/center/bottom vAlign");
+
+            // P2.22-4: DocPageSetupPanel UI echo, click toggle, Undo/Redo & invalid vAlign guard
+            Check(sh.ApplyPageSetupWithBorders(11906, 16838, "portrait",
+                1440, 1440, 1800, 1800, "", -1,
+                "", 0, Argb.FromRgb(51, 65, 85), "allPages", "page", "", "center"),
+                "ApplyPageSetupWithBorders restores vAlign=center");
+            sh.ShowPageSetupDialog();
+            DocPageSetupPanel panel = sh.pagePanel;
+            Check(panel.visible && panel.vAlign == "center",
+                "DocPageSetupPanel.OpenFrom echoes vAlign=center");
+            panel.OnContentDown(250, 476); // 底端 chip at x in [222, 296), y in [468, 494)
+            Check(panel.vAlign == "bottom", "DocPageSetupPanel click selects vAlign=bottom");
+            panel.OnConfirm();
+            Check(!panel.visible && panel.errorText == "" && sh.state.doc.page.vAlign == "bottom",
+                "DocPageSetupPanel.OnConfirm applies vAlign=bottom");
+
+            Check(sh.edit.Undo() && sh.state.doc.page.vAlign == "center",
+                "Undo restores previous vAlign=center in a single step");
+            Check(sh.edit.Redo() && sh.state.doc.page.vAlign == "bottom",
+                "Redo restores updated vAlign=bottom in a single step");
+
+            Check(!sh.ApplyPageSetupWithBorders(11906, 16838, "portrait",
+                1440, 1440, 1800, 1800, "", -1,
+                "", 0, Argb.FromRgb(51, 65, 85), "allPages", "page", "", "diagonal")
+                && sh.state.doc.page.vAlign == "bottom",
+                "ApplyPageSetupWithBorders rejects invalid vAlign without mutating document");
+        } finally {
+            if (File.Exists(tmpPath)) { File.Delete(tmpPath); }
+        }
+        Console.WriteLine("PASS WordPageVAlignParity");
+    }
+
     static int Main() {
         try {
+            WordPageVAlignParity();
+            XlsxPrintErrorsParity();
             PptSlideBackgroundColorParity();
             WordPageBgColorParity();
             XlsxBlackAndWhitePrintParity();
