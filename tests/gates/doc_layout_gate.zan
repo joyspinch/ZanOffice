@@ -6920,8 +6920,502 @@ class DocLayoutGate {
         Console.WriteLine("PASS XlsxPrintCommentsParity");
     }
 
+    static void XlsxFitToPagesMultiParity() {
+        // 1. 构造 16 列 × 110 行宽长表（默认 100% 下水平 >= 3 页、垂直 >= 3 页）
+        Workbook wb = new Workbook();
+        Sheet? sh = wb.SheetAt(0);
+        Check(sh != null, "new workbook has SheetAt(0) for fitToPages");
+        if (sh == null) { return; }
+        for (int r = 0; r < 110; r = r + 1) {
+            for (int c = 0; c < 16; c = c + 1) {
+                sh.SetCellText(r, c, "R" + (r + 1).ToString() + "C" + (c + 1).ToString());
+            }
+        }
+        sh.fitToWidth = 0;
+        sh.fitToHeight = 0;
+
+        PdfExportResult rDef = null;
+        byte[] bDef = XlsxPdfExporter.ExportToBytes(wb, out rDef);
+        XlsxPrintPageSource srcDef = new XlsxPrintPageSource(wb);
+        Check(rDef.ok && IsPdfBytes(bDef) && rDef.pageCount >= 6 && srcDef.PageCount() >= 6,
+            "default 100% wide+tall sheet spans >= 6 pages: pdf=" + rDef.pageCount.ToString()
+            + " preview=" + srcDef.PageCount().ToString());
+
+        // 2. 适配 2 页宽 × 2 页高（精确二分缩放，总页数 <= 4 且双端一致）
+        sh.fitToWidth = 2;
+        sh.fitToHeight = 2;
+        sh.pageSetupModified = true;
+        PdfExportResult r2x2 = null;
+        byte[] b2x2 = XlsxPdfExporter.ExportToBytes(wb, out r2x2);
+        XlsxPrintPageSource src2x2 = new XlsxPrintPageSource(wb);
+        Check(r2x2.ok && IsPdfBytes(b2x2)
+            && r2x2.pageCount >= 2 && r2x2.pageCount <= 4
+            && src2x2.PageCount() >= 2 && src2x2.PageCount() <= 4
+            && r2x2.pageCount == src2x2.PageCount(),
+            "fitToWidth=2 fitToHeight=2 converges to <=4 pages identically: pdf="
+            + r2x2.pageCount.ToString() + " preview=" + src2x2.PageCount().ToString());
+
+        // 3. 适配 1 页宽 × 2 页高（总页数 <= 2 且双端一致）
+        sh.fitToWidth = 1;
+        sh.fitToHeight = 2;
+        PdfExportResult r1x2 = null;
+        byte[] b1x2 = XlsxPdfExporter.ExportToBytes(wb, out r1x2);
+        XlsxPrintPageSource src1x2 = new XlsxPrintPageSource(wb);
+        Check(r1x2.ok && IsPdfBytes(b1x2)
+            && r1x2.pageCount >= 1 && r1x2.pageCount <= 2
+            && src1x2.PageCount() >= 1 && src1x2.PageCount() <= 2
+            && r1x2.pageCount == src1x2.PageCount()
+            && r1x2.pageCount < rDef.pageCount,
+            "fitToWidth=1 fitToHeight=2 converges to <=2 pages identically: pdf="
+            + r1x2.pageCount.ToString() + " preview=" + src1x2.PageCount().ToString());
+
+        // 4. OOXML 往返（fitToWidth="2" fitToHeight="3" + fitToPage="1"）
+        sh.fitToWidth = 2;
+        sh.fitToHeight = 3;
+        XlsxWriter xw = new XlsxWriter();
+        byte[] saved = xw.Save(wb);
+        string sXml = ReadZipEntryText(saved, "xl/worksheets/sheet1.xml");
+        Check(sXml.Contains("fitToPage=\"1\"") && sXml.Contains("fitToWidth=\"2\"") && sXml.Contains("fitToHeight=\"3\""),
+            "xlsx emits fitToPage=1, fitToWidth=2, fitToHeight=3");
+        Workbook? rt = XlsxReader.LoadBytes(saved);
+        Sheet? rtSh = rt != null ? rt.SheetAt(0) : null;
+        Check(rtSh != null && rtSh.fitToWidth == 2 && rtSh.fitToHeight == 3,
+            "xlsx reload preserves fitToWidth=2 and fitToHeight=3");
+
+        // 5. SheetPageSetupPanel 回显、非法值校验、提交、状态栏与单步撤销/重做
+        EditorDoc edoc = new EditorDoc();
+        Sheet? esh = edoc.wb.SheetAt(0);
+        Check(esh != null, "EditorDoc active sheet exists for fitToPages UI test");
+        if (esh == null) { return; }
+        esh.fitToWidth = 2;
+        esh.fitToHeight = 3;
+        EditorShell es = new EditorShell(edoc);
+        es.ShowPageSetupDialog();
+        SheetPageSetupPanel panel = es.pageSetupPanel;
+        Check(panel.visible
+            && panel.fitWidthInput.GetText() == "2"
+            && panel.fitHeightInput.GetText() == "3",
+            "SheetPageSetupPanel echoes fitToWidth=2 and fitToHeight=3");
+
+        // 非法值 > 99 必须拦截
+        panel.fitHeightInput.SetText("120");
+        panel.OnConfirm();
+        Sheet? curSh = es.model.Sheet();
+        Check(panel.visible && panel.errorText != "" && curSh != null && curSh.fitToHeight == 3,
+            "SheetPageSetupPanel rejects out-of-range fitToHeight=120");
+
+        // 合法值 1x2 提交生效
+        panel.fitWidthInput.SetText("1");
+        panel.fitHeightInput.SetText("2");
+        panel.OnConfirm();
+        curSh = es.model.Sheet();
+        Check(!panel.visible && panel.errorText == "" && curSh != null
+            && curSh.fitToWidth == 1 && curSh.fitToHeight == 2
+            && es.statusText.Contains("适配 1×2 页"),
+            "SheetPageSetupPanel commits fitToWidth=1 fitToHeight=2 and updates statusText");
+
+        // 单步 Undo/Redo
+        Check(es.doc.history.Undo(es.doc.wb) && curSh != null
+            && curSh.fitToWidth == 2 && curSh.fitToHeight == 3,
+            "Undo restores fitToWidth=2 and fitToHeight=3 in one step");
+        Check(es.doc.history.Redo(es.doc.wb) && curSh != null
+            && curSh.fitToWidth == 1 && curSh.fitToHeight == 2,
+            "Redo re-applies fitToWidth=1 and fitToHeight=2 in one step");
+
+        Console.WriteLine("PASS XlsxFitToPagesMultiParity");
+    }
+
+    static void WordLineNumbersParity() {
+        // 1. OOXML <w:lnNumType> 新建写回 + 透传修改 + 透传关闭
+        DocDocument doc = new DocDocument();
+        doc.page.pageW = 11906;
+        doc.page.pageH = 16838;
+        doc.page.marginTop = 1440;
+        doc.page.marginBottom = 1440;
+        doc.page.marginLeft = 1800;
+        doc.page.marginRight = 1800;
+        doc.page.lineNumRestart = "continuous";
+        doc.page.lineNumCountBy = 2;
+        doc.page.lineNumStart = 5;
+        doc.page.lineNumDistance = 480;
+        AddDocTextPara(doc, "LINE-NUMBER-PAGE-ONE-FIRST");
+        AddDocTextPara(doc, "LINE-NUMBER-PAGE-ONE-SECOND");
+        AddDocTextPara(doc, "LINE-NUMBER-PAGE-ONE-THIRD");
+        DocParagraph p2 = new DocParagraph();
+        p2.paraFormat.pageBreakBefore = DocTriState.On;
+        p2.AddRun("LINE-NUMBER-PAGE-TWO-FIRST");
+        doc.blocks.Add(p2);
+        AddDocTextPara(doc, "LINE-NUMBER-PAGE-TWO-SECOND");
+
+        DocxWriter dw = new DocxWriter();
+        byte[] savedCont = dw.Save(doc);
+        DocxReader dr = new DocxReader();
+        DocDocument? relCont = dr.Load(savedCont);
+        Check(relCont != null && relCont.page != null && relCont.page.HasLineNumbers()
+            && relCont.page.lineNumRestart == "continuous"
+            && relCont.page.lineNumCountBy == 2
+            && relCont.page.lineNumStart == 5
+            && relCont.page.lineNumDistance == 480,
+            "docx roundtrip preserves w:lnNumType countBy=2 start=5 distance=480 restart=continuous");
+
+        if (relCont != null && relCont.page != null) {
+            relCont.page.lineNumRestart = "newPage";
+            relCont.page.lineNumCountBy = 1;
+            relCont.page.lineNumStart = 1;
+            DocxWriter dwNp = new DocxWriter();
+            dwNp.package = dr.package;
+            byte[] savedNp = dwNp.Save(relCont);
+            DocxReader drNp = new DocxReader();
+            DocDocument? relNp = drNp.Load(savedNp);
+            Check(relNp != null && relNp.page != null && relNp.page.HasLineNumbers()
+                && relNp.page.lineNumRestart == "newPage"
+                && relNp.page.lineNumCountBy == 1 && relNp.page.lineNumStart == 1,
+                "docx passthrough updates w:lnNumType to restart=newPage");
+            if (relNp != null && relNp.page != null) {
+                relNp.page.lineNumRestart = "";
+                DocxWriter dwOff = new DocxWriter();
+                dwOff.package = drNp.package;
+                byte[] savedOff = dwOff.Save(relNp);
+                DocxReader drOff = new DocxReader();
+                DocDocument? relOff = drOff.Load(savedOff);
+                Check(relOff != null && relOff.page != null && !relOff.page.HasLineNumbers()
+                    && relOff.page.lineNumRestart == "",
+                    "docx passthrough removes w:lnNumType when turned off");
+            }
+        }
+
+        // 2. 288 DPI RenderPrintPage 左侧页边距行号墨迹验证（关=0，连/每页>0，第2页连续与每页重编像素不同）
+        doc.page.lineNumCountBy = 1;
+        doc.page.lineNumStart = 1;
+        doc.page.lineNumDistance = 360;
+        doc.page.lineNumRestart = "";
+        DocShell sh = new DocShell("");
+        sh.state.doc = doc;
+        sh.RebindDocument();
+        sh.layoutRenderScale = 1.0;
+        sh.RecomputeLayout(16);
+        Check(sh.pages.Count == 2, "line numbers sample lays out to 2 pages");
+
+        Canvas? cOff0 = null;
+        Canvas? cOff1 = null;
+        Canvas? cCont0 = null;
+        Canvas? cCont1 = null;
+        Canvas? cNp1 = null;
+        try {
+            bool l0 = false;
+            cOff0 = sh.RenderPrintPage(0, 24, out l0);
+            cOff1 = sh.RenderPrintPage(1, 24, out l0);
+
+            doc.page.lineNumRestart = "continuous";
+            cCont0 = sh.RenderPrintPage(0, 24, out l0);
+            cCont1 = sh.RenderPrintPage(1, 24, out l0);
+
+            doc.page.lineNumRestart = "newPage";
+            cNp1 = sh.RenderPrintPage(1, 24, out l0);
+
+            Check(cOff0 != null && cOff1 != null && cCont0 != null && cCont1 != null && cNp1 != null,
+                "288 DPI preview renders all line-number states");
+            if (cOff0 != null && cOff1 != null && cCont0 != null && cCont1 != null && cNp1 != null) {
+                int mL = 180;
+                int inkOff0 = 0;
+                int inkOff1 = 0;
+                int inkCont0 = 0;
+                int inkCont1 = 0;
+                int inkNp1 = 0;
+                int diffP1 = 0;
+                int yEnd = 360;
+                if (yEnd > cOff0.Height()) { yEnd = cOff0.Height(); }
+                for (int yy = 120; yy < yEnd; yy = yy + 2) {
+                    for (int xx = 16; xx < mL - 12; xx = xx + 2) {
+                        int pOff0 = cOff0.GetPixel(xx, yy) & 0xFFFFFF;
+                        int pOff1 = cOff1.GetPixel(xx, yy) & 0xFFFFFF;
+                        int pCont0 = cCont0.GetPixel(xx, yy) & 0xFFFFFF;
+                        int pCont1 = cCont1.GetPixel(xx, yy) & 0xFFFFFF;
+                        int pNp1 = cNp1.GetPixel(xx, yy) & 0xFFFFFF;
+                        if (pOff0 != 0xFFFFFF) { inkOff0 = inkOff0 + 1; }
+                        if (pOff1 != 0xFFFFFF) { inkOff1 = inkOff1 + 1; }
+                        if (pCont0 != 0xFFFFFF) { inkCont0 = inkCont0 + 1; }
+                        if (pCont1 != 0xFFFFFF) { inkCont1 = inkCont1 + 1; }
+                        if (pNp1 != 0xFFFFFF) { inkNp1 = inkNp1 + 1; }
+                        if (pCont1 != pNp1) { diffP1 = diffP1 + 1; }
+                    }
+                }
+                Check(inkOff0 == 0 && inkOff1 == 0,
+                    "no left-margin ink when line numbers disabled: p0=" + inkOff0.ToString() + " p1=" + inkOff1.ToString());
+                Check(inkCont0 > 10 && inkCont1 > 10 && inkNp1 > 10,
+                    "left-margin ink present when line numbers enabled: c0=" + inkCont0.ToString()
+                    + " c1=" + inkCont1.ToString() + " np1=" + inkNp1.ToString());
+                Check(diffP1 > 0,
+                    "page 2 left-margin line numbers differ between continuous and newPage: diff=" + diffP1.ToString());
+            }
+        } finally {
+            if (cOff0 != null) { cOff0.Destroy(); }
+            if (cOff1 != null) { cOff1.Destroy(); }
+            if (cCont0 != null) { cCont0.Destroy(); }
+            if (cCont1 != null) { cCont1.Destroy(); }
+            if (cNp1 != null) { cNp1.Destroy(); }
+        }
+
+        // 3. DocxPdfExporter 与 DocInlinePdf 均区分 off / continuous / newPage
+        DocDocument dOff = new DocDocument();
+        dOff.page = doc.page.Clone();
+        dOff.page.lineNumRestart = "";
+        AddDocTextPara(dOff, "LINE-NUMBER-PAGE-ONE-FIRST");
+        AddDocTextPara(dOff, "LINE-NUMBER-PAGE-ONE-SECOND");
+        DocParagraph dOffP2 = new DocParagraph();
+        dOffP2.paraFormat.pageBreakBefore = DocTriState.On;
+        dOffP2.AddRun("LINE-NUMBER-PAGE-TWO-FIRST");
+        dOff.blocks.Add(dOffP2);
+
+        DocDocument dCont = new DocDocument();
+        dCont.page = doc.page.Clone();
+        dCont.page.lineNumRestart = "continuous";
+        AddDocTextPara(dCont, "LINE-NUMBER-PAGE-ONE-FIRST");
+        AddDocTextPara(dCont, "LINE-NUMBER-PAGE-ONE-SECOND");
+        DocParagraph dContP2 = new DocParagraph();
+        dContP2.paraFormat.pageBreakBefore = DocTriState.On;
+        dContP2.AddRun("LINE-NUMBER-PAGE-TWO-FIRST");
+        dCont.blocks.Add(dContP2);
+
+        DocDocument dNp = new DocDocument();
+        dNp.page = doc.page.Clone();
+        dNp.page.lineNumRestart = "newPage";
+        AddDocTextPara(dNp, "LINE-NUMBER-PAGE-ONE-FIRST");
+        AddDocTextPara(dNp, "LINE-NUMBER-PAGE-ONE-SECOND");
+        DocParagraph dNpP2 = new DocParagraph();
+        dNpP2.paraFormat.pageBreakBefore = DocTriState.On;
+        dNpP2.AddRun("LINE-NUMBER-PAGE-TWO-FIRST");
+        dNp.blocks.Add(dNpP2);
+
+        PdfExportResult rSdkOff;
+        PdfExportResult rSdkCont;
+        PdfExportResult rSdkNp;
+        byte[] bSdkOff = DocxPdfExporter.ExportToBytes(dOff, out rSdkOff);
+        byte[] bSdkCont = DocxPdfExporter.ExportToBytes(dCont, out rSdkCont);
+        byte[] bSdkNp = DocxPdfExporter.ExportToBytes(dNp, out rSdkNp);
+        Check(rSdkOff.ok && rSdkCont.ok && rSdkNp.ok
+            && rSdkOff.pageCount == 2 && rSdkCont.pageCount == 2 && rSdkNp.pageCount == 2
+            && IsPdfBytes(bSdkOff) && IsPdfBytes(bSdkCont) && IsPdfBytes(bSdkNp)
+            && !EqualBytes(bSdkOff, bSdkCont) && !EqualBytes(bSdkCont, bSdkNp),
+            "DocxPdfExporter differentiates off, continuous, and newPage line numbers");
+
+        PdfExportResult rInOff;
+        PdfExportResult rInCont;
+        PdfExportResult rInNp;
+        byte[] bInOff = DocInlinePdf.Bytes(dOff, new DocPageBands(), out rInOff);
+        byte[] bInCont = DocInlinePdf.Bytes(dCont, new DocPageBands(), out rInCont);
+        byte[] bInNp = DocInlinePdf.Bytes(dNp, new DocPageBands(), out rInNp);
+        Check(rInOff.ok && rInCont.ok && rInNp.ok
+            && rInOff.pageCount == 2 && rInCont.pageCount == 2 && rInNp.pageCount == 2
+            && IsPdfBytes(bInOff) && IsPdfBytes(bInCont) && IsPdfBytes(bInNp)
+            && !EqualBytes(bInOff, bInCont) && !EqualBytes(bInCont, bInNp),
+            "DocInlinePdf differentiates off, continuous, and newPage line numbers");
+
+        // 4. DocPageSetupPanel 回显、确认提交与单步撤销/重做
+        doc.page.lineNumRestart = "newPage";
+        DocPageSetupPanel panel = sh.pagePanel;
+        panel.OpenFrom(doc.page, doc.pageBgColor);
+        Check(panel.lineNumRestart == "newPage", "DocPageSetupPanel echoes lineNumRestart=newPage");
+        panel.lineNumRestart = "continuous";
+        panel.OnConfirm();
+        Check(doc.page.lineNumRestart == "continuous"
+            && sh.statusText != null && sh.statusText.Contains("连续行号"),
+            "DocPageSetupPanel commits lineNumRestart=continuous and updates statusText");
+        Check(sh.edit != null && sh.edit.Undo() && doc.page.lineNumRestart == "newPage",
+            "Undo restores lineNumRestart=newPage in one step");
+        Check(sh.edit != null && sh.edit.Redo() && doc.page.lineNumRestart == "continuous",
+            "Redo re-applies lineNumRestart=continuous in one step");
+
+        Console.WriteLine("PASS WordLineNumbersParity");
+    }
+
+    static void XlsxDraftQualityPrintParity() {
+        // 1. 构造含彩色底纹、嵌入式图表与嵌入式图片的工作簿，验证 DuplicateSheet 与 Fresh/Passthrough .xlsx 往返
+        Workbook wb = new Workbook();
+        Sheet ws = wb.sheets[0];
+        ws.name = "DraftParity";
+        ws.pageOrientation = 1;
+        ws.pagePaperSize = 9;
+        ws.printGridlines = true;
+        ws.printHeadings = true;
+        ws.printOptionsModified = true;
+        ws.draftQuality = true;
+        ws.pageSetupModified = true;
+
+        CellStyle vivid = new CellStyle();
+        vivid.fillColor = Argb.FromRgb(255, 102, 0);
+        vivid.fontColor = Argb.FromRgb(10, 10, 10);
+        vivid.bold = true;
+        vivid.fontSize = 13.0;
+        vivid.borderTop = BorderStyle.Thin;
+        vivid.borderBottom = BorderStyle.Thin;
+        vivid.borderLeft = BorderStyle.Thin;
+        vivid.borderRight = BorderStyle.Thin;
+        int vividId = wb.styles.Intern(vivid);
+
+        ws.SetCellText(0, 0, "Quarter");
+        ws.SetCellText(0, 1, "Revenue");
+        ws.SetCellStyleCore(0, 0, vividId);
+        ws.SetCellStyleCore(0, 1, vividId);
+        for (int r = 1; r <= 5; r = r + 1) {
+            ws.SetCellText(r, 0, "Q" + r.ToString());
+            ws.SetCellStyleCore(r, 0, vividId);
+            ws.SetCellValue(r, 1, CellValue.Number((double)r * 120.0));
+            ws.SetCellStyleCore(r, 1, vividId);
+        }
+
+        // 添加嵌入式图表
+        SheetChart ch = new SheetChart();
+        ch.title = "DraftChart";
+        ch.dataRange = RangeRef.Rect(0, 0, 5, 1);
+        ch.anchorCol = 0;
+        ch.anchorRow = 7;
+        ch.wPx = 280.0;
+        ch.hPx = 160.0;
+        ws.charts.Add(ch);
+
+        // 添加 1x1 鲜绿色嵌入式图片
+        SheetPicture pic = new SheetPicture();
+        pic.name = "GreenBox";
+        pic.imageExt = "png";
+        pic.anchorCol = 3;
+        pic.anchorRow = 1;
+        pic.wPx = 120.0;
+        pic.hPx = 90.0;
+        pic.data = new byte[] {
+            (byte)137, (byte)80, (byte)78, (byte)71, (byte)13, (byte)10, (byte)26, (byte)10,
+            (byte)0, (byte)0, (byte)0, (byte)13, (byte)73, (byte)72, (byte)68, (byte)82,
+            (byte)0, (byte)0, (byte)0, (byte)1, (byte)0, (byte)0, (byte)0, (byte)1,
+            (byte)8, (byte)2, (byte)0, (byte)0, (byte)0, (byte)144, (byte)119, (byte)83, (byte)222,
+            (byte)0, (byte)0, (byte)0, (byte)12, (byte)73, (byte)68, (byte)65, (byte)84,
+            (byte)120, (byte)156, (byte)99, (byte)96, (byte)248, (byte)207, (byte)0, (byte)0,
+            (byte)2, (byte)2, (byte)1, (byte)0, (byte)123, (byte)9, (byte)129, (byte)120,
+            (byte)0, (byte)0, (byte)0, (byte)0, (byte)73, (byte)69, (byte)78, (byte)68,
+            (byte)174, (byte)66, (byte)96, (byte)130
+        };
+        ws.pictures.Add(pic);
+        ws.picturesModified = true;
+
+        Sheet? dup = wb.DuplicateSheet(ws.id, "DraftParityCopy");
+        Check(dup != null && dup.draftQuality, "DuplicateSheet preserves draftQuality=true");
+        if (dup != null) { wb.RemoveSheet(dup.id); }
+
+        XlsxWriter xw = new XlsxWriter();
+        byte[]? freshBytes = xw.Save(wb);
+        Check(freshBytes != null && freshBytes.Length > 0, "fresh xlsx save with draftQuality succeeds");
+        if (freshBytes == null) { return; }
+        string sXml = ReadZipEntryText(freshBytes, "xl/worksheets/sheet1.xml");
+        Check(sXml.Contains("draft=\"1\""), "fresh xlsx emits pageSetup draft=\"1\"");
+        XlsxReader xr = new XlsxReader();
+        Workbook? reloaded = xr.Load(freshBytes);
+        Check(reloaded != null && reloaded.sheets.Count == 1, "fresh xlsx reload succeeds");
+        if (reloaded == null) { return; }
+        Sheet rws = reloaded.sheets[0];
+        Check(rws.draftQuality, "fresh xlsx round-trip preserves pageSetup draft=\"1\"");
+
+        // Passthrough 关闭草稿品质后再保存重读
+        rws.draftQuality = false;
+        rws.pageSetupModified = true;
+        byte[]? passBytes = xw.Save(reloaded);
+        Check(passBytes != null && passBytes.Length > 0, "passthrough xlsx save with draftQuality=false succeeds");
+        if (passBytes == null) { return; }
+        Workbook? passWb = xr.Load(passBytes);
+        Check(passWb != null && passWb.sheets.Count == 1 && !passWb.sheets[0].draftQuality,
+            "passthrough xlsx round-trip clears draftQuality when disabled");
+
+        // 2. 矢量 PDF 导出对比（常规 vs 草稿品质）
+        ws.draftQuality = false;
+        XlsxPrintPageSource srcNormal = new XlsxPrintPageSource(wb);
+        int pdfPagesNormal = 0;
+        string pdfErrNormal = "";
+        byte[] pdfNormal = srcNormal.BuildVectorPdf(out pdfPagesNormal, out pdfErrNormal);
+        Check(IsPdfBytes(pdfNormal) && pdfPagesNormal >= 1,
+            "xlsx normal vector pdf succeeds: " + pdfErrNormal);
+
+        ws.draftQuality = true;
+        XlsxPrintPageSource srcDraft = new XlsxPrintPageSource(wb);
+        int pdfPagesDraft = 0;
+        string pdfErrDraft = "";
+        byte[] pdfDraft = srcDraft.BuildVectorPdf(out pdfPagesDraft, out pdfErrDraft);
+        Check(IsPdfBytes(pdfDraft) && pdfPagesDraft >= 1
+            && !EqualBytes(pdfNormal, pdfDraft)
+            && pdfDraft.Length < pdfNormal.Length,
+            "xlsx draftQuality vector pdf omits fills/charts/pictures and shrinks: draft="
+            + pdfDraft.Length.ToString() + " normal=" + pdfNormal.Length.ToString());
+
+        // 3. 300 DPI 打印预览像素核验：常规模式含大量彩色像素（底纹/图表/图片），草稿模式零彩色像素且保留纯黑文字与网格边框
+        Canvas? cNormal = null;
+        Canvas? cDraft = null;
+        try {
+            bool l0 = false;
+            bool l1 = false;
+            ws.draftQuality = false;
+            cNormal = srcNormal.RenderPage(0, out l0);
+            ws.draftQuality = true;
+            cDraft = srcDraft.RenderPage(0, out l1);
+            Check(cNormal != null && cDraft != null, "300 DPI preview renders normal and draftQuality pages");
+            if (cNormal != null && cDraft != null) {
+                int chromaNormal = CountChromaticPixels(cNormal);
+                int chromaDraft = CountChromaticPixels(cDraft);
+                int darkDraft = CountDarkMonochromePixels(cDraft);
+                Check(chromaNormal > 500,
+                    "normal print preview contains vivid fill/chart/picture pixels, got " + chromaNormal.ToString());
+                Check(chromaDraft == 0,
+                    "draftQuality print preview skips fills/charts/pictures (0 chromatic pixels), got " + chromaDraft.ToString());
+                Check(darkDraft > 100,
+                    "draftQuality print preview retains black cell text and gridlines/borders, dark=" + darkDraft.ToString());
+            }
+        } finally {
+            if (cNormal != null) { cNormal.Destroy(); }
+            if (cDraft != null) { cDraft.Destroy(); }
+        }
+
+        // 4. 页面设置弹窗回显/点击切换/提交状态栏 + 单步 Undo/Redo 闭环
+        EditorDoc edoc = new EditorDoc();
+        Sheet? esh = edoc.wb.SheetAt(0);
+        Check(esh != null, "EditorDoc active sheet exists for draftQuality UI test");
+        if (esh == null) { return; }
+        Check(!esh.draftQuality, "new sheet defaults to draftQuality=false");
+
+        EditorShell es = new EditorShell(edoc);
+        es.ShowPageSetupDialog();
+        SheetPageSetupPanel panel = es.pageSetupPanel;
+        Check(panel.visible && !panel.draftQuality,
+            "SheetPageSetupPanel opens with draftQuality=false");
+
+        // 点击右侧草稿品质复选框切换为 true 并提交
+        panel.OnContentDown(220, 682);
+        Check(panel.draftQuality && !panel.blackAndWhite,
+            "SheetPageSetupPanel.OnContentDown right-half toggles draftQuality=true without altering blackAndWhite");
+        panel.OnConfirm();
+        Sheet? curSh = es.model.Sheet();
+        Check(!panel.visible && curSh != null && curSh.draftQuality
+            && es.statusText.Contains("草稿品质"),
+            "SheetPageSetupPanel commits draftQuality=true and updates statusText");
+
+        // 再次打开验证回显
+        es.ShowPageSetupDialog();
+        Check(panel.visible && panel.draftQuality,
+            "SheetPageSetupPanel.OpenFor echoes draftQuality=true");
+        panel.OnContentDown(220, 682);
+        Check(!panel.draftQuality,
+            "SheetPageSetupPanel.OnContentDown toggles draftQuality back to false");
+        panel.visible = false;
+
+        // 单步 Undo/Redo
+        Check(es.doc.history.Undo(es.doc.wb) && curSh != null && !curSh.draftQuality,
+            "Undo restores draftQuality=false in one step");
+        Check(es.doc.history.Redo(es.doc.wb) && curSh != null && curSh.draftQuality,
+            "Redo re-applies draftQuality=true in one step");
+
+        Console.WriteLine("PASS XlsxDraftQualityPrintParity");
+    }
+
     static int Main() {
         try {
+            XlsxDraftQualityPrintParity();
+            WordLineNumbersParity();
+            XlsxFitToPagesMultiParity();
             XlsxPrintCommentsParity();
             WordMirrorMarginsParity();
             XlsxHeaderFooterMarginsParity();
