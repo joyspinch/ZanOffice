@@ -5099,8 +5099,557 @@ class DocLayoutGate {
         Console.WriteLine("PASS PptSlideHeaderFooterParity");
     }
 
+    static bool HasRgbInRect(Canvas cv, int x0, int y0, int x1, int y1, int rgb) {
+        int w = cv.Width();
+        int h = cv.Height();
+        int ax0 = x0 < 0 ? 0 : x0;
+        int ay0 = y0 < 0 ? 0 : y0;
+        int ax1 = x1 >= w ? w - 1 : x1;
+        int ay1 = y1 >= h ? h - 1 : y1;
+        for (int y = ay0; y <= ay1; y = y + 1) {
+            for (int x = ax0; x <= ax1; x = x + 1) {
+                if ((cv.GetPixel(x, y) & 0xFFFFFF) == rgb) { return true; }
+            }
+        }
+        return false;
+    }
+
+    static void WordPageBordersParity() {
+        // P2.17-1: DocxWriter / DocxReader round-trip for w:pgBorders (val/sz/color/space/display/offsetFrom)
+        DocDocument doc = new DocDocument();
+        doc.page.pageW = 11906;
+        doc.page.pageH = 16838;
+        doc.page.marginTop = 1440;
+        doc.page.marginBottom = 1440;
+        doc.page.marginLeft = 1800;
+        doc.page.marginRight = 1800;
+        DocParagraph p1 = new DocParagraph();
+        p1.AddRun("Page 1 Border Parity Test");
+        doc.blocks.Add(p1);
+        DocParagraph p2 = new DocParagraph();
+        p2.paraFormat.pageBreakBefore = DocTriState.On;
+        p2.AddRun("Page 2 Border Parity Test");
+        doc.blocks.Add(p2);
+
+        Argb navy = Argb.FromRgb(30, 58, 138);
+        doc.page.pageBorders.top.val = "double"; doc.page.pageBorders.top.sz = 12; doc.page.pageBorders.top.color = navy;
+        doc.page.pageBorders.bottom.val = "double"; doc.page.pageBorders.bottom.sz = 12; doc.page.pageBorders.bottom.color = navy;
+        doc.page.pageBorders.left.val = "double"; doc.page.pageBorders.left.sz = 12; doc.page.pageBorders.left.color = navy;
+        doc.page.pageBorders.right.val = "double"; doc.page.pageBorders.right.sz = 12; doc.page.pageBorders.right.color = navy;
+        doc.page.pageBorderDisplay = "firstPage";
+        doc.page.pageBorderOffsetFrom = "text";
+
+        string tmpPath = "build/gates/p2_17_page_borders.docx";
+        try {
+            DocxWriter dw = new DocxWriter();
+            byte[] savedBytes = dw.Save(doc);
+            File.WriteAllBytes(tmpPath, savedBytes);
+            DocxReader dr = new DocxReader();
+            DocDocument rt = dr.Load(savedBytes);
+            Check(rt != null && rt.page != null && rt.page.pageBorders != null,
+                "w:pgBorders round-trips through DocxWriter/DocxReader");
+            if (rt != null) {
+                Check(rt.page.pageBorders.top.val == "double" && rt.page.pageBorders.top.sz == 12
+                    && (rt.page.pageBorders.top.color.value & 0xFFFFFF) == 0x1E3A8A
+                    && rt.page.pageBorders.bottom.val == "double"
+                    && rt.page.pageBorders.left.val == "double"
+                    && rt.page.pageBorders.right.val == "double",
+                    "w:pgBorders preserves all 4 edges val/sz/color");
+                Check(rt.page.pageBorderDisplay == "firstPage" && rt.page.pageBorderOffsetFrom == "text",
+                    "w:pgBorders preserves display=firstPage and offsetFrom=text");
+            }
+
+            // P2.17-2: 288/300 DPI DocShell.RenderPrintPage pixel parity
+            DocShell sh = new DocShell(tmpPath);
+            Check(sh.state.loadOk && sh.GetPrintPageCount(24) == 2,
+                "DocShell loads 2-page bordered document");
+
+            // Case A: firstPage + offsetFrom=page + double #991B1B
+            Check(sh.ApplyPageSetupWithBorders(11906, 16838, "portrait",
+                1440, 1440, 1800, 1800, "", -1,
+                "double", 6, Argb.FromRgb(153, 27, 27), "firstPage", "page"),
+                "ApplyPageSetupWithBorders applies double firstPage border");
+            bool l0 = false;
+            Canvas c0 = sh.RenderPrintPage(0, 24, out l0);
+            try {
+                int midX = c0.Width() / 2;
+                int midY = c0.Height() / 2;
+                bool outerTop = HasRgbInRect(c0, midX - 2, 46, midX + 2, 50, 0x991B1B);
+                bool innerTop = HasRgbInRect(c0, midX - 2, 51, midX + 2, 56, 0x991B1B);
+                bool whiteGap = HasRgbInRect(c0, midX, 49, midX, 53, 0xFFFFFF);
+                bool leftEdge = HasRgbInRect(c0, 46, midY - 2, 56, midY + 2, 0x991B1B);
+                Check(outerTop && innerTop && whiteGap && leftEdge,
+                    "print preview draws double page border with gap on page 1 at 24pt inset");
+            } finally {
+                c0.Destroy();
+            }
+            bool l1 = false;
+            Canvas c1 = sh.RenderPrintPage(1, 24, out l1);
+            try {
+                int midX = c1.Width() / 2;
+                Check(!HasRgbInRect(c1, midX - 4, 40, midX + 4, 62, 0x991B1B),
+                    "firstPage display suppresses page border on page 2");
+            } finally {
+                c1.Destroy();
+            }
+
+            // Case B: notFirstPage + offsetFrom=page + single #0F766E
+            Check(sh.ApplyPageSetupWithBorders(11906, 16838, "portrait",
+                1440, 1440, 1800, 1800, "", -1,
+                "single", 18, Argb.FromRgb(15, 118, 110), "notFirstPage", "page"),
+                "ApplyPageSetupWithBorders applies single notFirstPage border");
+            Canvas c2 = sh.RenderPrintPage(0, 24, out l0);
+            try {
+                int midX = c2.Width() / 2;
+                Check(!HasRgbInRect(c2, midX - 4, 40, midX + 4, 62, 0x0F766E),
+                    "notFirstPage display suppresses page border on page 1");
+            } finally {
+                c2.Destroy();
+            }
+            Canvas c3 = sh.RenderPrintPage(1, 24, out l1);
+            try {
+                int midX = c3.Width() / 2;
+                Check(HasRgbInRect(c3, midX - 2, 44, midX + 2, 53, 0x0F766E),
+                    "notFirstPage display draws page border on page 2");
+            } finally {
+                c3.Destroy();
+            }
+
+            // Case C: allPages + offsetFrom=text + dashed #1E3A8A
+            Check(sh.ApplyPageSetupWithBorders(11906, 16838, "portrait",
+                1440, 1440, 1800, 1800, "", -1,
+                "dashed", 8, Argb.FromRgb(30, 58, 138), "allPages", "text"),
+                "ApplyPageSetupWithBorders applies dashed text-offset border");
+            Canvas c4 = sh.RenderPrintPage(0, 24, out l0);
+            try {
+                int midX = c4.Width() / 2;
+                bool noPageInset = !HasRgbInRect(c4, midX - 4, 44, midX + 4, 54, 0x1E3A8A);
+                bool hasDashStroke = HasRgbInRect(c4, midX - 40, 124, midX + 40, 132, 0x1E3A8A);
+                bool hasDashGap = false;
+                for (int x = midX - 30; x <= midX + 30; x = x + 1) {
+                    if (!HasRgbInRect(c4, x, 124, x, 132, 0x1E3A8A)) { hasDashGap = true; break; }
+                }
+                Check(noPageInset && hasDashStroke && hasDashGap,
+                    "offsetFrom=text moves border inward to margin-8pt and draws dashed gaps");
+            } finally {
+                c4.Destroy();
+            }
+
+            // P2.17-3: DocInlinePdf & DocxPdfExporter vector PDF parity (none < firstPage < allPages)
+            PdfExportResult rInAll = null;
+            byte[] bInAll = DocInlinePdf.Bytes(sh.state.doc, sh.state.bands, out rInAll);
+            PdfExportResult rSdkAll = null;
+            byte[] bSdkAll = DocxPdfExporter.ExportToBytes(sh.state.doc, out rSdkAll);
+
+            sh.ApplyPageSetupWithBorders(11906, 16838, "portrait",
+                1440, 1440, 1800, 1800, "", -1,
+                "dashed", 8, Argb.FromRgb(30, 58, 138), "firstPage", "text");
+            PdfExportResult rInFirst = null;
+            byte[] bInFirst = DocInlinePdf.Bytes(sh.state.doc, sh.state.bands, out rInFirst);
+            PdfExportResult rSdkFirst = null;
+            byte[] bSdkFirst = DocxPdfExporter.ExportToBytes(sh.state.doc, out rSdkFirst);
+
+            sh.ApplyPageSetupWithBorders(11906, 16838, "portrait",
+                1440, 1440, 1800, 1800, "", -1,
+                "", 0, Argb.FromRgb(51, 65, 85), "allPages", "page");
+            PdfExportResult rInNone = null;
+            byte[] bInNone = DocInlinePdf.Bytes(sh.state.doc, sh.state.bands, out rInNone);
+            PdfExportResult rSdkNone = null;
+            byte[] bSdkNone = DocxPdfExporter.ExportToBytes(sh.state.doc, out rSdkNone);
+
+            Check(rInAll.ok && rInFirst.ok && rInNone.ok
+                && rInAll.pageCount == 2 && rInFirst.pageCount == 2 && rInNone.pageCount == 2
+                && bInAll.Length > bInFirst.Length && bInFirst.Length > bInNone.Length,
+                "DocInlinePdf emits vector page borders with allPages > firstPage > none");
+            Check(rSdkAll.ok && rSdkFirst.ok && rSdkNone.ok
+                && rSdkAll.pageCount == 2 && rSdkFirst.pageCount == 2 && rSdkNone.pageCount == 2
+                && bSdkAll.Length > bSdkFirst.Length && bSdkFirst.Length > bSdkNone.Length,
+                "DocxPdfExporter emits vector page borders with allPages > firstPage > none");
+
+            // P2.17-4: DocPageSetupPanel UI open/echo/confirm + single-step Undo/Redo
+            sh.ApplyPageSetupWithBorders(11906, 16838, "portrait",
+                1440, 1440, 1800, 1800, "", -1,
+                "dashed", 8, Argb.FromRgb(30, 58, 138), "allPages", "text");
+            sh.ShowPageSetupDialog();
+            DocPageSetupPanel panel = sh.pagePanel;
+            Check(panel.visible && panel.borderPreset == 4
+                && panel.borderDisplay == "allPages"
+                && panel.borderOffsetFrom == "text"
+                && panel.borderColorHex == "1E3A8A",
+                "DocPageSetupPanel.OpenFrom echoes borderPreset/display/offsetFrom/color");
+
+            panel.borderPreset = 2;
+            panel.borderDisplay = "notFirstPage";
+            panel.borderOffsetFrom = "page";
+            panel.borderColorHex = "0F766E";
+            panel.OnConfirm();
+            Check(!panel.visible && panel.errorText == ""
+                && sh.state.doc.page.pageBorders.top.val == "single"
+                && sh.state.doc.page.pageBorders.top.sz == 18
+                && (sh.state.doc.page.pageBorders.top.color.value & 0xFFFFFF) == 0x0F766E
+                && sh.state.doc.page.pageBorderDisplay == "notFirstPage"
+                && sh.state.doc.page.pageBorderOffsetFrom == "page",
+                "DocPageSetupPanel.OnConfirm applies thick single notFirstPage border");
+
+            Check(sh.edit.Undo()
+                && sh.state.doc.page.pageBorders.top.val == "dashed"
+                && sh.state.doc.page.pageBorders.top.sz == 8
+                && (sh.state.doc.page.pageBorders.top.color.value & 0xFFFFFF) == 0x1E3A8A
+                && sh.state.doc.page.pageBorderDisplay == "allPages"
+                && sh.state.doc.page.pageBorderOffsetFrom == "text",
+                "Undo restores previous page borders in a single step");
+            Check(sh.edit.Redo()
+                && sh.state.doc.page.pageBorders.top.val == "single"
+                && sh.state.doc.page.pageBorders.top.sz == 18
+                && (sh.state.doc.page.pageBorders.top.color.value & 0xFFFFFF) == 0x0F766E
+                && sh.state.doc.page.pageBorderDisplay == "notFirstPage"
+                && sh.state.doc.page.pageBorderOffsetFrom == "page",
+                "Redo restores updated page borders in a single step");
+        } finally {
+            if (File.Exists(tmpPath)) { File.Delete(tmpPath); }
+        }
+
+        Console.WriteLine("PASS WordPageBordersParity");
+    }
+
+    static int CountChromaticPixels(Canvas c) {
+        int w = c.Width();
+        int h = c.Height();
+        int cnt = 0;
+        for (int y = 0; y < h; y = y + 2) {
+            for (int x = 0; x < w; x = x + 2) {
+                int px = c.GetPixel(x, y);
+                int r = (px >> 16) & 255;
+                int g = (px >> 8) & 255;
+                int b = px & 255;
+                int rg = r >= g ? (r - g) : (g - r);
+                int gb = g >= b ? (g - b) : (b - g);
+                int rb = r >= b ? (r - b) : (b - r);
+                if (rg > 20 || gb > 20 || rb > 20) {
+                    cnt = cnt + 1;
+                }
+            }
+        }
+        return cnt;
+    }
+
+    static int CountDarkMonochromePixels(Canvas c) {
+        int w = c.Width();
+        int h = c.Height();
+        int cnt = 0;
+        for (int y = 0; y < h; y = y + 2) {
+            for (int x = 0; x < w; x = x + 2) {
+                int px = c.GetPixel(x, y);
+                int r = (px >> 16) & 255;
+                int g = (px >> 8) & 255;
+                int b = px & 255;
+                if (r < 64 && g < 64 && b < 64) {
+                    cnt = cnt + 1;
+                }
+            }
+        }
+        return cnt;
+    }
+
+    static void XlsxBlackAndWhitePrintParity() {
+        // 1. 构造含彩色底纹/彩色文字/彩色边框的工作簿，验证 DuplicateSheet 与 Fresh/Passthrough .xlsx 往返
+        Workbook wb = new Workbook();
+        Sheet ws = wb.sheets[0];
+        ws.name = "BWParity";
+        ws.pageOrientation = 1;
+        ws.pagePaperSize = 9;
+        ws.printGridlines = true;
+        ws.printHeadings = true;
+        ws.printOptionsModified = true;
+        ws.blackAndWhite = true;
+        ws.pageSetupModified = true;
+
+        CellStyle vivid = new CellStyle();
+        vivid.fillColor = Argb.FromRgb(255, 40, 40);
+        vivid.fontColor = Argb.FromRgb(10, 60, 240);
+        vivid.bold = true;
+        vivid.fontSize = 14.0;
+        vivid.borderTop = BorderStyle.Medium;
+        vivid.borderBottom = BorderStyle.Medium;
+        vivid.borderLeft = BorderStyle.Medium;
+        vivid.borderRight = BorderStyle.Medium;
+        vivid.borderTopColor = Argb.FromRgb(0, 170, 40);
+        vivid.borderBottomColor = Argb.FromRgb(0, 170, 40);
+        vivid.borderLeftColor = Argb.FromRgb(0, 170, 40);
+        vivid.borderRightColor = Argb.FromRgb(0, 170, 40);
+        int vividId = wb.styles.Intern(vivid);
+
+        for (int r = 0; r < 6; r = r + 1) {
+            ws.SetCellText(r, 0, "Quarter " + (r + 1).ToString());
+            ws.SetCellStyleCore(r, 0, vividId);
+            ws.SetCellValue(r, 1, CellValue.Number((double)(r + 1) * 100.0));
+            ws.SetCellStyleCore(r, 1, vividId);
+        }
+
+        Sheet? dup = wb.DuplicateSheet(ws.id, "BWParityCopy");
+        Check(dup != null && dup.blackAndWhite, "DuplicateSheet preserves blackAndWhite=true");
+        if (dup != null) { wb.RemoveSheet(dup.id); }
+
+        XlsxWriter xw = new XlsxWriter();
+        byte[]? freshBytes = xw.Save(wb);
+        Check(freshBytes != null && freshBytes.Length > 0, "fresh xlsx save with blackAndWhite succeeds");
+        if (freshBytes == null) { return; }
+        XlsxReader xr = new XlsxReader();
+        Workbook? reloaded = xr.Load(freshBytes);
+        Check(reloaded != null && reloaded.sheets.Count == 1, "fresh xlsx reload succeeds");
+        if (reloaded == null) { return; }
+        Sheet rws = reloaded.sheets[0];
+        Check(rws.blackAndWhite, "fresh xlsx round-trip preserves pageSetup blackAndWhite=\"1\"");
+
+        // Passthrough 切换回彩色后再保存重读
+        rws.blackAndWhite = false;
+        rws.pageSetupModified = true;
+        byte[]? passBytes = xw.Save(reloaded);
+        Check(passBytes != null && passBytes.Length > 0, "passthrough xlsx save with blackAndWhite=false succeeds");
+        if (passBytes == null) { return; }
+        Workbook? passWb = xr.Load(passBytes);
+        Check(passWb != null && passWb.sheets.Count == 1 && !passWb.sheets[0].blackAndWhite,
+            "passthrough xlsx round-trip clears blackAndWhite when disabled");
+        if (passWb == null) { return; }
+
+        // 2. 矢量 PDF 导出对比（彩色 vs 单色黑白）
+        Sheet pws = passWb.sheets[0];
+        pws.blackAndWhite = false;
+        XlsxPrintPageSource srcColor = new XlsxPrintPageSource(passWb);
+        int pdfPagesColor = 0;
+        string pdfErrColor = "";
+        byte[] pdfColor = srcColor.BuildVectorPdf(out pdfPagesColor, out pdfErrColor);
+        Check(IsPdfBytes(pdfColor) && pdfPagesColor == 1, "xlsx color vector pdf succeeds: " + pdfErrColor);
+
+        pws.blackAndWhite = true;
+        XlsxPrintPageSource srcBw = new XlsxPrintPageSource(passWb);
+        int pdfPagesBw = 0;
+        string pdfErrBw = "";
+        byte[] pdfBw = srcBw.BuildVectorPdf(out pdfPagesBw, out pdfErrBw);
+        Check(IsPdfBytes(pdfBw) && pdfPagesBw == 1 && !EqualBytes(pdfColor, pdfBw),
+            "xlsx blackAndWhite vector pdf diverges from color pdf");
+
+        // 3. 300 DPI 打印预览像素核验：彩色模式含大量彩色像素，黑白模式零彩色像素且保留纯黑文字与边框
+        Canvas? cColor = null;
+        Canvas? cBw = null;
+        try {
+            bool l0 = false;
+            bool l1 = false;
+            pws.blackAndWhite = false;
+            cColor = srcColor.RenderPage(0, out l0);
+            pws.blackAndWhite = true;
+            cBw = srcBw.RenderPage(0, out l1);
+            Check(cColor != null && cBw != null, "300 DPI preview renders color and blackAndWhite pages");
+            if (cColor != null && cBw != null) {
+                int chromaColor = CountChromaticPixels(cColor);
+                int chromaBw = CountChromaticPixels(cBw);
+                int darkBw = CountDarkMonochromePixels(cBw);
+                Check(chromaColor > 500, "color print preview contains vivid chromatic pixels, got " + chromaColor.ToString());
+                Check(chromaBw == 0, "blackAndWhite print preview has zero chromatic pixels, got " + chromaBw.ToString());
+                Check(darkBw > 100, "blackAndWhite print preview retains crisp black text and borders, dark=" + darkBw.ToString());
+            }
+        } finally {
+            if (cColor != null) { cColor.Destroy(); }
+            if (cBw != null) { cBw.Destroy(); }
+        }
+
+        // 4. 页面设置弹窗回显/点击切换 + SetSheetPageSetupCommand 单步 Undo/Redo 闭环
+        EditorDoc edoc = new EditorDoc();
+        Sheet? esh = edoc.wb.SheetAt(0);
+        Check(esh != null, "EditorDoc active sheet exists for blackAndWhite");
+        if (esh != null) {
+            Check(!esh.blackAndWhite, "new sheet defaults to blackAndWhite=false");
+            SetSheetPageSetupCommand cmd = new SetSheetPageSetupCommand(esh.id,
+                1, 9, 0.75, 0.75, 0.70, 0.70, 0, false, true,
+                true, false, false,
+                100, 0, 1, false,
+                "", "",
+                false, false, "", "", "", "",
+                true, "页面设置");
+            Check(edoc.history.Execute(edoc.wb, cmd) && esh.blackAndWhite,
+                "SetSheetPageSetupCommand enables blackAndWhite=true");
+
+            SheetPageSetupPanel panel = new SheetPageSetupPanel();
+            panel.OpenFor(edoc.wb, esh);
+            Check(panel.blackAndWhite, "SheetPageSetupPanel.OpenFor echoes blackAndWhite=true");
+            panel.OnContentDown(20, 682);
+            Check(!panel.blackAndWhite, "SheetPageSetupPanel.OnContentDown toggles blackAndWhite to false");
+            panel.OnContentDown(20, 682);
+            Check(panel.blackAndWhite, "SheetPageSetupPanel.OnContentDown toggles blackAndWhite back to true");
+
+            edoc.history.Undo(edoc.wb);
+            Check(!esh.blackAndWhite, "Undo restores blackAndWhite=false");
+            edoc.history.Redo(edoc.wb);
+            Check(esh.blackAndWhite, "Redo restores blackAndWhite=true");
+        }
+        Console.WriteLine("PASS XlsxBlackAndWhitePrintParity");
+    }
+
+    static string ReadZipEntryText(byte[] zipBytes, string entryName) {
+        List<ZipEntry> entries = Zip.Read(zipBytes);
+        if (entries == null) { return ""; }
+        for (int i = 0; i < entries.Count; i = i + 1) {
+            ZipEntry ze = entries[i];
+            if (ze != null && ze.name == entryName) {
+                byte[] extracted = Zip.Extract(zipBytes, ze);
+                if (extracted != null) { return Encoding.GetString(extracted); }
+            }
+        }
+        return "";
+    }
+
+    static void WordPageBgColorParity() {
+        // P2.19-1: OOXML Fresh & Passthrough round-trip for <w:background> + <w:displayBackgroundShape/>
+        DocDocument doc = new DocDocument();
+        doc.page.pageW = 11906;
+        doc.page.pageH = 16838;
+        doc.page.marginTop = 1440;
+        doc.page.marginBottom = 1440;
+        doc.page.marginLeft = 1800;
+        doc.page.marginRight = 1800;
+        doc.pageBgColor = "FEF3C7";
+        DocParagraph p1 = new DocParagraph();
+        p1.AddRun("Page 1 Background Color Parity");
+        doc.blocks.Add(p1);
+        DocParagraph p2 = new DocParagraph();
+        p2.paraFormat.pageBreakBefore = DocTriState.On;
+        p2.AddRun("Page 2 Background Color Parity");
+        doc.blocks.Add(p2);
+
+        string tmpPath = "build/gates/p2_19_page_bg.docx";
+        try {
+            DocxWriter dw = new DocxWriter();
+            byte[] freshBytes = dw.Save(doc);
+            File.WriteAllBytes(tmpPath, freshBytes);
+            string docXml = ReadZipEntryText(freshBytes, "word/document.xml");
+            string setXml = ReadZipEntryText(freshBytes, "word/settings.xml");
+            Check(docXml.Contains("<w:background w:color=\"FEF3C7\"/>"),
+                "fresh docx emits <w:background w:color=\"FEF3C7\"/> before w:body");
+            Check(setXml.Contains("<w:displayBackgroundShape/>"),
+                "fresh docx emits <w:displayBackgroundShape/> in word/settings.xml");
+
+            DocxReader dr = new DocxReader();
+            DocDocument rt = dr.Load(freshBytes);
+            Check(rt != null && rt.pageBgColor == "FEF3C7",
+                "fresh docx reload preserves pageBgColor=FEF3C7");
+            if (rt != null) {
+                // Passthrough update to E0F2FE
+                rt.pageBgColor = "E0F2FE";
+                byte[] passUpdateBytes = dw.Save(rt);
+                string docXml2 = ReadZipEntryText(passUpdateBytes, "word/document.xml");
+                string setXml2 = ReadZipEntryText(passUpdateBytes, "word/settings.xml");
+                Check(docXml2.Contains("<w:background w:color=\"E0F2FE\"/>")
+                    && setXml2.Contains("<w:displayBackgroundShape/>"),
+                    "passthrough docx updates <w:background> and keeps <w:displayBackgroundShape/>");
+                DocDocument rt2 = dr.Load(passUpdateBytes);
+                Check(rt2 != null && rt2.pageBgColor == "E0F2FE",
+                    "passthrough docx reload preserves updated pageBgColor=E0F2FE");
+
+                if (rt2 != null) {
+                    // Passthrough clear to empty
+                    rt2.pageBgColor = "";
+                    byte[] passClearBytes = dw.Save(rt2);
+                    string docXml3 = ReadZipEntryText(passClearBytes, "word/document.xml");
+                    string setXml3 = ReadZipEntryText(passClearBytes, "word/settings.xml");
+                    Check(!docXml3.Contains("<w:background")
+                        && !setXml3.Contains("<w:displayBackgroundShape"),
+                        "passthrough docx removes <w:background> and <w:displayBackgroundShape/> when cleared");
+                    DocDocument rt3 = dr.Load(passClearBytes);
+                    Check(rt3 != null && rt3.pageBgColor == "",
+                        "passthrough docx reload preserves cleared pageBgColor");
+                }
+            }
+
+            // P2.19-2: DocShell load, Vector PDF export parity (DocInlinePdf + DocxPdfExporter)
+            DocShell sh = new DocShell(tmpPath);
+            Check(sh.state.loadOk && sh.GetPrintPageCount(24) == 2 && sh.state.doc.pageBgColor == "FEF3C7",
+                "DocShell loads 2-page document with pageBgColor=FEF3C7");
+
+            PdfExportResult rInBg = null;
+            byte[] bInBg = DocInlinePdf.Bytes(sh.state.doc, sh.state.bands, out rInBg);
+            PdfExportResult rSdkBg = null;
+            byte[] bSdkBg = DocxPdfExporter.ExportToBytes(sh.state.doc, out rSdkBg);
+
+            // P2.19-3: 300 DPI print preview pixel parity on both pages
+            bool l0 = false;
+            Canvas c0 = sh.RenderPrintPage(0, 24, out l0);
+            try {
+                Check((c0.GetPixel(4, 4) & 0xFFFFFF) == 0xFEF3C7,
+                    "300 DPI print preview page 1 fills pageBgColor FEF3C7");
+            } finally {
+                c0.Destroy();
+            }
+            bool l1 = false;
+            Canvas c1 = sh.RenderPrintPage(1, 24, out l1);
+            try {
+                Check((c1.GetPixel(4, 4) & 0xFFFFFF) == 0xFEF3C7,
+                    "300 DPI print preview page 2 fills pageBgColor FEF3C7");
+            } finally {
+                c1.Destroy();
+            }
+
+            // Clear pageBgColor and compare vector PDF + 300 DPI pixels
+            Check(sh.ApplyPageSetupWithBorders(11906, 16838, "portrait",
+                1440, 1440, 1800, 1800, "", -1,
+                "", 0, Argb.FromRgb(51, 65, 85), "allPages", "page", ""),
+                "ApplyPageSetupWithBorders clears pageBgColor to empty");
+            PdfExportResult rInWhite = null;
+            byte[] bInWhite = DocInlinePdf.Bytes(sh.state.doc, sh.state.bands, out rInWhite);
+            PdfExportResult rSdkWhite = null;
+            byte[] bSdkWhite = DocxPdfExporter.ExportToBytes(sh.state.doc, out rSdkWhite);
+            Check(rInBg.ok && rInWhite.ok && rInBg.pageCount == 2 && rInWhite.pageCount == 2
+                && IsPdfBytes(bInBg) && IsPdfBytes(bInWhite) && !EqualBytes(bInBg, bInWhite),
+                "DocInlinePdf vector PDF diverges between colored and white page background");
+            Check(rSdkBg.ok && rSdkWhite.ok && rSdkBg.pageCount == 2 && rSdkWhite.pageCount == 2
+                && IsPdfBytes(bSdkBg) && IsPdfBytes(bSdkWhite) && !EqualBytes(bSdkBg, bSdkWhite),
+                "DocxPdfExporter vector PDF diverges between colored and white page background");
+
+            Canvas cWhite = sh.RenderPrintPage(0, 24, out l0);
+            try {
+                Check((cWhite.GetPixel(4, 4) & 0xFFFFFF) == 0xFFFFFF,
+                    "300 DPI print preview restores pure white after clearing pageBgColor");
+            } finally {
+                cWhite.Destroy();
+            }
+
+            // P2.19-4: DocPageSetupPanel UI echo, click swatch, confirm, invalid hex guard & single-step Undo/Redo
+            Check(sh.ApplyPageSetupWithBorders(11906, 16838, "portrait",
+                1440, 1440, 1800, 1800, "", -1,
+                "", 0, Argb.FromRgb(51, 65, 85), "allPages", "page", "FEF3C7"),
+                "ApplyPageSetupWithBorders sets pageBgColor=FEF3C7");
+            sh.ShowPageSetupDialog();
+            DocPageSetupPanel panel = sh.pagePanel;
+            Check(panel.visible && panel.pageBgColorHex == "FEF3C7",
+                "DocPageSetupPanel.OpenFrom echoes pageBgColorHex=FEF3C7");
+
+            panel.OnContentDown(160, 440);
+            Check(panel.pageBgColorHex == "E0F2FE",
+                "DocPageSetupPanel.OnContentDown selects sky swatch E0F2FE");
+            panel.OnConfirm();
+            Check(!panel.visible && panel.errorText == "" && sh.state.doc.pageBgColor == "E0F2FE",
+                "DocPageSetupPanel.OnConfirm applies pageBgColor=E0F2FE");
+
+            Check(sh.edit.Undo() && sh.state.doc.pageBgColor == "FEF3C7",
+                "Undo restores previous pageBgColor=FEF3C7 in a single step");
+            Check(sh.edit.Redo() && sh.state.doc.pageBgColor == "E0F2FE",
+                "Redo restores updated pageBgColor=E0F2FE in a single step");
+
+            Check(!sh.ApplyPageSetupWithBorders(11906, 16838, "portrait",
+                1440, 1440, 1800, 1800, "", -1,
+                "", 0, Argb.FromRgb(51, 65, 85), "allPages", "page", "ZZZ")
+                && sh.state.doc.pageBgColor == "E0F2FE",
+                "ApplyPageSetupWithBorders rejects invalid hex color without mutating document");
+        } finally {
+            if (File.Exists(tmpPath)) { File.Delete(tmpPath); }
+        }
+        Console.WriteLine("PASS WordPageBgColorParity");
+    }
+
     static int Main() {
         try {
+            WordPageBgColorParity();
+            XlsxBlackAndWhitePrintParity();
+            WordPageBordersParity();
             PptSlideHeaderFooterParity();
             XlsxHeaderFooterFirstAndOddEvenParity();
             PptSlideNumFieldDynamicParity();
