@@ -4751,8 +4751,202 @@ class DocLayoutGate {
         Console.WriteLine("PASS PptSlideNumFieldDynamicParity");
     }
 
+    static int CountNonWhitePixelsInBand(Canvas c, int y0, int y1) {
+        if (c == null) { return 0; }
+        int w = c.Width();
+        int h = c.Height();
+        int top = y0 < 0 ? 0 : y0;
+        int bot = y1 > h ? h : y1;
+        int n = 0;
+        for (int y = top; y < bot; y = y + 2) {
+            for (int x = 0; x < w; x = x + 2) {
+                uint px = c.GetPixel(x, y);
+                if ((px & 0x00FFFFFFu) != 0x00FFFFFFu) { n = n + 1; }
+            }
+        }
+        return n;
+    }
+
+    static int CountDiffPixelsInBand(Canvas a, Canvas b, int y0, int y1) {
+        if (a == null || b == null) { return 0; }
+        int aw = a.Width(); int bw = b.Width();
+        int ah = a.Height(); int bh = b.Height();
+        int w = aw < bw ? aw : bw;
+        int h = ah < bh ? ah : bh;
+        int top = y0 < 0 ? 0 : y0;
+        int bot = y1 > h ? h : y1;
+        int n = 0;
+        for (int y = top; y < bot; y = y + 2) {
+            for (int x = 0; x < w; x = x + 2) {
+                if (a.GetPixel(x, y) != b.GetPixel(x, y)) { n = n + 1; }
+            }
+        }
+        return n;
+    }
+
+    static void XlsxHeaderFooterFirstAndOddEvenParity() {
+        // 1. 构造 3+ 页工作簿，验证 EffectivePrintHeader/Footer + DuplicateSheet + Fresh/Passthrough .xlsx 往返
+        Workbook wb = new Workbook();
+        Sheet ws = wb.sheets[0];
+        ws.name = "HFParity";
+        ws.pageOrientation = 1;
+        ws.pagePaperSize = 9;
+        ws.useFirstPageNumber = true;
+        ws.firstPageNumber = 2;
+        ws.headerFooterDifferentFirst = true;
+        ws.headerFooterDifferentOddEven = true;
+        ws.printHeader = "&COddHdr &P";
+        ws.printFooter = "&ROddFtr &P";
+        ws.printEvenHeader = "&CEvenHdr &P";
+        ws.printEvenFooter = "&REvenFtr &P";
+        ws.printFirstHeader = "&CCoverHdr &P";
+        ws.printFirstFooter = "&RCoverFtr &P";
+        ws.headerFooterModified = true;
+        for (int r = 0; r < 140; r = r + 1) {
+            ws.SetCellText(r, 0, "Item " + (r + 1).ToString());
+            ws.SetCellValue(r, 1, CellValue.Number((double)(r + 1) * 12.5));
+        }
+
+        // EffectivePrintHeader/Footer: page 1 (isFirstPage=true, seq=2) -> first; page 2 (seq=3 odd) -> odd; page 3 (seq=4 even) -> even
+        Check(ws.EffectivePrintHeader(true, 2) == "&CCoverHdr &P", "effective header first page");
+        Check(ws.EffectivePrintFooter(true, 2) == "&RCoverFtr &P", "effective footer first page");
+        Check(ws.EffectivePrintHeader(false, 3) == "&COddHdr &P", "effective header odd page");
+        Check(ws.EffectivePrintFooter(false, 3) == "&ROddFtr &P", "effective footer odd page");
+        Check(ws.EffectivePrintHeader(false, 4) == "&CEvenHdr &P", "effective header even page");
+        Check(ws.EffectivePrintFooter(false, 4) == "&REvenFtr &P", "effective footer even page");
+
+        // DuplicateSheet 保留全部 6 个新字段
+        Sheet? dup = wb.DuplicateSheet(ws.id, "HFParityCopy");
+        Check(dup != null && dup.headerFooterDifferentFirst && dup.headerFooterDifferentOddEven
+            && dup.printFirstHeader == "&CCoverHdr &P" && dup.printFirstFooter == "&RCoverFtr &P"
+            && dup.printEvenHeader == "&CEvenHdr &P" && dup.printEvenFooter == "&REvenFtr &P",
+            "DuplicateSheet preserves differentFirst/differentOddEven and all header/footer slots");
+        if (dup != null) { wb.RemoveSheet(dup.id); }
+
+        // Fresh 写入 + 重读
+        XlsxWriter xw = new XlsxWriter();
+        byte[]? freshBytes = xw.Save(wb);
+        Check(freshBytes != null && freshBytes.Length > 0, "fresh xlsx save succeeds");
+        if (freshBytes == null) { return; }
+        XlsxReader xr = new XlsxReader();
+        Workbook? reloaded = xr.Load(freshBytes);
+        Check(reloaded != null && reloaded.sheets.Count == 1, "fresh xlsx reload succeeds");
+        if (reloaded == null) { return; }
+        Sheet rws = reloaded.sheets[0];
+        Check(rws.headerFooterDifferentFirst && rws.headerFooterDifferentOddEven
+            && rws.printHeader == "&COddHdr &P" && rws.printFooter == "&ROddFtr &P"
+            && rws.printEvenHeader == "&CEvenHdr &P" && rws.printEvenFooter == "&REvenFtr &P"
+            && rws.printFirstHeader == "&CCoverHdr &P" && rws.printFirstFooter == "&RCoverFtr &P",
+            "fresh xlsx round-trip preserves differentFirst/differentOddEven and 6 header/footer slots");
+
+        // Passthrough 修改（封面页眉置空以验证封面抑制，偶页页眉加长以验证奇偶页像素差异）
+        rws.printFirstHeader = "";
+        rws.printEvenHeader = "&LEvenLeftSide &CEvenPassthroughBanner &REvenRightSide";
+        rws.headerFooterModified = true;
+        byte[]? passBytes = xw.Save(reloaded);
+        Check(passBytes != null && passBytes.Length > 0, "passthrough xlsx save succeeds");
+        if (passBytes == null) { return; }
+        Workbook? passWb = xr.Load(passBytes);
+        Check(passWb != null && passWb.sheets.Count == 1, "passthrough xlsx reload succeeds");
+        if (passWb == null) { return; }
+        Sheet pws = passWb.sheets[0];
+        Check(pws.headerFooterDifferentFirst && pws.headerFooterDifferentOddEven
+            && pws.printFirstHeader == "" && pws.printFirstFooter == "&RCoverFtr &P"
+            && pws.printEvenHeader == "&LEvenLeftSide &CEvenPassthroughBanner &REvenRightSide"
+            && pws.printEvenFooter == "&REvenFtr &P"
+            && pws.printHeader == "&COddHdr &P" && pws.printFooter == "&ROddFtr &P",
+            "passthrough xlsx round-trip preserves blank firstHeader and updated evenHeader");
+
+        // 2. 矢量 PDF 导出对比（differentFirst/differentOddEven vs 统一页眉页脚）
+        XlsxPrintPageSource srcDiff = new XlsxPrintPageSource(passWb);
+        Check(srcDiff.PageCount() >= 3, "xlsx multi-page print preview >= 3 pages, got " + srcDiff.PageCount().ToString());
+        int pdfPagesDiff = 0;
+        string pdfErrDiff = "";
+        byte[] pdfDiff = srcDiff.BuildVectorPdf(out pdfPagesDiff, out pdfErrDiff);
+        Check(IsPdfBytes(pdfDiff) && pdfPagesDiff >= 3, "xlsx vector pdf with diffFirst/diffOddEven >= 3 pages: " + pdfErrDiff);
+
+        // 3. 300 DPI 打印预览逐页核验：第 1 页封面页眉为空（不得回退画表名），第 2 页(seq=3奇) vs 第 3 页(seq=4偶)页眉像素不同
+        Canvas? c0 = null;
+        Canvas? c1 = null;
+        Canvas? c2 = null;
+        try {
+            bool l0 = false; bool l1 = false; bool l2 = false;
+            c0 = srcDiff.RenderPage(0, out l0);
+            c1 = srcDiff.RenderPage(1, out l1);
+            c2 = srcDiff.RenderPage(2, out l2);
+            Check(c0 != null && c1 != null && c2 != null, "300 DPI preview renders cover/odd/even pages");
+            if (c0 != null && c1 != null && c2 != null) {
+                int hdrTop = 145;
+                int hdrBot = 210;
+                int inkCover = CountNonWhitePixelsInBand(c0, hdrTop, hdrBot);
+                int inkOdd = CountNonWhitePixelsInBand(c1, hdrTop, hdrBot);
+                int inkEven = CountNonWhitePixelsInBand(c2, hdrTop, hdrBot);
+                int diffOddEven = CountDiffPixelsInBand(c1, c2, hdrTop, hdrBot);
+                Check(inkCover == 0, "cover page with differentFirst=true and blank firstHeader suppresses default title, ink=" + inkCover.ToString());
+                Check(inkOdd > 20 && inkEven > 20, "odd and even pages render custom headers, odd=" + inkOdd.ToString() + " even=" + inkEven.ToString());
+                Check(diffOddEven > 20, "odd vs even header band pixels diverge, diff=" + diffOddEven.ToString());
+            }
+        } finally {
+            if (c0 != null) { c0.Destroy(); }
+            if (c1 != null) { c1.Destroy(); }
+            if (c2 != null) { c2.Destroy(); }
+        }
+
+        // 关闭 differentFirst + differentOddEven 后 PDF 字节应变化
+        pws.headerFooterDifferentFirst = false;
+        pws.headerFooterDifferentOddEven = false;
+        XlsxPrintPageSource srcUnif = new XlsxPrintPageSource(passWb);
+        int pdfPagesUnif = 0;
+        string pdfErrUnif = "";
+        byte[] pdfUnif = srcUnif.BuildVectorPdf(out pdfPagesUnif, out pdfErrUnif);
+        Check(IsPdfBytes(pdfUnif) && pdfPagesUnif == pdfPagesDiff && !EqualBytes(pdfDiff, pdfUnif),
+            "vector pdf bytes diverge between differentFirst/differentOddEven and uniform headerFooter");
+
+        // 4. 页面设置弹窗回显 + SetSheetPageSetupCommand Undo/Redo 闭环
+        EditorDoc edoc = new EditorDoc();
+        Sheet? esh = edoc.wb.SheetAt(0);
+        Check(esh != null, "EditorDoc active sheet exists");
+        if (esh != null) {
+            SetSheetPageSetupCommand cmd = new SetSheetPageSetupCommand(esh.id,
+                1, 9, 0.75, 0.75, 0.70, 0.70, 0, false, true, false, false, false,
+                100, 0, 2, true,
+                "&COddA", "&ROddB",
+                true, true,
+                "&CFirstA", "&RFirstB",
+                "&CEvenA", "&REvenB", "页面设置");
+            Check(edoc.history.Execute(edoc.wb, cmd), "SetSheetPageSetupCommand execute succeeds");
+            Check(esh.headerFooterDifferentFirst && esh.headerFooterDifferentOddEven
+                && esh.printFirstHeader == "&CFirstA" && esh.printFirstFooter == "&RFirstB"
+                && esh.printEvenHeader == "&CEvenA" && esh.printEvenFooter == "&REvenB",
+                "SetSheetPageSetupCommand applies all 6 headerFooter fields");
+
+            SheetPageSetupPanel panel = new SheetPageSetupPanel();
+            panel.OpenFor(edoc.wb, esh);
+            Check(panel.differentFirst && panel.differentOddEven
+                && panel.firstHeaderInput.GetText() == "&CFirstA"
+                && panel.firstFooterInput.GetText() == "&RFirstB"
+                && panel.evenHeaderInput.GetText() == "&CEvenA"
+                && panel.evenFooterInput.GetText() == "&REvenB",
+                "SheetPageSetupPanel.OpenFor reflects all 6 headerFooter fields");
+
+            Check(edoc.history.Undo(edoc.wb), "SetSheetPageSetupCommand undo succeeds");
+            Check(!esh.headerFooterDifferentFirst && !esh.headerFooterDifferentOddEven
+                && esh.printFirstHeader == "" && esh.printFirstFooter == ""
+                && esh.printEvenHeader == "" && esh.printEvenFooter == "",
+                "SetSheetPageSetupCommand undo restores default headerFooter fields");
+
+            Check(edoc.history.Redo(edoc.wb), "SetSheetPageSetupCommand redo succeeds");
+            Check(esh.headerFooterDifferentFirst && esh.headerFooterDifferentOddEven
+                && esh.printFirstHeader == "&CFirstA" && esh.printEvenFooter == "&REvenB",
+                "SetSheetPageSetupCommand redo re-applies headerFooter fields");
+        }
+
+        Console.WriteLine("PASS XlsxHeaderFooterFirstAndOddEvenParity");
+    }
+
     static int Main() {
         try {
+            XlsxHeaderFooterFirstAndOddEvenParity();
             PptSlideNumFieldDynamicParity();
             PptFirstSlideNumAndCustomSizeParity();
             WordPageNumberFormatAndStartParity();
