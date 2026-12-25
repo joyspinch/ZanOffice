@@ -7950,8 +7950,132 @@ class DocLayoutGate {
         Console.WriteLine("PASS XlsxPaperSizesPrintParity");
     }
 
+    static void PptxHandoutThreeAndNineParity() {
+        // 1. 验证 NormalizeHandoutPerPage 全 6 档映射（1/2/3/4/6/9）
+        Check(PptxPdfExporter.NormalizeHandoutPerPage(1) == 1
+            && PptxPdfExporter.NormalizeHandoutPerPage(2) == 2
+            && PptxPdfExporter.NormalizeHandoutPerPage(3) == 3
+            && PptxPdfExporter.NormalizeHandoutPerPage(4) == 4
+            && PptxPdfExporter.NormalizeHandoutPerPage(6) == 6
+            && PptxPdfExporter.NormalizeHandoutPerPage(9) == 9
+            && PptxPdfExporter.NormalizeHandoutPerPage(7) == 9,
+            "NormalizeHandoutPerPage maps 1/2/3/4/6/9");
+
+        // 2. 构造 10 张彩色幻灯片（验证 3张+笔记线 = 4 页，9张3x3 = 2 页）
+        Presentation pres = new Presentation();
+        int[] bgs = new int[] {
+            0xEF4444, 0x22C55E, 0x3B82F6,
+            0xF59E0B, 0x8B5CF6, 0xEC4899,
+            0x14B8A6, 0xF97316, 0x6366F1,
+            0x0EA5E9
+        };
+        for (int i = 0; i < 10; i = i + 1) {
+            Slide sl = pres.AddSlide();
+            sl.bgColor = Argb.FromRgb((bgs[i] >> 16) & 255, (bgs[i] >> 8) & 255, bgs[i] & 255);
+            sl.AddTextBox(914400, 1828800, 7315200, 1200000, "Slide #" + (i + 1).ToString());
+        }
+
+        // 3. 矢量 PDF：3张+笔记线 (10->4页) 与 9张3x3 (10->2页) + 页码范围 + 灰度/纯黑白模式
+        PdfExportResult r3;
+        byte[] pdf3 = PptxPdfExporter.ExportToBytesHandout(pres, 3, false, 0, 0, out r3);
+        PdfExportResult r9;
+        byte[] pdf9 = PptxPdfExporter.ExportToBytesHandout(pres, 9, false, 0, 0, out r9);
+        PdfExportResult r9Range;
+        byte[] pdf9Range = PptxPdfExporter.ExportToBytesHandout(pres, 9, false, 2, 2, out r9Range);
+        PdfExportResult r3Bw;
+        byte[] pdf3Bw = PptxPdfExporter.ExportToBytesHandoutColor(pres, 3, false, 2, 0, 0, out r3Bw);
+
+        Check(r3 != null && r3.ok && r3.pageCount == 4 && pdf3.Length > 2000,
+            "PPTX 3-up handout PDF produces 4 pages for 10 slides");
+        Check(r9 != null && r9.ok && r9.pageCount == 2 && pdf9.Length > 2000,
+            "PPTX 9-up handout PDF produces 2 pages for 10 slides");
+        Check(r9Range != null && r9Range.ok && r9Range.pageCount == 1 && pdf9Range.Length > 500,
+            "PPTX 9-up handout page range [2..2] exports 1 page");
+        Check(r3Bw != null && r3Bw.ok && r3Bw.pageCount == 4 && pdf3Bw.Length > 1000,
+            "PPTX 3-up handout pure B&W PDF produces 4 pages");
+
+        // 4. PresPrintPageSource 300 DPI 打印预览与矢量 PDF 页数 + 3张笔记横线 + 9张3x3 槽位视觉校验
+        string tmpPath = "build/gates/p2_35_handout_3_9.pptx";
+        try {
+            PptxWriter pw = new PptxWriter();
+            bool saved = pw.SaveFile(pres, tmpPath);
+            Check(saved, "save 10-slide handout 3/9-up pptx");
+            if (!saved) { return; }
+            PresShell psh = new PresShell(tmpPath);
+            Check(psh.state.loadOk && psh.state.pres != null && psh.state.pres.slides.Count == 10,
+                "PresShell opens 10-slide presentation");
+
+            PresPrintPageSource src3 = new PresPrintPageSource(psh, false, false, 3, 0);
+            PresPrintPageSource src9 = new PresPrintPageSource(psh, false, false, 9, 0);
+            Check(src3.PageCount() == 4, "300 DPI 3-up handout PageCount == 4");
+            Check(src9.PageCount() == 2, "300 DPI 9-up handout PageCount == 2");
+
+            Canvas? c3 = null;
+            Canvas? c9 = null;
+            try {
+                bool l3 = true;
+                bool l9 = true;
+                c3 = src3.RenderPage(0, out l3);
+                c9 = src9.RenderPage(0, out l9);
+                Check(c3 != null && !l3 && c3.Height() > c3.Width(),
+                    "300 DPI 3-up handout renders portrait A4 page");
+                Check(c9 != null && !l9 && c9.Height() > c9.Width(),
+                    "300 DPI 9-up handout renders portrait A4 page");
+
+                if (c3 != null) {
+                    int w = c3.Width();
+                    int h = c3.Height();
+                    // 右侧笔记区 (x = 72% 宽) 沿垂直扫描应命中多条笔记横线（非纯白像素）
+                    int noteLineHits = 0;
+                    int probeX = (w * 72) / 100;
+                    bool inLine = false;
+                    for (int yy = (h * 8) / 100; yy < (h * 92) / 100; yy = yy + 1) {
+                        int rgb = c3.GetPixel(probeX, yy) & 0xFFFFFF;
+                        bool isLinePx = rgb != 0xFFFFFF;
+                        if (isLinePx && !inLine) {
+                            noteLineHits = noteLineHits + 1;
+                            inLine = true;
+                        } else if (!isLinePx) {
+                            inLine = false;
+                        }
+                    }
+                    Check(noteLineHits >= 12,
+                        "3-up handout renders ruled note-taking lines in right column: hits=" + noteLineHits.ToString());
+
+                    // 左侧 3 个幻灯片槽位分别命中红/绿/蓝底色
+                    int leftX = (w * 24) / 100;
+                    int row0Rgb = c3.GetPixel(leftX, (h * 18) / 100) & 0xFFFFFF;
+                    int row1Rgb = c3.GetPixel(leftX, (h * 48) / 100) & 0xFFFFFF;
+                    int row2Rgb = c3.GetPixel(leftX, (h * 78) / 100) & 0xFFFFFF;
+                    Check(row0Rgb == 0xEF4444 && row1Rgb == 0x22C55E && row2Rgb == 0x3B82F6,
+                        "3-up handout left column paints slides #1/#2/#3: "
+                        + row0Rgb.ToString() + "/" + row1Rgb.ToString() + "/" + row2Rgb.ToString());
+                }
+
+                if (c9 != null) {
+                    int w = c9.Width();
+                    int h = c9.Height();
+                    // 3x3 网格左上(#1红)、正中(#5紫)、右下(#9靛蓝) 各自独立落位
+                    int tl = c9.GetPixel((w * 19) / 100, (h * 18) / 100) & 0xFFFFFF;
+                    int mid = c9.GetPixel((w * 50) / 100, (h * 48) / 100) & 0xFFFFFF;
+                    int br = c9.GetPixel((w * 81) / 100, (h * 78) / 100) & 0xFFFFFF;
+                    Check(tl == 0xEF4444 && mid == 0x8B5CF6 && br == 0x6366F1,
+                        "9-up handout 3x3 grid paints slides #1/#5/#9: "
+                        + tl.ToString() + "/" + mid.ToString() + "/" + br.ToString());
+                }
+            } finally {
+                if (c3 != null) { c3.Destroy(); }
+                if (c9 != null) { c9.Destroy(); }
+            }
+        } finally {
+            if (File.Exists(tmpPath)) { File.Delete(tmpPath); }
+        }
+        Console.WriteLine("PASS PptxHandoutThreeAndNineParity");
+    }
+
     static int Main() {
         try {
+            PptxHandoutThreeAndNineParity();
             XlsxPaperSizesPrintParity();
             PptxColorModePrintParity();
             WordSuppressLineNumbersParity();
