@@ -8073,8 +8073,123 @@ class DocLayoutGate {
         Console.WriteLine("PASS PptxHandoutThreeAndNineParity");
     }
 
+    static void XlsxHeaderFooterMacrosParity() {
+        // 1. 单元测试 SheetHeaderFooter.ParseAndExpandEx：&F / &Z / &D / &T / &A / &P+N / &P-N / && / 样式码剥离
+        string dateTxt = SheetHeaderFooter.FormatLocalDate();
+        string timeTxt = SheetHeaderFooter.FormatLocalTime();
+        Check(dateTxt.Length == 10 && dateTxt.IndexOf("-") == 4,
+            "FormatLocalDate returns YYYY-MM-DD: " + dateTxt);
+        Check(timeTxt.Length == 5 && timeTxt.IndexOf(":") == 2,
+            "FormatLocalTime returns HH:MM: " + timeTxt);
+
+        string hL = "";
+        string hC = "";
+        string hR = "";
+        SheetHeaderFooter.ParseAndExpandEx(
+            "&L&\"Arial,Bold\"&12&K1F4E79&B&F&B&C&Z&A&&&R&D &T · &P+2/&N",
+            1, 5, "Q4Sheet", "report.xlsx", "/tmp/work/", dateTxt, timeTxt,
+            out hL, out hC, out hR);
+        Check(hL == "report.xlsx", "ParseAndExpandEx expands &F with style stripping: " + hL);
+        Check(hC == "/tmp/work/Q4Sheet&", "ParseAndExpandEx expands &Z, &A, &&: " + hC);
+        Check(hR == dateTxt + " " + timeTxt + " · 3/5",
+            "ParseAndExpandEx expands &D, &T, &P+2, &N: " + hR);
+
+        string mL = "";
+        string mC = "";
+        string mR = "";
+        SheetHeaderFooter.ParseAndExpandEx("&C&P-1 / &P-5", 3, 5, "S1", "", "", "", "",
+            out mL, out mC, out mR);
+        Check(mC == "2 / 0", "ParseAndExpandEx clamps &P-N at 0: " + mC);
+
+        // 2. 端到端往返：保存 -> XlsxReader.LoadFile 自动记录 sourceFilePath -> 矢量 PDF & 300 DPI 预览齐平渲染
+        string tmpPath = "build/gates/p2_36_hf_macros.xlsx";
+        try {
+            Workbook wb = new Workbook();
+            Sheet sh = wb.sheets[0];
+            sh.name = "FinSummary";
+            sh.SetCellText(0, 0, "Item");
+            sh.SetCellText(0, 1, "1234.5");
+            sh.printHeader = "&L&F&C&D &T&R&P+1/&N";
+            sh.printFooter = "&L&Z&R&A";
+            sh.headerFooterModified = true;
+
+            XlsxWriter xw = new XlsxWriter();
+            bool saved = xw.SaveFile(wb, tmpPath);
+            Check(saved, "save p2_36_hf_macros.xlsx");
+            if (!saved) { return; }
+
+            string loadErr = "";
+            Workbook loaded = XlsxReader.LoadFile(tmpPath, out loadErr);
+            Check(loaded != null && loadErr == "", "XlsxReader.LoadFile reloads p2_36_hf_macros.xlsx: " + loadErr);
+            if (loaded == null) { return; }
+            Check(loaded.DisplayFileName() == "p2_36_hf_macros.xlsx"
+                && loaded.DisplayFileDir().IndexOf("build/gates/") >= 0,
+                "Workbook.DisplayFileName/Dir populated by XlsxReader.LoadFile: "
+                + loaded.DisplayFileName() + " | " + loaded.DisplayFileDir());
+
+            PdfExportResult pdfRes;
+            byte[] pdfWithMacros = XlsxPdfExporter.ExportToBytes(loaded, out pdfRes);
+            Check(pdfRes != null && pdfRes.ok && pdfRes.pageCount == 1 && pdfWithMacros.Length > 1000,
+                "XlsxPdfExporter renders workbook with &F/&Z/&D/&T/&P+1 macros");
+
+            // 对照空页眉页脚 PDF 体积，确认宏展开实际写入了页眉页脚内容流
+            Workbook wbPlain = new Workbook();
+            Sheet shPlain = wbPlain.sheets[0];
+            shPlain.name = "FinSummary";
+            shPlain.SetCellText(0, 0, "Item");
+            shPlain.SetCellText(0, 1, "1234.5");
+            shPlain.printHeader = "&L&C&R";
+            shPlain.printFooter = "&L&C&R";
+            shPlain.headerFooterModified = true;
+            PdfExportResult plainRes;
+            byte[] pdfPlain = XlsxPdfExporter.ExportToBytes(wbPlain, out plainRes);
+            Check(plainRes != null && plainRes.ok && pdfWithMacros.Length > pdfPlain.Length,
+                "Expanded &F/&Z/&D/&T macros emit non-empty PDF header/footer streams");
+
+            // 300 DPI 打印预览画布：页眉左(&F)、页眉中(&D &T)、页脚左(&Z) 均应有非白墨水像素
+            XlsxPrintPageSource src = new XlsxPrintPageSource(loaded);
+            Check(src.PageCount() == 1, "300 DPI XlsxPrintPageSource PageCount == 1");
+            Canvas? cv = null;
+            try {
+                bool land = false;
+                cv = src.RenderPage(0, out land);
+                Check(cv != null && cv.Width() > 2000 && cv.Height() > 3000,
+                    "300 DPI XlsxPrintPageSource renders A4 canvas");
+                if (cv != null) {
+                    int w = cv.Width();
+                    int h = cv.Height();
+                    int hdrInkL = 0;
+                    int hdrInkC = 0;
+                    int ftrInkL = 0;
+                    for (int yy = 60; yy < 170; yy = yy + 2) {
+                        for (int xx = 180; xx < (w * 35) / 100; xx = xx + 3) {
+                            if ((cv.GetPixel(xx, yy) & 0xFFFFFF) != 0xFFFFFF) { hdrInkL = hdrInkL + 1; }
+                        }
+                        for (int xx = (w * 38) / 100; xx < (w * 65) / 100; xx = xx + 3) {
+                            if ((cv.GetPixel(xx, yy) & 0xFFFFFF) != 0xFFFFFF) { hdrInkC = hdrInkC + 1; }
+                        }
+                    }
+                    for (int yy = h - 180; yy < h - 60; yy = yy + 2) {
+                        for (int xx = 180; xx < (w * 45) / 100; xx = xx + 3) {
+                            if ((cv.GetPixel(xx, yy) & 0xFFFFFF) != 0xFFFFFF) { ftrInkL = ftrInkL + 1; }
+                        }
+                    }
+                    Check(hdrInkL > 20 && hdrInkC > 20 && ftrInkL > 20,
+                        "300 DPI preview renders expanded &F, &D/&T, &Z ink: L="
+                        + hdrInkL.ToString() + " C=" + hdrInkC.ToString() + " FtrL=" + ftrInkL.ToString());
+                }
+            } finally {
+                if (cv != null) { cv.Destroy(); }
+            }
+        } finally {
+            if (File.Exists(tmpPath)) { File.Delete(tmpPath); }
+        }
+        Console.WriteLine("PASS XlsxHeaderFooterMacrosParity");
+    }
+
     static int Main() {
         try {
+            XlsxHeaderFooterMacrosParity();
             PptxHandoutThreeAndNineParity();
             XlsxPaperSizesPrintParity();
             PptxColorModePrintParity();
