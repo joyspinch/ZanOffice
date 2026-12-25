@@ -6611,8 +6611,319 @@ class DocLayoutGate {
         Console.WriteLine("PASS XlsxHeaderFooterMarginsParity");
     }
 
+    static void WordMirrorMarginsParity() {
+        // 1. DocPageSetup.mirrorMargins 奇偶页有效边距与内容宽不变量
+        DocDocument doc = new DocDocument();
+        doc.page.pageW = 11906;
+        doc.page.pageH = 16838;
+        doc.page.marginTop = 1440;
+        doc.page.marginBottom = 1440;
+        doc.page.marginLeft = 2880;
+        doc.page.marginRight = 720;
+        doc.page.gutter = 720;
+        doc.page.mirrorMargins = true;
+        Check(doc.page.EffectiveMarginLeft(0) == 3600 && doc.page.EffectiveMarginRight(0) == 720,
+            "odd page effective left=marginLeft+gutter(3600) and right=marginRight(720)");
+        Check(doc.page.EffectiveMarginLeft(1) == 720 && doc.page.EffectiveMarginRight(1) == 3600,
+            "even page effective left=marginRight(720) and right=marginLeft+gutter(3600)");
+        Check(doc.page.ContentWidth() == 11906 - 2880 - 720 - 720,
+            "ContentWidth stays invariant under mirrorMargins");
+
+        AddDocTextPara(doc, "PAGE-ONE-MIRROR-MARGIN-SAMPLE-LINE");
+        DocParagraph p2 = new DocParagraph();
+        p2.paraFormat.pageBreakBefore = DocTriState.On;
+        p2.AddRun("PAGE-TWO-MIRROR-MARGIN-SAMPLE-LINE");
+        doc.blocks.Add(p2);
+
+        // 2. OOXML .docx 往返（开启 -> 重载 -> 透传关闭 -> 重载）
+        DocxWriter dw = new DocxWriter();
+        byte[] savedOn = dw.Save(doc);
+        DocxReader dr = new DocxReader();
+        DocDocument? relOn = dr.Load(savedOn);
+        Check(relOn != null && relOn.page != null && relOn.page.mirrorMargins
+            && relOn.page.marginLeft == 2880 && relOn.page.marginRight == 720 && relOn.page.gutter == 720,
+            "docx roundtrip preserves w:mirrorMargins in settings.xml");
+        if (relOn != null && relOn.page != null) {
+            relOn.page.mirrorMargins = false;
+            DocxWriter dwPass = new DocxWriter();
+            dwPass.package = dr.package;
+            byte[] savedOff = dwPass.Save(relOn);
+            DocxReader dr2 = new DocxReader();
+            DocDocument? relOff = dr2.Load(savedOff);
+            Check(relOff != null && relOff.page != null && !relOff.page.mirrorMargins,
+                "docx passthrough removes w:mirrorMargins when turned off");
+        }
+
+        // 3. 288 DPI 打印预览：第 1 页正文起点在 x=360px（左侧带 [72..280] 无墨），第 2 页镜像到 x=72px（左侧带 [72..280] 有墨）
+        DocShell sh = new DocShell("");
+        sh.state.doc = doc;
+        sh.RebindDocument();
+        sh.layoutRenderScale = 1.0;
+        sh.RecomputeLayout(16);
+        Check(sh.pages.Count == 2, "mirror margins sample lays out to 2 pages");
+        Canvas? c0 = null;
+        Canvas? c1 = null;
+        try {
+            bool l0 = false;
+            bool l1 = false;
+            c0 = sh.RenderPrintPage(0, 24, out l0);
+            c1 = sh.RenderPrintPage(1, 24, out l1);
+            Check(c0 != null && c1 != null, "288 DPI preview renders both odd and even pages");
+            if (c0 != null && c1 != null) {
+                int leftBandOdd = 0;
+                int rightBandOdd = 0;
+                int leftBandEven = 0;
+                int yStart = 120;
+                int yEnd = 260;
+                if (yEnd > c0.Height()) { yEnd = c0.Height(); }
+                for (int yy = yStart; yy < yEnd; yy = yy + 2) {
+                    for (int xx = 72; xx < 280; xx = xx + 2) {
+                        if ((c0.GetPixel(xx, yy) & 0xFFFFFF) != 0xFFFFFF) { leftBandOdd = leftBandOdd + 1; }
+                        if ((c1.GetPixel(xx, yy) & 0xFFFFFF) != 0xFFFFFF) { leftBandEven = leftBandEven + 1; }
+                    }
+                    for (int xx = 360; xx < 560; xx = xx + 2) {
+                        if ((c0.GetPixel(xx, yy) & 0xFFFFFF) != 0xFFFFFF) { rightBandOdd = rightBandOdd + 1; }
+                    }
+                }
+                Check(leftBandOdd == 0 && rightBandOdd > 20,
+                    "odd page starts after inside+gutter margin: leftBand=" + leftBandOdd.ToString()
+                    + " rightBand=" + rightBandOdd.ToString());
+                Check(leftBandEven > 20,
+                    "even page mirrors to outside margin on left: leftBandEven=" + leftBandEven.ToString());
+            }
+        } finally {
+            if (c0 != null) { c0.Destroy(); }
+            if (c1 != null) { c1.Destroy(); }
+        }
+
+        // 4. DocxPdfExporter 与 DocInlinePdf 均支持 2 页镜像边距且字节区别于关闭态
+        DocDocument docOff = new DocDocument();
+        docOff.page = doc.page.Clone();
+        docOff.page.mirrorMargins = false;
+        AddDocTextPara(docOff, "PAGE-ONE-MIRROR-MARGIN-SAMPLE-LINE");
+        DocParagraph p2Off = new DocParagraph();
+        p2Off.paraFormat.pageBreakBefore = DocTriState.On;
+        p2Off.AddRun("PAGE-TWO-MIRROR-MARGIN-SAMPLE-LINE");
+        docOff.blocks.Add(p2Off);
+
+        PdfExportResult rSdkOn;
+        PdfExportResult rSdkOff;
+        byte[] bSdkOn = DocxPdfExporter.ExportToBytes(doc, out rSdkOn);
+        byte[] bSdkOff = DocxPdfExporter.ExportToBytes(docOff, out rSdkOff);
+        Check(rSdkOn.ok && rSdkOff.ok && rSdkOn.pageCount == 2 && rSdkOff.pageCount == 2
+            && IsPdfBytes(bSdkOn) && IsPdfBytes(bSdkOff) && !EqualBytes(bSdkOn, bSdkOff),
+            "DocxPdfExporter shifts even-page content horizontally when mirrorMargins=true");
+
+        PdfExportResult rInOn;
+        PdfExportResult rInOff;
+        byte[] bInOn = DocInlinePdf.Bytes(doc, new DocPageBands(), out rInOn);
+        byte[] bInOff = DocInlinePdf.Bytes(docOff, new DocPageBands(), out rInOff);
+        Check(rInOn.ok && rInOff.ok && rInOn.pageCount == 2 && rInOff.pageCount == 2
+            && IsPdfBytes(bInOn) && IsPdfBytes(bInOff) && !EqualBytes(bInOn, bInOff),
+            "DocInlinePdf shifts even-page content horizontally when mirrorMargins=true");
+
+        // 5. DocPageSetupPanel 回显、切换确认与单步撤销/重做
+        DocPageSetupPanel panel = sh.pagePanel;
+        panel.OpenFrom(doc.page, doc.pageBgColor);
+        Check(panel.mirrorMargins, "DocPageSetupPanel echoes mirrorMargins=true");
+        panel.mirrorMargins = false;
+        panel.OnConfirm();
+        Check(!panel.visible && panel.errorText == "" && !doc.page.mirrorMargins && sh.edit.CanUndo(),
+            "DocPageSetupPanel applies mirrorMargins=false");
+        Check(sh.edit.Undo() && sh.edit.doc.page.mirrorMargins,
+            "Undo restores mirrorMargins=true");
+        Check(sh.edit.Redo() && !sh.edit.doc.page.mirrorMargins,
+            "Redo re-applies mirrorMargins=false");
+
+        Console.WriteLine("PASS WordMirrorMarginsParity");
+    }
+
+    static void XlsxPrintCommentsParity() {
+        // 1. OOXML 往返（atEnd / asDisplayed / none）与 Workbook.Clone
+        Workbook wb = new Workbook();
+        Sheet? sh = wb.SheetAt(0);
+        Check(sh != null, "new workbook has SheetAt(0) for printComments");
+        if (sh == null) { return; }
+        sh.SetCellText(0, 0, "Revenue");
+        sh.SetCellText(0, 1, "128000");
+        sh.SetCommentCore(0, 0, "Alice", "Q4 audited revenue figure with adjustments.");
+        sh.SetCommentCore(0, 1, "Bob", "Matches ERP ledger export.");
+        sh.printComments = 1; // atEnd
+        sh.pageSetupModified = true;
+
+        Workbook wbDup = new Workbook();
+        Sheet? shDupSrc = wbDup.SheetAt(0);
+        if (shDupSrc != null) {
+            shDupSrc.printComments = 1;
+            Sheet? dupSh = wbDup.DuplicateSheet(shDupSrc.id, "Copy");
+            Check(dupSh != null && dupSh.printComments == 1 && dupSh.pageSetupModified,
+                "Workbook.DuplicateSheet preserves printComments=1 (atEnd)");
+        }
+
+        XlsxWriter xw = new XlsxWriter();
+        byte[] bAtEnd = xw.Save(wb);
+        string xmlAtEnd = ReadZipEntryText(bAtEnd, "xl/worksheets/sheet1.xml");
+        Check(xmlAtEnd.Contains("cellComments=\"atEnd\""),
+            "xlsx fresh save emits cellComments=\"atEnd\"");
+        Workbook? rtAtEnd = XlsxReader.LoadBytes(bAtEnd);
+        Sheet? rtSh1 = rtAtEnd != null ? rtAtEnd.SheetAt(0) : null;
+        Check(rtSh1 != null && rtSh1.printComments == 1 && rtSh1.comments.Count == 2,
+            "xlsx reload preserves printComments=1 and 2 comments");
+        if (rtAtEnd == null || rtSh1 == null) { return; }
+
+        // 透传切换为 asDisplayed
+        rtSh1.printComments = 2;
+        rtSh1.pageSetupModified = true;
+        byte[] bAsDisp = XlsxWriter.WriteBytes(rtAtEnd);
+        string xmlAsDisp = ReadZipEntryText(bAsDisp, "xl/worksheets/sheet1.xml");
+        Check(xmlAsDisp.Contains("cellComments=\"asDisplayed\""),
+            "xlsx passthrough save emits cellComments=\"asDisplayed\"");
+        Workbook? rtAsDisp = XlsxReader.LoadBytes(bAsDisp);
+        Sheet? rtSh2 = rtAsDisp != null ? rtAsDisp.SheetAt(0) : null;
+        Check(rtSh2 != null && rtSh2.printComments == 2,
+            "xlsx reload preserves printComments=2 (asDisplayed)");
+
+        // 透传切回 none
+        if (rtAsDisp != null && rtSh2 != null) {
+            rtSh2.printComments = 0;
+            rtSh2.pageSetupModified = true;
+            byte[] bNone = XlsxWriter.WriteBytes(rtAsDisp);
+            string xmlNone = ReadZipEntryText(bNone, "xl/worksheets/sheet1.xml");
+            Check(!xmlNone.Contains("cellComments="),
+                "xlsx passthrough omits cellComments when printComments=0 (none)");
+            Workbook? rtNone = XlsxReader.LoadBytes(bNone);
+            Sheet? rtSh0 = rtNone != null ? rtNone.SheetAt(0) : null;
+            Check(rtSh0 != null && rtSh0.printComments == 0,
+                "xlsx reload restores printComments=0 (none)");
+        }
+
+        // 2. PDF 与 300 DPI 打印预览：none(1页) vs atEnd(2页) vs asDisplayed(1页带批注框)
+        sh.printComments = 0;
+        PdfExportResult rPdfNone = null;
+        byte[] pdfNone = XlsxPdfExporter.ExportToBytes(wb, out rPdfNone);
+        XlsxPrintPageSource srcNone = new XlsxPrintPageSource(wb);
+        Check(rPdfNone.ok && rPdfNone.pageCount == 1 && srcNone.PageCount() == 1,
+            "printComments=0 (none) produces 1 page in PDF and 300 DPI preview");
+
+        sh.printComments = 1;
+        PdfExportResult rPdfAtEnd = null;
+        byte[] pdfAtEnd = XlsxPdfExporter.ExportToBytes(wb, out rPdfAtEnd);
+        XlsxPrintPageSource srcAtEnd = new XlsxPrintPageSource(wb);
+        Check(rPdfAtEnd.ok && rPdfAtEnd.pageCount == 2 && srcAtEnd.PageCount() == 2
+            && IsPdfBytes(pdfAtEnd) && !EqualBytes(pdfNone, pdfAtEnd),
+            "printComments=1 (atEnd) appends comments page in both PDF and 300 DPI preview");
+
+        // 检查 atEnd 第 2 页（批注页）存在实际绘制墨迹
+        bool landFlag = false;
+        int endPageInk = 0;
+        Canvas? cEndPg = srcAtEnd.RenderPage(1, out landFlag);
+        if (cEndPg != null) {
+            try {
+                int w = cEndPg.Width();
+                int h = cEndPg.Height();
+                for (int yy = h / 12; yy < h / 2; yy = yy + 4) {
+                    for (int xx = w / 20; xx < w * 19 / 20; xx = xx + 4) {
+                        if ((cEndPg.GetPixel(xx, yy) & 0xFFFFFF) != 0xFFFFFF) {
+                            endPageInk = endPageInk + 1;
+                        }
+                    }
+                }
+            } finally {
+                cEndPg.Destroy();
+            }
+        }
+        Check(endPageInk > 400, "atEnd comments page renders visible comment cards: ink=" + endPageInk.ToString());
+
+        // asDisplayed：1 页，但 PDF 字节与 300 DPI 像素均显著区别于 none
+        sh.printComments = 2;
+        PdfExportResult rPdfDisp = null;
+        byte[] pdfDisp = XlsxPdfExporter.ExportToBytes(wb, out rPdfDisp);
+        XlsxPrintPageSource srcDisp = new XlsxPrintPageSource(wb);
+        Check(rPdfDisp.ok && rPdfDisp.pageCount == 1 && srcDisp.PageCount() == 1
+            && IsPdfBytes(pdfDisp) && !EqualBytes(pdfNone, pdfDisp),
+            "printComments=2 (asDisplayed) stays 1 page and embeds comment callouts in PDF");
+
+        int diffPx = 0;
+        int yellowPx = 0;
+        sh.printComments = 0;
+        Canvas? cNone = srcNone.RenderPage(0, out landFlag);
+        sh.printComments = 2;
+        Canvas? cDisp = srcDisp.RenderPage(0, out landFlag);
+        try {
+            Check(cNone != null && cDisp != null, "300 DPI renders both none and asDisplayed pages");
+            if (cNone != null && cDisp != null) {
+                int w = cNone.Width() < cDisp.Width() ? cNone.Width() : cDisp.Width();
+                int h = cNone.Height() < cDisp.Height() ? cNone.Height() : cDisp.Height();
+                for (int yy = 0; yy < h / 2; yy = yy + 4) {
+                    for (int xx = 0; xx < w; xx = xx + 4) {
+                        int p0 = cNone.GetPixel(xx, yy) & 0xFFFFFF;
+                        int p1 = cDisp.GetPixel(xx, yy) & 0xFFFFFF;
+                        if (p0 != p1) { diffPx = diffPx + 1; }
+                        if (p1 == 0xFEF9C3) { yellowPx = yellowPx + 1; }
+                    }
+                }
+            }
+        } finally {
+            if (cNone != null) { cNone.Destroy(); }
+            if (cDisp != null) { cDisp.Destroy(); }
+        }
+        Check(diffPx > 300 && yellowPx > 200,
+            "asDisplayed draws sticky-note callouts in 300 DPI preview: diff=" + diffPx.ToString()
+            + " yellow=" + yellowPx.ToString());
+
+        // 黑白模式下 asDisplayed 便签省略黄色底纹
+        sh.blackAndWhite = true;
+        XlsxPrintPageSource srcDispBw = new XlsxPrintPageSource(wb);
+        int bwYellowPx = 0;
+        Canvas? cDispBw = srcDispBw.RenderPage(0, out landFlag);
+        if (cDispBw != null) {
+            try {
+                int w = cDispBw.Width();
+                int h = cDispBw.Height();
+                for (int yy = 0; yy < h / 2; yy = yy + 4) {
+                    for (int xx = 0; xx < w; xx = xx + 4) {
+                        if ((cDispBw.GetPixel(xx, yy) & 0xFFFFFF) == 0xFEF9C3) {
+                            bwYellowPx = bwYellowPx + 1;
+                        }
+                    }
+                }
+            } finally {
+                cDispBw.Destroy();
+            }
+        }
+        Check(bwYellowPx == 0, "blackAndWhite suppresses yellow comment card fill: bwYellow=" + bwYellowPx.ToString());
+
+        // 3. SheetPageSetupPanel 回显、切换确认与单步撤销/重做
+        EditorDoc edoc = new EditorDoc();
+        Sheet? esh = edoc.wb.SheetAt(0);
+        Check(esh != null, "EditorDoc active sheet exists for printComments UI test");
+        if (esh == null) { return; }
+        esh.printComments = 1;
+        EditorShell es = new EditorShell(edoc);
+        es.ShowPageSetupDialog();
+        SheetPageSetupPanel panel = es.pageSetupPanel;
+        Check(panel.visible && panel.printComments == 1,
+            "SheetPageSetupPanel echoes printComments=1 (atEnd)");
+
+        panel.printComments = 2;
+        panel.OnConfirm();
+        Sheet? curSh = es.model.Sheet();
+        Check(!panel.visible && panel.errorText == "" && curSh != null && curSh.printComments == 2
+            && es.statusText.Contains("批注按表显示"),
+            "SheetPageSetupPanel commits printComments=2 and updates statusText");
+
+        Check(es.doc.history.Undo(es.doc.wb) && curSh != null && curSh.printComments == 1,
+            "Undo restores printComments=1 in one step");
+        Check(es.doc.history.Redo(es.doc.wb) && curSh != null && curSh.printComments == 2,
+            "Redo re-applies printComments=2 in one step");
+
+        Console.WriteLine("PASS XlsxPrintCommentsParity");
+    }
+
     static int Main() {
         try {
+            XlsxPrintCommentsParity();
+            WordMirrorMarginsParity();
             XlsxHeaderFooterMarginsParity();
             WordGutterHeaderFooterDistParity();
             PresHideBgGraphicsParity();
