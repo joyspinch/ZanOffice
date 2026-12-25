@@ -7815,8 +7815,144 @@ class DocLayoutGate {
         Console.WriteLine("PASS PptxColorModePrintParity");
     }
 
+    static void XlsxPaperSizesPrintParity() {
+        // 1. 核验 ECMA-376 标准纸张尺寸解析与标签
+        PdfPageSize pA3 = XlsxPdfExporter.ResolvePaperSize(8);
+        PdfPageSize pA5 = XlsxPdfExporter.ResolvePaperSize(11);
+        PdfPageSize pLegal = XlsxPdfExporter.ResolvePaperSize(5);
+        PdfPageSize pB4 = XlsxPdfExporter.ResolvePaperSize(12);
+        PdfPageSize pTabloid = XlsxPdfExporter.ResolvePaperSize(3);
+        Check(Math.Abs(pA3.Width - 841.89) < 0.1 && Math.Abs(pA3.Height - 1190.55) < 0.1, "ResolvePaperSize(8) is A3");
+        Check(Math.Abs(pA5.Width - 419.53) < 0.1 && Math.Abs(pA5.Height - 595.28) < 0.1, "ResolvePaperSize(11) is A5");
+        Check(Math.Abs(pLegal.Width - 612.0) < 0.1 && Math.Abs(pLegal.Height - 1008.0) < 0.1, "ResolvePaperSize(5) is Legal");
+        Check(Math.Abs(pB4.Width - 728.50) < 0.1 && Math.Abs(pB4.Height - 1031.81) < 0.1, "ResolvePaperSize(12) is B4");
+        Check(Math.Abs(pTabloid.Width - 792.0) < 0.1 && Math.Abs(pTabloid.Height - 1224.0) < 0.1, "ResolvePaperSize(3) is Tabloid");
+        Check(XlsxPdfExporter.PaperSizeLabel(8) == "A3"
+            && XlsxPdfExporter.PaperSizeLabel(11) == "A5"
+            && XlsxPdfExporter.PaperSizeLabel(5) == "Legal"
+            && XlsxPdfExporter.PaperSizeLabel(12) == "B4"
+            && XlsxPdfExporter.PaperSizeLabel(13) == "B5"
+            && XlsxPdfExporter.PaperSizeLabel(3) == "Tabloid"
+            && XlsxPdfExporter.PaperSizeLabel(7) == "Executive"
+            && XlsxPdfExporter.PaperSizeLabel(1) == "Letter"
+            && XlsxPdfExporter.PaperSizeLabel(9) == "A4",
+            "PaperSizeLabel covers all 9 standard OOXML paper codes");
+
+        // 2. 构造 14 列 × 16 行宽表，验证 A3 / A5 / Legal / B4 的 XLSX 往返、PDF MediaBox 与 300 DPI 打印对齐
+        Workbook wb = new Workbook();
+        Sheet sh = wb.sheets[0];
+        sh.name = "PaperSizes";
+        for (int r = 0; r < 16; r = r + 1) {
+            for (int c = 0; c < 14; c = c + 1) {
+                sh.SetCellText(r, c, "R" + (r + 1).ToString() + "C" + (c + 1).ToString());
+            }
+        }
+        sh.pageOrientation = 1; // 纵向
+        sh.pagePaperSize = 8;   // A3
+        sh.pageSetupModified = true;
+
+        string tmpPath = "build/gates/p2_34_paper_sizes.xlsx";
+        try {
+            XlsxWriter xw = new XlsxWriter();
+            bool saved = xw.SaveFile(wb, tmpPath);
+            Check(saved, "save A3 xlsx");
+            if (!saved) { return; }
+
+            XlsxReader xr = new XlsxReader();
+            Workbook wbA3 = xr.LoadFile(tmpPath);
+            Check(wbA3 != null && wbA3.sheets.Count > 0 && wbA3.sheets[0].pagePaperSize == 8,
+                "XLSX round-trip preserves pagePaperSize=8 (A3)");
+            if (wbA3 == null || wbA3.sheets.Count == 0) { return; }
+
+            // 矢量 PDF MediaBox + 分页核验：A3 vs A5 vs Legal vs A3 横向
+            PdfExportResult rA3;
+            byte[] pdfA3 = XlsxPdfExporter.ExportToBytes(wbA3, out rA3);
+            Check(IsPdfBytes(pdfA3) && rA3.ok && BytesContainAscii(pdfA3, "841.89 1190.55"),
+                "A3 portrait PDF embeds MediaBox 841.89 x 1190.55");
+
+            wbA3.sheets[0].pageOrientation = 2; // A3 横向
+            PdfExportResult rA3Land;
+            byte[] pdfA3Land = XlsxPdfExporter.ExportToBytes(wbA3, out rA3Land);
+            Check(IsPdfBytes(pdfA3Land) && rA3Land.ok && BytesContainAscii(pdfA3Land, "1190.55 841.89"),
+                "A3 landscape PDF embeds MediaBox 1190.55 x 841.89");
+
+            wbA3.sheets[0].pageOrientation = 1;
+            wbA3.sheets[0].pagePaperSize = 11; // A5
+            PdfExportResult rA5;
+            byte[] pdfA5 = XlsxPdfExporter.ExportToBytes(wbA3, out rA5);
+            Check(IsPdfBytes(pdfA5) && rA5.ok && BytesContainAscii(pdfA5, "419.53 595.28"),
+                "A5 portrait PDF embeds MediaBox 419.53 x 595.28");
+            Check(rA3.pageCount < rA5.pageCount,
+                "A3 needs strictly fewer PDF pages than A5 (" + rA3.pageCount.ToString() + " < " + rA5.pageCount.ToString() + ")");
+
+            wbA3.sheets[0].pagePaperSize = 5; // Legal
+            PdfExportResult rLegal;
+            byte[] pdfLegal = XlsxPdfExporter.ExportToBytes(wbA3, out rLegal);
+            Check(IsPdfBytes(pdfLegal) && rLegal.ok && BytesContainAscii(pdfLegal, "612") && BytesContainAscii(pdfLegal, "1008"),
+                "Legal portrait PDF embeds MediaBox 612 x 1008");
+
+            // 3. 300 DPI XlsxPrintPageSource 像素尺寸与分页数 1:1 对齐
+            wbA3.sheets[0].pagePaperSize = 8;
+            XlsxPrintPageSource srcA3 = new XlsxPrintPageSource(wbA3);
+            Check(srcA3.PageCount() == rA3.pageCount,
+                "300 DPI A3 pageCount matches PDF (" + srcA3.PageCount().ToString() + " == " + rA3.pageCount.ToString() + ")");
+            bool lA3 = false;
+            Canvas cA3 = srcA3.RenderPage(0, out lA3);
+            try {
+                Check(cA3 != null && !lA3 && cA3.Width() > 3450 && cA3.Width() < 3560 && cA3.Height() > 4900 && cA3.Height() < 5020,
+                    "300 DPI A3 canvas matches 3508x4961 px");
+            } finally {
+                if (cA3 != null) { cA3.Destroy(); }
+            }
+
+            wbA3.sheets[0].pagePaperSize = 11;
+            XlsxPrintPageSource srcA5 = new XlsxPrintPageSource(wbA3);
+            Check(srcA5.PageCount() == rA5.pageCount && srcA3.PageCount() < srcA5.PageCount(),
+                "300 DPI A5 pageCount matches PDF and exceeds A3");
+            bool lA5 = false;
+            Canvas cA5 = srcA5.RenderPage(0, out lA5);
+            try {
+                Check(cA5 != null && !lA5 && cA5.Width() > 1700 && cA5.Width() < 1800 && cA5.Height() > 2430 && cA5.Height() < 2530,
+                    "300 DPI A5 canvas matches 1748x2480 px");
+            } finally {
+                if (cA5 != null) { cA5.Destroy(); }
+            }
+
+            wbA3.sheets[0].pagePaperSize = 5;
+            XlsxPrintPageSource srcLegal = new XlsxPrintPageSource(wbA3);
+            bool lLegal = false;
+            Canvas cLegal = srcLegal.RenderPage(0, out lLegal);
+            try {
+                Check(cLegal != null && !lLegal && cLegal.Width() > 2500 && cLegal.Width() < 2600 && cLegal.Height() > 4150 && cLegal.Height() < 4250,
+                    "300 DPI Legal canvas matches 2550x4200 px");
+            } finally {
+                if (cLegal != null) { cLegal.Destroy(); }
+            }
+
+            // 4. SheetPageSetupPanel 回显与 5 胶囊点击选择验证
+            SheetPageSetupPanel dlg = new SheetPageSetupPanel();
+            wbA3.sheets[0].pagePaperSize = 12; // B4
+            dlg.OpenFor(wbA3, wbA3.sheets[0]);
+            Check(dlg.paperSize == 12, "SheetPageSetupPanel preserves non-pill standard paperSize=12 (B4)");
+            wbA3.sheets[0].pagePaperSize = 8; // A3
+            dlg.OpenFor(wbA3, wbA3.sheets[0]);
+            Check(dlg.paperSize == 8, "SheetPageSetupPanel echoes paperSize=8 (A3)");
+            // 5 个胶囊位于 x=104, w=58, gap=6, y=78
+            dlg.OnContentDown(104 + 64 * 4 + 10, 82); // 第 5 颗：Legal (5)
+            Check(dlg.paperSize == 5, "SheetPageSetupPanel click Legal pill sets paperSize=5");
+            dlg.OnContentDown(104 + 64 * 2 + 10, 82); // 第 3 颗：A5 (11)
+            Check(dlg.paperSize == 11, "SheetPageSetupPanel click A5 pill sets paperSize=11");
+            dlg.OnContentDown(104 + 64 * 1 + 10, 82); // 第 2 颗：A3 (8)
+            Check(dlg.paperSize == 8, "SheetPageSetupPanel click A3 pill sets paperSize=8");
+        } finally {
+            if (File.Exists(tmpPath)) { File.Delete(tmpPath); }
+        }
+        Console.WriteLine("PASS XlsxPaperSizesPrintParity");
+    }
+
     static int Main() {
         try {
+            XlsxPaperSizesPrintParity();
             PptxColorModePrintParity();
             WordSuppressLineNumbersParity();
             PptxHandoutMultiSlideParity();
