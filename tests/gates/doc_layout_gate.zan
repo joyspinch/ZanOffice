@@ -5645,8 +5645,149 @@ class DocLayoutGate {
         Console.WriteLine("PASS WordPageBgColorParity");
     }
 
+    static void PptSlideBackgroundColorParity() {
+        // P2.20-1: OOXML Fresh & Passthrough round-trip for slide-level <p:bg><p:bgPr><a:solidFill>
+        Presentation pres = new Presentation();
+        Slide s1 = pres.AddSlide();
+        s1.AddTextBox(914400, 914400, 7315200, 914400, "Slide 1 Warm Background");
+        s1.SetBgColor(Argb.FromRgb(254, 243, 199)); // FEF3C7
+        Slide s2 = pres.AddSlide();
+        s2.AddTextBox(914400, 914400, 7315200, 914400, "Slide 2 Inherited Background");
+
+        string tmpPath = "build/gates/p2_20_slide_bg.pptx";
+        try {
+            PptxWriter pw = new PptxWriter();
+            byte[] freshBytes = pw.Save(pres);
+            File.WriteAllBytes(tmpPath, freshBytes);
+            string s1Xml = ReadZipEntryText(freshBytes, "ppt/slides/slide1.xml");
+            string s2Xml = ReadZipEntryText(freshBytes, "ppt/slides/slide2.xml");
+            Check(s1Xml.Contains("<p:bg><p:bgPr><a:solidFill><a:srgbClr val=\"FEF3C7\"/></a:solidFill><a:effectLst/></p:bgPr></p:bg>"),
+                "fresh pptx emits <p:bg> solidFill FEF3C7 on slide 1");
+            Check(!s2Xml.Contains("<p:bg"),
+                "fresh pptx omits <p:bg> on slide 2 with default inherited background");
+
+            PptxReader pr = new PptxReader();
+            Presentation rt = pr.Load(freshBytes);
+            Check(rt != null && rt.slides.Count == 2
+                && !rt.slides[0].bgColor.IsNone() && (rt.slides[0].bgColor.value & 0xFFFFFF) == 0xFEF3C7
+                && rt.slides[1].bgColor.IsNone(),
+                "fresh pptx reload preserves slide 1 bgColor=FEF3C7 and slide 2 None");
+            if (rt != null && rt.slides.Count == 2) {
+                // Passthrough update slide 1 -> 1E293B, slide 2 -> E0F2FE
+                rt.slides[0].SetBgColor(Argb.FromRgb(30, 41, 59));
+                rt.slides[1].SetBgColor(Argb.FromRgb(224, 242, 254));
+                byte[] passUpd = pw.Save(rt);
+                string u1Xml = ReadZipEntryText(passUpd, "ppt/slides/slide1.xml");
+                string u2Xml = ReadZipEntryText(passUpd, "ppt/slides/slide2.xml");
+                Check(u1Xml.Contains("val=\"1E293B\"") && !u1Xml.Contains("val=\"FEF3C7\"")
+                    && u2Xml.Contains("val=\"E0F2FE\""),
+                    "passthrough pptx replaces slide 1 <p:bg> and inserts slide 2 <p:bg>");
+                Presentation rt2 = pr.Load(passUpd);
+                Check(rt2 != null && rt2.slides.Count == 2
+                    && !rt2.slides[0].bgColor.IsNone() && (rt2.slides[0].bgColor.value & 0xFFFFFF) == 0x1E293B
+                    && !rt2.slides[1].bgColor.IsNone() && (rt2.slides[1].bgColor.value & 0xFFFFFF) == 0xE0F2FE,
+                    "passthrough pptx reload preserves updated slide 1=1E293B and slide 2=E0F2FE");
+
+                if (rt2 != null && rt2.slides.Count == 2) {
+                    // Passthrough clear slide 1 back to inherited master/default
+                    rt2.slides[0].SetBgColor(Argb.None());
+                    byte[] passClr = pw.Save(rt2);
+                    string c1Xml = ReadZipEntryText(passClr, "ppt/slides/slide1.xml");
+                    string c2Xml = ReadZipEntryText(passClr, "ppt/slides/slide2.xml");
+                    Check(!c1Xml.Contains("<p:bg") && c2Xml.Contains("val=\"E0F2FE\""),
+                        "passthrough pptx strips slide 1 <p:bg> on clear while keeping slide 2 <p:bg>");
+                    Presentation rt3 = pr.Load(passClr);
+                    Check(rt3 != null && rt3.slides.Count == 2
+                        && rt3.slides[0].bgColor.IsNone()
+                        && !rt3.slides[1].bgColor.IsNone() && (rt3.slides[1].bgColor.value & 0xFFFFFF) == 0xE0F2FE,
+                        "passthrough pptx reload preserves cleared slide 1 and slide 2=E0F2FE");
+                }
+            }
+
+            // P2.20-2: Vector PDF export parity (PptxPdfExporter)
+            PdfExportResult pdfResCol;
+            byte[] pdfCol = PptxPdfExporter.ExportToBytes(pres, out pdfResCol);
+            pres.slides[0].SetBgColor(Argb.None());
+            PdfExportResult pdfResWht;
+            byte[] pdfWht = PptxPdfExporter.ExportToBytes(pres, out pdfResWht);
+            Check(IsPdfBytes(pdfCol) && pdfResCol.ok && pdfResCol.pageCount == 2
+                && IsPdfBytes(pdfWht) && pdfResWht.ok && pdfResWht.pageCount == 2
+                && !EqualBytes(pdfCol, pdfWht),
+                "PptxPdfExporter vector PDF diverges between colored and white slide background");
+
+            // P2.20-3: PresShell load & 300 DPI print preview pixel parity
+            PresShell sh = new PresShell(tmpPath);
+            Check(sh.state.loadOk && sh.state.pres != null && sh.state.pres.slides.Count == 2,
+                "PresShell loads 2-slide background parity deck");
+            PresPrintPageSource pSrc = new PresPrintPageSource(sh);
+            Canvas? pc0 = null;
+            Canvas? pc1 = null;
+            try {
+                bool l0 = false; bool l1 = false;
+                pc0 = pSrc.RenderPage(0, out l0);
+                pc1 = pSrc.RenderPage(1, out l1);
+                Check(pc0 != null && pc1 != null, "300 DPI ppt preview renders both slides");
+                if (pc0 != null && pc1 != null) {
+                    Check((pc0.GetPixel(4, 4) & 0xFFFFFF) == 0xFEF3C7,
+                        "300 DPI ppt preview slide 1 fills explicit bgColor FEF3C7");
+                    Check((pc1.GetPixel(4, 4) & 0xFFFFFF) == 0xFFFFFF,
+                        "300 DPI ppt preview slide 2 stays white when inherited");
+                }
+            } finally {
+                if (pc0 != null) { pc0.Destroy(); }
+                if (pc1 != null) { pc1.Destroy(); }
+            }
+
+            // P2.20-4: PresPageSetupPanel UI echo, dark swatch click, Apply-to-All, 300 DPI verify, Undo/Redo & invalid hex guard
+            sh.ShowPageSetup();
+            PresPageSetupPanel panel = sh.pageSetupPanel;
+            Check(panel.visible && panel.slideBgHex == "FEF3C7" && !panel.applyBgToAll,
+                "PresPageSetupPanel.OpenFrom echoes slideBgHex=FEF3C7 and applyBgToAll=false");
+
+            panel.OnContentDown(280, 330); // swatch 4: 1E293B
+            panel.OnContentDown(20, 362);  // applyBgToAll checkbox
+            Check(panel.slideBgHex == "1E293B" && panel.applyBgToAll,
+                "PresPageSetupPanel.OnContentDown selects 1E293B swatch and applyBgToAll");
+            panel.OnConfirm();
+            Check(!panel.visible && panel.errorText == ""
+                && !sh.state.pres.slides[0].bgColor.IsNone() && (sh.state.pres.slides[0].bgColor.value & 0xFFFFFF) == 0x1E293B
+                && !sh.state.pres.slides[1].bgColor.IsNone() && (sh.state.pres.slides[1].bgColor.value & 0xFFFFFF) == 0x1E293B,
+                "PresPageSetupPanel.OnConfirm applies 1E293B to all slides");
+
+            Canvas? pcDark = null;
+            try {
+                bool ld = false;
+                pcDark = pSrc.RenderPage(1, out ld);
+                Check(pcDark != null && (pcDark.GetPixel(4, 4) & 0xFFFFFF) == 0x1E293B,
+                    "300 DPI ppt preview slide 2 reflects Apply-to-All 1E293B background");
+            } finally {
+                if (pcDark != null) { pcDark.Destroy(); }
+            }
+
+            Check(sh.edit.Undo()
+                && !sh.state.pres.slides[0].bgColor.IsNone() && (sh.state.pres.slides[0].bgColor.value & 0xFFFFFF) == 0xFEF3C7
+                && sh.state.pres.slides[1].bgColor.IsNone(),
+                "Undo restores both slides' previous backgrounds in a single step");
+            Check(sh.edit.Redo()
+                && !sh.state.pres.slides[0].bgColor.IsNone() && (sh.state.pres.slides[0].bgColor.value & 0xFFFFFF) == 0x1E293B
+                && !sh.state.pres.slides[1].bgColor.IsNone() && (sh.state.pres.slides[1].bgColor.value & 0xFFFFFF) == 0x1E293B,
+                "Redo restores both slides' 1E293B background in a single step");
+
+            sh.ShowPageSetup();
+            panel.slideBgHex = "ZZZZZZ";
+            panel.OnConfirm();
+            Check(panel.visible && panel.errorText != "",
+                "PresPageSetupPanel rejects invalid hex background color without closing");
+            panel.Close();
+        } finally {
+            if (File.Exists(tmpPath)) { File.Delete(tmpPath); }
+        }
+        Console.WriteLine("PASS PptSlideBackgroundColorParity");
+    }
+
     static int Main() {
         try {
+            PptSlideBackgroundColorParity();
             WordPageBgColorParity();
             XlsxBlackAndWhitePrintParity();
             WordPageBordersParity();
