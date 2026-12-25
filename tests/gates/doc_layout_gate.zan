@@ -6115,8 +6115,153 @@ class DocLayoutGate {
         Console.WriteLine("PASS WordPageVAlignParity");
     }
 
+    static void PresHideBgGraphicsParity() {
+        // P2.23-1: OOXML Fresh & Passthrough round-trip for p:sld showMasterSp="0"
+        Presentation pres = new Presentation();
+        if (pres.masters.Count == 0) { pres.masters.Add(new PptSlideMaster()); }
+        if (pres.layouts.Count == 0) {
+            PptSlideLayout lay = new PptSlideLayout();
+            lay.id = 2147483649L;
+            pres.layouts.Add(lay);
+        }
+        PptShape banner = new PptShape();
+        banner.prstGeom = "rect";
+        banner.xfrm = new PptXfrm(0, 0, 12192000, 1600000);
+        banner.spPrExtra = "<a:solidFill><a:srgbClr val=\"E11D48\"/></a:solidFill>";
+        banner.resolvedFillColor = Argb.FromRgb(225, 29, 72);
+        pres.masters[0].shapes.Add(banner);
+
+        Slide s1 = pres.AddSlide();
+        s1.layoutId = pres.layouts[0].id;
+        s1.showMasterSp = false;
+        s1.AddTextBox(914400, 2743200, 7315200, 914400, "Slide 1 Master Graphics Hidden");
+        Slide s2 = pres.AddSlide();
+        s2.layoutId = pres.layouts[0].id;
+        s2.showMasterSp = true;
+        s2.AddTextBox(914400, 2743200, 7315200, 914400, "Slide 2 Master Graphics Visible");
+
+        string tmpPath = "build/gates/p2_23_hide_bg_gfx.pptx";
+        try {
+            PptxWriter pw = new PptxWriter();
+            byte[] freshBytes = pw.Save(pres);
+            File.WriteAllBytes(tmpPath, freshBytes);
+            string s1Xml = ReadZipEntryText(freshBytes, "ppt/slides/slide1.xml");
+            string s2Xml = ReadZipEntryText(freshBytes, "ppt/slides/slide2.xml");
+            Check(s1Xml.Contains("showMasterSp=\"0\""),
+                "fresh pptx emits showMasterSp=\"0\" on slide 1");
+            Check(!s2Xml.Contains("showMasterSp=\"0\""),
+                "fresh pptx omits showMasterSp=\"0\" on slide 2 with default showMasterSp=true");
+
+            PptxReader pr = new PptxReader();
+            Presentation rt = pr.Load(freshBytes);
+            Check(rt != null && rt.slides.Count == 2
+                && !rt.slides[0].showMasterSp && rt.slides[1].showMasterSp,
+                "fresh pptx reload preserves slide 1 showMasterSp=false and slide 2 showMasterSp=true");
+            if (rt != null && rt.slides.Count == 2) {
+                rt.slides[0].showMasterSp = true;
+                rt.slides[1].showMasterSp = false;
+                byte[] passBytes = pw.Save(rt);
+                string u1Xml = ReadZipEntryText(passBytes, "ppt/slides/slide1.xml");
+                string u2Xml = ReadZipEntryText(passBytes, "ppt/slides/slide2.xml");
+                Check(!u1Xml.Contains("showMasterSp=\"0\"") && u2Xml.Contains("showMasterSp=\"0\""),
+                    "passthrough pptx toggles showMasterSp=\"0\" cleanly on both slides");
+                Presentation rt2 = pr.Load(passBytes);
+                Check(rt2 != null && rt2.slides.Count == 2
+                    && rt2.slides[0].showMasterSp && !rt2.slides[1].showMasterSp,
+                    "passthrough pptx reload preserves swapped showMasterSp states");
+            }
+
+            // P2.23-2: Vector PDF export parity (PptxPdfExporter)
+            PdfExportResult pdfResA;
+            byte[] pdfA = PptxPdfExporter.ExportToBytes(pres, out pdfResA);
+            pres.slides[0].showMasterSp = true;
+            PdfExportResult pdfResB;
+            byte[] pdfB = PptxPdfExporter.ExportToBytes(pres, out pdfResB);
+            Check(IsPdfBytes(pdfA) && pdfResA.ok && pdfResA.pageCount == 2
+                && IsPdfBytes(pdfB) && pdfResB.ok && pdfResB.pageCount == 2
+                && !EqualBytes(pdfA, pdfB),
+                "PptxPdfExporter vector PDF diverges when showMasterSp toggles");
+
+            // P2.23-3: 300 DPI print preview pixel parity
+            PresShell sh = new PresShell(tmpPath);
+            Check(sh.state.loadOk && sh.state.pres != null && sh.state.pres.slides.Count == 2
+                && !sh.state.pres.slides[0].showMasterSp && sh.state.pres.slides[1].showMasterSp,
+                "PresShell loads 2-slide showMasterSp parity deck");
+            PresPrintPageSource pSrc = new PresPrintPageSource(sh);
+            Canvas? pc0 = null;
+            Canvas? pc1 = null;
+            try {
+                bool l0 = false;
+                bool l1 = false;
+                pc0 = pSrc.RenderPage(0, out l0);
+                pc1 = pSrc.RenderPage(1, out l1);
+                Check(pc0 != null && pc1 != null, "300 DPI ppt preview renders both slides");
+                if (pc0 != null && pc1 != null) {
+                    int px0 = pc0.GetPixel(40, 20) & 0xFFFFFF;
+                    int px1 = pc1.GetPixel(40, 20) & 0xFFFFFF;
+                    Check(px0 != 0xE11D48 && px1 == 0xE11D48,
+                        "300 DPI preview hides master red banner on slide 1 and paints E11D48 on slide 2, px0="
+                        + px0.ToString() + " px1=" + px1.ToString());
+                }
+            } finally {
+                if (pc0 != null) { pc0.Destroy(); }
+                if (pc1 != null) { pc1.Destroy(); }
+            }
+
+            // P2.23-4: PresPageSetupPanel UI echo, click toggle, Apply-to-All & single-step Undo/Redo
+            sh.ShowPageSetup();
+            PresPageSetupPanel panel = sh.pageSetupPanel;
+            Check(panel.visible && panel.hideBgGraphics,
+                "PresPageSetupPanel.OpenFrom echoes hideBgGraphics=true for slide 1");
+            panel.OnContentDown(40, 388); // 隐藏背景图形 checkbox at y=384
+            Check(!panel.hideBgGraphics, "PresPageSetupPanel click unchecks hideBgGraphics");
+            panel.OnConfirm();
+            Check(!panel.visible && panel.errorText == "" && sh.state.pres.slides[0].showMasterSp,
+                "PresPageSetupPanel.OnConfirm restores showMasterSp=true on slide 1");
+
+            Canvas? pcShown = null;
+            try {
+                bool ls = false;
+                pcShown = pSrc.RenderPage(0, out ls);
+                Check(pcShown != null && (pcShown.GetPixel(40, 20) & 0xFFFFFF) == 0xE11D48,
+                    "300 DPI preview slide 1 shows master red banner after unchecking hideBgGraphics");
+            } finally {
+                if (pcShown != null) { pcShown.Destroy(); }
+            }
+
+            // Apply-to-All hide background graphics across both slides
+            sh.ShowPageSetup();
+            panel.OnContentDown(40, 388); // check hideBgGraphics=true
+            panel.OnContentDown(40, 360); // check applyBgToAll=true
+            Check(panel.hideBgGraphics && panel.applyBgToAll,
+                "PresPageSetupPanel selects hideBgGraphics and applyBgToAll");
+            panel.OnConfirm();
+            Check(!panel.visible && !sh.state.pres.slides[0].showMasterSp && !sh.state.pres.slides[1].showMasterSp,
+                "PresPageSetupPanel.OnConfirm hides master graphics on all slides");
+
+            Canvas? pcAllHidden = null;
+            try {
+                bool lh = false;
+                pcAllHidden = pSrc.RenderPage(1, out lh);
+                Check(pcAllHidden != null && (pcAllHidden.GetPixel(40, 20) & 0xFFFFFF) != 0xE11D48,
+                    "300 DPI preview slide 2 hides master banner after Apply-to-All");
+            } finally {
+                if (pcAllHidden != null) { pcAllHidden.Destroy(); }
+            }
+
+            Check(sh.edit.Undo() && sh.state.pres.slides[0].showMasterSp && sh.state.pres.slides[1].showMasterSp,
+                "Undo restores showMasterSp=true on both slides in a single step");
+            Check(sh.edit.Redo() && !sh.state.pres.slides[0].showMasterSp && !sh.state.pres.slides[1].showMasterSp,
+                "Redo restores showMasterSp=false on both slides in a single step");
+        } finally {
+            if (File.Exists(tmpPath)) { File.Delete(tmpPath); }
+        }
+        Console.WriteLine("PASS PresHideBgGraphicsParity");
+    }
+
     static int Main() {
         try {
+            PresHideBgGraphicsParity();
             WordPageVAlignParity();
             XlsxPrintErrorsParity();
             PptSlideBackgroundColorParity();
