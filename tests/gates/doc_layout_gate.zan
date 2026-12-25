@@ -8187,8 +8187,404 @@ class DocLayoutGate {
         Console.WriteLine("PASS XlsxHeaderFooterMacrosParity");
     }
 
+    static void WordMetadataFieldsParity() {
+        string tmpFresh = "build/gates/p2_37_meta_fresh.docx";
+        string tmpPass = "build/gates/p2_37_meta_pass.docx";
+        try {
+            // 1. 构造含 docProps/core.xml 属性与 {TITLE}/{AUTHOR}/{SUBJECT}/{FILENAME} 动态域的文档
+            DocDocument doc = new DocDocument();
+            doc.docTitle = "Q4 Master Contract";
+            doc.docAuthor = "Alice Chen";
+            doc.docSubject = "Legal Review";
+            doc.headerText = "{TITLE} — {AUTHOR}";
+            doc.footerText = "{FILENAME} | {SUBJECT} | Page {PAGE}/{NUMPAGES}";
+            doc.headerFooterModified = true;
+
+            DocParagraph p1 = new DocParagraph();
+            DocRun rBody = new DocRun();
+            rBody.text = "Title: {TITLE} by {AUTHOR} ({SUBJECT}) File: {FILENAME}";
+            p1.runs.Add(rBody);
+            doc.blocks.Add(p1);
+
+            // 2. 新建写盘 + 重新加载（验证 docProps/core.xml + 域指令往返 + LoadFile 自动记录 sourceFilePath）
+            DocxWriter w = new DocxWriter();
+            bool saved1 = w.SaveFile(doc, tmpFresh);
+            Check(saved1, "save fresh docx with core.xml and metadata fields");
+            if (!saved1) { return; }
+
+            DocxReader r1 = new DocxReader();
+            DocDocument loaded1 = r1.LoadFile(tmpFresh);
+            Check(loaded1 != null && r1.error == "", "reload fresh docx: " + r1.error);
+            if (loaded1 == null) { return; }
+            Check(loaded1.docTitle == "Q4 Master Contract"
+                && loaded1.docAuthor == "Alice Chen"
+                && loaded1.docSubject == "Legal Review",
+                "core.xml roundtrip preserves docTitle/docAuthor/docSubject: "
+                + loaded1.docTitle + "/" + loaded1.docAuthor + "/" + loaded1.docSubject);
+            Check(loaded1.DisplayFileName() == "p2_37_meta_fresh.docx",
+                "DocxReader.LoadFile populates DisplayFileName: " + loaded1.DisplayFileName());
+            Check(loaded1.headerText.IndexOf("{TITLE}") >= 0 && loaded1.headerText.IndexOf("{AUTHOR}") >= 0,
+                "header field instructions roundtrip {TITLE}/{AUTHOR}: " + loaded1.headerText);
+            Check(loaded1.footerText.IndexOf("{FILENAME}") >= 0 && loaded1.footerText.IndexOf("{SUBJECT}") >= 0,
+                "footer field instructions roundtrip {FILENAME}/{SUBJECT}: " + loaded1.footerText);
+
+            // 3. 透传路径修改 corePropsModified + 写盘 + 重载验证
+            loaded1.docTitle = "Q4 Master Contract v2";
+            loaded1.corePropsModified = true;
+            DocxWriter w2 = new DocxWriter();
+            bool saved2 = w2.SaveFile(loaded1, tmpPass);
+            Check(saved2, "save passthrough docx with updated core.xml");
+            if (!saved2) { return; }
+
+            DocxReader r2 = new DocxReader();
+            DocDocument loaded2 = r2.LoadFile(tmpPass);
+            Check(loaded2 != null && loaded2.docTitle == "Q4 Master Contract v2"
+                && loaded2.docAuthor == "Alice Chen"
+                && loaded2.DisplayFileName() == "p2_37_meta_pass.docx",
+                "passthrough core.xml updates docTitle cleanly");
+            if (loaded2 == null) { return; }
+
+            // 4. 验证 EvalFieldTokensWithDoc 展开
+            string evalHdr = DocxPdfExporter.EvalFieldTokensWithDoc(
+                loaded2.headerText, 1, 2, "2026-12-25", "09:30", loaded2);
+            string evalFtr = DocxPdfExporter.EvalFieldTokensWithDoc(
+                loaded2.footerText, 1, 2, "2026-12-25", "09:30", loaded2);
+            Check(evalHdr == "Q4 Master Contract v2 — Alice Chen",
+                "EvalFieldTokensWithDoc expands header {TITLE}/{AUTHOR}: " + evalHdr);
+            Check(evalFtr == "p2_37_meta_pass.docx | Legal Review | Page 1/2",
+                "EvalFieldTokensWithDoc expands footer {FILENAME}/{SUBJECT}/{PAGE}/{NUMPAGES}: " + evalFtr);
+
+            // 5. 矢量 PDF 与 288 DPI DocPrintPageSource 渲染校验（0 泄漏）
+            PdfExportResult pdfRes;
+            byte[] pdfBytes = DocxPdfExporter.ExportToBytes(loaded2, out pdfRes);
+            Check(pdfRes != null && pdfRes.ok && pdfRes.pageCount == 1 && pdfBytes.Length > 1000,
+                "DocxPdfExporter exports document with expanded metadata fields");
+
+            DocShell shell = new DocShell(tmpPass);
+            Check(shell.state != null && shell.state.loadOk, "DocShell loads p2_37_meta_pass.docx");
+            DocPrintPageSource psrc = new DocPrintPageSource(shell);
+            Check(psrc.PageCount() == 1, "DocPrintPageSource PageCount == 1");
+            int vecPages = 0;
+            string vecErr = "";
+            byte[] vecPdf = psrc.BuildVectorPdf(out vecPages, out vecErr);
+            Check(vecErr == "" && vecPages == 1 && vecPdf != null && vecPdf.Length > 1000,
+                "DocInlinePdf vector print exports metadata fields cleanly");
+
+            Canvas? cv = null;
+            try {
+                bool land = false;
+                cv = psrc.RenderPage(0, out land);
+                Check(cv != null && cv.Width() > 1500 && cv.Height() > 2000,
+                    "288 DPI DocPrintPageSource renders page");
+                if (cv != null) {
+                    int w = cv.Width();
+                    int h = cv.Height();
+                    int hdrInk = 0;
+                    int ftrInk = 0;
+                    for (int yy = 40; yy < 260; yy = yy + 3) {
+                        for (int xx = 120; xx < w - 120; xx = xx + 4) {
+                            if ((cv.GetPixel(xx, yy) & 0xFFFFFF) != 0xFFFFFF) { hdrInk = hdrInk + 1; }
+                        }
+                    }
+                    for (int yy = h - 260; yy < h - 40; yy = yy + 3) {
+                        for (int xx = 120; xx < w - 120; xx = xx + 4) {
+                            if ((cv.GetPixel(xx, yy) & 0xFFFFFF) != 0xFFFFFF) { ftrInk = ftrInk + 1; }
+                        }
+                    }
+                    Check(hdrInk > 30 && ftrInk > 30,
+                        "288 DPI print preview paints expanded header/footer metadata ink: hdr="
+                        + hdrInk.ToString() + " ftr=" + ftrInk.ToString());
+                }
+            } finally {
+                if (cv != null) { cv.Destroy(); }
+            }
+        } finally {
+            if (File.Exists(tmpFresh)) { File.Delete(tmpFresh); }
+            if (File.Exists(tmpPass)) { File.Delete(tmpPass); }
+        }
+        Console.WriteLine("PASS WordMetadataFieldsParity");
+    }
+
+    static void WordColorModePrintParity() {
+        DocDocument doc = new DocDocument();
+        DocParagraph p1 = new DocParagraph();
+        p1.paraFormat.shading = Argb.FromRgb(37, 99, 235); // #2563EB (luminance ~ 0.36 -> mid-gray in grayscale, black in pure B&W)
+        DocRun run1 = new DocRun();
+        run1.text = "Word Color Mode Heading Vivid Blue";
+        run1.runFormat.SetColor(Argb.FromRgb(255, 255, 255));
+        run1.runFormat.SetSizeHalf(36);
+        run1.runFormat.SetBold(true);
+        p1.runs.Add(run1);
+        doc.blocks.Add(p1);
+
+        DocParagraph p2 = new DocParagraph();
+        p2.paraFormat.shading = Argb.FromRgb(34, 197, 94); // #22C55E (luminance ~ 0.62 -> mid-gray in grayscale, white in pure B&W)
+        DocRun run2 = new DocRun();
+        run2.text = "Word Color Mode Shaded Green Body Paragraph";
+        run2.runFormat.SetColor(Argb.FromRgb(220, 38, 38)); // #DC2626 vivid red text
+        run2.runFormat.SetSizeHalf(28);
+        p2.runs.Add(run2);
+        doc.blocks.Add(p2);
+
+        string tmpPath = "build/gates/p2_38_word_color_mode.docx";
+        try {
+            DocxWriter w = new DocxWriter();
+            bool saved = w.SaveFile(doc, tmpPath);
+            Check(saved, "save word color mode parity docx");
+            if (!saved) { return; }
+
+            // 1. DocxPdfExporter 矢量 PDF 三态色彩模式核验
+            PdfExportResult r0;
+            byte[] pdf0 = DocxPdfExporter.ExportToBytesRangeColor(doc, 0, 0, 0, out r0);
+            PdfExportResult r1;
+            byte[] pdf1 = DocxPdfExporter.ExportToBytesRangeColor(doc, 1, 0, 0, out r1);
+            PdfExportResult r2;
+            byte[] pdf2 = DocxPdfExporter.ExportToBytesRangeColor(doc, 2, 0, 0, out r2);
+            Check(IsPdfBytes(pdf0) && r0.ok && r0.pageCount >= 1, "word colorMode=0 SDK PDF valid");
+            Check(IsPdfBytes(pdf1) && r1.ok && r1.pageCount >= 1, "word colorMode=1 grayscale SDK PDF valid");
+            Check(IsPdfBytes(pdf2) && r2.ok && r2.pageCount >= 1, "word colorMode=2 pure B&W SDK PDF valid");
+            Check(BytesDiffer(pdf0, pdf1), "word SDK PDF color vs grayscale bytes differ");
+            Check(BytesDiffer(pdf0, pdf2), "word SDK PDF color vs pure B&W bytes differ");
+            Check(BytesDiffer(pdf1, pdf2), "word SDK PDF grayscale vs pure B&W bytes differ");
+
+            // 2. DocShell + DocInlinePdf + DocPrintPageSource 三态矢量 PDF 与 288 DPI 像素级对齐
+            DocShell dsh = new DocShell(tmpPath);
+            Check(dsh.state.loadOk, "load word color mode docx in DocShell");
+
+            PdfExportResult ir0;
+            byte[] ipdf0 = DocInlinePdf.BytesRangeColor(dsh.PdfView(), dsh.state.bands, 0, 0, 0, out ir0);
+            PdfExportResult ir1;
+            byte[] ipdf1 = DocInlinePdf.BytesRangeColor(dsh.PdfView(), dsh.state.bands, 1, 0, 0, out ir1);
+            PdfExportResult ir2;
+            byte[] ipdf2 = DocInlinePdf.BytesRangeColor(dsh.PdfView(), dsh.state.bands, 2, 0, 0, out ir2);
+            Check(IsPdfBytes(ipdf0) && ir0.ok && ir0.pageCount >= 1, "word inline PDF colorMode=0 valid");
+            Check(IsPdfBytes(ipdf1) && ir1.ok && ir1.pageCount >= 1, "word inline PDF colorMode=1 valid");
+            Check(IsPdfBytes(ipdf2) && ir2.ok && ir2.pageCount >= 1, "word inline PDF colorMode=2 valid");
+            Check(BytesDiffer(ipdf0, ipdf1) && BytesDiffer(ipdf0, ipdf2) && BytesDiffer(ipdf1, ipdf2),
+                "word inline PDF color/gray/bw bytes all differ");
+
+            DocPrintPageSource srcColor = new DocPrintPageSource(dsh, 0 - 1, 0);
+            DocPrintPageSource srcGray = new DocPrintPageSource(dsh, 0 - 1, 1);
+            DocPrintPageSource srcBw = new DocPrintPageSource(dsh, 0 - 1, 2);
+
+            int pc0 = 0; string err0 = "";
+            int pc1 = 0; string err1 = "";
+            int pc2 = 0; string err2 = "";
+            byte[] vpdf0 = srcColor.BuildVectorPdfRange(0, 0, out pc0, out err0);
+            byte[] vpdf1 = srcGray.BuildVectorPdfRange(0, 0, out pc1, out err1);
+            byte[] vpdf2 = srcBw.BuildVectorPdfRange(0, 0, out pc2, out err2);
+            Check(IsPdfBytes(vpdf0) && pc0 >= 1 && err0 == "", "DocPrintPageSource vector PDF colorMode=0 valid");
+            Check(IsPdfBytes(vpdf1) && pc1 >= 1 && err1 == "", "DocPrintPageSource vector PDF colorMode=1 valid");
+            Check(IsPdfBytes(vpdf2) && pc2 >= 1 && err2 == "", "DocPrintPageSource vector PDF colorMode=2 valid");
+            Check(BytesDiffer(vpdf0, vpdf1) && BytesDiffer(vpdf1, vpdf2),
+                "DocPrintPageSource vector PDF color/gray/bw bytes differ");
+
+            bool l0 = false;
+            bool l1 = false;
+            bool l2 = false;
+            Canvas c0 = srcColor.RenderPage(0, out l0);
+            Canvas c1 = srcGray.RenderPage(0, out l1);
+            Canvas c2 = srcBw.RenderPage(0, out l2);
+            try {
+                Check(c0 != null && c1 != null && c2 != null, "word colorMode 0/1/2 print canvases non-null");
+                if (c0 != null && c1 != null && c2 != null) {
+                    int chroma0 = CountChromaticPixels(c0);
+                    int chroma1 = CountChromaticPixels(c1);
+                    int chroma2 = CountChromaticPixels(c2);
+                    Check(chroma0 > 500, "word colorMode=0 retains chromatic pixels, got " + chroma0.ToString());
+                    Check(chroma1 == 0, "word colorMode=1 grayscale has 0 chromatic pixels, got " + chroma1.ToString());
+                    Check(chroma2 == 0, "word colorMode=2 pure B&W has 0 chromatic pixels, got " + chroma2.ToString());
+
+                    int midGray1 = 0;
+                    int midGray2 = 0;
+                    int black2 = 0;
+                    int w1 = c1.Width();
+                    int h1px = c1.Height();
+                    for (int y = 0; y < h1px; y = y + 4) {
+                        for (int x = 0; x < w1; x = x + 4) {
+                            int p1 = c1.GetPixel(x, y);
+                            int r = (p1 >> 16) & 255;
+                            int g = (p1 >> 8) & 255;
+                            int b = p1 & 255;
+                            if (r == g && g == b && r > 20 && r < 235) { midGray1 = midGray1 + 1; }
+                        }
+                    }
+                    int w2 = c2.Width();
+                    int h2px = c2.Height();
+                    for (int y = 0; y < h2px; y = y + 4) {
+                        for (int x = 0; x < w2; x = x + 4) {
+                            int p2 = c2.GetPixel(x, y);
+                            int rgb = p2 & 0xFFFFFF;
+                            if (rgb == 0x000000) { black2 = black2 + 1; }
+                            else if (rgb != 0xFFFFFF) { midGray2 = midGray2 + 1; }
+                        }
+                    }
+                    Check(midGray1 > 200, "word colorMode=1 grayscale preserves mid-gray tones, got " + midGray1.ToString());
+                    Check(midGray2 == 0, "word colorMode=2 pure B&W has 0 intermediate pixels, got " + midGray2.ToString());
+                    Check(black2 > 200, "word colorMode=2 pure B&W renders solid black content, got " + black2.ToString());
+                }
+            } finally {
+                if (c0 != null) { c0.Destroy(); }
+                if (c1 != null) { c1.Destroy(); }
+                if (c2 != null) { c2.Destroy(); }
+            }
+        } finally {
+            if (File.Exists(tmpPath)) { File.Delete(tmpPath); }
+        }
+        Console.WriteLine("PASS WordColorModePrintParity");
+    }
+
+    static void XlsxColorModePrintParity() {
+        Workbook wb = new Workbook();
+        Sheet ws = wb.sheets[0];
+        ws.name = "ColorModeParity";
+        ws.pageOrientation = 1;
+        ws.pagePaperSize = 9;
+        ws.printGridlines = true;
+
+        CellStyle stBlue = new CellStyle();
+        stBlue.fillColor = Argb.FromRgb(37, 99, 235);
+        stBlue.fontColor = Argb.FromRgb(255, 255, 255);
+        stBlue.bold = true;
+        stBlue.fontSize = 13.0;
+        stBlue.borderTop = BorderStyle.Thin;
+        stBlue.borderBottom = BorderStyle.Thin;
+        stBlue.borderLeft = BorderStyle.Thin;
+        stBlue.borderRight = BorderStyle.Thin;
+        int idBlue = wb.styles.Intern(stBlue);
+
+        CellStyle stGreen = new CellStyle();
+        stGreen.fillColor = Argb.FromRgb(34, 197, 94);
+        stGreen.fontColor = Argb.FromRgb(220, 38, 38);
+        stGreen.bold = true;
+        stGreen.fontSize = 12.0;
+        stGreen.borderTop = BorderStyle.Thin;
+        stGreen.borderBottom = BorderStyle.Thin;
+        stGreen.borderLeft = BorderStyle.Thin;
+        stGreen.borderRight = BorderStyle.Thin;
+        int idGreen = wb.styles.Intern(stGreen);
+
+        CellStyle stAmber = new CellStyle();
+        stAmber.fillColor = Argb.FromRgb(245, 158, 11);
+        stAmber.fontColor = Argb.FromRgb(30, 41, 59);
+        stAmber.fontSize = 12.0;
+        stAmber.borderTop = BorderStyle.Thin;
+        stAmber.borderBottom = BorderStyle.Thin;
+        stAmber.borderLeft = BorderStyle.Thin;
+        stAmber.borderRight = BorderStyle.Thin;
+        int idAmber = wb.styles.Intern(stAmber);
+
+        ws.SetCellText(0, 0, "Region");
+        ws.SetCellText(0, 1, "Status");
+        ws.SetCellText(0, 2, "Score");
+        ws.SetCellStyleCore(0, 0, idBlue);
+        ws.SetCellStyleCore(0, 1, idBlue);
+        ws.SetCellStyleCore(0, 2, idBlue);
+        for (int r = 1; r <= 8; r = r + 1) {
+            ws.SetCellText(r, 0, "Zone-" + r.ToString());
+            ws.SetCellText(r, 1, r % 2 == 0 ? "Active" : "Review");
+            ws.SetCellValue(r, 2, CellValue.Number((double)r * 135.5));
+            ws.SetCellStyleCore(r, 0, r % 2 == 0 ? idGreen : idAmber);
+            ws.SetCellStyleCore(r, 1, r % 2 == 0 ? idAmber : idGreen);
+            ws.SetCellStyleCore(r, 2, idBlue);
+        }
+
+        // 1. 直接验证 XlsxPdfExporter 三态色彩模式矢量 PDF 导出
+        PdfExportResult r0;
+        PdfExportResult r1;
+        PdfExportResult r2;
+        byte[] pdf0 = XlsxPdfExporter.ExportToBytesWithWatermarkRangeColor(wb, "CONFIDENTIAL", 0, 0, 0, out r0);
+        byte[] pdf1 = XlsxPdfExporter.ExportToBytesWithWatermarkRangeColor(wb, "CONFIDENTIAL", 1, 0, 0, out r1);
+        byte[] pdf2 = XlsxPdfExporter.ExportToBytesWithWatermarkRangeColor(wb, "CONFIDENTIAL", 2, 0, 0, out r2);
+        Check(r0 != null && r0.ok && IsPdfBytes(pdf0), "xlsx vector PDF colorMode=0 valid");
+        Check(r1 != null && r1.ok && IsPdfBytes(pdf1), "xlsx vector PDF colorMode=1 valid");
+        Check(r2 != null && r2.ok && IsPdfBytes(pdf2), "xlsx vector PDF colorMode=2 valid");
+        Check(BytesDiffer(pdf0, pdf1), "xlsx vector PDF colorMode=0 vs 1 bytes differ");
+        Check(BytesDiffer(pdf0, pdf2), "xlsx vector PDF colorMode=0 vs 2 bytes differ");
+        Check(BytesDiffer(pdf1, pdf2), "xlsx vector PDF colorMode=1 vs 2 bytes differ");
+
+        // 2. 验证 XlsxPrintPageSource 三态矢量 PDF 与预览位图渲染
+        XlsxPrintPageSource srcColor = new XlsxPrintPageSource(wb, 0 - 1, 0 - 1, 0);
+        XlsxPrintPageSource srcGray = new XlsxPrintPageSource(wb, 0 - 1, 0 - 1, 1);
+        XlsxPrintPageSource srcBw = new XlsxPrintPageSource(wb, 0 - 1, 0 - 1, 2);
+        srcColor.watermarkText = "CONFIDENTIAL";
+        srcGray.watermarkText = "CONFIDENTIAL";
+        srcBw.watermarkText = "CONFIDENTIAL";
+        Check(srcColor.colorMode == 0 && srcGray.colorMode == 1 && srcBw.colorMode == 2,
+            "XlsxPrintPageSource colorMode ctor sets 0/1/2");
+
+        int pc0 = 0;
+        int pc1 = 0;
+        int pc2 = 0;
+        string err0 = "";
+        string err1 = "";
+        string err2 = "";
+        byte[] vpdf0 = srcColor.BuildVectorPdfRange(0, 0, out pc0, out err0);
+        byte[] vpdf1 = srcGray.BuildVectorPdfRange(0, 0, out pc1, out err1);
+        byte[] vpdf2 = srcBw.BuildVectorPdfRange(0, 0, out pc2, out err2);
+        Check(IsPdfBytes(vpdf0) && pc0 >= 1 && err0 == "", "XlsxPrintPageSource vector PDF colorMode=0 valid");
+        Check(IsPdfBytes(vpdf1) && pc1 >= 1 && err1 == "", "XlsxPrintPageSource vector PDF colorMode=1 valid");
+        Check(IsPdfBytes(vpdf2) && pc2 >= 1 && err2 == "", "XlsxPrintPageSource vector PDF colorMode=2 valid");
+        Check(BytesDiffer(vpdf0, vpdf1) && BytesDiffer(vpdf1, vpdf2),
+            "XlsxPrintPageSource vector PDF color/gray/bw bytes differ");
+
+        bool l0 = false;
+        bool l1 = false;
+        bool l2 = false;
+        Canvas c0 = srcColor.RenderPage(0, out l0);
+        Canvas c1 = srcGray.RenderPage(0, out l1);
+        Canvas c2 = srcBw.RenderPage(0, out l2);
+        try {
+            Check(c0 != null && c1 != null && c2 != null, "xlsx colorMode 0/1/2 print canvases non-null");
+            if (c0 != null && c1 != null && c2 != null) {
+                int chroma0 = CountChromaticPixels(c0);
+                int chroma1 = CountChromaticPixels(c1);
+                int chroma2 = CountChromaticPixels(c2);
+                Check(chroma0 > 500, "xlsx colorMode=0 retains chromatic pixels, got " + chroma0.ToString());
+                Check(chroma1 == 0, "xlsx colorMode=1 grayscale has 0 chromatic pixels, got " + chroma1.ToString());
+                Check(chroma2 == 0, "xlsx colorMode=2 pure B&W has 0 chromatic pixels, got " + chroma2.ToString());
+
+                int midGray1 = 0;
+                int midGray2 = 0;
+                int black2 = 0;
+                int w1 = c1.Width();
+                int h1px = c1.Height();
+                for (int y = 0; y < h1px; y = y + 4) {
+                    for (int x = 0; x < w1; x = x + 4) {
+                        int p1 = c1.GetPixel(x, y);
+                        int r = (p1 >> 16) & 255;
+                        int g = (p1 >> 8) & 255;
+                        int b = p1 & 255;
+                        if (r == g && g == b && r > 20 && r < 235) { midGray1 = midGray1 + 1; }
+                    }
+                }
+                int w2 = c2.Width();
+                int h2px = c2.Height();
+                for (int y = 0; y < h2px; y = y + 4) {
+                    for (int x = 0; x < w2; x = x + 4) {
+                        int p2 = c2.GetPixel(x, y);
+                        int rgb = p2 & 0xFFFFFF;
+                        if (rgb == 0x000000) { black2 = black2 + 1; }
+                        else if (rgb != 0xFFFFFF) { midGray2 = midGray2 + 1; }
+                    }
+                }
+                Check(midGray1 > 200, "xlsx colorMode=1 grayscale preserves mid-gray tones, got " + midGray1.ToString());
+                Check(midGray2 == 0, "xlsx colorMode=2 pure B&W has 0 intermediate pixels, got " + midGray2.ToString());
+                Check(black2 > 200, "xlsx colorMode=2 pure B&W renders solid black content, got " + black2.ToString());
+            }
+        } finally {
+            if (c0 != null) { c0.Destroy(); }
+            if (c1 != null) { c1.Destroy(); }
+            if (c2 != null) { c2.Destroy(); }
+        }
+        Console.WriteLine("PASS XlsxColorModePrintParity");
+    }
+
     static int Main() {
         try {
+            XlsxColorModePrintParity();
+            WordColorModePrintParity();
+            WordMetadataFieldsParity();
             XlsxHeaderFooterMacrosParity();
             PptxHandoutThreeAndNineParity();
             XlsxPaperSizesPrintParity();
