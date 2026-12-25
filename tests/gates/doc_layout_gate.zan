@@ -4209,8 +4209,252 @@ class DocLayoutGate {
         Console.WriteLine("PASS ThreeAppPrintOrientAndNotesParity");
     }
 
+    static void AddDocTextPara(DocDocument d, string txt) {
+        DocParagraph p = new DocParagraph();
+        p.AddRun(txt);
+        d.blocks.Add(p);
+    }
+
+    static void WordPageNumberFormatAndStartParity() {
+        // P2.12-1: .docx <w:pgNumType w:fmt="..." w:start="..."/> 往返与 FormatPageNumber 语义
+        DocDocument doc = new DocDocument();
+        doc.page.pgNumFmt = "upperRoman";
+        doc.page.pgNumStart = 4;
+        doc.headerText = "页眉 {PAGE} / {NUMPAGES}";
+        doc.footerText = "页脚 {PAGE}";
+        AddDocTextPara(doc, "正文当前页：{PAGE}");
+        DocTable tbl = doc.AddTable(6400);
+        DocTableRow tr = tbl.AddRow();
+        DocTableCell tc = tr.AddCell();
+        if (tc.blocks.Count > 0 && tc.blocks[0] is DocParagraph) {
+            DocParagraph cp = (DocParagraph)tc.blocks[0];
+            cp.runs.Clear();
+            cp.AddRun("表格页码：{PAGE}");
+        }
+
+        DocxWriter dw = new DocxWriter();
+        DocxReader dr = new DocxReader();
+        byte[] savedBytes = dw.Save(doc);
+        DocDocument reloaded = dr.Load(savedBytes);
+        Check(reloaded != null && reloaded.page != null
+            && reloaded.page.pgNumFmt == "upperRoman" && reloaded.page.pgNumStart == 4,
+            "docx round-trip preserves w:pgNumType fmt=upperRoman and start=4");
+        if (reloaded != null && reloaded.page != null) {
+            Check(reloaded.page.FormatPageNumber(0) == "IV" && reloaded.page.FormatPageNumber(1) == "V",
+                "upperRoman start=4 formats pages as IV, V");
+            DocPageSetup pProbe = reloaded.page.Clone();
+            pProbe.pgNumFmt = "lowerRoman"; pProbe.pgNumStart = 2;
+            Check(pProbe.FormatPageNumber(0) == "ii" && pProbe.FormatPageNumber(1) == "iii",
+                "lowerRoman start=2 formats pages as ii, iii");
+            pProbe.pgNumFmt = "upperLetter"; pProbe.pgNumStart = 3;
+            Check(pProbe.FormatPageNumber(0) == "C" && pProbe.FormatPageNumber(1) == "D",
+                "upperLetter start=3 formats pages as C, D");
+            pProbe.pgNumFmt = "lowerLetter"; pProbe.pgNumStart = 1;
+            Check(pProbe.FormatPageNumber(0) == "a" && pProbe.FormatPageNumber(1) == "b",
+                "lowerLetter start=1 formats pages as a, b");
+        }
+
+        // P2.12-2: DocShell 画布与 288 DPI 打印预览一致性（页眉/正文/页脚 {PAGE} + 默认 showPageNumbers）
+        DocShell shDef = new DocShell("");
+        DocShell shFmt = new DocShell("");
+        DocDocument dDef = new DocDocument();
+        dDef.headerText = "H-{PAGE}";
+        dDef.footerText = "F-{PAGE}";
+        AddDocTextPara(dDef, "Body {PAGE}");
+        DocDocument dFmt = new DocDocument();
+        dFmt.page.pgNumFmt = "upperRoman";
+        dFmt.page.pgNumStart = 4;
+        dFmt.headerText = "H-{PAGE}";
+        dFmt.footerText = "F-{PAGE}";
+        AddDocTextPara(dFmt, "Body {PAGE}");
+        shDef.state.doc = dDef;
+        shDef.layoutRenderScale = 1.0;
+        shDef.RecomputeLayout(16);
+        shFmt.state.doc = dFmt;
+        shFmt.layoutRenderScale = 1.0;
+        shFmt.RecomputeLayout(16);
+        bool lDef = false;
+        bool lFmt = false;
+        Canvas cDef = shDef.RenderPrintPage(0, 24, out lDef);
+        Canvas cFmt = shFmt.RenderPrintPage(0, 24, out lFmt);
+        try {
+            Check(cDef != null && cFmt != null && cDef.Width() == cFmt.Width() && cDef.Height() == cFmt.Height(),
+                "print preview canvases have matching dimensions");
+            if (cDef != null && cFmt != null) {
+                int w = cDef.Width();
+                int h = cDef.Height();
+                int headDiff = 0;
+                int bodyDiff = 0;
+                int footDiff = 0;
+                int headEnd = h / 12;
+                int footStart = h - h / 12;
+                for (int yy = 0; yy < h; yy = yy + 2) {
+                    for (int xx = 0; xx < w; xx = xx + 2) {
+                        if ((cDef.GetPixel(xx, yy) & 0xFFFFFF) != (cFmt.GetPixel(xx, yy) & 0xFFFFFF)) {
+                            if (yy < headEnd) { headDiff = headDiff + 1; }
+                            else if (yy >= footStart) { footDiff = footDiff + 1; }
+                            else { bodyDiff = bodyDiff + 1; }
+                        }
+                    }
+                }
+                Check(headDiff > 5 && bodyDiff > 5 && footDiff > 5,
+                    "288 DPI print preview reflects upperRoman start=4 across header/body/footer ("
+                    + headDiff.ToString() + "/" + bodyDiff.ToString() + "/" + footDiff.ToString() + ")");
+            }
+        } finally {
+            if (cDef != null) { cDef.Destroy(); }
+            if (cFmt != null) { cFmt.Destroy(); }
+        }
+
+        // 默认 showPageNumbers 页脚徽标也遵循 pgNumFmt / pgNumStart
+        DocShell shAutoDef = new DocShell("");
+        DocShell shAutoFmt = new DocShell("");
+        DocDocument dAutoDef = new DocDocument();
+        AddDocTextPara(dAutoDef, "Auto Footer Check");
+        DocDocument dAutoFmt = new DocDocument();
+        dAutoFmt.page.pgNumFmt = "upperLetter";
+        dAutoFmt.page.pgNumStart = 3;
+        AddDocTextPara(dAutoFmt, "Auto Footer Check");
+        shAutoDef.state.doc = dAutoDef;
+        shAutoDef.layoutRenderScale = 1.0;
+        shAutoDef.RecomputeLayout(16);
+        shAutoFmt.state.doc = dAutoFmt;
+        shAutoFmt.layoutRenderScale = 1.0;
+        shAutoFmt.RecomputeLayout(16);
+        shAutoDef.showPageNumbers = true;
+        shAutoFmt.showPageNumbers = true;
+        bool la1 = false;
+        bool la2 = false;
+        Canvas ca1 = shAutoDef.RenderPrintPage(0, 24, out la1);
+        Canvas ca2 = shAutoFmt.RenderPrintPage(0, 24, out la2);
+        try {
+            if (ca1 != null && ca2 != null) {
+                int autoFootDiff = 0;
+                int footStart2 = ca1.Height() - ca1.Height() / 8;
+                for (int yy = footStart2; yy < ca1.Height(); yy = yy + 2) {
+                    for (int xx = 0; xx < ca1.Width(); xx = xx + 2) {
+                        if ((ca1.GetPixel(xx, yy) & 0xFFFFFF) != (ca2.GetPixel(xx, yy) & 0xFFFFFF)) {
+                            autoFootDiff = autoFootDiff + 1;
+                        }
+                    }
+                }
+                Check(autoFootDiff > 5,
+                    "default showPageNumbers footer badge reflects upperLetter start=3 (diff=" + autoFootDiff.ToString() + ")");
+            } else {
+                Check(false, "auto footer print preview render failed");
+            }
+        } finally {
+            if (ca1 != null) { ca1.Destroy(); }
+            if (ca2 != null) { ca2.Destroy(); }
+        }
+
+        // P2.12-3: PDF 导出正文、表格与页眉页脚 {PAGE} 一致性
+        DocDocument pdfDefDoc = new DocDocument();
+        pdfDefDoc.headerText = "H-{PAGE}";
+        pdfDefDoc.footerText = "F-{PAGE}";
+        AddDocTextPara(pdfDefDoc, "正文页码 {PAGE}");
+        DocTable pt1 = pdfDefDoc.AddTable(6400);
+        DocTableRow ptr1 = pt1.AddRow();
+        DocTableCell ptc1 = ptr1.AddCell();
+        if (ptc1.blocks.Count > 0 && ptc1.blocks[0] is DocParagraph) {
+            DocParagraph pcp1 = (DocParagraph)ptc1.blocks[0];
+            pcp1.runs.Clear();
+            pcp1.AddRun("表格页码 {PAGE}");
+        }
+        DocDocument pdfFmtDoc = dr.Load(dw.Save(pdfDefDoc));
+        if (pdfFmtDoc != null && pdfFmtDoc.page != null) {
+            pdfFmtDoc.page.pgNumFmt = "upperRoman";
+            pdfFmtDoc.page.pgNumStart = 4;
+        }
+        PdfExportResult rPdfDef;
+        PdfExportResult rPdfFmt;
+        byte[] bPdfDef = DocxPdfExporter.ExportToBytes(pdfDefDoc, out rPdfDef);
+        byte[] bPdfFmt = DocxPdfExporter.ExportToBytes(pdfFmtDoc, out rPdfFmt);
+        Check(rPdfDef.ok && rPdfFmt.ok && rPdfDef.pageCount == 1 && rPdfFmt.pageCount == 1
+            && IsPdfBytes(bPdfDef) && IsPdfBytes(bPdfFmt) && !EqualBytes(bPdfDef, bPdfFmt),
+            "DocxPdfExporter reflects pgNumFmt/pgNumStart across header/footer/body/table {PAGE}");
+        PdfExportResult rInDef;
+        PdfExportResult rInFmt;
+        byte[] bInDef = DocInlinePdf.Bytes(pdfDefDoc, new DocPageBands(), out rInDef);
+        byte[] bInFmt = DocInlinePdf.Bytes(pdfFmtDoc, new DocPageBands(), out rInFmt);
+        Check(rInDef.ok && rInFmt.ok && rInDef.pageCount == 1 && rInFmt.pageCount == 1
+            && IsPdfBytes(bInDef) && IsPdfBytes(bInFmt) && !EqualBytes(bInDef, bInFmt),
+            "DocInlinePdf reflects pgNumFmt/pgNumStart across header/footer/body/table {PAGE}");
+
+        // 仅正文与表格含 {PAGE}（无页眉页脚）时，PDF 仍因正文/表格格式化而变化
+        DocDocument pdfBodyDef = new DocDocument();
+        AddDocTextPara(pdfBodyDef, "BodyOnly {PAGE}");
+        DocTable pbt1 = pdfBodyDef.AddTable(6400);
+        DocTableRow pbtr1 = pbt1.AddRow();
+        DocTableCell pbtc1 = pbtr1.AddCell();
+        if (pbtc1.blocks.Count > 0 && pbtc1.blocks[0] is DocParagraph) {
+            DocParagraph pbcp1 = (DocParagraph)pbtc1.blocks[0];
+            pbcp1.runs.Clear();
+            pbcp1.AddRun("CellOnly {PAGE}");
+        }
+        DocDocument pdfBodyFmt = dr.Load(dw.Save(pdfBodyDef));
+        if (pdfBodyFmt != null && pdfBodyFmt.page != null) {
+            pdfBodyFmt.page.pgNumFmt = "lowerRoman";
+            pdfBodyFmt.page.pgNumStart = 8;
+        }
+        PdfExportResult rBodyDef;
+        PdfExportResult rBodyFmt;
+        byte[] bBodyDef = DocxPdfExporter.ExportToBytes(pdfBodyDef, out rBodyDef);
+        byte[] bBodyFmt = DocxPdfExporter.ExportToBytes(pdfBodyFmt, out rBodyFmt);
+        Check(rBodyDef.ok && rBodyFmt.ok && IsPdfBytes(bBodyDef) && IsPdfBytes(bBodyFmt)
+            && !EqualBytes(bBodyDef, bBodyFmt),
+            "DocxPdfExporter evaluates {PAGE} with pgNumFmt/pgNumStart inside body and table cells");
+
+        // P2.12-4: DocPageSetupPanel 校验、确认、Undo/Redo 与重开回显
+        DocShell uiSh = new DocShell("");
+        uiSh.ShowPageSetupDialog();
+        DocPageSetupPanel panel = uiSh.pagePanel;
+        Check(panel.visible && panel.pgNumFmt == "" && panel.pgStartInput.GetText() == "",
+            "page setup panel opens with default decimal format and empty auto start");
+
+        // 非法起始页码应被拦截并保持弹窗打开
+        panel.pgStartInput.SetText("abc");
+        panel.OnConfirm();
+        Check(panel.visible && panel.errorText != "", "page setup rejects non-numeric pgStartInput");
+
+        panel.pgStartInput.SetText("10000");
+        panel.OnConfirm();
+        Check(panel.visible && panel.errorText != "", "page setup rejects pgStartInput > 9999");
+
+        // 点击 I,II,III 芯片并设置起始页 4 后确认
+        int bx0 = panel.DpiPx(12) + panel.DpiPx(50);
+        int gap = panel.DpiPx(6);
+        int fw0 = panel.DpiPx(54);
+        int pgFmtY = panel.DpiPx(252);
+        panel.OnContentDown(bx0 + fw0 + gap + 10, pgFmtY + 8);
+        panel.pgStartInput.SetText("4");
+        panel.OnConfirm();
+        Check(!panel.visible && panel.errorText == ""
+            && uiSh.state.doc.page.pgNumFmt == "upperRoman" && uiSh.state.doc.page.pgNumStart == 4,
+            "page setup confirm applies upperRoman and start=4");
+
+        // Undo / Redo 完整恢复
+        Check(uiSh.edit.Undo() && uiSh.state.doc.page.pgNumFmt == "" && uiSh.state.doc.page.pgNumStart == -1,
+            "Undo restores previous pgNumFmt and pgNumStart");
+        Check(uiSh.edit.Redo() && uiSh.state.doc.page.pgNumFmt == "upperRoman" && uiSh.state.doc.page.pgNumStart == 4,
+            "Redo re-applies upperRoman and start=4");
+
+        // 重开弹窗回显，清空起始页并切回 1,2,3 确认
+        uiSh.ShowPageSetupDialog();
+        Check(panel.visible && panel.pgNumFmt == "upperRoman" && panel.pgStartInput.GetText() == "4",
+            "reopening page setup panel echoes saved pgNumFmt and pgNumStart");
+        panel.OnContentDown(bx0 + 10, pgFmtY + 8);
+        panel.pgStartInput.SetText("");
+        panel.OnConfirm();
+        Check(!panel.visible && uiSh.state.doc.page.pgNumFmt == "" && uiSh.state.doc.page.pgNumStart == -1,
+            "clearing start and selecting 1,2,3 resets pgNumFmt to empty and pgNumStart to -1");
+
+        Console.WriteLine("PASS WordPageNumberFormatAndStartParity");
+    }
+
     static int Main() {
         try {
+            WordPageNumberFormatAndStartParity();
             ThreeAppPrintOrientAndNotesParity();
             XlsxPrintPreviewParity();
             PptAndXlsxPdfItalicAndWatermarkParity();
