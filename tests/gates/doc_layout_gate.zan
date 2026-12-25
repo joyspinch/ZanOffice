@@ -4452,8 +4452,309 @@ class DocLayoutGate {
         Console.WriteLine("PASS WordPageNumberFormatAndStartParity");
     }
 
+    static void PptFirstSlideNumAndCustomSizeParity() {
+        // P2.13-1: .pptx <p:presentation firstSlideNum="5"> 与自定义 p:sldSz 往返（含二次透传无重复属性）
+        Presentation pres = new Presentation();
+        pres.slideW = 7200000;  // 20 cm
+        pres.slideH = 5400000;  // 15 cm
+        pres.firstSlideNum = 5;
+        Slide s1 = pres.AddSlide();
+        s1.notesText = "第一页备注内容";
+        Slide s2 = pres.AddSlide();
+        s2.notesText = "第二页备注内容";
+
+        byte[] b1 = pres.ToBytes();
+        string err1 = "";
+        Presentation r1 = Presentation.LoadBytes(b1, out err1);
+        Check(r1 != null && err1 == ""
+            && r1.slideW == 7200000 && r1.slideH == 5400000 && r1.firstSlideNum == 5
+            && r1.SlideNumberAt(0) == 5 && r1.SlideNumberAt(1) == 6,
+            "pptx round-trip preserves custom sldSz and firstSlideNum=5");
+
+        // 二次透传保存后依然合法且保持 firstSlideNum=5
+        if (r1 != null) {
+            byte[] b2 = r1.ToBytes();
+            string err2 = "";
+            Presentation r2 = Presentation.LoadBytes(b2, out err2);
+            Check(r2 != null && err2 == "" && r2.firstSlideNum == 5 && r2.slideW == 7200000 && r2.slideH == 5400000,
+                "pptx second passthrough round-trip preserves firstSlideNum without duplicate attrs");
+            if (r2 != null) {
+                r2.firstSlideNum = 1;
+                string err3 = "";
+                Presentation r3 = Presentation.LoadBytes(r2.ToBytes(), out err3);
+                Check(r3 != null && err3 == "" && r3.firstSlideNum == 1,
+                    "resetting firstSlideNum back to 1 round-trips cleanly");
+            }
+        }
+
+        // P2.13-2: 备注文本导出、矢量 PDF 与 300 DPI 打印预览遵循 firstSlideNum 与自定义尺寸
+        string notesTxt = PptxPdfExporter.BuildNotesText(pres);
+        Check(notesTxt.IndexOf("## 第 5 页") >= 0 && notesTxt.IndexOf("## 第 6 页") >= 0,
+            "PptxPdfExporter.BuildNotesText honors firstSlideNum=5");
+
+        PresShell psDef = new PresShell("");
+        PresShell psNum = new PresShell("");
+        if (psDef.state != null && psDef.state.pres != null && psDef.state.pres.slides.Count > 0) {
+            psDef.state.pres.slides[0].notesText = "统一备注内容";
+        }
+        if (psNum.state != null && psNum.state.pres != null && psNum.state.pres.slides.Count > 0) {
+            psNum.state.pres.firstSlideNum = 5;
+            psNum.state.pres.slides[0].notesText = "统一备注内容";
+        }
+        PresPrintPageSource srcDef = new PresPrintPageSource(psDef, true);
+        PresPrintPageSource srcNum = new PresPrintPageSource(psNum, true);
+        bool ld = false;
+        bool ln = false;
+        Canvas cd = srcDef.RenderPage(0, out ld);
+        Canvas cn = srcNum.RenderPage(0, out ln);
+        try {
+            Check(cd != null && cn != null && cd.Width() == cn.Width() && cd.Height() == cn.Height(),
+                "ppt notes print preview canvases match dimensions");
+            if (cd != null && cn != null) {
+                int diffPx = 0;
+                int bandStart = cd.Height() * 68 / 100;
+                for (int yy = bandStart; yy < cd.Height(); yy = yy + 2) {
+                    for (int xx = 0; xx < cd.Width(); xx = xx + 2) {
+                        if ((cd.GetPixel(xx, yy) & 0xFFFFFF) != (cn.GetPixel(xx, yy) & 0xFFFFFF)) {
+                            diffPx = diffPx + 1;
+                        }
+                    }
+                }
+                Check(diffPx > 10, "ppt notes print preview header reflects firstSlideNum=5 (diff=" + diffPx.ToString() + ")");
+            }
+        } finally {
+            if (cd != null) { cd.Destroy(); }
+            if (cn != null) { cn.Destroy(); }
+        }
+
+        int pDefCnt = 0; string pDefErr = "";
+        int pNumCnt = 0; string pNumErr = "";
+        byte[] pdfDef = srcDef.BuildVectorPdf(out pDefCnt, out pDefErr);
+        byte[] pdfNum = srcNum.BuildVectorPdf(out pNumCnt, out pNumErr);
+        Check(pDefCnt == 1 && pNumCnt == 1 && IsPdfBytes(pdfDef) && IsPdfBytes(pdfNum)
+            && !EqualBytes(pdfDef, pdfNum),
+            "ppt vector PDF with notes reflects firstSlideNum=5");
+
+        // P2.13-3: PresPageSetupPanel 校验、自定义尺寸、起始编号、Undo/Redo 与重开回显
+        PresShell uiPs = new PresShell("");
+        uiPs.ShowPageSetup();
+        PresPageSetupPanel pp = uiPs.pageSetupPanel;
+        Check(pp.visible && pp.sizeKind == 0 && pp.firstNumInput.GetText() == "1",
+            "ppt page setup panel opens with 16:9 default and firstSlideNum=1");
+
+        // 非法尺寸与非法起始编号应被拦截
+        pp.widthInput.SetText("1.0");
+        pp.OnConfirm();
+        Check(pp.visible && pp.errorText != "", "ppt page setup rejects width < 2.54 cm");
+
+        pp.widthInput.SetText("20");
+        pp.heightInput.SetText("15");
+        pp.firstNumInput.SetText("10000");
+        pp.OnConfirm();
+        Check(pp.visible && pp.errorText != "", "ppt page setup rejects firstSlideNum > 9999");
+
+        pp.firstNumInput.SetText("xyz");
+        pp.OnConfirm();
+        Check(pp.visible && pp.errorText != "", "ppt page setup rejects non-numeric firstSlideNum");
+
+        // 合法自定义尺寸 20 × 15 cm + 起始编号 5
+        pp.firstNumInput.SetText("5");
+        pp.OnConfirm();
+        Check(!pp.visible && pp.errorText == ""
+            && uiPs.state.pres.slideW == 7200000 && uiPs.state.pres.slideH == 5400000
+            && uiPs.state.pres.firstSlideNum == 5,
+            "ppt page setup confirm applies custom 20x15 cm and firstSlideNum=5");
+
+        // Undo / Redo 完整恢复
+        Check(uiPs.edit.Undo()
+            && uiPs.state.pres.slideW == 12192000 && uiPs.state.pres.slideH == 6858000
+            && uiPs.state.pres.firstSlideNum == 1,
+            "ppt Undo restores default slide size and firstSlideNum=1");
+        Check(uiPs.edit.Redo()
+            && uiPs.state.pres.slideW == 7200000 && uiPs.state.pres.slideH == 5400000
+            && uiPs.state.pres.firstSlideNum == 5,
+            "ppt Redo re-applies custom 20x15 cm and firstSlideNum=5");
+
+        // 重开弹窗回显自定义尺寸与起始编号
+        uiPs.ShowPageSetup();
+        Check(pp.visible && pp.sizeKind == 2
+            && pp.widthInput.GetText() == "20" && pp.heightInput.GetText() == "15"
+            && pp.firstNumInput.GetText() == "5",
+            "reopening ppt page setup panel echoes custom size and firstSlideNum=5");
+        pp.Close();
+
+        Console.WriteLine("PASS PptFirstSlideNumAndCustomSizeParity");
+    }
+
+    static PptShape AddSlideNumBox(Slide sl, int x, int y, int w, int h, string prefix, string cachedText) {
+        PptShape sp = sl.AddShape("rect", x, y, w, h);
+        sp.txBody = new PptTextBody();
+        PptParagraph para = new PptParagraph();
+        if (prefix != "") {
+            PptRun pr = para.AddRun(prefix);
+            pr.runFormat.sz = 2400;
+            pr.runFormat.bold = PptTriState.On;
+        }
+        PptRun fld = para.AddRun(cachedText);
+        fld.isFld = true;
+        fld.fldType = "slidenum";
+        fld.runFormat.sz = 2400;
+        fld.runFormat.bold = PptTriState.On;
+        sp.txBody.paras.Add(para);
+        return sp;
+    }
+
+    static void PptSlideNumFieldDynamicParity() {
+        // P2.14-1: 模型创建 <a:fld type="slidenum"> + 表格单元格 slidenum 经 OOXML 往返与透传保真
+        Presentation pres = new Presentation();
+        Slide s0 = pres.AddSlide();
+        AddSlideNumBox(s0, 914400, 914400, 4572000, 914400, "Page ", "1");
+
+        Slide s1 = pres.AddSlide();
+        AddSlideNumBox(s1, 914400, 914400, 4572000, 914400, "Page ", "1");
+        PptTable tbl = new PptTable();
+        tbl.xfrm = new PptXfrm(914400, 2200000, 4572000, 914400);
+        tbl.colWidths.Add(4572000);
+        PptTableRow tr = new PptTableRow();
+        tr.heightEmu = 914400;
+        PptTableCell tc = new PptTableCell();
+        tc.txBody = new PptTextBody();
+        PptParagraph tp = new PptParagraph();
+        tp.AddRun("Cell ");
+        PptRun tFld = tp.AddRun("1");
+        tFld.isFld = true;
+        tFld.fldType = "slidenum";
+        tFld.runFormat.sz = 1800;
+        tc.txBody.paras.Add(tp);
+        tr.cells.Add(tc);
+        tbl.rows.Add(tr);
+        s1.shapes.Add(tbl);
+
+        PptxWriter pw = new PptxWriter();
+        byte[] saved = pw.Save(pres);
+        PptxReader pr = new PptxReader();
+        Presentation reloaded = pr.Load(saved);
+        Check(reloaded != null && reloaded.slides.Count == 2 && reloaded.slides[0].shapes.Count >= 1,
+            "slidenum pptx round-trip reloads cleanly");
+        if (reloaded == null) { return; }
+
+        PptShape rSp0 = reloaded.slides[0].shapes[0];
+        Check(rSp0.txBody != null && rSp0.txBody.paras.Count == 1 && rSp0.txBody.paras[0].runs.Count == 2,
+            "slidenum round-trip retains prefix + field runs");
+        if (rSp0.txBody != null && rSp0.txBody.paras.Count == 1 && rSp0.txBody.paras[0].runs.Count == 2) {
+            PptRun rf = rSp0.txBody.paras[0].runs[1];
+            Check(rf.isFld && rf.fldType == "slidenum" && rf.runFormat.sz == 2400
+                && rf.runFormat.bold == PptTriState.On && rf.fldXml.Length > 0,
+                "slidenum round-trip preserves isFld, fldType, rPr (sz/bold) and raw fldXml");
+        }
+
+        // Passthrough round-trip also preserves fld metadata
+        PptxWriter pw2 = new PptxWriter();
+        pw2.package = pr.package;
+        byte[] savedPt = pw2.Save(reloaded);
+        PptxReader pr2 = new PptxReader();
+        Presentation reloadedPt = pr2.Load(savedPt);
+        Check(reloadedPt != null && reloadedPt.slides.Count == 2
+            && reloadedPt.slides[0].shapes[0].txBody != null
+            && reloadedPt.slides[0].shapes[0].txBody.paras[0].runs.Count == 2
+            && reloadedPt.slides[0].shapes[0].txBody.paras[0].runs[1].isFld
+            && reloadedPt.slides[0].shapes[0].txBody.paras[0].runs[1].fldType == "slidenum"
+            && reloadedPt.slides[0].shapes[0].txBody.paras[0].runs[1].fldXml.Length > 0,
+            "slidenum passthrough round-trip preserves isFld, fldType and fldXml");
+        if (reloadedPt == null) { return; }
+
+        // P2.14-2: PresLayout.ShapeViews 动态求值（主画布/放映/缩略图 + 表格单元格）
+        reloadedPt.firstSlideNum = 1;
+        List<PresShapeView> v0a = PresLayout.ShapeViews(reloadedPt, reloadedPt.slides[0], 0, 0, 960, 540, 8);
+        List<PresShapeView> v1a = PresLayout.ShapeViews(reloadedPt, reloadedPt.slides[1], 0, 0, 960, 540, 8);
+        Check(v0a.Count >= 1 && v0a[0].texts.Count >= 1 && v0a[0].texts[0] == "Page 1"
+            && v0a[0].lines.Count >= 1 && v0a[0].lines[0].text == "Page 1",
+            "slide 0 evaluates slidenum to 1 when firstSlideNum=1");
+        Check(v1a.Count >= 2 && v1a[0].texts[0] == "Page 2" && v1a[0].lines[0].text == "Page 2"
+            && v1a[1].isTable && v1a[1].tableCells.Count >= 1
+            && v1a[1].tableCells[0].text == "Cell 2"
+            && v1a[1].tableCells[0].lines.Count >= 1 && v1a[1].tableCells[0].lines[0].text == "Cell 2",
+            "slide 1 textbox and table cell evaluate slidenum to 2 when firstSlideNum=1");
+
+        reloadedPt.firstSlideNum = 5;
+        List<PresShapeView> v0b = PresLayout.ShapeViews(reloadedPt, reloadedPt.slides[0], 0, 0, 960, 540, 8);
+        List<PresShapeView> v1b = PresLayout.ShapeViews(reloadedPt, reloadedPt.slides[1], 0, 0, 960, 540, 8);
+        List<PresShapeView> vThumb = PresLayout.ShapeViews(reloadedPt, reloadedPt.slides[1], 0, 0, 160, 90, 4);
+        Check(v0b.Count >= 1 && v0b[0].texts[0] == "Page 5" && v0b[0].lines[0].text == "Page 5",
+            "slide 0 evaluates slidenum to 5 when firstSlideNum=5");
+        Check(v1b.Count >= 2 && v1b[0].texts[0] == "Page 6" && v1b[0].lines[0].text == "Page 6"
+            && v1b[1].tableCells[0].text == "Cell 6" && v1b[1].tableCells[0].lines[0].text == "Cell 6",
+            "slide 1 textbox and table cell evaluate slidenum to 6 when firstSlideNum=5");
+        Check(vThumb.Count >= 1 && vThumb[0].texts[0] == "Page 6",
+            "thumbnail layout evaluates slidenum to 6 when firstSlideNum=5");
+
+        // P2.14-3: 300 DPI 打印预览画布与矢量 PDF 导出随 firstSlideNum 动态变化
+        PresShell ps = new PresShell("");
+        ps.state.pres = reloadedPt;
+        ps.edit = new PresEditModel(reloadedPt);
+        PresPrintPageSource pSrc = new PresPrintPageSource(ps, false);
+        reloadedPt.firstSlideNum = 1;
+        bool land1 = false;
+        Canvas c1 = pSrc.RenderPage(0, out land1);
+        PdfExportResult pdfRes1;
+        byte[] pdfBytes1 = PptxPdfExporter.ExportToBytes(reloadedPt, out pdfRes1);
+
+        reloadedPt.firstSlideNum = 5;
+        bool land5 = false;
+        Canvas c5 = pSrc.RenderPage(0, out land5);
+        PdfExportResult pdfRes5;
+        byte[] pdfBytes5 = PptxPdfExporter.ExportToBytes(reloadedPt, out pdfRes5);
+        try {
+            Check(c1 != null && c5 != null && c1.Width() == c5.Width() && c1.Height() == c5.Height(),
+                "slidenum print preview canvases match dimensions");
+            if (c1 != null && c5 != null) {
+                int diffPx = 0;
+                for (int yy = 0; yy < c1.Height(); yy = yy + 4) {
+                    for (int xx = 0; xx < c1.Width(); xx = xx + 4) {
+                        if ((c1.GetPixel(xx, yy) & 0xFFFFFF) != (c5.GetPixel(xx, yy) & 0xFFFFFF)) {
+                            diffPx = diffPx + 1;
+                        }
+                    }
+                }
+                Check(diffPx > 5, "300 DPI print preview reflects dynamic slidenum 1 vs 5 (diff=" + diffPx.ToString() + ")");
+            }
+        } finally {
+            if (c1 != null) { c1.Destroy(); }
+            if (c5 != null) { c5.Destroy(); }
+        }
+        Check(pdfRes1.ok && pdfRes5.ok && pdfRes1.pageCount == 2 && pdfRes5.pageCount == 2
+            && IsPdfBytes(pdfBytes1) && IsPdfBytes(pdfBytes5) && !EqualBytes(pdfBytes1, pdfBytes5),
+            "PptxPdfExporter dynamically evaluates slidenum field across firstSlideNum 1 vs 5");
+
+        // P2.14-4: PresEditModel Undo/Redo 保留 isFld / fldType / fldXml
+        PresEditModel em = new PresEditModel(reloadedPt);
+        Check(em.SelectShape(0), "select shape with slidenum field");
+        em.PushUndo();
+        Check(em.MoveSelected(100000, 0), "move shape with slidenum field");
+        Check(em.Undo(), "undo move on shape with slidenum field");
+        PptShape undoSp = reloadedPt.slides[0].shapes[0];
+        Check(undoSp.xfrm != null && undoSp.xfrm.x == 914400
+            && undoSp.txBody != null && undoSp.txBody.paras[0].runs.Count == 2
+            && undoSp.txBody.paras[0].runs[1].isFld
+            && undoSp.txBody.paras[0].runs[1].fldType == "slidenum"
+            && undoSp.txBody.paras[0].runs[1].fldXml.Length > 0,
+            "PresEditModel Undo preserves isFld, fldType and fldXml");
+        Check(em.Redo(), "redo move on shape with slidenum field");
+        PptShape redoSp = reloadedPt.slides[0].shapes[0];
+        Check(redoSp.xfrm != null && redoSp.xfrm.x == 1014400
+            && redoSp.txBody != null && redoSp.txBody.paras[0].runs.Count == 2
+            && redoSp.txBody.paras[0].runs[1].isFld
+            && redoSp.txBody.paras[0].runs[1].fldType == "slidenum"
+            && redoSp.txBody.paras[0].runs[1].fldXml.Length > 0,
+            "PresEditModel Redo preserves isFld, fldType and fldXml");
+
+        Console.WriteLine("PASS PptSlideNumFieldDynamicParity");
+    }
+
     static int Main() {
         try {
+            PptSlideNumFieldDynamicParity();
+            PptFirstSlideNumAndCustomSizeParity();
             WordPageNumberFormatAndStartParity();
             ThreeAppPrintOrientAndNotesParity();
             XlsxPrintPreviewParity();

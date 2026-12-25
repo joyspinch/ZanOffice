@@ -309,75 +309,265 @@ public class PresThemePanel : ShellDialog {
 }
 
 // ---- Phase 2：页面设置面板（overlay=8：16:9 / 4:3 与横竖屏）----
-public class PresPageSetupPanel : ShellDialog {
-    public weak PresShell host;
-    public bool widescreen;   // true = 16:9, false = 4:3
-    public bool landscape;    // true = 横向, false = 纵向
-    int ratioY;
-    int orientY;
-    int chipH;
+public class PresPageSetupInput : OfficeInput {
+    public weak PresPageSetupPanel panel;
 
-    public PresPageSetupPanel(PresShell h) : base("页面设置", 346, 188) {
+    public PresPageSetupInput(PresPageSetupPanel p) : base("") {
+        this.panel = p;
+    }
+
+    public override void OnKeyDown(RoutedEventArgs e) {
+        if (InputRenderCompat.IsComposing()) { base.OnKeyDown(e); return; }
+        if (!e.handled) {
+            PresPageSetupPanel p = this.panel;
+            if (p != null) {
+                if (e.keyCode == 27) { e.Handle(); p.Close(); return; }
+                if (e.keyCode == 13) { e.Handle(); p.OnConfirm(); return; }
+            }
+        }
+        base.OnKeyDown(e);
+    }
+}
+
+public class PresPageSetupPanel : ShellDialog {
+    public const int MinSlideEmu = 914400;    // 2.54 cm (1 in)
+    public const int MaxSlideEmu = 51206400;  // 142.24 cm (56 in, OOXML 上限)
+
+    public weak PresShell host;
+    public int sizeKind;          // 0 = 16:9 宽屏, 1 = 4:3 标准, 2 = 自定义
+    public bool widescreen;       // 兼容旧字段：sizeKind == 0
+    public bool landscape;        // true = 横向, false = 纵向
+    public int customW;           // 短/宽边 EMU（按 landscape 解释）
+    public int customH;
+    public PresPageSetupInput widthInput;
+    public PresPageSetupInput heightInput;
+    public PresPageSetupInput firstNumInput;
+    public string errorText;
+
+    int ratioY;
+    int sizeY;
+    int orientY;
+    int firstY;
+    int errY;
+    int chipH;
+    int col2X;
+    int inOff;
+    int inW;
+    int inH;
+
+    public PresPageSetupPanel(PresShell h) : base("页面设置", 380, 304) {
         this.host = h;
         this.basePad = 14;
+        this.sizeKind = 0;
         this.widescreen = true;
         this.landscape = true;
+        this.customW = 12192000;
+        this.customH = 6858000;
+        this.widthInput = new PresPageSetupInput(this);
+        this.heightInput = new PresPageSetupInput(this);
+        this.firstNumInput = new PresPageSetupInput(this);
+        this.firstNumInput.SetHint("1");
+        this.errorText = "";
         this.confirmLabel = "确定";
         this.cancelLabel = "取消";
+        this.SyncInputsFromSelection();
         this.SyncScale();
     }
 
     public override void SyncScale() {
         base.SyncScale();
-        this.ratioY = this.DpiPx(42);
-        this.orientY = this.DpiPx(80);
+        this.ratioY = this.DpiPx(38);
+        this.sizeY = this.DpiPx(76);
+        this.orientY = this.DpiPx(114);
+        this.firstY = this.DpiPx(152);
+        this.errY = this.DpiPx(192);
         this.chipH = this.DpiPx(28);
+        this.col2X = this.DpiPx(198);
+        this.inOff = this.DpiPx(60);
+        this.inW = this.DpiPx(96);
+        this.inH = this.DpiPx(26);
     }
 
     public override string Kind() { return "PresPageSetupPanel"; }
+
+    public static int EmuFromCm(double cm) {
+        return Units.RoundHalfUp(cm * 360000.0);
+    }
+
+    public static string CmStr(int emu) {
+        double cm = Math.Round(emu / 3600.0) / 100.0;
+        return FormatCode.General(cm);
+    }
+
+    void SyncInputsFromSelection() {
+        int we;
+        int he;
+        this.SelectedEmuSize(out we, out he);
+        this.widthInput.SetText(PresPageSetupPanel.CmStr(we));
+        this.heightInput.SetText(PresPageSetupPanel.CmStr(he));
+    }
+
+    bool TryParseCustomInputs(out int outW, out int outH) {
+        outW = 0;
+        outH = 0;
+        double wCm = 0.0;
+        double hCm = 0.0;
+        if (!NumText.TryParse(this.widthInput.GetText(), out wCm)
+            || !NumText.TryParse(this.heightInput.GetText(), out hCm)) {
+            return false;
+        }
+        if (wCm <= 0.0 || hCm <= 0.0) { return false; }
+        outW = PresPageSetupPanel.EmuFromCm(wCm);
+        outH = PresPageSetupPanel.EmuFromCm(hCm);
+        return true;
+    }
 
     public void OpenFrom(Presentation p) {
         if (p != null && p.slideW > 0 && p.slideH > 0) {
             this.landscape = p.slideW >= p.slideH;
             int big = p.slideW >= p.slideH ? p.slideW : p.slideH;
             int small = p.slideW >= p.slideH ? p.slideH : p.slideW;
-            double r = big / (double)small;
-            this.widescreen = r > 1.55;
+            this.customW = big;
+            this.customH = small;
+            if (big == 12192000 && small == 6858000) { this.sizeKind = 0; }
+            else if (big == 9144000 && small == 6858000) { this.sizeKind = 1; }
+            else { this.sizeKind = 2; }
+            this.widescreen = this.sizeKind == 0;
+            this.widthInput.SetText(PresPageSetupPanel.CmStr(p.slideW));
+            this.heightInput.SetText(PresPageSetupPanel.CmStr(p.slideH));
+            int fn = (p.firstSlideNum >= 0 && p.firstSlideNum <= 9999) ? p.firstSlideNum : 1;
+            this.firstNumInput.SetText(fn.ToString());
         } else {
+            this.sizeKind = 0;
             this.widescreen = true;
             this.landscape = true;
+            this.customW = 12192000;
+            this.customH = 6858000;
+            this.SyncInputsFromSelection();
+            this.firstNumInput.SetText("1");
         }
+        this.errorText = "";
         this.visible = true;
     }
 
     public void SelectedEmuSize(out int wEmu, out int hEmu) {
-        int big = this.widescreen ? 12192000 : 9144000;
+        int big = 12192000;
         int small = 6858000;
+        if (this.sizeKind == 1) { big = 9144000; small = 6858000; }
+        else if (this.sizeKind == 2) { big = this.customW; small = this.customH; }
         wEmu = this.landscape ? big : small;
         hEmu = this.landscape ? small : big;
     }
 
     public override void OnConfirm() {
-        int wEmu;
-        int hEmu;
-        this.SelectedEmuSize(out wEmu, out hEmu);
+        int presetW;
+        int presetH;
+        this.SelectedEmuSize(out presetW, out presetH);
+        bool useCustom = this.sizeKind == 2
+            || this.widthInput.GetText() != PresPageSetupPanel.CmStr(presetW)
+            || this.heightInput.GetText() != PresPageSetupPanel.CmStr(presetH);
+        int wEmu = presetW;
+        int hEmu = presetH;
+        if (useCustom) {
+            if (!this.TryParseCustomInputs(out wEmu, out hEmu)) {
+                this.errorText = "请输入有效幻灯片宽高（厘米）";
+                return;
+            }
+            if (wEmu < PresPageSetupPanel.MinSlideEmu || hEmu < PresPageSetupPanel.MinSlideEmu
+                || wEmu > PresPageSetupPanel.MaxSlideEmu || hEmu > PresPageSetupPanel.MaxSlideEmu) {
+                this.errorText = "幻灯片宽高需在 2.54 ~ 142.24 cm 之间";
+                return;
+            }
+            this.sizeKind = 2;
+            this.widescreen = false;
+            this.customW = wEmu >= hEmu ? wEmu : hEmu;
+            this.customH = wEmu <= hEmu ? wEmu : hEmu;
+            if (wEmu != hEmu) { this.landscape = wEmu > hEmu; }
+        }
+        int firstNum = 1;
+        string fnRaw = this.firstNumInput.GetText();
+        if (fnRaw != null) { fnRaw = fnRaw.Trim(); } else { fnRaw = ""; }
+        if (fnRaw.Length > 0) {
+            int parsed = 0;
+            bool okInt = true;
+            for (int i = 0; i < fnRaw.Length; i = i + 1) {
+                int ch = fnRaw[i];
+                if (ch < 48 || ch > 57) { okInt = false; break; }
+                parsed = parsed * 10 + (ch - 48);
+                if (parsed > 9999) { okInt = false; break; }
+            }
+            if (!okInt) {
+                this.errorText = "起始编号需为 0 ~ 9999 的整数";
+                return;
+            }
+            firstNum = parsed;
+        }
         PresShell h = this.host;
-        if (h != null) { h.ApplyPageSetup(wEmu, hEmu); }
+        if (h != null) {
+            if (!h.ApplyPageSetupEx(wEmu, hEmu, firstNum)) {
+                this.errorText = "页面尺寸或起始编号超出范围";
+                return;
+            }
+        }
+        this.errorText = "";
         this.Close();
     }
 
+    public void Render(App app, int x, int y) {
+        base.Render(app, x, y);
+        int x0 = x + this.pad + this.inOff;
+        int x1 = x + this.col2X + this.inOff;
+        this.widthInput.Render(app, x0, y + this.sizeY, this.inW, this.inH);
+        this.heightInput.Render(app, x1, y + this.sizeY, this.inW, this.inH);
+        this.firstNumInput.Render(app, x0 + this.DpiPx(12), y + this.firstY, this.inW, this.inH);
+    }
+
     public override void OnContentDown(int lx, int ly) {
-        int bx0 = this.pad + this.DpiPx(60);
-        int cw = this.DpiPx(108);
-        int gap = this.DpiPx(8);
+        int bx0 = this.pad + this.DpiPx(56);
+        int gap = this.DpiPx(6);
         if (ly >= this.ratioY && ly < this.ratioY + this.chipH) {
-            if (lx >= bx0 && lx < bx0 + cw) { this.widescreen = true; }
-            else if (lx >= bx0 + cw + gap && lx < bx0 + cw * 2 + gap) { this.widescreen = false; }
+            int w0 = this.DpiPx(90);
+            int w1 = this.DpiPx(82);
+            int w2 = this.DpiPx(74);
+            int x1 = bx0 + w0 + gap;
+            int x2 = x1 + w1 + gap;
+            if (lx >= bx0 && lx < bx0 + w0) {
+                this.sizeKind = 0;
+                this.widescreen = true;
+                this.SyncInputsFromSelection();
+                this.errorText = "";
+            } else if (lx >= x1 && lx < x1 + w1) {
+                this.sizeKind = 1;
+                this.widescreen = false;
+                this.SyncInputsFromSelection();
+                this.errorText = "";
+            } else if (lx >= x2 && lx < x2 + w2) {
+                int tw;
+                int th;
+                if (this.TryParseCustomInputs(out tw, out th) && tw > 0 && th > 0) {
+                    this.customW = tw >= th ? tw : th;
+                    this.customH = tw <= th ? tw : th;
+                }
+                this.sizeKind = 2;
+                this.widescreen = false;
+                this.errorText = "";
+                this.widthInput.Focus();
+                this.widthInput.SelectAll();
+            }
             return;
         }
         if (ly >= this.orientY && ly < this.orientY + this.chipH) {
-            if (lx >= bx0 && lx < bx0 + cw) { this.landscape = true; }
-            else if (lx >= bx0 + cw + gap && lx < bx0 + cw * 2 + gap) { this.landscape = false; }
+            int cw = this.DpiPx(108);
+            int ogap = this.DpiPx(8);
+            if (lx >= bx0 && lx < bx0 + cw) {
+                this.landscape = true;
+                this.SyncInputsFromSelection();
+                this.errorText = "";
+            } else if (lx >= bx0 + cw + ogap && lx < bx0 + cw * 2 + ogap) {
+                this.landscape = false;
+                this.SyncInputsFromSelection();
+                this.errorText = "";
+            }
             return;
         }
     }
@@ -394,27 +584,42 @@ public class PresPageSetupPanel : ShellDialog {
         Canvas c = app.canvas;
         Theme t = app.theme;
         int lx = this.bx + this.pad;
-        int bx0 = lx + this.DpiPx(60);
-        int cw = this.DpiPx(108);
-        int gap = this.DpiPx(8);
+        int bx0 = lx + this.DpiPx(56);
+        int gap = this.DpiPx(6);
         int font = this.DpiFont(13);
         int subFont = this.DpiFont(12);
-        c.DrawText(lx, Canvas.CenterTextY(this.by + this.ratioY, this.chipH, font), "比例：", t.textSecondary, font);
-        this.PaintChip(c, t, bx0, this.by + this.ratioY, cw, "16:9 宽屏", this.widescreen);
-        this.PaintChip(c, t, bx0 + cw + gap, this.by + this.ratioY, cw, "4:3 标准", !this.widescreen);
 
+        int w0 = this.DpiPx(90);
+        int w1 = this.DpiPx(82);
+        int w2 = this.DpiPx(74);
+        c.DrawText(lx, Canvas.CenterTextY(this.by + this.ratioY, this.chipH, font), "尺寸：", t.textSecondary, font);
+        this.PaintChip(c, t, bx0, this.by + this.ratioY, w0, "16:9 宽屏", this.sizeKind == 0);
+        this.PaintChip(c, t, bx0 + w0 + gap, this.by + this.ratioY, w1, "4:3 标准", this.sizeKind == 1);
+        this.PaintChip(c, t, bx0 + w0 + w1 + gap * 2, this.by + this.ratioY, w2, "自定义", this.sizeKind == 2);
+
+        c.DrawText(lx, Canvas.CenterTextY(this.by + this.sizeY, this.inH, subFont), "宽(cm):", t.textSecondary, subFont);
+        c.DrawText(this.bx + this.col2X, Canvas.CenterTextY(this.by + this.sizeY, this.inH, subFont), "高(cm):", t.textSecondary, subFont);
+
+        int cw = this.DpiPx(108);
+        int ogap = this.DpiPx(8);
         c.DrawText(lx, Canvas.CenterTextY(this.by + this.orientY, this.chipH, font), "方向：", t.textSecondary, font);
         this.PaintChip(c, t, bx0, this.by + this.orientY, cw, "横向", this.landscape);
-        this.PaintChip(c, t, bx0 + cw + gap, this.by + this.orientY, cw, "纵向", !this.landscape);
+        this.PaintChip(c, t, bx0 + cw + ogap, this.by + this.orientY, cw, "纵向", !this.landscape);
 
-        int we;
-        int he;
-        this.SelectedEmuSize(out we, out he);
-        string dim = "画布尺寸：" + (this.widescreen ? "13.33 × 7.50 英寸" : "10.00 × 7.50 英寸");
-        if (!this.landscape) {
-            dim = "画布尺寸：" + (this.widescreen ? "7.50 × 13.33 英寸" : "7.50 × 10.00 英寸");
+        c.DrawText(lx, Canvas.CenterTextY(this.by + this.firstY, this.inH, subFont), "起始编号:", t.textSecondary, subFont);
+
+        if (this.errorText != null && this.errorText != "") {
+            c.DrawText(lx, this.by + this.errY, this.errorText, t.error != 0 ? t.error : 0xFFD13438, subFont);
+        } else {
+            int we = 0;
+            int he = 0;
+            if (this.sizeKind != 2 || !this.TryParseCustomInputs(out we, out he) || we <= 0 || he <= 0) {
+                this.SelectedEmuSize(out we, out he);
+            }
+            c.DrawText(lx, this.by + this.errY,
+                "画布：" + PresPageSetupPanel.CmStr(we) + " × " + PresPageSetupPanel.CmStr(he) + " cm"
+                + (this.landscape ? "（横向）" : "（纵向）"), t.textDisabled, subFont);
         }
-        c.DrawText(lx, this.by + this.DpiPx(120), dim, t.textDisabled, subFont);
     }
 }
 
