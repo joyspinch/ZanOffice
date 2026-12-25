@@ -1224,16 +1224,22 @@ class ReportLayoutGate {
             && pdfBytes[0] == 37 && pdfBytes[1] == 80 && pdfBytes[2] == 68 && pdfBytes[3] == 70,
             "p23 BuildVectorPdf page count matches preview page count with footer gap");
 
-        // 清空页眉页脚后对比矢量 PDF 体积，确认自定义页眉/页脚文本流真实写入
-        sh.printHeader = "";
+        // 清空页脚后同字体集对比矢量 PDF 体积，再清空页眉确认默认页眉回退正常
         sh.printFooter = "";
+        XlsxPrintPageSource psrcNoFooter = new XlsxPrintPageSource(wb);
+        int noFooterPages = 0;
+        string noFooterErr = "";
+        byte[] noFooterPdf = psrcNoFooter.BuildVectorPdf(out noFooterPages, out noFooterErr);
+        sh.printHeader = "";
         XlsxPrintPageSource psrcPlain = new XlsxPrintPageSource(wb);
         int plainPdfPages = 0;
         string plainPdfErr = "";
         byte[] plainPdfBytes = psrcPlain.BuildVectorPdf(out plainPdfPages, out plainPdfErr);
-        Check(plainPdfErr == "" && plainPdfPages == psrcPlain.PageCount()
-            && plainPdfBytes != null && pdfBytes != null && pdfBytes.Length > plainPdfBytes.Length,
-            "p23 vector PDF emits extra custom header and footer glyphs compared to default header");
+        Check(noFooterErr == "" && noFooterPages == psrcNoFooter.PageCount()
+            && noFooterPdf != null && pdfBytes != null && pdfBytes.Length > noFooterPdf.Length
+            && plainPdfErr == "" && plainPdfPages == psrcPlain.PageCount()
+            && plainPdfBytes != null && plainPdfBytes.Length != pdfBytes.Length,
+            "p23 vector PDF emits extra custom header and footer glyphs compared to header-only and default header");
     }
 
     static void PageSetupHeaderFooterUiChecks() {
@@ -2023,6 +2029,258 @@ class ReportLayoutGate {
         appShell.ShutdownCollab();
     }
 
+    static bool CanvasHasColor(Canvas c, int targetRgb) {
+        if (c == null) { return false; }
+        int w = c.Width();
+        int h = c.Height();
+        for (int y = 0; y < h; y = y + 8) {
+            for (int x = 0; x < w; x = x + 8) {
+                if ((c.GetPixel(x, y) & 0xFFFFFF) == targetRgb) { return true; }
+            }
+        }
+        return false;
+    }
+
+    static void ExcelPageSetupExParityChecks() {
+        // 1. 新建写盘 -> 读回 round-trip + DuplicateSheet 复制 pageScale / pageOrder / firstPageNumber / useFirstPageNumber
+        Workbook wb = new Workbook();
+        Sheet sh = wb.sheets[0];
+        sh.SetCellText(0, 0, "ScaleOrderPage");
+        sh.pageScale = 75;
+        sh.pageOrder = 1;
+        sh.firstPageNumber = 5;
+        sh.useFirstPageNumber = true;
+        sh.pageSetupModified = true;
+
+        Sheet dup = wb.DuplicateSheet(sh.id, "Sheet1Copy");
+        Check(dup != null && dup.pageScale == 75 && dup.pageOrder == 1
+            && dup.firstPageNumber == 5 && dup.useFirstPageNumber && dup.pageSetupModified,
+            "p211 DuplicateSheet copies pageScale, pageOrder, firstPageNumber, and useFirstPageNumber");
+        if (dup != null) { wb.RemoveSheet(dup.id); }
+
+        string wErr = "";
+        byte[] xlsxBytes = XlsxWriter.WriteBytes(wb, out wErr);
+        Check(wErr == "" && xlsxBytes != null && xlsxBytes.Length > 128,
+            "p211 XlsxWriter fresh write with custom pageSetup succeeds");
+        string rErr = "";
+        Workbook wbRt = XlsxReader.LoadBytes(xlsxBytes, out rErr);
+        Check(rErr == "" && wbRt != null && wbRt.sheets.Count == 1
+            && wbRt.sheets[0].pageScale == 75 && wbRt.sheets[0].pageOrder == 1
+            && wbRt.sheets[0].firstPageNumber == 5 && wbRt.sheets[0].useFirstPageNumber,
+            "p211 XlsxReader fresh round-trip restores scale, pageOrder, firstPageNumber, useFirstPageNumber");
+
+        // 2. 透传编辑模式：更新与重置默认 round-trip
+        if (wbRt != null && wbRt.sheets.Count == 1) {
+            Sheet rtSh = wbRt.sheets[0];
+            rtSh.pageScale = 150;
+            rtSh.pageOrder = 0;
+            rtSh.firstPageNumber = 12;
+            rtSh.useFirstPageNumber = true;
+            rtSh.pageSetupModified = true;
+            string wErr2 = "";
+            byte[] xlsxBytes2 = XlsxWriter.WriteBytes(wbRt, out wErr2);
+            string rErr2 = "";
+            Workbook wbRt2 = XlsxReader.LoadBytes(xlsxBytes2, out rErr2);
+            Check(wErr2 == "" && rErr2 == "" && wbRt2 != null && wbRt2.sheets.Count == 1
+                && wbRt2.sheets[0].pageScale == 150 && wbRt2.sheets[0].pageOrder == 0
+                && wbRt2.sheets[0].firstPageNumber == 12 && wbRt2.sheets[0].useFirstPageNumber,
+                "p211 passthrough update pageSetup preserves scale=150, downThenOver, firstPageNumber=12");
+
+            if (wbRt2 != null && wbRt2.sheets.Count == 1) {
+                Sheet rtSh2 = wbRt2.sheets[0];
+                rtSh2.pageScale = 100;
+                rtSh2.pageOrder = 0;
+                rtSh2.firstPageNumber = 1;
+                rtSh2.useFirstPageNumber = false;
+                rtSh2.pageSetupModified = true;
+                string wErr3 = "";
+                byte[] xlsxBytes3 = XlsxWriter.WriteBytes(wbRt2, out wErr3);
+                string rErr3 = "";
+                Workbook wbRt3 = XlsxReader.LoadBytes(xlsxBytes3, out rErr3);
+                Check(wErr3 == "" && rErr3 == "" && wbRt3 != null && wbRt3.sheets.Count == 1
+                    && wbRt3.sheets[0].pageScale == 100 && wbRt3.sheets[0].pageOrder == 0
+                    && !wbRt3.sheets[0].useFirstPageNumber,
+                    "p211 passthrough reset pageSetup restores default scale=100, order=0, auto firstPageNumber");
+            }
+        }
+
+        // 3. 自定义打印缩放：100% 为 2 页 -> 50% 缩小为 1 页 -> 200% 放大为 >=3 页 -> fitToWidth=1 覆盖自定义缩放
+        Workbook wbSc = new Workbook();
+        Sheet sSc = wbSc.sheets[0];
+        for (int c = 0; c < 10; c = c + 1) {
+            sSc.SetColWidthCore(c, 12.0);
+            for (int r = 0; r < 4; r = r + 1) {
+                sSc.SetCellText(r, c, "S" + r.ToString() + "C" + c.ToString());
+            }
+        }
+        sSc.pageScale = 100;
+        XlsxPrintPageSource src100 = new XlsxPrintPageSource(wbSc);
+        int p100 = 0; string e100 = "";
+        src100.BuildVectorPdf(out p100, out e100);
+
+        sSc.pageScale = 50;
+        XlsxPrintPageSource src50 = new XlsxPrintPageSource(wbSc);
+        int p50 = 0; string e50 = "";
+        src50.BuildVectorPdf(out p50, out e50);
+
+        sSc.pageScale = 200;
+        XlsxPrintPageSource src200 = new XlsxPrintPageSource(wbSc);
+        int p200 = 0; string e200 = "";
+        src200.BuildVectorPdf(out p200, out e200);
+
+        sSc.fitToWidth = 1;
+        XlsxPrintPageSource srcFit = new XlsxPrintPageSource(wbSc);
+        int pFit = 0; string eFit = "";
+        srcFit.BuildVectorPdf(out pFit, out eFit);
+
+        Check(e100 == "" && e50 == "" && e200 == "" && eFit == ""
+            && src100.PageCount() == p100 && p100 == 2
+            && src50.PageCount() == p50 && p50 == 1
+            && src200.PageCount() == p200 && p200 >= 3
+            && srcFit.PageCount() == pFit && pFit == 1,
+            "p211 custom pageScale shrinks (50%->1p), zooms in (200%->3+p), and yields to fitToWidth=1");
+
+        // 4. 打印页序 (downThenOver vs overThenDown)：2x2 手动分页，检查第 2 页(index=1) 渲染出的特征填充色
+        Workbook wbOrd = new Workbook();
+        Sheet sOrd = wbOrd.sheets[0];
+        CellStyle stRed = new CellStyle(); stRed.fillColor = Argb.Parse("FFDC2626");
+        CellStyle stGreen = new CellStyle(); stGreen.fillColor = Argb.Parse("FF16A34A");
+        CellStyle stBlue = new CellStyle(); stBlue.fillColor = Argb.Parse("FF2563EB");
+        int sidRed = wbOrd.styles.Intern(stRed);
+        int sidGreen = wbOrd.styles.Intern(stGreen);
+        int sidBlue = wbOrd.styles.Intern(stBlue);
+        for (int r = 0; r < 6; r = r + 1) {
+            for (int c = 0; c < 4; c = c + 1) {
+                sOrd.SetCellText(r, c, "T" + r.ToString() + "_" + c.ToString());
+            }
+        }
+        // 左上(0,0)红、左下(3,0)绿、右上(0,2)蓝
+        sOrd.SetCellStyleCore(0, 0, sidRed);
+        sOrd.SetCellStyleCore(3, 0, sidGreen);
+        sOrd.SetCellStyleCore(0, 2, sidBlue);
+        sOrd.AddRowPageBreak(3);
+        sOrd.AddColPageBreak(2);
+
+        // downThenOver (pageOrder=0): 页 1 = 左上(红), 页 2 = 左下(绿)
+        sOrd.pageOrder = 0;
+        XlsxPrintPageSource srcDown = new XlsxPrintPageSource(wbOrd);
+        bool ldDown = false;
+        Canvas cDownP2 = srcDown.RenderPage(1, out ldDown);
+        bool downP2Green = CanvasHasColor(cDownP2, 0x16A34A) && !CanvasHasColor(cDownP2, 0x2563EB);
+        if (cDownP2 != null) { cDownP2.Destroy(); }
+
+        // overThenDown (pageOrder=1): 页 1 = 左上(红), 页 2 = 右上(蓝)
+        sOrd.pageOrder = 1;
+        XlsxPrintPageSource srcOver = new XlsxPrintPageSource(wbOrd);
+        bool ldOver = false;
+        Canvas cOverP2 = srcOver.RenderPage(1, out ldOver);
+        bool overP2Blue = CanvasHasColor(cOverP2, 0x2563EB) && !CanvasHasColor(cOverP2, 0x16A34A);
+        if (cOverP2 != null) { cOverP2.Destroy(); }
+
+        Check(srcDown.PageCount() == 4 && srcOver.PageCount() == 4 && downP2Green && overP2Blue,
+            "p211 pageOrder downThenOver puts bottom-left on page 2 while overThenDown puts top-right on page 2");
+
+        // 5. 起始页码 (firstPageNumber=105, useFirstPageNumber=true)：PDF 展开页眉 &P 为 105/106（相对默认 1/2 字节与预览页眉像素变化）且首页仍生成书签
+        Workbook wbFp = new Workbook();
+        Sheet sFp = wbFp.sheets[0];
+        sFp.SetCellText(0, 0, "FP-Top");
+        sFp.SetCellText(3, 0, "FP-Bot");
+        sFp.AddRowPageBreak(3);
+        sFp.printHeader = "&CPG-&P-OF-&N";
+        sFp.headerFooterModified = true;
+        sFp.firstPageNumber = 1;
+        sFp.useFirstPageNumber = false;
+        sFp.pageSetupModified = true;
+        PdfExportResult fpDefRes;
+        byte[] fpDefPdf = XlsxPdfExporter.ExportToBytes(wbFp, out fpDefRes);
+        XlsxPrintPageSource fpDefSrc = new XlsxPrintPageSource(wbFp);
+        bool ldFpDef = false;
+        Canvas cFpDef = fpDefSrc.RenderPage(0, out ldFpDef);
+
+        sFp.firstPageNumber = 105;
+        sFp.useFirstPageNumber = true;
+        PdfExportResult fpRes;
+        byte[] fpPdf = XlsxPdfExporter.ExportToBytes(wbFp, out fpRes);
+        XlsxPrintPageSource fpSrc = new XlsxPrintPageSource(wbFp);
+        bool ldFp = false;
+        Canvas cFp = fpSrc.RenderPage(0, out ldFp);
+        bool headerPixelsChanged = false;
+        if (cFpDef != null && cFp != null && cFpDef.Width() == cFp.Width() && cFpDef.Height() == cFp.Height()) {
+            int hdrH = cFp.Height() < 320 ? cFp.Height() : 320;
+            for (int y = 0; y < hdrH && !headerPixelsChanged; y = y + 2) {
+                for (int x = 0; x < cFp.Width(); x = x + 2) {
+                    if (cFpDef.GetPixel(x, y) != cFp.GetPixel(x, y)) {
+                        headerPixelsChanged = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if (cFpDef != null) { cFpDef.Destroy(); }
+        if (cFp != null) { cFp.Destroy(); }
+        Check(fpDefRes != null && fpDefRes.ok && fpDefRes.pageCount == 2 && fpDefPdf != null
+            && fpRes != null && fpRes.ok && fpRes.pageCount == 2 && fpPdf != null
+            && fpPdf.Length > fpDefPdf.Length
+            && headerPixelsChanged
+            && BytesContainAscii(fpPdf, "/Outlines"),
+            "p211 firstPageNumber=105 expands &P in PDF and preview header and still attaches sheet bookmark on first tile");
+
+        // 6. SheetPageSetupPanel 校验拦截 + 确认落盘 + Undo/Redo + 重开回填
+        OfficeAppShell appShell = new OfficeAppShell("");
+        int tabIdx = appShell.NewDocumentTab(OfficeTabItem.KindTable);
+        OfficeTabHost host = appShell.ActiveHost();
+        if (tabIdx < 1 || host == null || host.tableShell == null || host.tableShell.doc == null
+            || host.tableShell.doc.wb == null || host.tableShell.doc.wb.sheets.Count == 0) {
+            Check(false, "p211 create table tab");
+            appShell.ShutdownCollab();
+            return;
+        }
+        EditorShell es = host.tableShell;
+        Sheet esh = es.doc.wb.sheets[0];
+
+        es.ShowPageSetupDialog();
+        Check(es.pageSetupPanel.visible && es.pageSetupPanel.scaleInput.GetText() == "100"
+            && es.pageSetupPanel.pageOrder == 0 && es.pageSetupPanel.firstPageInput.GetText() == "",
+            "p211 SheetPageSetupPanel opens with scale=100, downThenOver, auto firstPageNumber");
+
+        // 非法缩放与非法起始页码拦截
+        es.pageSetupPanel.scaleInput.SetText("500");
+        es.pageSetupPanel.OnConfirm();
+        Check(es.pageSetupPanel.visible && es.pageSetupPanel.errorText.Contains("10–400") && esh.pageScale == 100,
+            "p211 SheetPageSetupPanel rejects out-of-range scale 500");
+
+        es.pageSetupPanel.scaleInput.SetText("80");
+        es.pageSetupPanel.firstPageInput.SetText("0");
+        es.pageSetupPanel.OnConfirm();
+        Check(es.pageSetupPanel.visible && es.pageSetupPanel.errorText.Contains("起始页码") && !esh.useFirstPageNumber,
+            "p211 SheetPageSetupPanel rejects invalid firstPageNumber 0");
+
+        // 合法提交
+        es.pageSetupPanel.pageOrder = 1;
+        es.pageSetupPanel.firstPageInput.SetText("7");
+        es.pageSetupPanel.OnConfirm();
+        Check(!es.pageSetupPanel.visible && esh.pageScale == 80 && esh.pageOrder == 1
+            && esh.firstPageNumber == 7 && esh.useFirstPageNumber
+            && es.statusText.Contains("缩放 80%") && es.statusText.Contains("先行后列")
+            && es.statusText.Contains("起始页码 7"),
+            "p211 SheetPageSetupPanel confirm applies scale, pageOrder, firstPageNumber and updates status");
+
+        es.Undo();
+        Check(esh.pageScale == 100 && esh.pageOrder == 0 && !esh.useFirstPageNumber,
+            "p211 Undo reverts pageScale, pageOrder, and firstPageNumber");
+        es.Redo();
+        Check(esh.pageScale == 80 && esh.pageOrder == 1 && esh.firstPageNumber == 7 && esh.useFirstPageNumber,
+            "p211 Redo restores pageScale, pageOrder, and firstPageNumber");
+
+        es.ShowPageSetupDialog();
+        Check(es.pageSetupPanel.visible && es.pageSetupPanel.scaleInput.GetText() == "80"
+            && es.pageSetupPanel.pageOrder == 1 && es.pageSetupPanel.firstPageInput.GetText() == "7",
+            "p211 reopening SheetPageSetupPanel populates saved scale, pageOrder, and firstPageNumber");
+
+        appShell.CloseTab(tabIdx);
+        appShell.ShutdownCollab();
+    }
+
     static int Main() {
         PrintPreviewNotesChecks();
         PrintPreviewExcelWordParityChecks();
@@ -2034,6 +2292,7 @@ class ReportLayoutGate {
         PptHiddenSlidePolishChecks();
         ExcelManualPageBreaksChecks();
         ExcelPrintOptionsParityChecks();
+        ExcelPageSetupExParityChecks();
         CellAnchors();
         ColumnChecks();
         LocalSummaryChecks();
