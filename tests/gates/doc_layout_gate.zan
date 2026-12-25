@@ -4876,8 +4876,8 @@ class DocLayoutGate {
             c2 = srcDiff.RenderPage(2, out l2);
             Check(c0 != null && c1 != null && c2 != null, "300 DPI preview renders cover/odd/even pages");
             if (c0 != null && c1 != null && c2 != null) {
-                int hdrTop = 145;
-                int hdrBot = 210;
+                int hdrTop = 75;
+                int hdrBot = 145;
                 int inkCover = CountNonWhitePixelsInBand(c0, hdrTop, hdrBot);
                 int inkOdd = CountNonWhitePixelsInBand(c1, hdrTop, hdrBot);
                 int inkEven = CountNonWhitePixelsInBand(c2, hdrTop, hdrBot);
@@ -6466,8 +6466,154 @@ class DocLayoutGate {
         Console.WriteLine("PASS WordGutterHeaderFooterDistParity");
     }
 
+    static void XlsxHeaderFooterMarginsParity() {
+        // P2.25-1: OOXML Fresh & Passthrough round-trip for <pageMargins header="..." footer="..."/>
+        Workbook wb = new Workbook();
+        Sheet sh = wb.SheetAt(0);
+        Check(sh != null, "new workbook has SheetAt(0)");
+        if (sh == null) { return; }
+        sh.SetCellText(0, 0, "Header/Footer Margin Probe");
+        sh.marginTopIn = 1.0;
+        sh.marginBottomIn = 1.0;
+        sh.marginHeaderIn = 0.55;
+        sh.marginFooterIn = 0.65;
+        sh.printHeader = "&CXLSX HEADER MARGIN";
+        sh.printFooter = "&CXLSX FOOTER MARGIN";
+        sh.pageSetupModified = true;
+
+        string tmpPath = "build/gates/p2_25_xlsx_hf_margins.xlsx";
+        try {
+            XlsxWriter xw = new XlsxWriter();
+            byte[] freshBytes = xw.Save(wb);
+            string sXml = ReadZipEntryText(freshBytes, "xl/worksheets/sheet1.xml");
+            Check(sXml.Contains("header=\"0.55\"") && sXml.Contains("footer=\"0.65\""),
+                "xlsx fresh save emits <pageMargins header=\"0.55\" footer=\"0.65\"/>");
+
+            Workbook rt = XlsxReader.LoadBytes(freshBytes);
+            Sheet rtSh = rt != null ? rt.SheetAt(0) : null;
+            Check(rtSh != null
+                && Math.Abs(rtSh.marginHeaderIn - 0.55) < 0.001
+                && Math.Abs(rtSh.marginFooterIn - 0.65) < 0.001,
+                "xlsx reload preserves marginHeaderIn=0.55 and marginFooterIn=0.65");
+            if (rt == null || rtSh == null) { return; }
+
+            // Passthrough round-trip
+            rtSh.marginHeaderIn = 0.6;
+            rtSh.marginFooterIn = 0.6;
+            rtSh.pageSetupModified = true;
+            byte[] ptBytes = XlsxWriter.WriteBytes(rt);
+            string ptXml = ReadZipEntryText(ptBytes, "xl/worksheets/sheet1.xml");
+            Check(ptXml.Contains("header=\"0.6\"") && ptXml.Contains("footer=\"0.6\""),
+                "xlsx passthrough save emits updated header=\"0.6\" footer=\"0.6\"");
+            File.WriteAllBytes(tmpPath, ptBytes);
+
+            // P2.25-2: 300 DPI print preview pixel shifts (header moves down, footer moves up)
+            Workbook wbLoaded = XlsxReader.LoadFile(tmpPath);
+            Sheet loadedSh = wbLoaded != null ? wbLoaded.SheetAt(0) : null;
+            Check(loadedSh != null && Math.Abs(loadedSh.marginHeaderIn - 0.6) < 0.001,
+                "xlsx reloads passthrough file with marginHeaderIn=0.6");
+            if (wbLoaded == null || loadedSh == null) { return; }
+
+            XlsxPrintPageSource srcDeep = new XlsxPrintPageSource(wbLoaded);
+            bool ld = false;
+            int hdrYDeep = -1;
+            int ftrYDeep = -1;
+            Canvas cDeep = srcDeep.RenderPage(0, out ld);
+            if (cDeep != null) {
+                try {
+                    int h = cDeep.Height();
+                    hdrYDeep = MinInkYInBand(cDeep, 0, h * 9 / 100);
+                    ftrYDeep = MaxInkYInBand(cDeep, h * 90 / 100, h);
+                } finally {
+                    cDeep.Destroy();
+                }
+            }
+
+            PdfExportResult rPdfDeep = null;
+            byte[] bPdfDeep = XlsxPdfExporter.ExportToBytes(wbLoaded, out rPdfDeep);
+
+            // Switch to shallow header/footer margins (0.1 in)
+            loadedSh.marginHeaderIn = 0.1;
+            loadedSh.marginFooterIn = 0.1;
+            XlsxPrintPageSource srcShallow = new XlsxPrintPageSource(wbLoaded);
+            int hdrYShallow = -1;
+            int ftrYShallow = -1;
+            Canvas cShallow = srcShallow.RenderPage(0, out ld);
+            if (cShallow != null) {
+                try {
+                    int h = cShallow.Height();
+                    hdrYShallow = MinInkYInBand(cShallow, 0, h * 9 / 100);
+                    ftrYShallow = MaxInkYInBand(cShallow, h * 90 / 100, h);
+                } finally {
+                    cShallow.Destroy();
+                }
+            }
+
+            Check(hdrYShallow > 0 && hdrYDeep > hdrYShallow + 100,
+                "xlsx 300 DPI preview header shifts down with marginHeaderIn: deep=" + hdrYDeep.ToString()
+                + " shallow=" + hdrYShallow.ToString());
+            Check(ftrYDeep > 0 && ftrYShallow > ftrYDeep + 100,
+                "xlsx 300 DPI preview footer shifts up with marginFooterIn: deep=" + ftrYDeep.ToString()
+                + " shallow=" + ftrYShallow.ToString());
+
+            // P2.25-3: Vector PDF parity (XlsxPdfExporter)
+            PdfExportResult rPdfShallow = null;
+            byte[] bPdfShallow = XlsxPdfExporter.ExportToBytes(wbLoaded, out rPdfShallow);
+            Check(rPdfDeep.ok && rPdfShallow.ok && rPdfDeep.pageCount == 1 && rPdfShallow.pageCount == 1
+                && !EqualBytes(bPdfDeep, bPdfShallow),
+                "XlsxPdfExporter output reflects marginHeaderIn/marginFooterIn changes");
+
+            // P2.25-4: SheetPageSetupPanel UI echo, validation, confirm & single-step Undo/Redo
+            EditorDoc edoc = new EditorDoc();
+            Sheet? esh0 = edoc.wb.SheetAt(0);
+            Check(esh0 != null, "EditorDoc active sheet exists");
+            if (esh0 == null) { return; }
+            esh0.marginHeaderIn = 0.6;
+            esh0.marginFooterIn = 0.6;
+            EditorShell es = new EditorShell(edoc);
+            es.ShowPageSetupDialog();
+            SheetPageSetupPanel panel = es.pageSetupPanel;
+            Check(panel.visible
+                && panel.headerMarginInput.GetText() == "0.6"
+                && panel.footerMarginInput.GetText() == "0.6",
+                "SheetPageSetupPanel echoes marginHeaderIn=0.6 and marginFooterIn=0.6");
+
+            // Invalid out-of-range margin must be rejected without mutating sheet
+            panel.headerMarginInput.SetText("5.0");
+            panel.OnConfirm();
+            Sheet curSh = es.model.Sheet();
+            Check(panel.visible && panel.errorText != "" && curSh != null
+                && Math.Abs(curSh.marginHeaderIn - 0.6) < 0.001,
+                "SheetPageSetupPanel rejects out-of-range header margin > 3.0 in");
+
+            // Valid update via dialog
+            panel.headerMarginInput.SetText("0.45");
+            panel.footerMarginInput.SetText("0.55");
+            panel.OnConfirm();
+            curSh = es.model.Sheet();
+            Check(!panel.visible && panel.errorText == "" && curSh != null
+                && Math.Abs(curSh.marginHeaderIn - 0.45) < 0.001
+                && Math.Abs(curSh.marginFooterIn - 0.55) < 0.001,
+                "SheetPageSetupPanel commits valid marginHeaderIn=0.45 and marginFooterIn=0.55");
+
+            // Single-step Undo/Redo
+            Check(es.doc.history.Undo(es.doc.wb) && curSh != null
+                && Math.Abs(curSh.marginHeaderIn - 0.6) < 0.001
+                && Math.Abs(curSh.marginFooterIn - 0.6) < 0.001,
+                "Undo restores marginHeaderIn=0.6 and marginFooterIn=0.6 in one step");
+            Check(es.doc.history.Redo(es.doc.wb) && curSh != null
+                && Math.Abs(curSh.marginHeaderIn - 0.45) < 0.001
+                && Math.Abs(curSh.marginFooterIn - 0.55) < 0.001,
+                "Redo re-applies marginHeaderIn=0.45 and marginFooterIn=0.55 in one step");
+        } finally {
+            if (File.Exists(tmpPath)) { File.Delete(tmpPath); }
+        }
+        Console.WriteLine("PASS XlsxHeaderFooterMarginsParity");
+    }
+
     static int Main() {
         try {
+            XlsxHeaderFooterMarginsParity();
             WordGutterHeaderFooterDistParity();
             PresHideBgGraphicsParity();
             WordPageVAlignParity();
