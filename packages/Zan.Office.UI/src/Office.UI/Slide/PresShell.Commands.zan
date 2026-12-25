@@ -1048,6 +1048,14 @@ public partial class PresShell {
         return visibleCount > 0 ? visibleCount : p.slides.Count;
     }
 
+    public int GetPrintPageCountHandout(bool includeHidden, int handoutPerPage) {
+        int perPage = PptxPdfExporter.NormalizeHandoutPerPage(handoutPerPage);
+        int slides = this.GetPrintPageCountEx(includeHidden);
+        if (perPage <= 1) { return slides; }
+        if (slides <= 0) { return 1; }
+        return (slides + perPage - 1) / perPage;
+    }
+
     public Canvas RenderPrintPage(int printPageIndex, int longEdgePx, out bool landscape) {
         return this.RenderPrintPageWithNotesEx(printPageIndex, longEdgePx, false, false, out landscape);
     }
@@ -1059,6 +1067,106 @@ public partial class PresShell {
     public Canvas RenderPrintPageWithNotesEx(int printPageIndex, int longEdgePx, bool includeNotes, bool includeHidden, out bool landscape) {
         int rawIdx = this.ResolvePrintableSlideIndexEx(printPageIndex, includeHidden);
         return this.RenderSlidePageWithNotes(rawIdx, longEdgePx, includeNotes, out landscape);
+    }
+
+    // 讲义多图打印预览渲染（每页 2 / 4 / 6 张幻灯片，A4 竖向，与 PptxPdfExporter.ExportToBytesHandout 几何 1:1 对齐）。
+    public Canvas RenderPrintPageHandout(int printPageIndex, int longEdgePx, int handoutPerPage, bool includeHidden, out bool landscape) {
+        int perPage = PptxPdfExporter.NormalizeHandoutPerPage(handoutPerPage);
+        if (perPage <= 1) {
+            return this.RenderPrintPageWithNotesEx(printPageIndex, longEdgePx, false, includeHidden, out landscape);
+        }
+        Presentation p = this.state != null ? this.state.pres : null;
+        int edge = longEdgePx >= 320 ? longEdgePx : 1600;
+        double pageWPt = 595.28;
+        double pageHPt = 841.89;
+        double ptToPx = (double)edge / pageHPt;
+        int ph = edge;
+        int pw = Units.RoundHalfUp(pageWPt * ptToPx);
+        if (pw < 1) { pw = 1; }
+        landscape = false;
+
+        this.SyncPresImages();
+        Canvas c = new Canvas(pw, ph);
+        c.Clear(0xFFFFFFFF);
+
+        int marginX = Units.RoundHalfUp(36.0 * ptToPx);
+        int marginTop = Units.RoundHalfUp(44.0 * ptToPx);
+        int marginBot = Units.RoundHalfUp(36.0 * ptToPx);
+        int gapX = Units.RoundHalfUp(18.0 * ptToPx);
+        int gapY = Units.RoundHalfUp(22.0 * ptToPx);
+        int labelH = Units.RoundHalfUp(14.0 * ptToPx);
+
+        int hdrFont = Units.RoundHalfUp(9.5 * ptToPx);
+        if (hdrFont < 9) { hdrFont = 9; }
+        int ftrFont = Units.RoundHalfUp(8.5 * ptToPx);
+        if (ftrFont < 8) { ftrFont = 8; }
+
+        c.DrawTextBold(marginX, Units.RoundHalfUp(15.0 * ptToPx),
+            "演示讲义（每页 " + perPage.ToString() + " 张）", 0xFF475569, hdrFont);
+        int hdrRuleY = Units.RoundHalfUp(32.0 * ptToPx);
+        c.DrawLine(marginX, hdrRuleY, pw - marginX, hdrRuleY, 0xFFE2E8F0, 1);
+
+        int cols = perPage == 2 ? 1 : 2;
+        int rows = perPage == 6 ? 3 : 2;
+        double cellW = (double)(pw - marginX * 2 - gapX * (cols - 1)) / (double)cols;
+        double cellH = (double)(ph - marginTop - marginBot - gapY * (rows - 1)) / (double)rows;
+        double slotBoxH = cellH - (double)labelH;
+        if (slotBoxH < 24.0) { slotBoxH = 24.0; }
+
+        double slideW = (p != null && p.slideW > 0) ? Units.PointsFromEmu(p.slideW) : 960.0;
+        double slideH = (p != null && p.slideH > 0) ? Units.PointsFromEmu(p.slideH) : 540.0;
+        int totalPrintable = this.GetPrintPageCountEx(includeHidden);
+        int totalHandoutPages = this.GetPrintPageCountHandout(includeHidden, perPage);
+        int pageIdx = printPageIndex >= 0 ? printPageIndex : 0;
+        if (pageIdx >= totalHandoutPages) { pageIdx = totalHandoutPages - 1; }
+
+        PresThemeSpec pth = this.view != null ? this.view.ActiveTheme() : null;
+        int defBg = pth != null ? pth.pageBg : 0xFFFFFFFF;
+        int basePrintable = pageIdx * perPage;
+
+        for (int s = 0; s < perPage; s = s + 1) {
+            int pSlot = basePrintable + s;
+            if (pSlot >= totalPrintable) { break; }
+            int rawIdx = this.ResolvePrintableSlideIndexEx(pSlot, includeHidden);
+            Slide sl = (p != null && rawIdx >= 0 && rawIdx < p.slides.Count) ? p.slides[rawIdx] : null;
+            if (sl == null) { continue; }
+            int dispNum = p.SlideNumberAt(rawIdx);
+
+            int r = s / cols;
+            int col = s % cols;
+            double boxX = (double)marginX + (double)col * (cellW + (double)gapX);
+            double boxY = (double)marginTop + (double)r * (cellH + (double)gapY);
+
+            double sx = cellW / slideW;
+            double sy = slotBoxH / slideH;
+            double sc = sx < sy ? sx : sy;
+            int drawW = Units.RoundHalfUp(slideW * sc);
+            int drawH = Units.RoundHalfUp(slideH * sc);
+            if (drawW < 4) { drawW = 4; }
+            if (drawH < 4) { drawH = 4; }
+            int drawX = Units.RoundHalfUp(boxX + (cellW - (double)drawW) * 0.5);
+            int drawY = Units.RoundHalfUp(boxY + (slotBoxH - (double)drawH) * 0.5);
+
+            int slideBg = PresEditModel.SlideBgArgb(p, sl, defBg);
+            c.FillRect(drawX, drawY, drawW, drawH, slideBg);
+            c.PushClip(drawX, drawY, drawW, drawH);
+            List<PresShapeView> sviews = this.SlideViews(sl, drawX, drawY, drawW, drawH, 4);
+            for (int i = 0; i < sviews.Count; i = i + 1) {
+                this.PaintShape(c, sviews[i], 2, 0, 0, pth);
+            }
+            c.PopClip();
+
+            c.DrawRect(drawX, drawY, drawW, drawH, 0xFF94A3B8, 1);
+            c.DrawText(drawX + 2, drawY + drawH + Units.RoundHalfUp(3.0 * ptToPx),
+                "第 " + dispNum.ToString() + " 页", 0xFF64748B, ftrFont);
+        }
+
+        int ftrRuleY = ph - Units.RoundHalfUp(26.0 * ptToPx);
+        c.DrawLine(marginX, ftrRuleY, pw - marginX, ftrRuleY, 0xFFE2E8F0, 1);
+        string ftr = "第 " + (pageIdx + 1).ToString() + " / " + totalHandoutPages.ToString() + " 页";
+        int ftrW = Canvas.MeasureText(ftr, ftrFont);
+        c.DrawText(pw - marginX - ftrW, ph - Units.RoundHalfUp(20.0 * ptToPx), ftr, 0xFF64748B, ftrFont);
+        return c;
     }
 
     Canvas RenderSlidePageWithNotes(int slideIndex, int longEdgePx, bool includeNotes, out bool landscape) {

@@ -7411,8 +7411,415 @@ class DocLayoutGate {
         Console.WriteLine("PASS XlsxDraftQualityPrintParity");
     }
 
+    static void PptxHandoutMultiSlideParity() {
+        // 构造 7 页演示文稿（其中第 3 页为隐藏页，共 6 张可见页），每页带独特鲜明底色
+        Presentation pres = new Presentation();
+        int[] rgbs = new int[] {
+            0xEF4444, // Slide 1 红
+            0x22C55E, // Slide 2 绿
+            0x111111, // Slide 3 隐藏（暗灰）
+            0x3B82F6, // Slide 4 蓝
+            0xF59E0B, // Slide 5 橙
+            0xA855F7, // Slide 6 紫
+            0x06B6D4  // Slide 7 青
+        };
+        for (int i = 0; i < 7; i = i + 1) {
+            Slide sl = pres.AddSlide();
+            sl.bgColor = Argb.FromRgb((rgbs[i] >> 16) & 255, (rgbs[i] >> 8) & 255, rgbs[i] & 255);
+            if (i == 2) { sl.hidden = true; }
+            sl.AddTextBox(914400, 1828800, 7315200, 1200000, "Handout Slide " + (i + 1).ToString());
+        }
+
+        string tmpPath = "build/gates/p2_31_handout.pptx";
+        try {
+            PptxWriter pw = new PptxWriter();
+            bool saved = pw.SaveFile(pres, tmpPath);
+            Check(saved, "save 7-slide handout parity pptx");
+            if (!saved) { return; }
+
+            // 1. 矢量 PDF 讲义分页核验（含隐藏页过滤正交与页码范围截断）
+            PdfExportResult r2;
+            byte[] pdf2 = PptxPdfExporter.ExportToBytesHandout(pres, 2, false, 0, 0, out r2);
+            PdfExportResult r4;
+            byte[] pdf4 = PptxPdfExporter.ExportToBytesHandout(pres, 4, false, 0, 0, out r4);
+            PdfExportResult r6;
+            byte[] pdf6 = PptxPdfExporter.ExportToBytesHandout(pres, 6, false, 0, 0, out r6);
+            Check(IsPdfBytes(pdf2) && r2.ok && r2.pageCount == 3,
+                "handout 2-up (6 visible slides) exports 3 vector PDF pages, got " + r2.pageCount.ToString());
+            Check(IsPdfBytes(pdf4) && r4.ok && r4.pageCount == 2,
+                "handout 4-up (6 visible slides) exports 2 vector PDF pages, got " + r4.pageCount.ToString());
+            Check(IsPdfBytes(pdf6) && r6.ok && r6.pageCount == 1,
+                "handout 6-up (6 visible slides) exports 1 vector PDF page, got " + r6.pageCount.ToString());
+
+            PdfExportResult r2Inc;
+            byte[] pdf2Inc = PptxPdfExporter.ExportToBytesHandout(pres, 2, true, 0, 0, out r2Inc);
+            PdfExportResult r6Inc;
+            byte[] pdf6Inc = PptxPdfExporter.ExportToBytesHandout(pres, 6, true, 0, 0, out r6Inc);
+            Check(IsPdfBytes(pdf2Inc) && r2Inc.ok && r2Inc.pageCount == 4
+                && IsPdfBytes(pdf6Inc) && r6Inc.ok && r6Inc.pageCount == 2,
+                "handout with includeHidden=true (7 slides) exports 4 pages (2-up) and 2 pages (6-up)");
+
+            PdfExportResult rRange;
+            byte[] pdfRange = PptxPdfExporter.ExportToBytesHandout(pres, 2, false, 2, 2, out rRange);
+            Check(IsPdfBytes(pdfRange) && rRange.ok && rRange.pageCount == 1 && !EqualBytes(pdf2, pdfRange),
+                "handout 2-up page range [2..2] exports single selected PDF page");
+
+            // 2. PresPrintPageSource 讲义分页数、矢量 PDF 一致性与 300 DPI 四象限像素核验
+            PresShell sh = new PresShell(tmpPath);
+            Check(sh.state.loadOk && sh.state.pres != null && sh.state.pres.slides.Count == 7,
+                "PresShell loads 7-slide handout parity deck");
+
+            PresPrintPageSource src2 = new PresPrintPageSource(sh, false, false, 2);
+            PresPrintPageSource src4 = new PresPrintPageSource(sh, false, false, 4);
+            PresPrintPageSource src6 = new PresPrintPageSource(sh, false, false, 6);
+            PresPrintPageSource src6Inc = new PresPrintPageSource(sh, false, true, 6);
+            Check(src2.PageCount() == 3 && src4.PageCount() == 2 && src6.PageCount() == 1 && src6Inc.PageCount() == 2,
+                "PresPrintPageSource handout PageCount matches vector PDF across 2/4/6-up and includeHidden");
+            Check(!src4.defaultLandscape, "PresPrintPageSource handout defaults to portrait A4");
+
+            int pc4 = 0;
+            string err4 = "";
+            byte[] srcPdf4 = src4.BuildVectorPdf(out pc4, out err4);
+            Check(IsPdfBytes(srcPdf4) && pc4 == 2 && err4 == "",
+                "PresPrintPageSource.BuildVectorPdf delegates to 4-up handout PDF: " + err4);
+
+            Canvas? c4 = null;
+            Canvas? c6 = null;
+            try {
+                bool land4 = true;
+                bool land6 = true;
+                c4 = src4.RenderPage(0, out land4);
+                c6 = src6.RenderPage(0, out land6);
+                Check(c4 != null && !land4 && c4.Height() > c4.Width(),
+                    "300 DPI 4-up handout renders portrait A4 page");
+                Check(c6 != null && !land6 && c6.Height() > c6.Width(),
+                    "300 DPI 6-up handout renders portrait A4 page");
+                if (c4 != null) {
+                    int w = c4.Width();
+                    int h = c4.Height();
+                    // 采样 2x2 四个槽位中心区域，确认 4 张可见页（#1红/#2绿/#4蓝/#5橙）均独立落位
+                    int qTL = c4.GetPixel(w / 4, h / 4) & 0xFFFFFF;
+                    int qTR = c4.GetPixel((w * 3) / 4, h / 4) & 0xFFFFFF;
+                    int qBL = c4.GetPixel(w / 4, (h * 3) / 4) & 0xFFFFFF;
+                    int qBR = c4.GetPixel((w * 3) / 4, (h * 3) / 4) & 0xFFFFFF;
+                    Check(qTL == 0xEF4444 && qTR == 0x22C55E && qBL == 0x3B82F6 && qBR == 0xF59E0B,
+                        "4-up handout page 1 paints distinct visible slides #1/#2/#4/#5 in 2x2 slots: "
+                        + qTL.ToString() + "/" + qTR.ToString() + "/" + qBL.ToString() + "/" + qBR.ToString());
+                }
+            } finally {
+                if (c4 != null) { c4.Destroy(); }
+                if (c6 != null) { c6.Destroy(); }
+            }
+        } finally {
+            if (File.Exists(tmpPath)) { File.Delete(tmpPath); }
+        }
+        Console.WriteLine("PASS PptxHandoutMultiSlideParity");
+    }
+
+    static void WordSuppressLineNumbersParity() {
+        // 1. 构造开启连续行号且第 1 段取消行号的文档，验证 OOXML 往返
+        DocDocument doc = new DocDocument();
+        doc.page.lineNumRestart = "continuous";
+        doc.page.lineNumCountBy = 1;
+        doc.page.lineNumStart = 1;
+        doc.page.lineNumDistance = 360;
+
+        DocParagraph p0 = new DocParagraph();
+        p0.paraFormat.suppressLineNumbers = DocTriState.On;
+        p0.AddRun("CONTRACT-TITLE-NO-LINE-NUMBER");
+        doc.blocks.Add(p0);
+
+        DocParagraph p1 = new DocParagraph();
+        p1.AddRun("BODY-CLAUSE-ONE-NUMBERED");
+        doc.blocks.Add(p1);
+
+        DocParagraph p2 = new DocParagraph();
+        p2.AddRun("BODY-CLAUSE-TWO-NUMBERED");
+        doc.blocks.Add(p2);
+
+        DocxWriter dw = new DocxWriter();
+        byte[]? docxBytes = dw.Save(doc);
+        Check(docxBytes != null && docxBytes.Length > 0, "docx save with suppressLineNumbers succeeds");
+        if (docxBytes == null) { return; }
+        string docXml = ReadZipEntryText(docxBytes, "word/document.xml");
+        Check(docXml.Contains("suppressLineNumbers"), "word/document.xml emits w:suppressLineNumbers");
+
+        DocxReader dr = new DocxReader();
+        DocDocument? rt = dr.Load(docxBytes);
+        DocParagraph? rtP0 = (rt != null && rt.blocks.Count >= 1) ? (rt.blocks[0] as DocParagraph) : null;
+        DocParagraph? rtP1 = (rt != null && rt.blocks.Count >= 2) ? (rt.blocks[1] as DocParagraph) : null;
+        Check(rt != null && rt.blocks.Count == 3
+            && rtP0 != null && rtP0.paraFormat.suppressLineNumbers == DocTriState.On
+            && rtP1 != null && rtP1.paraFormat.suppressLineNumbers != DocTriState.On,
+            "docx reload preserves paragraph suppressLineNumbers=On on para 0");
+        if (rt == null) { return; }
+
+        // 2. 矢量 PDF 导出对比（第 1 段取消行号 vs 正常编号）
+        PdfExportResult rSup;
+        byte[] pdfSup = DocxPdfExporter.ExportToBytes(doc, out rSup);
+        p0.paraFormat.suppressLineNumbers = DocTriState.Off;
+        PdfExportResult rAll;
+        byte[] pdfAll = DocxPdfExporter.ExportToBytes(doc, out rAll);
+        p0.paraFormat.suppressLineNumbers = DocTriState.On;
+        Check(rSup.ok && rAll.ok && rSup.pageCount == 1 && rAll.pageCount == 1
+            && IsPdfBytes(pdfSup) && IsPdfBytes(pdfAll)
+            && !EqualBytes(pdfSup, pdfAll),
+            "DocxPdfExporter differentiates suppressed vs unsuppressed paragraph line numbers");
+
+        // 3. 300 DPI 打印预览与编辑器行号计数核验：第 1 段不显示行号且不递增编号
+        string tmpPath = "build/gates/p2_32_suppress_ln.docx";
+        try {
+            File.WriteAllBytes(tmpPath, docxBytes);
+            DocShell sh = new DocShell(tmpPath);
+            Check(sh.state != null && sh.state.loadOk && sh.state.doc != null
+                && sh.state.doc.page != null && sh.state.doc.page.HasLineNumbers(),
+                "DocShell loads suppressLineNumbers parity document");
+
+            DocPrintPageSource srcSup = new DocPrintPageSource(sh);
+            Canvas? cSup = null;
+            Canvas? cAll = null;
+            try {
+                bool l0 = false;
+                bool l1 = false;
+                cSup = srcSup.RenderPage(0, out l0);
+                // 临时取消第 1 段抑制后重新渲染对比首行左侧行号区
+                DocParagraph? shP0 = sh.edit != null ? sh.edit.ParaAt(0) : null;
+                Check(shP0 != null && shP0.paraFormat.suppressLineNumbers == DocTriState.On,
+                    "DocShell para 0 starts with suppressLineNumbers=On");
+                if (shP0 != null) { shP0.paraFormat.suppressLineNumbers = DocTriState.Off; }
+                cAll = srcSup.RenderPage(0, out l1);
+                if (shP0 != null) { shP0.paraFormat.suppressLineNumbers = DocTriState.On; }
+
+                Check(cSup != null && cAll != null, "300 DPI Word preview renders suppressed and unsuppressed pages");
+                if (cSup != null && cAll != null) {
+                    int w = cSup.Width();
+                    int h = cSup.Height();
+                    int marginMaxX = (w * 145) / 1000;
+                    // 第 1 段首行所在垂直带（约页顶 8%..11%）左页边距墨迹对比
+                    int yTop = (h * 7) / 100;
+                    int yBand1 = (h * 112) / 1000;
+                    int inkBand1Sup = 0;
+                    int inkBand1All = 0;
+                    int inkTotalSup = 0;
+                    int inkTotalAll = 0;
+                    for (int y = yTop; y < h; y = y + 2) {
+                        for (int x = 16; x < marginMaxX; x = x + 2) {
+                            int pxS = cSup.GetPixel(x, y) & 0xFFFFFF;
+                            int pxA = cAll.GetPixel(x, y) & 0xFFFFFF;
+                            if (pxS != 0xFFFFFF) {
+                                inkTotalSup = inkTotalSup + 1;
+                                if (y < yBand1) { inkBand1Sup = inkBand1Sup + 1; }
+                            }
+                            if (pxA != 0xFFFFFF) {
+                                inkTotalAll = inkTotalAll + 1;
+                                if (y < yBand1) { inkBand1All = inkBand1All + 1; }
+                            }
+                        }
+                    }
+                    Check(inkBand1Sup == 0 && inkBand1All > 10,
+                        "suppressLineNumbers removes line-number ink on para 0 band: sup="
+                        + inkBand1Sup.ToString() + " all=" + inkBand1All.ToString());
+                    Check(inkTotalSup > 10 && inkTotalAll > inkTotalSup,
+                        "subsequent unsuppressed paragraphs still render left-margin line numbers: totalSup="
+                        + inkTotalSup.ToString() + " totalAll=" + inkTotalAll.ToString());
+                }
+            } finally {
+                if (cSup != null) { cSup.Destroy(); }
+                if (cAll != null) { cAll.Destroy(); }
+            }
+
+            // 4. DocParaPanel 弹窗回显、勾选切换、状态栏反馈与单步 Undo/Redo
+            if (sh.edit != null) { sh.edit.caretPara = 0; }
+            sh.ShowParaSetupDialog();
+            DocParaPanel panel = sh.paraPanel;
+            Check(panel.visible && panel.suppressLineNumbers,
+                "DocParaPanel echoes suppressLineNumbers=true for para 0");
+
+            // 点击第 6 行复选框取消勾选并提交
+            panel.OnContentDown(24, 204);
+            Check(!panel.suppressLineNumbers, "DocParaPanel.OnContentDown toggles suppressLineNumbers to false");
+            panel.OnConfirm();
+            DocParagraph? curP0 = sh.edit != null ? sh.edit.ParaAt(0) : null;
+            Check(!panel.visible && curP0 != null && curP0.paraFormat.suppressLineNumbers == DocTriState.Off,
+                "DocParaPanel commits suppressLineNumbers=Off");
+
+            // 再次打开勾选并提交，核验状态栏与单步 Undo/Redo
+            sh.ShowParaSetupDialog();
+            Check(panel.visible && !panel.suppressLineNumbers, "DocParaPanel echoes suppressLineNumbers=false");
+            panel.OnContentDown(24, 204);
+            Check(panel.suppressLineNumbers, "DocParaPanel.OnContentDown toggles suppressLineNumbers back to true");
+            panel.OnConfirm();
+            curP0 = sh.edit != null ? sh.edit.ParaAt(0) : null;
+            Check(!panel.visible && curP0 != null && curP0.paraFormat.suppressLineNumbers == DocTriState.On
+                && sh.statusText != null && sh.statusText.Contains("取消行号"),
+                "DocParaPanel commits suppressLineNumbers=On and updates statusText");
+
+            bool undoOk = sh.edit != null && sh.edit.Undo();
+            DocParagraph? uP0 = sh.edit != null ? sh.edit.ParaAt(0) : null;
+            Check(undoOk && uP0 != null && uP0.paraFormat.suppressLineNumbers == DocTriState.Off,
+                "Undo restores suppressLineNumbers=Off in one step");
+            bool redoOk = sh.edit != null && sh.edit.Redo();
+            DocParagraph? rP0 = sh.edit != null ? sh.edit.ParaAt(0) : null;
+            Check(redoOk && rP0 != null && rP0.paraFormat.suppressLineNumbers == DocTriState.On,
+                "Redo re-applies suppressLineNumbers=On in one step");
+        } finally {
+            if (File.Exists(tmpPath)) { File.Delete(tmpPath); }
+        }
+        Console.WriteLine("PASS WordSuppressLineNumbersParity");
+    }
+
+    static bool BytesDiffer(byte[] a, byte[] b) {
+        if (a == null || b == null) { return a != b; }
+        if (a.Length != b.Length) { return true; }
+        for (int i = 0; i < a.Length; i = i + 1) {
+            if (a[i] != b[i]) { return true; }
+        }
+        return false;
+    }
+
+    static void PptxColorModePrintParity() {
+        // 构造 2 页鲜明彩色演示文稿：第 1 页亮红底 + 深色文字，第 2 页白底 + 亮绿矩形 + 文字
+        Presentation pres = new Presentation();
+        Slide sl1 = pres.AddSlide();
+        sl1.bgColor = Argb.FromRgb(239, 68, 68); // #EF4444 (luminance ~ 0.39 -> gray ~ 100 -> pure B&W black)
+        sl1.AddTextBox(914400, 1828800, 7315200, 1200000, "Color Mode Slide 1");
+
+        Slide sl2 = pres.AddSlide();
+        sl2.bgColor = Argb.FromRgb(255, 255, 255);
+        PptShape box = sl2.AddTextBox(914400, 1400000, 7315200, 2200000, "Color Mode Slide 2 Vivid Green");
+        box.fillArgb = unchecked((int)0xFF22C55E); // #22C55E (luminance ~ 0.62 -> gray ~ 158)
+
+        string tmpPath = "build/gates/p2_33_color_mode.pptx";
+        try {
+            PptxWriter pw = new PptxWriter();
+            bool saved = pw.SaveFile(pres, tmpPath);
+            Check(saved, "save color mode parity pptx");
+            if (!saved) { return; }
+
+            // 1. 矢量 PDF 导出（单页 + 2 张/页讲义）三态色彩模式核验
+            PdfExportResult r0;
+            byte[] pdf0 = PptxPdfExporter.ExportToBytesRangeExColor(pres, false, false, 0, 0, 0, out r0);
+            PdfExportResult r1;
+            byte[] pdf1 = PptxPdfExporter.ExportToBytesRangeExColor(pres, false, false, 1, 0, 0, out r1);
+            PdfExportResult r2;
+            byte[] pdf2 = PptxPdfExporter.ExportToBytesRangeExColor(pres, false, false, 2, 0, 0, out r2);
+            Check(IsPdfBytes(pdf0) && r0.ok && r0.pageCount == 2, "colorMode=0 single PDF valid 2 pages");
+            Check(IsPdfBytes(pdf1) && r1.ok && r1.pageCount == 2, "colorMode=1 grayscale single PDF valid 2 pages");
+            Check(IsPdfBytes(pdf2) && r2.ok && r2.pageCount == 2, "colorMode=2 pure B&W single PDF valid 2 pages");
+            Check(BytesDiffer(pdf0, pdf1), "single PDF color vs grayscale bytes differ");
+            Check(BytesDiffer(pdf0, pdf2), "single PDF color vs pure B&W bytes differ");
+            Check(BytesDiffer(pdf1, pdf2), "single PDF grayscale vs pure B&W bytes differ");
+
+            PdfExportResult h0;
+            byte[] hpdf0 = PptxPdfExporter.ExportToBytesHandoutColor(pres, 2, false, 0, 0, 0, out h0);
+            PdfExportResult h1;
+            byte[] hpdf1 = PptxPdfExporter.ExportToBytesHandoutColor(pres, 2, false, 1, 0, 0, out h1);
+            PdfExportResult h2;
+            byte[] hpdf2 = PptxPdfExporter.ExportToBytesHandoutColor(pres, 2, false, 2, 0, 0, out h2);
+            Check(IsPdfBytes(hpdf0) && h0.ok && h0.pageCount == 1, "handout 2-up colorMode=0 PDF valid 1 page");
+            Check(IsPdfBytes(hpdf1) && h1.ok && h1.pageCount == 1, "handout 2-up colorMode=1 PDF valid 1 page");
+            Check(IsPdfBytes(hpdf2) && h2.ok && h2.pageCount == 1, "handout 2-up colorMode=2 PDF valid 1 page");
+            Check(BytesDiffer(hpdf0, hpdf1) && BytesDiffer(hpdf1, hpdf2), "handout 2-up color/gray/bw PDF bytes all differ");
+
+            // 2. 300 DPI PresPrintPageSource 像素级三态对齐（单页 + 2 张/页讲义正交）
+            PresShell psh = new PresShell(tmpPath);
+            Check(psh.state.loadOk, "load color mode pptx in PresShell");
+
+            PresPrintPageSource srcColor = new PresPrintPageSource(psh, false, false, 1, 0);
+            PresPrintPageSource srcGray = new PresPrintPageSource(psh, false, false, 1, 1);
+            PresPrintPageSource srcBw = new PresPrintPageSource(psh, false, false, 1, 2);
+
+            bool l0 = false;
+            bool l1 = false;
+            bool l2 = false;
+            Canvas c0 = srcColor.RenderPage(0, out l0);
+            Canvas c1 = srcGray.RenderPage(0, out l1);
+            Canvas c2 = srcBw.RenderPage(0, out l2);
+            try {
+                Check(c0 != null && c1 != null && c2 != null, "colorMode 0/1/2 print canvases non-null");
+                if (c0 != null && c1 != null && c2 != null) {
+                    int chroma0 = CountChromaticPixels(c0);
+                    int chroma1 = CountChromaticPixels(c1);
+                    int chroma2 = CountChromaticPixels(c2);
+                    Check(chroma0 > 500, "colorMode=0 retains chromatic pixels, got " + chroma0.ToString());
+                    Check(chroma1 == 0, "colorMode=1 grayscale has 0 chromatic pixels, got " + chroma1.ToString());
+                    Check(chroma2 == 0, "colorMode=2 pure B&W has 0 chromatic pixels, got " + chroma2.ToString());
+
+                    // 核验灰度包含中间灰阶，而纯黑白 100% 严格为 0xFFFFFF 或 0x000000
+                    int midGray1 = 0;
+                    int midGray2 = 0;
+                    int w1 = c1.Width();
+                    int h1px = c1.Height();
+                    for (int y = 0; y < h1px; y = y + 4) {
+                        for (int x = 0; x < w1; x = x + 4) {
+                            int p1 = c1.GetPixel(x, y);
+                            int r = (p1 >> 16) & 255;
+                            int g = (p1 >> 8) & 255;
+                            int b = p1 & 255;
+                            if (r == g && g == b && r > 20 && r < 235) { midGray1 = midGray1 + 1; }
+                        }
+                    }
+                    int w2 = c2.Width();
+                    int h2px = c2.Height();
+                    for (int y = 0; y < h2px; y = y + 4) {
+                        for (int x = 0; x < w2; x = x + 4) {
+                            int p2 = c2.GetPixel(x, y);
+                            int rgb2 = p2 & 0x00FFFFFF;
+                            if (rgb2 != 0x00FFFFFF && rgb2 != 0x00000000) { midGray2 = midGray2 + 1; }
+                        }
+                    }
+                    int dark2 = CountDarkMonochromePixels(c2);
+                    Check(midGray1 > 500, "colorMode=1 grayscale contains intermediate gray pixels, got " + midGray1.ToString());
+                    Check(midGray2 == 0, "colorMode=2 pure B&W has 0 non-black/non-white pixels, got " + midGray2.ToString());
+                    Check(dark2 > 100, "colorMode=2 pure B&W retains crisp black ink pixels, got " + dark2.ToString());
+                }
+            } finally {
+                if (c0 != null) { c0.Destroy(); }
+                if (c1 != null) { c1.Destroy(); }
+                if (c2 != null) { c2.Destroy(); }
+            }
+
+            // 3. 2 张/页讲义 + 纯黑白模式正交验证
+            PresPrintPageSource srcHandoutBw = new PresPrintPageSource(psh, false, false, 2, 2);
+            bool lh = false;
+            Canvas ch = srcHandoutBw.RenderPage(0, out lh);
+            try {
+                Check(ch != null && !lh, "handout 2-up pure B&W renders portrait canvas");
+                if (ch != null) {
+                    int chromaH = CountChromaticPixels(ch);
+                    int darkH = CountDarkMonochromePixels(ch);
+                    int nonBwH = 0;
+                    int wh = ch.Width();
+                    int hh = ch.Height();
+                    for (int y = 0; y < hh; y = y + 4) {
+                        for (int x = 0; x < wh; x = x + 4) {
+                            int rgbH = ch.GetPixel(x, y) & 0x00FFFFFF;
+                            if (rgbH != 0x00FFFFFF && rgbH != 0x00000000) { nonBwH = nonBwH + 1; }
+                        }
+                    }
+                    Check(chromaH == 0 && nonBwH == 0 && darkH > 100,
+                        "handout 2-up pure B&W strictly B&W with ink (chroma=" + chromaH.ToString()
+                        + ", nonBw=" + nonBwH.ToString() + ", dark=" + darkH.ToString() + ")");
+                }
+            } finally {
+                if (ch != null) { ch.Destroy(); }
+            }
+
+            int pcBw = 0;
+            string errBw = "";
+            byte[] srcPdfBw = srcHandoutBw.BuildVectorPdfRange(0, 0, out pcBw, out errBw);
+            Check(IsPdfBytes(srcPdfBw) && pcBw == 1 && errBw == "", "PresPrintPageSource handout 2-up pure B&W vector PDF ok");
+        } finally {
+            if (File.Exists(tmpPath)) { File.Delete(tmpPath); }
+        }
+        Console.WriteLine("PASS PptxColorModePrintParity");
+    }
+
     static int Main() {
         try {
+            PptxColorModePrintParity();
+            WordSuppressLineNumbersParity();
+            PptxHandoutMultiSlideParity();
             XlsxDraftQualityPrintParity();
             WordLineNumbersParity();
             XlsxFitToPagesMultiParity();
